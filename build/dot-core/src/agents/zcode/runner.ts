@@ -241,7 +241,11 @@ export class ZCodeProcessManager {
     for (const tool of DEFAULT_DISALLOWED_TOOLS) cliArgs.push("--disallowed-tools", tool);
     if (options.resumeSessionId) cliArgs.push("--resume", options.resumeSessionId);
 
-    const isFixture = capability.runtime === "fixture" || !!options.fixturePath;
+    // 只有能力记录声明 runtime=fixture 才走夹具；真机能力（node/electron）即使上层
+    // 为了夹具测试塞了 fixturePath 也不许劫持真机运行——2026-11-28 真机排查：
+    // 验收夹具常驻 options.fixturePath，把 S23 的真机段静默换成了夹具（夹具写的是
+    // fixture-result.txt，验收脚本找的是 real-zcode-smoke.txt，于是恒失败）。
+    const isFixture = capability.runtime === "fixture";
     const fixturePath = options.fixturePath ?? defaultFixturePath();
     let command: string;
     let args: string[];
