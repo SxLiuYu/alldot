@@ -94,7 +94,7 @@ import {
   type HandToolSpec,
 } from "./src/hands/hand-tool.ts";
 import { createRecallPluginTool, RECALL_TOOL_NAME, registerAnchorHook } from "./src/context/index.ts";
-import { afterSettle, Dispatcher } from "./src/dispatch/index.ts";
+import { afterSettle, createZCodeForeman, Dispatcher } from "./src/dispatch/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatch/local-worker.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
@@ -616,6 +616,17 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 调 agent 回 missing scope: operator.write），所以只能自己带工人。
   let subagent: SubagentRuntimeLike | undefined;
   let runtimeSource = "宿主";
+  // ZCode 编码工头（默认关，config.dispatch.zcode_foreman）。开启后 delegate 带齐
+  // done_when/acceptance_commands/workspace 时先交给 guarded ZCode；探测不到或起不来
+  // 就回落本机子工人，既有路径不变。闸门、审批、账本仍在 dot-core 这一侧。
+  const zcodeForeman = config.dispatch.zcode_foreman
+    ? createZCodeForeman({
+        db,
+        snapshotsRoot,
+        hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
+        logger: log,
+      })
+    : undefined;
   try {
     subagent = api.runtime?.subagent;
     if (subagent === undefined) throw new Error("api.runtime.subagent 不可用");
@@ -638,6 +649,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         // skillbook 也进工人工具表（读技能库里的做法说明，不落步骤）。
         // 索引由 build/tools/skills-index.mjs 生成；没有索引时这条工具会说「先建索引」。
         skillIndexPath: skillIndexPath(paths.dotDir),
+        // ZCode 工头（配置开启时才有）。delegate 带契约时先给它，不可用自动回落。
+        ...(zcodeForeman === undefined ? {} : { zcode: zcodeForeman }),
         // 每轮用量写 spend_ledger：这是「预算过八成」重排点的分子
         // （config.budget.tokens 是分母，见下面的 afterSettle）。
         onUsage: (input) => {
@@ -839,7 +852,10 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const stopChannel = registerHookCompat(
     api,
     "gateway_stop",
-    () => dispatch.stop(),
+    async () => {
+      dispatch.stop();
+      if (zcodeForeman !== undefined) await zcodeForeman.close();
+    },
     "dot-core.dispatch.stop",
   );
   log(

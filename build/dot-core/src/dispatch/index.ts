@@ -20,4 +20,11 @@ export {
   type ReplanNote,
 } from "./after-settle.ts";
 export { buildWorkerPrompt, type WorkerPrompt } from "./prompt.ts";
+export {
+  createZCodeForeman,
+  type ZCodeForeman,
+  type ZCodeForemanDeps,
+  type ZCodeForemanRequest,
+  type ZCodeForemanResult,
+} from "./zcode-foreman.ts";
 export type { DispatchLogger, TickReport, TickStatus, WorkerRunReport } from "./types.ts";

@@ -214,6 +214,10 @@
           "lock_ttl_ms": {
             "type": "number",
             "default": 900000
+          },
+          "zcode_foreman": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
