@@ -101,11 +101,17 @@ export function buildAnchor(input: AnchorInput): string | null {
       : `预算：已用 ${task.spent_tokens} / ${budget} token`,
   );
 
+  if (budget !== null && budget !== undefined && budget > 0) {
+    const ratio = Number(task.spent_tokens) / Number(budget);
+    if (ratio >= 1) lines.push("预算提醒：已达 100%（超过 80% 阈值），任务暂停，等待追加预算或人工收尾");
+    else if (ratio >= 0.8) lines.push("预算提醒：已用超过 80%，优先完成验收与收尾，不再扩大范围");
+  }
+
   const decisions = listDecisions(input.db, task.id);
   if (decisions.length > 0) {
-    const shown = decisions.slice(-6);
-    lines.push(
-      `你定过（${decisions.length} 条${decisions.length > shown.length ? "，列最近 6 条" : ""}）：` +
+      const shown = decisions;
+      lines.push(
+      `你定过（${decisions.length} 条）：` +
         shown.map((d) => `「${d.question}」→「${d.answer}」`).join("；"),
     );
   }
@@ -119,5 +125,12 @@ export function buildAnchor(input: AnchorInput): string | null {
   );
 
   const text = lines.join("\n");
-  return text.length <= ANCHOR_TEXT_LIMIT ? text : `${text.slice(0, ANCHOR_TEXT_LIMIT)}\n…（锚点已截短）`;
+  if (text.length <= ANCHOR_TEXT_LIMIT) return text;
+  const decisionLine = lines.find((line) => line.startsWith("你定过（"));
+  if (decisionLine !== undefined) {
+    const other = lines.filter((line) => line !== decisionLine).join("\n");
+    const keep = Math.max(0, ANCHOR_TEXT_LIMIT - decisionLine.length - 1);
+    return `${other.slice(0, keep)}\n${decisionLine}`;
+  }
+  return `${text.slice(0, ANCHOR_TEXT_LIMIT)}\n…（锚点已截短）`;
 }

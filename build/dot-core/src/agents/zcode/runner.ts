@@ -1,0 +1,486 @@
+/** ZCode 子进程编排：隔离 HOME、guarded 参数、stream-json、超时与进程组清理。 */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+import {
+  appendEvent,
+  putArtifact,
+  recordSpend,
+  upsertWorker,
+  type LedgerDb,
+} from "../../ledger/index.ts";
+import { createIsolatedHome, type IsolatedHome } from "./isolation.ts";
+import { parseStreamEvent, type RegisteredRun, ZCodeBridge } from "./bridge.ts";
+import type { DelegationContract, ZCodeCapability, ZCodeStreamEvent, ZCodeStructuredFinish, ZCodeUsage } from "./types.ts";
+
+export const DEFAULT_DISALLOWED_TOOLS = Object.freeze([
+  "WebFetch",
+  "WebSearch",
+  "Computer",
+  "Browser",
+  "TaskStop",
+]);
+
+export interface ZCodeRunOptions {
+  db: LedgerDb;
+  bridge: ZCodeBridge;
+  capability: ZCodeCapability;
+  contract: DelegationContract;
+  registered: RegisteredRun;
+  epoch: number;
+  runtimeDir: string;
+  hookScript: string;
+  fixturePath?: string | null;
+  realHome?: string;
+  resumeSessionId?: string | null;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  fixtureStatePath?: string | null;
+  fixtureScenario?: string | null;
+  keepHome?: boolean;
+  onEvent?: (event: ZCodeStreamEvent) => void;
+  onSession?: (sessionId: string) => void;
+}
+
+export interface ZCodeRunResult {
+  ok: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  error: string | null;
+  sessionId: string | null;
+  response: string;
+  usage: ZCodeUsage | null;
+  structured: ZCodeStructuredFinish | null;
+  events: ZCodeStreamEvent[];
+  stdout: string;
+  stderr: string;
+  homeRemoved: boolean;
+}
+
+interface ActiveProcess {
+  child: ChildProcess;
+  home: IsolatedHome;
+  runDir: string;
+}
+
+const managers = new Set<ZCodeProcessManager>();
+let exitHookInstalled = false;
+
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch {
+      child.kill("SIGKILL");
+    }
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    }
+  }
+}
+
+function normalizeUsage(value: unknown): ZCodeUsage | null {
+  if (value === null || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const inputTokens = Number(raw.inputTokens ?? raw.input_tokens ?? raw.prompt_tokens ?? 0);
+  const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? raw.completion_tokens ?? 0);
+  const totalTokens = Number(raw.totalTokens ?? raw.total_tokens ?? inputTokens + outputTokens);
+  if (![inputTokens, outputTokens, totalTokens].every(Number.isFinite)) return null;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    cost: typeof raw.cost === "number" ? raw.cost : null,
+    eventId: typeof raw.eventId === "string" ? raw.eventId : typeof raw.id === "string" ? raw.id : null,
+  };
+}
+
+function extractJson(text: string): unknown {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  try { return JSON.parse(trimmed); } catch { /* try fenced/object */ }
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  if (fenced?.[1]) {
+    try { return JSON.parse(fenced[1]); } catch { /* fall through */ }
+  }
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(trimmed.slice(start, end + 1)); } catch { /* not JSON */ }
+  }
+  return null;
+}
+
+function normalizeFinish(value: unknown): ZCodeStructuredFinish | null {
+  if (value === null || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.summary !== "string") return null;
+  const files = Array.isArray(raw.files) ? raw.files.filter((x): x is string => typeof x === "string") : [];
+  const testsRaw = Array.isArray(raw.tests) ? raw.tests : [];
+  const tests = testsRaw.map((item) => {
+    const test = item !== null && typeof item === "object" ? item as Record<string, unknown> : {};
+    return {
+      command: String(test.command ?? ""),
+      ok: test.ok === true,
+      output: typeof test.output === "string" ? test.output : undefined,
+    };
+  });
+  const costRaw = raw.cost !== null && typeof raw.cost === "object" ? raw.cost as Record<string, unknown> : {};
+  return {
+    summary: raw.summary,
+    files,
+    tests,
+    cost: {
+      tokens: Number(costRaw.tokens ?? raw.tokens ?? 0) || 0,
+      amount: typeof costRaw.amount === "number" ? costRaw.amount : null,
+    },
+    sessionId: typeof raw.sessionId === "string" ? raw.sessionId : null,
+  };
+}
+
+export class ZCodeProcessManager {
+  private readonly active = new Map<string, ActiveProcess>();
+
+  get activeCount(): number { return this.active.size; }
+
+  constructor() {
+    managers.add(this);
+    if (!exitHookInstalled) {
+      exitHookInstalled = true;
+      process.once("exit", () => {
+        for (const manager of managers) manager.closeAllSync();
+      });
+    }
+  }
+
+  private closeAllSync(): void {
+    for (const active of this.active.values()) {
+      killTree(active.child);
+      try { active.home.cleanup(); } catch { /* best effort */ }
+      try { rmSync(active.runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    this.active.clear();
+  }
+
+  async closeAll(): Promise<void> {
+    const children: ChildProcess[] = [];
+    for (const [runId, active] of this.active) {
+      children.push(active.child);
+      killTree(active.child);
+      active.home.cleanup();
+      try { rmSync(active.runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      this.active.delete(runId);
+    }
+    await Promise.all(children.map((child) => new Promise<void>((resolvePromise) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolvePromise();
+      child.once("close", () => resolvePromise());
+      setTimeout(resolvePromise, 1000).unref();
+    })));
+  }
+
+  async run(options: ZCodeRunOptions): Promise<ZCodeRunResult> {
+    const { contract, registered, capability } = options;
+    sweepStaleHomes(options.runtimeDir);
+    const runDir = join(options.runtimeDir, "runs", registered.runId);
+    mkdirSync(runDir, { recursive: true });
+    const home = createIsolatedHome({
+      baseDir: join(options.runtimeDir, "homes"),
+      realHome: options.realHome,
+      skills: contract.skills,
+    });
+    writeFileSync(join(home.dir, "owner.json"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+    const configPath = join(home.home, ".zcode", "cli", "config.json");
+    const hookSpec = (event: string): unknown => ({
+      type: "process",
+      command: process.execPath,
+      args: [options.hookScript, "--url", registered.hookUrl, "--token", registered.token],
+      timeoutMs: 120_000,
+      onError: "deny",
+      event,
+    });
+    const config = {
+      hooks: {
+        enabled: true,
+        timeoutMs: 120_000,
+        maxOutputBytes: 32_768,
+        events: {
+          PreToolUse: [hookSpec("PreToolUse")],
+          PermissionRequest: [hookSpec("PermissionRequest")],
+          PostToolUse: [hookSpec("PostToolUse")],
+          PostToolUseFailure: [hookSpec("PostToolUseFailure")],
+        },
+      },
+      mcpServers: {
+        alldot: {
+          type: "http",
+          url: registered.mcpUrl,
+          headers: registered.headers,
+        },
+      },
+    };
+    writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+
+    const prompt = [
+      "你是 alldot 的编码工头，只能在声明的工作区与范围内动作。",
+      "必须使用 guarded 权限；不得尝试关闭钩子、修改 alldot 配置或访问未声明路径。",
+      "完成后只输出一个 JSON 对象（不要 Markdown 代码块之外的解释），结构：",
+      '{"summary":"做了什么","files":["相对路径"],"tests":[{"command":"...","ok":true,"output":"..."}],"cost":{"tokens":0,"amount":null}}',
+      "委派契约：",
+      JSON.stringify(contract),
+    ].join("\n");
+
+    const cliArgs = ["--cwd", contract.workspace, "--mode", "guarded", "--output-format", "stream-json", "--prompt", prompt];
+    for (const tool of DEFAULT_DISALLOWED_TOOLS) cliArgs.push("--disallowed-tools", tool);
+    if (options.resumeSessionId) cliArgs.push("--resume", options.resumeSessionId);
+
+    const isFixture = capability.runtime === "fixture" || !!options.fixturePath;
+    const fixturePath = options.fixturePath ?? defaultFixturePath();
+    let command: string;
+    let args: string[];
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...options.env,
+      ...home.env,
+      ALLDOT_ZCODE_HOOK_URL: registered.hookUrl,
+      ALLDOT_ZCODE_HOOK_TOKEN: registered.token,
+      ALLDOT_ZCODE_RUN_ID: registered.runId,
+      ALLDOT_TASK_ID: contract.taskId,
+      ALLDOT_MILESTONE_ID: contract.milestoneId,
+      ALLDOT_SESSION_KEY: contract.sessionKey ?? `zcode:${registered.runId}`,
+    };
+    if (isFixture) {
+      command = process.execPath;
+      args = [resolve(fixturePath), ...cliArgs];
+      env.ZCODE_FIXTURE_STATE = options.fixtureStatePath ?? join(runDir, "fixture-state.json");
+      if (options.fixtureScenario) env.ZCODE_FIXTURE_SCENARIO = options.fixtureScenario;
+    } else if (capability.runtime === "electron") {
+      command = capability.command ?? capability.zcodeExe ?? "";
+      args = [...capability.args, ...cliArgs];
+      env.ELECTRON_RUN_AS_NODE = "1";
+    } else {
+      command = capability.command ?? process.execPath;
+      args = [...capability.args, ...cliArgs];
+    }
+
+    const timeoutMs = Math.max(1, options.timeoutMs ?? contract.budget.timeMs ?? 120_000);
+    const events: ZCodeStreamEvent[] = [];
+    let stdout = "";
+    let stdoutBuffer = "";
+    let stderr = "";
+    let response = "";
+    let sessionId: string | null = options.resumeSessionId ?? null;
+    const usageState: { current: ZCodeUsage | null } = { current: null };
+    let structured: ZCodeStructuredFinish | null = null;
+    let timedOut = false;
+    let homeRemoved = false;
+
+    const appendStreamLedger = (event: ZCodeStreamEvent): void => {
+      if (!/subagent|tool\.|session|result|message/i.test(event.type)) return;
+      try {
+        appendEvent(options.db, {
+          task_id: contract.taskId,
+          type: /subagent/i.test(event.type) ? "zcode_subagent_event" : "zcode_stream_event",
+          payload: {
+            run_id: registered.runId,
+            event_type: event.type,
+            session_id: event.sessionId,
+            parent_id: event.parentId,
+            parent_session_id: event.parentSessionId,
+            tool_name: event.toolName,
+            tool_call_id: event.toolCallId,
+            payload: event.payload,
+          },
+        });
+        if (/subagent\.start|subagent_started/i.test(event.type) && event.sessionId) {
+          upsertWorker(options.db, {
+            id: `zcode-sub:${event.sessionId}`,
+            task_id: contract.taskId,
+            role: "zcode_subagent",
+            session_key: `zcode:${event.sessionId}`,
+            status: "running",
+            run_epoch: options.epoch,
+          });
+        }
+      } catch {
+        // 流事件审计失败不直接杀进程；真正的工具记账在钩子里 fail-closed。
+      }
+    };
+
+    const handleLine = (line: string): void => {
+      if (!line.trim().startsWith("{")) return;
+      let raw: unknown;
+      try { raw = JSON.parse(line); } catch { return; }
+      const event = parseStreamEvent(raw);
+      events.push(event);
+      appendStreamLedger(event);
+      options.onEvent?.(event);
+      if (event.sessionId && event.sessionId !== sessionId) {
+        sessionId = event.sessionId;
+        options.onSession?.(sessionId);
+        try {
+          upsertWorker(options.db, {
+            id: `zcode:${sessionId}`,
+            task_id: contract.taskId,
+            role: "zcode_foreman",
+            session_key: `zcode:${sessionId}`,
+            status: "running",
+            run_epoch: options.epoch,
+          });
+          appendEvent(options.db, {
+            task_id: contract.taskId,
+            type: "zcode_session_bound",
+            payload: { run_id: registered.runId, session_id: sessionId, resume: !!options.resumeSessionId },
+          });
+        } catch { /* 归因失败由钩子拒绝，这里不伪造成功 */ }
+      }
+      const rawUsage = event.payload.usage ?? event.raw.usage;
+      const normalizedUsage = normalizeUsage(rawUsage);
+      if (normalizedUsage) usageState.current = normalizedUsage;
+      const candidateFinish = event.payload.structured_output ?? event.raw.structured_output ?? event.payload.finish ?? event.raw.finish;
+      const normalizedFinish = normalizeFinish(candidateFinish);
+      if (normalizedFinish) structured = normalizedFinish;
+      if (event.type === "result" || event.type === "turn.completed") {
+        const candidateResponse = event.raw.response ?? event.payload.response ?? event.raw.result;
+        if (typeof candidateResponse === "string") response = candidateResponse;
+        if (structured === null) structured = normalizeFinish(extractJson(response));
+      }
+    };
+
+    try {
+      const child = spawn(command, args, {
+        cwd: contract.workspace,
+        env,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      this.active.set(registered.runId, { child, home, runDir });
+      child.stdout?.on("data", (chunk: Buffer) => {
+        const textChunk = chunk.toString("utf8");
+        stdout = `${stdout}${textChunk}`.slice(-16 * 1024 * 1024);
+        stdoutBuffer += textChunk;
+        const lines = stdoutBuffer.split(/\r?\n/);
+        stdoutBuffer = lines.pop() ?? "";
+        for (const line of lines) if (line.trim()) handleLine(line);
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4 * 1024 * 1024);
+      });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child);
+      }, timeoutMs);
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; spawnError: Error | null }>((resolvePromise) => {
+        let spawnError: Error | null = null;
+        child.on("error", (error) => { spawnError = error; });
+        child.on("close", (code, signal) => resolvePromise({ code, signal, spawnError }));
+      });
+      clearTimeout(timer);
+      if (stdoutBuffer.trim()) handleLine(stdoutBuffer);
+
+      const usage = usageState.current;
+      if (usage) {
+        const usageKey = usage.eventId ?? createHash("sha256")
+          .update(`${sessionId ?? registered.runId}|${usage.inputTokens}|${usage.outputTokens}`)
+          .digest("hex");
+        try {
+          recordSpend(options.db, {
+            id: `zcode-usage:${usageKey}`,
+            task_id: contract.taskId,
+            worker_id: `zcode:${sessionId ?? registered.runId}`,
+            model: "zcode",
+            input_tokens: usage.inputTokens,
+            output_tokens: usage.outputTokens,
+          });
+        } catch {
+          // 确定性 id 已存在时 recordSpend 自身会忽略；其他错误不能伪报花费成功。
+        }
+      }
+
+      const ok = exit.code === 0 && exit.spawnError === null && !timedOut;
+      const error = timedOut
+        ? `ZCode 超时（${timeoutMs}ms），进程组已清理`
+        : exit.spawnError
+          ? exit.spawnError.message
+          : exit.code === 0
+            ? null
+            : `ZCode exit=${String(exit.code)} signal=${String(exit.signal)}`;
+      if (sessionId) {
+        try {
+          upsertWorker(options.db, {
+            id: `zcode:${sessionId}`,
+            task_id: contract.taskId,
+            role: "zcode_foreman",
+            session_key: `zcode:${sessionId}`,
+            status: ok ? "stopped" : timedOut ? "timed_out" : "crashed",
+            run_epoch: options.epoch,
+          });
+        } catch { /* worker 状态是辅助信息 */ }
+      }
+      putArtifact(options.db, JSON.stringify({ runId: registered.runId, stdout, stderr, exit, timedOut, events }));
+      return {
+        ok,
+        exitCode: exit.code,
+        signal: exit.signal,
+        timedOut,
+        error,
+        sessionId,
+        response,
+        usage,
+        structured,
+        events,
+        stdout,
+        stderr,
+        homeRemoved: !options.keepHome,
+      };
+    } finally {
+      const active = this.active.get(registered.runId);
+      if (active) killTree(active.child);
+      this.active.delete(registered.runId);
+      if (!options.keepHome) { home.cleanup(); homeRemoved = true; }
+      if (!options.keepHome) rmSync(runDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export function defaultFixturePath(): string {
+  return resolve(process.cwd(), "build", "tools", "fixtures", "zcode-fixture.mjs");
+}
+
+export function sweepStaleHomes(runtimeDir: string): number {
+  const homes = join(runtimeDir, "homes");
+  if (!existsSync(homes)) return 0;
+  let removed = 0;
+  for (const name of readdirSafe(homes)) {
+    const dir = join(homes, name);
+    const lock = join(dir, "owner.json");
+    let alive = false;
+    try {
+      const raw = JSON.parse(readFileSync(lock, "utf8")) as { pid?: number; startedAt?: string };
+      if (typeof raw.pid === "number") {
+        try { process.kill(raw.pid, 0); alive = true; } catch { alive = false; }
+      }
+      if (raw.startedAt && Date.now() - Date.parse(raw.startedAt) > 24 * 3600_000) alive = false;
+    } catch {
+      alive = false;
+    }
+    if (!alive) {
+      rmSync(dir, { recursive: true, force: true });
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function readdirSafe(dir: string): string[] {
+  try { return readdirSync(dir); } catch { return []; }
+}

@@ -84,6 +84,7 @@ export interface StepRow {
   run_epoch: number;
   kind: StepKind;
   tool: string | null;
+  parent_id: string | null;
   subject_key: string;
   side_effect: SideEffect;
   tier: number | null;
@@ -170,6 +171,8 @@ export interface StepInput {
   run_epoch: number;
   kind: StepKind;
   tool?: string | null;
+  /** ZCode 子 agent / 父工具调用归因；顶层调用为 null。 */
+  parent_id?: string | null;
   subject_key: string;
   side_effect: SideEffect;
   tier?: number | null;

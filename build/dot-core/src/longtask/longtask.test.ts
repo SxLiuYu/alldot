@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LongTaskManager } from "./index.ts";
 
-function fixture(config?: Parameters<typeof LongTaskManager>[1]): { mgr: LongTaskManager; cleanup: () => void } {
+function fixture(config?: ConstructorParameters<typeof LongTaskManager>[1]): { mgr: LongTaskManager; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "longtask-test-"));
   const mgr = new LongTaskManager(dir, config);
   return {

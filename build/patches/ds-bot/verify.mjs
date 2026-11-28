@@ -97,7 +97,9 @@ export function heartbeatTime(data, stat) {
   }
   // 兜底：空 JSON（{}）或键值都不能解析时按文件 mtime 算新。
   // mtimeMs 是浮点，parseTime 已截断，所以这条是真能走到的分支。
-  const t = stat ? parseTime(stat.mtimeMs) : null;
+  // stat.mtimeMs 带亚毫秒小数；文件系统可能把 utimes 的值向下舍入。
+  // 这里向上取整，避免心跳实际已更新却因 1ms 的表示误差被判旧。
+  const t = stat && Number.isFinite(stat.mtimeMs) ? Math.ceil(stat.mtimeMs) : null;
   return { t, src: t === null ? "-" : "fileMtime" };
 }
 
@@ -175,7 +177,7 @@ export function verify(opts) {
   if (!existsSync(o.target)) {
     return { ok: false, checks, fatal: `目标文件不存在：${o.target}` };
   }
-  const source = readFileSync(o.target, "utf8");
+  const source = readFileSync(o.target, "utf8").replace(/\r\n?/g, "\n");
 
   // ① 标记：四对全部要齐（guard/tail 共用 no-hands 标记各一对；
   // delegation-refusal 一对；fs-import 一对——丢了它名单定制和审计日志会静默失效）

@@ -1,0 +1,55 @@
+{
+  "runtimeDir": "${ALLDOT_STACK_RUNTIME_DIR:-.runtime/stack}",
+  "intervalMs": 1000,
+  "startTimeoutMs": 20000,
+  "backoffMs": 1000,
+  "maxBackoffMs": 30000,
+  "components": {
+    "gateway": {
+      "command": "${ALLBOT_GATEWAY_CMD:-C:/Users/1/.allbot/gateway.cmd}",
+      "args": [],
+      "healthUrl": "http://127.0.0.1:18789/api/status"
+    },
+    "bridge": {
+      "command": "node",
+      "args": ["build/dot-bridge/index.mjs"],
+      "healthUrl": "http://127.0.0.1:8799/health"
+    },
+    "keeper": {
+      "command": "node",
+      "args": [
+        "build/tools/keeper-watch.mjs",
+        "--port", "18802",
+        "--interval-ms", "300000",
+        "--",
+        "-NoLedger",
+        "-StateFile", ".runtime/keeper/keep.json",
+        "-BackupDir", ".runtime/keeper/backups",
+        "-JsonOut", ".runtime/keeper/out.json"
+      ],
+      "healthUrl": "http://127.0.0.1:18802/health"
+    },
+    "executor": {
+      "command": "node",
+      "args": [
+        "build/tools/runtime-component.mjs",
+        "--role", "executor",
+        "--port", "18800",
+        "--db", "${ALLDOT_LEDGER_DB:-.runtime/ledger/dot.db}",
+        "--snapshots", ".runtime/snapshots"
+      ],
+      "healthUrl": "http://127.0.0.1:18800/health"
+    },
+    "zcode-adapter": {
+      "command": "node",
+      "args": [
+        "build/tools/runtime-component.mjs",
+        "--role", "zcode-adapter",
+        "--port", "18801",
+        "--db", "${ALLDOT_LEDGER_DB:-.runtime/ledger/dot.db}",
+        "--snapshots", ".runtime/snapshots"
+      ],
+      "healthUrl": "http://127.0.0.1:18801/health"
+    }
+  }
+}

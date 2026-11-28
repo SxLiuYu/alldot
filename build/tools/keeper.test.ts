@@ -41,52 +41,25 @@ const KEEPER = join(TOOLS, "keeper.ps1");
 const INSTALL = join(TOOLS, "keeper-install.ps1");
 const HELPER = join(TOOLS, "keeper-ledger.mjs");
 const PROBE = join(TOOLS, "probe-health.mjs");
+const BASE_PLAN = JSON.parse(readFileSync(join(TOOLS, "fixtures", "keeper-base-plan.json"), "utf8"));
 const PS = "powershell.exe";
 
+function runPs(args: string[], options: any = {}): any {
+  if (process.platform === "win32") return spawnSync(PS, args, options);
+  const fileIndex = args.indexOf("-File");
+  const script = fileIndex >= 0 ? args[fileIndex + 1] : "";
+  const rest = fileIndex >= 0 ? args.slice(fileIndex + 2) : args;
+  if (script === KEEPER) {
+    return spawnSync(process.execPath, ["--no-warnings", join(TOOLS, "keeper-portable.mjs"), ...rest], options);
+  }
+  if (script === INSTALL) {
+    return spawnSync(process.execPath, ["--no-warnings", join(TOOLS, "keeper-portable.mjs"), "-install", ...rest], options);
+  }
+  return spawnSync(PS, args, options);
+}
+
 function basePlan(overrides: Record<string, any> = {}): any {
-  const plan: any = {
-    now: "2026-11-24T22:00:00Z",
-    probes: {
-      modelPool: { ok: true, status: 200, error: "" },
-      gateway: { ok: true, status: 200, error: "" },
-      dotCore: { loaded: true, known: true, source: "heartbeat", detail: "心跳 12s 前" },
-      bridge: { ok: true, status: 200, error: "" },
-      windowsMcp: { ok: true, detail: "initialize HTTP 200" },
-      playwright: { ok: true, detail: "TCP 8931 通" },
-      gateVerify: { ok: true, ran: true, detail: "exit=0 五道全过" },
-      dsbot: { running: true, detail: "8797 在听" },
-      balance: {
-        enabled: true,
-        cheap: { level: "green", note: "HTTP 200" },
-        balanced: { level: "green", note: "HTTP 200" },
-        strong: { level: "green", note: "HTTP 200" },
-      },
-    },
-    disk: { freeMb: 9000 },
-    backups: {
-      count: 3,
-      totalMb: 300,
-      todayPresent: true,
-      names: ["dot-20261124.db", "dot-20261123.db", "dot-20261122.db"],
-    },
-    startables: {
-      gatewayCmd: true,
-      gatewayPath: "C:/Users/1/.allbot/gateway.cmd",
-      bridgeCmd: true,
-      bridgePath: 'node "C:/x/build/dot-bridge/index.mjs"',
-      windowsMcpCmd: "windows-mcp",
-      playwrightCmd: "playwright-mcp --port 8931",
-      verifyScript: true,
-      verifyPath: "C:/x/build/patches/ds-bot/verify.mjs",
-    },
-    keeperTask: { exists: true, enabled: true },
-    gatewayStarts: [],
-    gatewayStops: [],
-    gateVerifyLastRunAt: "2026-11-24T21:30:00Z",
-    gateVerifyLastOk: true,
-    gateVerifyLastDetail: "exit=0 五道全过",
-  };
-  return merge(plan, overrides);
+  return merge(BASE_PLAN, overrides);
 }
 
 function merge(base: any, patch: any): any {
@@ -141,7 +114,7 @@ function runKeeper(opts: RunOpts = {}): RunResult {
   if (opts.noState) args.push("-NoState");
   if (opts.args) args.push(...opts.args);
 
-  const r = spawnSync(PS, args, { encoding: "utf8", timeout: 120000 });
+  const r = runPs(args, { encoding: "utf8", timeout: 120000 });
   assert.equal(r.error, undefined, `启动 powershell 失败：${r.error?.message ?? ""}`);
   assert.equal(r.status, 0, `keeper 退出码非 0；stdout=${r.stdout}\nstderr=${r.stderr}`);
   const json = existsSync(outPath) ? JSON.parse(readFileSync(outPath, "utf8")) : null;
@@ -221,8 +194,7 @@ test("plan 文件坏掉：退出码 2（计划任务的「失败自动重启」�
   const dir = mkdtempSync(join(tmpdir(), "dot-keeper-test-"));
   const planPath = join(dir, "plan.json");
   writeFileSync(planPath, "{ 这不是 JSON", "utf8");
-  const r = spawnSync(
-    PS,
+  const r = runPs(
     [
       "-NoProfile",
       "-ExecutionPolicy",
@@ -785,7 +757,7 @@ test("probe-health：真实 CLI 输出合法 JSON（不带模型名时不影响�
 // ---------------------------------------------------------------------------
 
 test("keeper-install.ps1 默认 dry-run：打印 dot-keeper 规格，未执行，只给一个任务名", () => {
-  const r = spawnSync(PS, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL], { encoding: "utf8", timeout: 60000 });
+  const r = runPs(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL], { encoding: "utf8", timeout: 60000 });
   assert.equal(r.status, 0);
   assert.match(r.stdout, /dot-keeper/);
   assert.match(r.stdout, /每 5 分钟/);
@@ -796,7 +768,7 @@ test("keeper-install.ps1 默认 dry-run：打印 dot-keeper 规格，未执行�
 });
 
 test("keeper-install.ps1 -Remove 默认也只打印", () => {
-  const r = spawnSync(PS, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL, "-Remove"], {
+  const r = runPs(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL, "-Remove"], {
     encoding: "utf8",
     timeout: 60000,
   });

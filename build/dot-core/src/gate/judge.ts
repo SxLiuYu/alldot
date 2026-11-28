@@ -21,7 +21,7 @@
  * `killer.txt`、`commit.md`、`token.ts`、`border.css` 不会被当成危险/不可逆动作。
  */
 
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve, win32 } from "node:path";
 import { DEFAULT_EXEC_WHITELIST, classifySideEffect, isDeniedTool, isProtectedApp } from "./policy.ts";
 import { execArgVerdict } from "./exec.ts";
 import {
@@ -62,6 +62,10 @@ function normalizePath(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+function looksWindowsAbsolute(p: string): boolean {
+  return /^[a-z]:[\\/]/i.test(p) || /^\\\\/.test(p);
+}
+
 function workspaceRoot(input: GateInput, args: Record<string, unknown>): string {
   if (typeof input.workspace === "string" && input.workspace !== "") return input.workspace;
   const fromArgs = args["workspace"];
@@ -87,8 +91,19 @@ export function workspaceStatus(
   if (rootText === "") return "unknown";
   const targets = [...new Set([...targetsOf(input, args), ...extraTargets])];
   if (targets.length === 0) return "unknown";
-  const root = normalizePath(resolve(rootText));
+  const rootIsWindows = looksWindowsAbsolute(rootText);
+  const root = rootIsWindows
+    ? normalizePath(win32.resolve(rootText))
+    : normalizePath(resolve(rootText));
   const inside = targets.every((raw) => {
+    // 测试夹具与真实 Windows 任务都可能在 POSIX 主机上判定 C:/... 路径。
+    // 不能用宿主的 resolve() 把 C:/Windows 当成相对目录，否则会把越界误判成根内。
+    if (rootIsWindows || looksWindowsAbsolute(raw)) {
+      if (!rootIsWindows) return false;
+      const winAbs = win32.resolve(rootText, raw);
+      const p = normalizePath(winAbs);
+      return p === root || p.startsWith(root + "/");
+    }
     const abs = isAbsolute(raw) ? resolve(raw) : resolve(rootText, raw);
     const p = normalizePath(abs);
     return p === root || p.startsWith(root + "/");

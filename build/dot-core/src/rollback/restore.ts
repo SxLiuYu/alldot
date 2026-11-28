@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
-import { LedgerError, sha256Bytes, type LedgerDb, type SnapshotRow } from "../ledger/index.ts";
+import { LedgerError, appendEvent, sha256Bytes, type LedgerDb, type SnapshotRow } from "../ledger/index.ts";
 import {
   isRelInside,
   readDirSnapshotRecord,
@@ -275,6 +275,18 @@ export function restoreSnapshot(db: LedgerDb, opts: RestoreOptions): RestoreRepo
       }
       if (existsSync(abs)) couldNotDelete.push(p);
     }
+    appendEvent(db, {
+      task_id: row.task_id,
+      type: "snapshot_restored",
+      payload: {
+        snapshot_id: row.id,
+        source: sourceAbs,
+        added,
+        overwritten,
+        deleted: couldNotDelete.length === 0 ? deleted : deleted.filter((p) => !couldNotDelete.includes(p)),
+        couldNotDelete,
+      },
+    });
   }
 
   return {

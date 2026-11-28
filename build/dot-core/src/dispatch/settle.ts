@@ -281,7 +281,7 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
       const parts: string[] = [];
       if (missing.length > 0) parts.push(`还有 ${missing.length} 个交付物没交（${missing.join("、")}）`);
       if (hardBroken.length > 0) {
-        parts.push(`${hardBroken.length} 条硬约束没满足（${hardBroken.map((c) => c.id).join("、")}）`);
+        parts.push(`${hardBroken.length} 条硬约束没满足（${hardBroken.map((c) => c.constraintId).join("、")}）`);
       }
       const reason = `契约没完成：${parts.join("；")}`;
       const after = setTaskState(db, taskId, "paused", {

@@ -33,8 +33,14 @@ const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.floor(rawDays) : 30
 if (rawDays !== days) console.log(`--days ${rawDays} 不合法，用 ${days} 天（最少 1 天）`);
 const cutoff = new Date(Date.now() - days * 86400_000).toISOString();
 
-console.log(`清扫范围：${days} 天前（${cutoff}）的终态任务和事件`);
+console.log(`清扫范围：${days} 天前（${cutoff}）的终态老任务和事件`);
 if (dry) console.log("（--dry 模式：只看不动）");
+
+// dry-run 的承诺是“只看不动”，账本不存在时也不能顺手创建一个空库。
+if (dry && !existsSync(DB_PATH)) {
+  console.log(`账本不存在：${DB_PATH}（无需创建，未写任何数据）`);
+  process.exit(0);
+}
 
 const db = new DatabaseSync(DB_PATH);
 
