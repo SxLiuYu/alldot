@@ -27,8 +27,9 @@ import { namesFromSessionFile } from "./dump-bot-tools.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PATCH_DIR = join(HERE, "..", "patches", "ds-bot");
 const MANIFEST = JSON.parse(readFileSync(join(PATCH_DIR, "manifest.json"), "utf8"));
-const PRISTINE = readFileSync(join(PATCH_DIR, "pristine/src/host/tools.js"), "utf8");
-const PATCHED = readFileSync(join(PATCH_DIR, "patched/src/host/tools.js"), "utf8");
+// 夹具统一成 LF；磁盘上的 CRLF 样本仍由 verify/sha256 的规范化逻辑覆盖。
+const PRISTINE = readFileSync(join(PATCH_DIR, "pristine/src/host/tools.js"), "utf8").replace(/\r\n?/g, "\n");
+const PATCHED = readFileSync(join(PATCH_DIR, "patched/src/host/tools.js"), "utf8").replace(/\r\n?/g, "\n");
 const tmp = () => mkdtempSync(join(tmpdir(), "dot-dsbot-"));
 
 function writeSrc(dir, text) {
@@ -242,7 +243,7 @@ test("repair --apply + ack：pristine 重插并真的落盘，verify ④ ⑤ 配
 });
 
 test("dump-bot-tools：从 request/header 取 102 个名字", () => {
-  const r = namesFromSessionFile(join(process.cwd(), "_dsh_session_facaf347", "session.v4.jsonl"));
+  const r = namesFromSessionFile(join(HERE, "fixtures", "dsbot-session.v4.jsonl"));
   assert.equal(r.length, 102);
   assert.deepEqual(r, TOOLS_102);
 });

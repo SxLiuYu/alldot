@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS steps (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL,
   milestone_id TEXT, plan_version INTEGER NOT NULL, worker_id TEXT, run_epoch INTEGER NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('llm','tool','human','notify')), tool TEXT,
+  parent_id TEXT,
   subject_key TEXT NOT NULL, side_effect TEXT NOT NULL CHECK (side_effect IN ('safe','replayable','unknown')),
   tier INTEGER, status TEXT NOT NULL CHECK (status IN ('pending','started','succeeded','failed','interrupted','skipped','rolled_back')),
   args_ref TEXT, result_ref TEXT, result_hash TEXT, error TEXT, session_key TEXT,
@@ -119,15 +120,25 @@ export function getUserVersion(db: LedgerDb): number {
 export function migrate(db: LedgerDb): MigrationResult {
   const from = getUserVersion(db);
   if (from >= SCHEMA_VERSION) {
+    ensureRuntimeColumns(db);
     return { from, to: from, applied: [] };
   }
 
   inTransaction(db, () => {
     db.exec(LEDGER_DDL);
+    ensureRuntimeColumns(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });
 
   return { from, to: SCHEMA_VERSION, applied: ["001_ledger"] };
+}
+
+/** 兼容已经 user_version=1 的现有账本：只加可空列，不重写历史。 */
+export function ensureRuntimeColumns(db: LedgerDb): void {
+  const columns = db.prepare("PRAGMA table_info(steps)").all() as Array<{ name?: string }>;
+  if (!columns.some((column) => column.name === "parent_id")) {
+    db.exec("ALTER TABLE steps ADD COLUMN parent_id TEXT");
+  }
 }
 
 /** 体检：十二张表缺几张。返回缺失的表名。 */

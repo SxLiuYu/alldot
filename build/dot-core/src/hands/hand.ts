@@ -26,6 +26,7 @@
  * 最小手（practice）是这个接口的第一个实例，`runPracticeHand` 保持原签名。
  */
 
+import { readFileSync } from "node:fs";
 import {
   beginStep,
   computeSubjectKey,

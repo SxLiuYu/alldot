@@ -20,16 +20,21 @@
 //     测试/插件目录自带 package.json 写 {"type":"module"} 即可消除。
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { tmpdir } from "node:os";
 
 const ROOT = process.cwd();
 const GLOBAL_TSC = "C:/allbot-public/node_modules/typescript/bin/tsc";
+const EXTRA_TSC_CANDIDATES = [
+  "/usr/local/code-server-4.104.0/node_modules/typescript/bin/tsc",
+  "/opt/runtime/nodejs/node_modules/typescript/bin/tsc",
+];
 const SCAN_DIRS = ["build/dot-core", "build/dot-bridge", "build/tools", "build/_canary"];
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "out"]);
 
 function parseArgv(argv) {
-  const out = { only: "", tsc: false, list: false };
+  const out = { only: "", tsc: false, list: false, summaryOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--only") {
@@ -41,12 +46,32 @@ function parseArgv(argv) {
       out.tsc = true;
     } else if (a === "--list") {
       out.list = true;
+    } else if (a === "--summary-only") {
+      out.summaryOnly = true;
     } else {
       console.error(`未知参数：${a}`);
       process.exit(2);
     }
   }
   return out;
+}
+
+function findTsc() {
+  if (process.env.TSC && existsSync(process.env.TSC)) return process.env.TSC;
+  const local = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+  if (existsSync(local)) return local;
+  for (const candidate of [GLOBAL_TSC, ...EXTRA_TSC_CANDIDATES]) if (existsSync(candidate)) return candidate;
+  return null;
+}
+
+function findTypeRoots() {
+  if (process.env.TYPE_ROOTS) return process.env.TYPE_ROOTS;
+  const candidates = [
+    "/opt/runtime/nodejs/node_modules/@types",
+    "/usr/local/code-server-4.104.0/node_modules/@types",
+  ];
+  for (const candidate of candidates) if (existsSync(join(candidate, "node", "package.json"))) return candidate;
+  return null;
 }
 
 function walk(dir, acc) {
@@ -96,14 +121,18 @@ function main() {
       console.log("没有找到 tsconfig.json，跳过类型检查");
       process.exit(0);
     }
-    if (!existsSync(GLOBAL_TSC)) {
-      console.error(`找不到 tsc：${GLOBAL_TSC}`);
+    const tsc = findTsc();
+    if (!tsc) {
+      console.error("找不到 tsc；设置 TSC=/path/to/typescript/bin/tsc 后重试");
       process.exit(2);
     }
+    const typeRoots = findTypeRoots();
     let code = 0;
     for (const cfg of configs) {
       console.log(`\n[tsc] ${cfg}`);
-      const r = spawnSync(process.execPath, [GLOBAL_TSC, "--noEmit", "-p", cfg], { stdio: "inherit", cwd: ROOT });
+      const tscArgs = [tsc, "--noEmit", "-p", cfg];
+      if (typeRoots) tscArgs.push("--typeRoots", typeRoots);
+      const r = spawnSync(process.execPath, tscArgs, { stdio: "inherit", cwd: ROOT });
       if (r.status !== 0) code = r.status ?? 1;
     }
     process.exit(code);
@@ -123,12 +152,60 @@ function main() {
   }
 
   console.log(`跑 ${files.length} 个测试文件${args.only ? `（--only ${args.only}）` : ""}`);
-  const r = spawnSync(process.execPath, ["--test", ...files], { stdio: "inherit", cwd: ROOT });
+  const testTmpRoot = mkdtempSync(join(tmpdir(), "alldot-run-tests-"));
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...files], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      TMPDIR: testTmpRoot,
+      TEMP: testTmpRoot,
+      TMP: testTmpRoot,
+      HOME: testTmpRoot,
+      USERPROFILE: testTmpRoot,
+    },
+    encoding: "utf8",
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  let tempRootCleaned = false;
+  try {
+    rmSync(testTmpRoot, { recursive: true, force: true });
+    tempRootCleaned = !existsSync(testTmpRoot);
+  } catch {
+    tempRootCleaned = false;
+  }
   if (r.error) {
     console.error(`启动 node --test 失败：${r.error.message}`);
     process.exit(2);
   }
-  process.exit(r.status ?? 1);
+  const stdout = r.stdout ?? "";
+  const stderr = r.stderr ?? "";
+  if (!args.summaryOnly || r.status !== 0) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  const count = (key) => {
+    const match = stdout.match(new RegExp(`^# ${key} (\\d+)`, "m"));
+    return match ? Number(match[1]) : null;
+  };
+  const skipped = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!/^ok \d+ - .*#\s*(SKIP|TODO)/i.test(line)) continue;
+    const name = line.replace(/^ok \d+ - /, "").replace(/\s*#\s*(SKIP|TODO).*$/i, "");
+    const reasonMatch = line.match(/#\s*(?:SKIP|TODO)\s*(.*)$/i);
+    skipped.push({ name, reason: reasonMatch?.[1]?.trim() || "未提供理由" });
+  }
+  const summary = {
+    ok: r.status === 0,
+    exitCode: r.status ?? 1,
+    tests: count("tests"),
+    pass: count("pass"),
+    fail: count("fail"),
+    skipped: count("skipped") ?? skipped.length,
+    skippedDetails: skipped,
+    tempRootCleaned,
+    homeIsolated: true,
+  };
+  console.log(`RUN_TESTS_SUMMARY ${JSON.stringify(summary)}`);
+  // 大段 TAP 经管道输出时，process.exit 会截断尚未 flush 的 stdout。
+  process.exitCode = r.status ?? 1;
 }
 
 main();

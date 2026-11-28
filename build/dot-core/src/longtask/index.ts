@@ -99,7 +99,7 @@ export class LongTaskManager {
   // ── 检查点管理 ──
 
   /** 创建或更新检查点。 */
-  checkpoint(taskId: string, patch: Partial<Omit<TaskCheckpoint, "taskId" | "startedAt">>): TaskCheckpoint {
+  checkpoint(taskId: string, patch: Partial<Omit<TaskCheckpoint, "taskId">>): TaskCheckpoint {
     const existing = this.checkpoints.get(taskId);
     const cp: TaskCheckpoint = {
       taskId,
@@ -108,7 +108,7 @@ export class LongTaskManager {
       artifacts: patch.artifacts ?? existing?.artifacts ?? {},
       milestoneId: patch.milestoneId ?? existing?.milestoneId,
       spentTokens: patch.spentTokens ?? existing?.spentTokens ?? 0,
-      startedAt: existing?.startedAt ?? new Date().toISOString(),
+      startedAt: patch.startedAt ?? existing?.startedAt ?? new Date().toISOString(),
       checkpointAt: new Date().toISOString(),
       timeoutMs: patch.timeoutMs ?? existing?.timeoutMs ?? this.config.defaultTimeoutMs,
       status: patch.status ?? existing?.status ?? "running",
@@ -187,11 +187,8 @@ export class LongTaskManager {
     const updated = this.checkpoint(taskId, {
       status: "running",
       resumeCount: cp.resumeCount + 1,
-      startedAt: undefined as never, // 重置开始时间——patch 里不改 startedAt
+      startedAt: new Date().toISOString(),
     });
-    // 手动重置开始时间（checkpoint 方法保留原值）
-    updated.startedAt = new Date().toISOString();
-    this.save(updated);
     return updated;
   }
 

@@ -90,6 +90,47 @@ powershell -File build/installer/compile-installer.ps1
 - .NET Framework 4.x（Windows 自带）
 - 一个 OpenAI 兼容的 LLM API
 
+## 离线验收
+
+离线门禁覆盖 S1–S27，不需要网络、模型 API Key、ds-bot、Windows-MCP、Playwright、真实 Chrome 或真 ZCode。要求 Node.js ≥22.5；数据库只使用 `node:sqlite`，测试只使用 `node:test`，不需要 `npm install`。
+
+在仓库根目录依次运行：
+
+```bash
+node build/tools/run-tests.mjs
+node build/tools/accept-phase1.mjs
+node build/tools/accept-phase1.mjs --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s);const want=Array.from({length:27},(_,i)=>`S${i+1}`);console.log(JSON.stringify({ok:r.ok,passed:r.passed,skipped:r.skipped,failed:r.failed,count:r.checks.length,covers:want.every(id=>r.checks.some(c=>c.id===id))}))})'
+```
+
+JSON 契约为 `{ ok, passed, skipped, failed, checks: [{ id, name, ok, status, evidence, skipped?, platformNote? }] }`；`status` 为 `PASS / SKIP / FAIL`，SKIP 不计入 passed。非 Windows 上的 PowerShell/schtasks 专项由便携 keeper 契约执行器和共享 parity 测试覆盖，S1/S24 会保留平台说明；真 PowerShell 未运行会在报告中明确列为环境边界。真 ZCode 不存在时 S13 与 S23 标 `SKIP`，S14–S22 由 `build/tools/fixtures/zcode-fixture.mjs` 覆盖；fixture 通过不等于真机验证。
+
+类型检查（只检查本期新增运行时与 ZCode 代码及其依赖）：
+
+```bash
+node build/tools/run-tests.mjs --tsc
+```
+
+冷启动双跑（三条命令各跑两轮，保存完整输出并比较 S 项状态）：
+
+```bash
+node build/tools/cold-start-rehearsal.mjs
+```
+
+也可使用 `build/dot-core/tsconfig.phase1.json` 只检查本期新增代码及其依赖。
+
+## ZCode 工头
+
+ZCode 是可插拔的外部编码 agent，不是第二套执行系统。`DelegationManager` 把编码里程碑连同目标、声明范围、`done_when`、token/时间预算和验收命令交给 ZCode；`ZCodeBridge` 的 loopback 钩子把 `PreToolUse`、`PermissionRequest`、`PostToolUse` 与 MCP 调用送回 dot-core，由同一个六档闸门、同一张 `steps/approvals/events` 表和同一条哈希链判定与记账。
+
+- 固定 `--mode guarded`、`--output-format stream-json`；危险且不受控的直接网络/桌面工具通过 `--disallowed-tools` 移除。
+- 每次运行使用临时 `HOME`/`USERPROFILE`，只只读复制 `~/.zcode/v2` 的必要凭据；不写 `~/.zcode`、`~/.dsh`、`~/.allbot`。
+- 第 4 档走现有审批；90 秒内无人应答则任务停在 `awaiting_approval`，批准后从同一 epoch 续跑。第 5 档交人，第 6 档直接拒绝。
+- `--resume <sessionId>` 续跑同一里程碑；已成功步骤按 `subject_key` 防重做，usage 用确定性 ID 防重复计费。
+- ZCode 不可用或 guarded 进程未起来时，同一委派接口回落到进程内 `local_subagent`；两条路径的最终步骤与里程碑结构一致。
+- `alldot_desktop`、`alldot_browser`、`alldot_ledger_query` 通过 MCP 暴露给 ZCode，仍然过闸门、拿锁、记账。
+
+真 ZCode 探测可用 `ZCODE_CJS`、`ZCODE_EXE`、`ZCODE_NODE` 指定；没有二进制时无需任何额外配置。进程与端口由 `stack-ctl.mjs` 统一管理，详见 `docs/运行拓扑与启动顺序.md`。
+
 ## License
 
 [MIT](LICENSE)

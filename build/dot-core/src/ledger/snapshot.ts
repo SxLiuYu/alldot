@@ -19,6 +19,7 @@ export const STEP_FIELDS = [
   "run_epoch",
   "kind",
   "tool",
+  "parent_id",
   "subject_key",
   "side_effect",
   "tier",

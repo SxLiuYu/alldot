@@ -134,7 +134,10 @@ export const BRAIN_ALLOW = [
 ];
 
 export function sha256(text) {
-  return createHash("sha256").update(text).digest("hex");
+  // manifest 里的哈希按 LF 规范化文本生成；Windows 工作树里的 CRLF 与
+  // checkout 的 autocrlf 不应让同一份补丁被误判成“版本变了”。
+  const normalized = String(text).replace(/\r\n?/g, "\n");
+  return createHash("sha256").update(normalized).digest("hex");
 }
 
 /** 从 patched 源文本里按标记切出尾部函数（③ 用）。找不到抛错。 */
@@ -164,7 +167,7 @@ export function extractMarkedBlocks(source, tag) {
 
 /** 干净文本 → 打补丁后的文本。三处补丁顺序无关，重复调用幂等。 */
 export function applyPatches(source) {
-  let out = source;
+  let out = String(source).replace(/\r\n?/g, "\n");
   // ESM 的 import 只能出现在文件顶部：插在 tools.js 第一行 import 之后。
   if (!out.includes("// dot:fs-import (begin)")) {
     if (!out.includes(FS_IMPORT_ANCHOR)) throw new Error("fs import 锚文本不在，版本不符");

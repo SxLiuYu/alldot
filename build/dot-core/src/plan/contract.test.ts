@@ -11,12 +11,13 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
 
 import { migrate, createTask, beginStep, endStep, putArtifact } from "../ledger/index.ts";
 import { makeTempDb } from "../ledger/test-helpers.ts";
 import { parseContract, checkContract, nextDeliverable } from "./contract.ts";
 
-function fixture(): { db: ReturnType<typeof makeTempDb>; cleanup: () => void } {
+function fixture(): { db: DatabaseSync; cleanup: () => void } {
   const t = makeTempDb();
   migrate(t.db);
   return {
@@ -369,7 +370,7 @@ test("回归：milestone_seq 按当前里程碑圈定交付物范围", () => {  
 
 /** 造一个只有一个 check 交付物的任务，返回任务 id。 */
 function checkTask(
-  db: ReturnType<typeof makeTempDb>,
+  db: DatabaseSync,
   d: Record<string, unknown>,
 ): string {
   const task = createTask(db, {
@@ -388,7 +389,7 @@ function checkTask(
 
 /** 造一条 exec 成功步骤，结果长成 exec 手真实的形状（data.cmd / exit_code / stdout）。 */
 function execStep(
-  db: ReturnType<typeof makeTempDb>,
+  db: DatabaseSync,
   taskId: string,
   cmd: string,
   exitCode: number,

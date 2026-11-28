@@ -146,8 +146,8 @@ export function beginStep(db: LedgerDb, step: StepInput): StepRow {
     db.prepare(
       `INSERT INTO steps (
          id, task_id, seq, milestone_id, plan_version, worker_id, run_epoch,
-         kind, tool, subject_key, side_effect, tier, status, args_ref, session_key, started_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?)`,
+         kind, tool, parent_id, subject_key, side_effect, tier, status, args_ref, session_key, started_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?)`,
     ).run(
       id,
       step.task_id,
@@ -158,6 +158,7 @@ export function beginStep(db: LedgerDb, step: StepInput): StepRow {
       step.run_epoch,
       step.kind,
       step.tool ?? null,
+      step.parent_id ?? null,
       step.subject_key,
       step.side_effect,
       step.tier ?? null,

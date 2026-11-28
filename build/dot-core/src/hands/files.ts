@@ -23,7 +23,7 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import {
@@ -148,9 +148,15 @@ export function workspaceFromIntent(intent: string): { root: string; label: stri
   const text = typeof intent === "string" ? intent : "";
 
   // 1) 原话里有绝对路径：本身是存在的目录就用它，是文件就用它所在目录。
-  const abs = text.match(/[A-Za-z]:[\\/][^\s，。；、,;:'"<>|*?\n]*/);
-  if (abs !== null) {
-    const p = abs[0].replace(/[\\/]+$/, "");
+  const candidates: string[] = [];
+  const winAbs = text.match(/[A-Za-z]:[\\/][^\s，。；、,;:'"<>|*?\n]*/);
+  if (winAbs !== null) candidates.push(winAbs[0]);
+  for (const match of text.matchAll(/(?:^|[\s，。；、])((?:\/[^\s，。；、,;:'"<>|*?\n]+)+)/g)) {
+    if (match[1] !== undefined) candidates.push(match[1]);
+  }
+  for (const candidate of candidates) {
+    const p = candidate.replace(/[\\/]+$/, "");
+    if (p === "") continue;
     if (isDir(p)) return { root: p, label: p };
     const parent = dirname(p);
     if (parent !== p && isDir(parent)) return { root: parent, label: parent };
@@ -160,7 +166,9 @@ export function workspaceFromIntent(intent: string): { root: string; label: stri
   const hits = INTENT_FOLDERS.filter((f) => f.re.test(text));
   if (hits.length === 1) {
     const dir = join(homedir(), hits[0].name);
-    if (isDir(dir)) return { root: dir, label: hits[0].label };
+    // 地点由用户原话明确给出；目录暂不存在也保留识别结果，后续执行会给出
+    // 文件系统错误，而不是把「桌面」误报成无法理解的地点。
+    return { root: dir, label: hits[0].label };
   }
   return null;
 }
@@ -171,6 +179,10 @@ export function workspaceFromIntent(intent: string): { root: string; label: stri
  * 允许：桌面 / 文档 / 下载 / 图片 / 练习夹 / D 盘项目目录 / tmp。
  */
 function checkRootAllowed(root: string): string | null {
+  const resolvedRoot = resolve(root);
+  const tmpRoot = resolve(tmpdir());
+  const fromTmp = relative(tmpRoot, resolvedRoot);
+  if (fromTmp === "" || (!fromTmp.startsWith("..") && !isAbsolute(fromTmp))) return null;
   const r = root.toLowerCase().replace(/\//g, "\\");
   const allowed = [
     "c:\\users",

@@ -15,7 +15,9 @@
 import {
   getArtifact,
   getMilestone,
+  appendEvent,
   listSteps,
+  putArtifact,
   updateMilestone,
   LedgerError,
   type LedgerDb,
@@ -60,6 +62,8 @@ export interface StageSummaryResult {
   truncated: boolean;
   /** 参与压缩的已结束步骤数。 */
   stepCount: number;
+  /** 未截断全文的 artifact 哈希；已有小结直接返回时可能为 null。 */
+  artifactHash?: string | null;
 }
 
 function oneLine(text: string): string {
@@ -102,7 +106,8 @@ export function buildSummaryPrompt(db: LedgerDb, milestone: MilestoneRow, steps:
 function clipSummary(raw: string): { summary: string; truncated: boolean } {
   const text = raw.trim();
   if (text.length <= STAGE_SUMMARY_LIMIT) return { summary: text, truncated: false };
-  return { summary: `${text.slice(0, STAGE_SUMMARY_LIMIT)}…（已截）`, truncated: true };
+  const marker = "…（已截）";
+  return { summary: `${text.slice(0, STAGE_SUMMARY_LIMIT - marker.length)}${marker}`, truncated: true };
 }
 
 /**
@@ -128,18 +133,30 @@ export async function summarizeMilestone(
   // 已有小结且没要求重压：直接返回，不再调模型。
   const existing = milestone.summary;
   if (input.force !== true && typeof existing === "string" && existing.trim() !== "") {
-    return { summary: existing, calledModel: false, truncated: false, stepCount: steps.length };
+    return { summary: existing, calledModel: false, truncated: false, stepCount: steps.length, artifactHash: null };
   }
 
   // 这一段没有已结束的步骤：没东西可压，不花模型的钱。
   if (steps.length === 0) {
-    return { summary: "", calledModel: false, truncated: false, stepCount: 0 };
+    return { summary: "", calledModel: false, truncated: false, stepCount: 0, artifactHash: null };
   }
 
   const prompt = buildSummaryPrompt(deps.db, milestone, steps);
   const raw = await deps.complete(prompt);
-  const { summary, truncated } = clipSummary(typeof raw === "string" ? raw : String(raw ?? ""));
+  const full = typeof raw === "string" ? raw : String(raw ?? "");
+  const artifact = putArtifact(deps.db, full);
+  const { summary, truncated } = clipSummary(full);
 
   updateMilestone(deps.db, input.milestoneId, { summary });
-  return { summary, calledModel: true, truncated, stepCount: steps.length };
+  appendEvent(deps.db, {
+    task_id: input.taskId,
+    type: "stage_summary",
+    payload: {
+      milestone_id: input.milestoneId,
+      artifact_hash: artifact.hash,
+      chars: full.length,
+      truncated,
+    },
+  });
+  return { summary, calledModel: true, truncated, stepCount: steps.length, artifactHash: artifact.hash };
 }

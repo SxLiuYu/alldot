@@ -109,7 +109,7 @@ export class Sentinel {
       const raw = readFileSync(this.policyPath, "utf8");
       const parsed = JSON.parse(raw) as Partial<SentinelPolicy>;
       // 合并：用户配置覆盖默认
-      this.policy = { ...DEFAULT_SENTINEL_POLICY, ...parsed };
+      this.policy = { ...DEFAULT_SENTINEL_POLICY, ...parsed } as SentinelPolicy;
     } catch { /* 坏文件用默认 */ }
   }
 

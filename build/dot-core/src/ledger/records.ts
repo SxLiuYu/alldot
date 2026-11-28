@@ -1110,7 +1110,12 @@ export function artifactBelongsToTask(db: LedgerDb, taskId: string, hash: string
   const snap = db
     .prepare("SELECT 1 AS hit FROM snapshots WHERE task_id = ? AND restore_json LIKE ? LIMIT 1")
     .get(taskId, `%${hash}%`) as { hit?: number } | undefined;
-  return snap !== undefined;
+  if (snap !== undefined) return true;
+  // 阶段小结等事件型 artifact 也允许按哈希取回，但仍必须属于同一任务。
+  const event = db
+    .prepare("SELECT 1 AS hit FROM events WHERE task_id = ? AND payload_json LIKE ? LIMIT 1")
+    .get(taskId, `%${hash}%`) as { hit?: number } | undefined;
+  return event !== undefined;
 }
 
 export function listArtifacts(db: LedgerDb, limit = 200): ArtifactMeta[] {  return db
@@ -1170,10 +1175,12 @@ export function recordSpend(
   const outTok = Math.max(0, Math.floor(input.output_tokens ?? 0));
 
   inTransaction(db, () => {
-    db.prepare(
-      `INSERT INTO spend_ledger (id, task_id, worker_id, model, input_tokens, output_tokens, created_at)
+    const inserted = db.prepare(
+      `INSERT OR IGNORE INTO spend_ledger (id, task_id, worker_id, model, input_tokens, output_tokens, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run(id, input.task_id ?? null, input.worker_id ?? null, input.model ?? null, inTok, outTok, nowIso());
+    // 外部 agent 重放同一 usage 事件时用确定性 spend id 去重，不能重复计费。
+    if (Number(inserted.changes) === 0) return;
     appendEvent(db, {
       task_id: input.task_id ?? null,
       type: "spend_recorded",
@@ -1185,6 +1192,35 @@ export function recordSpend(
         nowIso(),
         input.task_id,
       );
+      const task = db
+        .prepare("SELECT state, budget_tokens, spent_tokens FROM tasks WHERE id = ?")
+        .get(input.task_id) as { state: string; budget_tokens: number | null; spent_tokens: number } | undefined;
+      if (task !== undefined && task.budget_tokens !== null && task.budget_tokens > 0) {
+        const ratio = Number(task.spent_tokens) / Number(task.budget_tokens);
+        if (ratio >= 0.8) {
+          const notified = db
+            .prepare("SELECT 1 AS hit FROM events WHERE task_id = ? AND type = 'budget_80_notified' LIMIT 1")
+            .get(input.task_id) as { hit?: number } | undefined;
+          if (notified === undefined) {
+            appendEvent(db, {
+              task_id: input.task_id,
+              type: "budget_80_notified",
+              payload: { spent_tokens: task.spent_tokens, budget_tokens: task.budget_tokens, ratio },
+            });
+          }
+        }
+        if (ratio >= 1 && !["done", "failed", "cancelled", "paused"].includes(task.state)) {
+          db.prepare(
+            `UPDATE tasks SET state = 'paused', state_reason = 'budget_exhausted',
+               blocked_on_json = NULL, updated_at = ? WHERE id = ?`,
+          ).run(nowIso(), input.task_id);
+          appendEvent(db, {
+            task_id: input.task_id,
+            type: "budget_exhausted",
+            payload: { spent_tokens: task.spent_tokens, budget_tokens: task.budget_tokens, ratio },
+          });
+        }
+      }
     }
   });
 
