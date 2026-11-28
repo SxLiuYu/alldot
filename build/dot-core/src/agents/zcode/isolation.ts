@@ -28,22 +28,23 @@ const CREDENTIAL_FILES = [
 export type ConfigHashes = Record<string, { exists: boolean; files: Record<string, string> }>;
 
 /**
- * 这些目录/文件是常驻进程自己写的运行态，不属于「用户配置」：
- * 日志、账本、锁、缓存、会话记录每分钟都在变，把它们算进哈希会让
- * 「agent 有没有偷改用户配置」在任何开着 ZCode/ds-bot 的机器上恒为假红。
- * 目录名（node_modules）也在这里排除：pnpm 装的是目录软链，读内容会 EISDIR。
+ * 这条哈希要回答的问题只有一个：「alldot（含它派出去的 ZCode 工头）有没有改用户配置」。
+ * 所以只把真正的配置文件算进来——常驻应用（桌面端、状态条插件）每分钟都在写日志、
+ * shell 快照、诊断文件，把它们算进去会让这条检查在任何开着 alldot 的机器上恒为假红。
+ * 白名单按路径匹配，写法刻意收紧：新出现的运行态文件不会误伤，新出现的配置文件会被抓到。
  */
-const VOLATILE_SEGMENTS = new Set([
-  "log", "logs", "db", "cache", "tmp", "temp", "runtime", "sessions",
-  "rollout", "memory-diagnostics", "bots-runtime-locks", "node_modules", ".git",
-]);
-const VOLATILE_SUFFIXES = [".log", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".db-wal", ".db-shm", ".lock"];
+const CONFIG_FILE_PATTERNS: RegExp[] = [
+  /^\.zcode\/v2\/[^/]+\.json$/, // credentials / setting / provider_config / onboarding-record
+  /^\.zcode\/cli\/[^/]+\.(?:json|ya?ml)$/, // cli/config.json 等
+  /^\.dsh\/[^/]+\.(?:json|ya?ml|txt)$/, // dsh 顶层配置；profiles/ 整个是运行态
+  /^\.allbot\/[^/]+\.(?:json|ya?ml|cmd|ps1|txt)$/, // gateway.cmd、keep.json 之类
+];
 
-function isVolatile(rel: string): boolean {
-  const segments = rel.split("/");
-  if (segments.some((segment) => VOLATILE_SEGMENTS.has(segment.toLowerCase()))) return true;
-  const name = segments[segments.length - 1] ?? "";
-  return VOLATILE_SUFFIXES.some((suffix) => name.endsWith(suffix)) || name.startsWith("lease-");
+/** 纯性能：这些子树里不可能有配置文件，不进去走（node_modules 还有几百个软链）。 */
+const PRUNE_SEGMENTS = new Set(["node_modules", ".git"]);
+
+function isConfigCandidate(rel: string): boolean {
+  return CONFIG_FILE_PATTERNS.some((pattern) => pattern.test(rel));
 }
 
 function hashFile(path: string): string {
@@ -62,15 +63,14 @@ export function hashConfigRoots(roots: readonly string[]): ConfigHashes {
       for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const abs = join(dir, entry.name);
         const rel = relative(root, abs).split(sep).join("/");
-        if (isVolatile(rel)) continue;
         const stat = lstatSync(abs);
         if (stat.isSymbolicLink()) {
           // 软链可能指向目录；readFileSync 在目录上抛 EISDIR，只记链接目标即可。
-          files[rel] = `symlink:${readlinkSync(abs)}`;
+          if (isConfigCandidate(rel)) files[rel] = `symlink:${readlinkSync(abs)}`;
         } else if (stat.isDirectory()) {
-          walk(abs);
+          if (!PRUNE_SEGMENTS.has(entry.name.toLowerCase())) walk(abs);
         } else if (stat.isFile()) {
-          files[rel] = hashFile(abs);
+          if (isConfigCandidate(rel)) files[rel] = hashFile(abs);
         }
       }
     };

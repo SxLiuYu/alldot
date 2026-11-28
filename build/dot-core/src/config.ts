@@ -117,6 +117,12 @@ export interface DotCoreConfig {
     max_concurrent: number;
     /** 任务锁租期，毫秒。会话期间按间隔续租，派发器死了就到点自动释放。默认 900000。 */
     lock_ttl_ms: number;
+    /**
+     * 编码类 delegate 是否优先交给 ZCode 工头（guarded 模式 + 钩子桥 + 同一本账）。
+     * 默认关：开之前要有可用的 ZCode 二进制（ZCODE_CJS / ZCODE_EXE 或标准安装路径），
+     * 关着时 delegate 仍走原来的本机子工人，行为不变。
+     */
+    zcode_foreman: boolean;
   };
   /**
    * 练习文件夹（B.4 之外的唯一一个新增字段，最小那只手要用）。
@@ -197,6 +203,7 @@ export function defaultConfig(): DotCoreConfig {
       session_timeout_ms: 600000,
       max_concurrent: 1,
       lock_ttl_ms: 900000,
+      zcode_foreman: false,
     },
     practice: { root: null },
     say: { enabled: false },

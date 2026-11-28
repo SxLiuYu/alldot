@@ -63,7 +63,8 @@
     "interval_ms": 5000,
     "session_timeout_ms": 600000,
     "max_concurrent": 1,
-    "lock_ttl_ms": 900000
+    "lock_ttl_ms": 900000,
+    "zcode_foreman": false
   },
   "practice": {
     "root": null

@@ -19,7 +19,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
+import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
 import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, listSteps } from "../ledger/index.ts";
 import { parseContract, nextDeliverable } from "../plan/contract.ts";
 import { autoPlan } from "../plan/auto-plan.ts";
@@ -28,6 +28,7 @@ import { buildInjection, executeRecallTool, RECALL_TIER, RECALL_TOOL_DEFINITION,
 import { executeSkillbook, SKILLBOOK_TOOL_DEFINITION, SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
 import { runPracticeHand, type HandDeps, type HandOutcome } from "../hands/hand.ts";
 import type { HandToolSpec } from "../hands/hand-tool.ts";
+import type { ZCodeForeman } from "./zcode-foreman.ts";
 
 /**
  * delegate：把一块独立的活交给另一个工人（子任务）。
@@ -52,7 +53,9 @@ export const DELEGATE_TOOL_DECL = {
     description:
       "把一块边界清楚的活交给另一个工人（独立上下文、独立账本步骤），等它做完再给你一句话结论。" +
       "适合「改一个文件并跑一次测试」「查清某个接口在哪定义」这种能独立验收的小块。" +
-      "brief 要写清：做什么、做完怎么算成、在哪做。子任务里不能再派子任务。",
+      "brief 要写清：做什么、做完怎么算成、在哪做。子任务里不能再派子任务。" +
+      "编码活如果能给出 done_when 与 acceptance_commands，系统可能交给 ZCode 工头做" +
+      "（受配置开关控制；不可用时自动回落到本机子工人）。",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -60,6 +63,28 @@ export const DELEGATE_TOOL_DECL = {
       properties: {
         brief: { type: "string", description: "交给子任务的话：做什么、做完怎么算成（要给判据）" },
         workspace: { type: "string", description: "子任务的工作区（相对路径或绝对路径），不填就沿用父任务的" },
+        done_when: {
+          type: "array",
+          items: { type: "string" },
+          description: "编码活可检验的完成标准；和 acceptance_commands 一起给才可能交给 ZCode 工头",
+        },
+        acceptance_commands: {
+          type: "array",
+          items: { type: "string" },
+          description: "验收命令，例如 node build/tools/run-tests.mjs",
+        },
+        allowed_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "允许改写的路径（相对工作区）；不填默认整个工作区",
+        },
+        budget_minutes: { type: "number", description: "这块活最多做几分钟" },
+        budget_tokens: { type: "number", description: "这块活最多花多少 token" },
+        skills: {
+          type: "array",
+          items: { type: "string" },
+          description: "要沿用的 ZCode 技能名（只链接，不复制）",
+        },
       },
     },
   },
@@ -174,6 +199,23 @@ export interface LocalWorkerDeps {
    */
   onUsage?: (input: { taskId: string; model: string; usage: ModelUsage }) => void;
   maxSteps?: number;
+  /**
+   * 可选的 ZCode 编码工头。只在 delegate 的契约字段齐全（done_when +
+   * acceptance_commands + workspace）时使用；它报告 unavailable 时整条链路
+   * 回落到本机子工人，行为与没接 ZCode 时一致。
+   */
+  zcode?: ZCodeForeman;
+}
+
+/** 模型给的数组参数：接受 JSON 数组，也接受单个字符串。 */
+function stringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+      .map((item) => item.trim());
+  }
+  if (typeof value === "string" && value.trim() !== "") return [value.trim()];
+  return [];
 }
 
 interface LocalRun {
@@ -743,6 +785,96 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
 
     const child = createTask(deps.db, { parent_id: task.id, intent: brief, declared, source: "delegate" });
     log("info", `工人（${task.id}）第 ${step} 步派了子任务 ${child.id}：${brief.slice(0, 80)}`);
+
+    // ── 编码工头：契约齐全 + ZCode 可用时先交给它；unavailable 才回落本机子工人 ──
+    const doneWhen = stringList(args["done_when"]);
+    const acceptance = stringList(args["acceptance_commands"]);
+    const zcodeWorkspace = typeof declared["workspace"] === "string" ? declared["workspace"].trim() : "";
+    let zcodeMilestoneId: string | null = null;
+    if (
+      deps.zcode !== undefined &&
+      doneWhen.length > 0 &&
+      acceptance.length > 0 &&
+      zcodeWorkspace !== "" &&
+      deps.zcode.available()
+    ) {
+      const allowedPaths = stringList(args["allowed_paths"]);
+      const budgetTokens = Number(args["budget_tokens"]);
+      const budgetMinutes = Number(args["budget_minutes"]);
+      const milestone = createMilestone(deps.db, {
+        task_id: child.id,
+        seq: 1,
+        title: brief.slice(0, 120),
+        done_when: doneWhen.join("；"),
+        state: "active",
+      });
+      zcodeMilestoneId = milestone.id;
+      const zcodeStarted = Date.now();
+      log("info", `子任务 ${child.id} 交给 ZCode 工头（milestone ${milestone.id}）`);
+      const delegated = await deps.zcode.delegate({
+        taskId: child.id,
+        milestoneId: milestone.id,
+        goal: brief,
+        workspace: zcodeWorkspace,
+        allowedPaths: allowedPaths.length > 0 ? allowedPaths : ["."],
+        doneWhen,
+        acceptanceCommands: acceptance,
+        budget: {
+          tokens: Number.isFinite(budgetTokens) && budgetTokens > 0 ? budgetTokens : null,
+          timeMs: Number.isFinite(budgetMinutes) && budgetMinutes > 0 ? budgetMinutes * 60_000 : null,
+        },
+        skills: stringList(args["skills"]),
+      });
+      if (delegated.status !== "unavailable") {
+        const finished = delegated.status === "done";
+        const result = delegated.result;
+        const zcodeMinutes = ((Date.now() - zcodeStarted) / 60000).toFixed(1);
+        // 和本机子工人一样：没人守着的请示卡一律撤回，任务状态要能收掉。
+        try {
+          for (const apv of listOpenApprovals(deps.db, child.id)) {
+            if (revokeApproval(deps.db, apv.id, "子任务没人守着，卡已撤回")) {
+              log("info", `子任务 ${child.id} 的请示卡 ${apv.id} 已撤回（ZCode 工头路径）`);
+            }
+          }
+        } catch (err) {
+          log("warn", `清理子任务 ${child.id} 的请示卡失败：${(err as Error).message}`);
+        }
+        try {
+          setTaskState(deps.db, child.id, finished ? "done" : "failed", {
+            reason: finished
+              ? `ZCode 工头做完（父任务 ${task.id} 派的）`
+              : `ZCode 工头失败：${result.error ?? "没有结论"}`,
+            blocked_on: null,
+            expect: ["queued", "running", "awaiting_approval", "paused"],
+          });
+        } catch (err) {
+          log("warn", `子任务 ${child.id} 收尾失败：${(err as Error).message}`);
+        }
+        try {
+          updateMilestone(deps.db, milestone.id, {
+            state: finished ? "done" : "active",
+            summary: result.summary === "" ? null : result.summary.slice(0, 300),
+          });
+        } catch (err) {
+          log("warn", `里程碑 ${milestone.id} 收尾失败：${(err as Error).message}`);
+        }
+        const changed = result.files.length > 0 ? `\n改了：${result.files.slice(0, 12).join("、")}` : "";
+        const tested = result.tests.length > 0
+          ? `\n测试：${result.tests.map((t) => `${t.ok ? "通过" : "失败"} ${t.command}`).join("；")}`
+          : "";
+        const text = finished
+          ? `子任务 ${child.id} 交给 ZCode 工头做完了（${zcodeMinutes} 分钟）。结论：\n${result.summary === "" ? "（它没写结论）" : result.summary}${changed}${tested}`
+          : `子任务 ${child.id} 交给 ZCode 工头没做成（${zcodeMinutes} 分钟）：${result.error ?? "没有结论"}`;
+        recordCallStep(
+          task,
+          call,
+          { ok: finished, code: finished ? "ok" : "failed", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "delegate.zcode", sideEffect: "safe", resultRef: null, snapshotRef: null },
+          step,
+        );
+        return text;      }
+      log("info", `ZCode 工头不可用（${delegated.reason}），子任务 ${child.id} 回落本机子工人`);
+    }
+
     const started = Date.now();
     const outcome = await runLoop(
       child,
@@ -777,6 +909,18 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const text = done
       ? `子任务 ${child.id} 做完了（${minutes} 分钟）。它的结论：\n${outcome.text !== undefined && outcome.text !== "" ? outcome.text : "（它没写结论）"}`
       : `子任务 ${child.id} 没做成（${minutes} 分钟）：${outcome.error ?? "没有结论"}`;
+    // ZCode 起不来时回落到本机子工人：已经建好的里程碑要跟着这次本地执行收尾，
+    // 不能留一条永远 active 的里程碑。
+    if (zcodeMilestoneId !== null) {
+      try {
+        updateMilestone(deps.db, zcodeMilestoneId, {
+          state: done ? "done" : "active",
+          summary: text.slice(-300),
+        });
+      } catch (err) {
+        log("warn", `里程碑 ${zcodeMilestoneId} 收尾失败：${(err as Error).message}`);
+      }
+    }
     recordCallStep(
       task,
       call,

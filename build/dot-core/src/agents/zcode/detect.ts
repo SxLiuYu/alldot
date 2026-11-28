@@ -6,8 +6,11 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type { ZCodeCapability } from "./types.ts";
 
-const DEFAULT_CJS = "C:/Users/1/AppData/Local/Programs/ZCode/resources/glm/zcode.cjs";
-const DEFAULT_EXE = "C:/Users/1/AppData/Local/Programs/ZCode/ZCode.exe";
+/** 标准安装目录随机器变（LOCALAPPDATA）；env 的 ZCODE_CJS / ZCODE_EXE 永远优先。 */
+function defaultInstallRoot(env: NodeJS.ProcessEnv): string {
+  const localApp = env.LOCALAPPDATA;
+  return localApp ? join(localApp, "Programs", "ZCode") : "C:/Users/1/AppData/Local/Programs/ZCode";
+}
 
 export interface DetectZCodeOptions {
   env?: NodeJS.ProcessEnv;
@@ -39,8 +42,9 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
   const isolatedHome = join(isolated, "home");
   mkdirSync(join(isolatedHome, ".zcode", "cli"), { recursive: true });
 
-  const cjs = env.ZCODE_CJS || DEFAULT_CJS;
-  const exe = env.ZCODE_EXE || DEFAULT_EXE;
+  const installRoot = defaultInstallRoot(env);
+  const cjs = env.ZCODE_CJS || join(installRoot, "resources", "glm", "zcode.cjs");
+  const exe = env.ZCODE_EXE || join(installRoot, "ZCode.exe");
   const node = env.ZCODE_NODE || process.execPath;
   const candidates: Candidate[] = [];
   if (existsSync(cjs)) {

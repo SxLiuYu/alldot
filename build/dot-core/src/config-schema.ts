@@ -126,6 +126,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         session_timeout_ms: { type: "number", default: D.dispatch.session_timeout_ms },
         max_concurrent: { type: "number", default: D.dispatch.max_concurrent },
         lock_ttl_ms: { type: "number", default: D.dispatch.lock_ttl_ms },
+        zcode_foreman: {
+          type: "boolean",
+          default: D.dispatch.zcode_foreman,
+          description: "编码类 delegate 优先交给 ZCode 工头（guarded + 钩子桥 + 同一本账）；默认关，关着走本机子工人",
+        },
       },
     },
     practice: {
