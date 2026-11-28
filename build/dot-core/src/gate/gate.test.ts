@@ -457,8 +457,8 @@ test("并发两次 decide 只有一次成功（两个连接各决一次）", asy
       });
 
     const [a, b] = await Promise.all([run("approved"), run("rejected")]);
-    assert.equal(a.error, undefined, a.error);
-    assert.equal(b.error, undefined, b.error);
+    assert.equal(a.error, undefined, a.error ?? "");
+    assert.equal(b.error, undefined, b.error ?? "");
     assert.equal(Number(a.ok) + Number(b.ok), 1, `a=${JSON.stringify(a)} b=${JSON.stringify(b)}`);
 
     const row = t.db.prepare("SELECT status, decided_by FROM approvals WHERE id = ?").get(approval.id) as {
