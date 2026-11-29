@@ -20,7 +20,19 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
-import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, listSteps } from "../ledger/index.ts";
+import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, appendEvent, listSteps } from "../ledger/index.ts";
+import {
+  buildCompactPrompt,
+  buildCompactSummaryMessage,
+  buildDefaultMicrocompactThreshold,
+  estimateMessageTokens,
+  formatCompactSummary,
+  getAutoCompactThreshold,
+  hasCompactSummaryBlock,
+  maybeMicrocompactMessages,
+  shouldAutoCompact,
+  type AutoCompactDecision,
+} from "../context/autocompact.ts";
 import { parseContract, nextDeliverable } from "../plan/contract.ts";
 import { autoPlan } from "../plan/auto-plan.ts";
 import type { DotCoreConfig } from "../config.ts";
@@ -951,14 +963,107 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const decls = sub.isSub ? toolDecls : parentDecls;
     const names = sub.isSub ? toolNames : parentNames;
     const budget = sub.maxSteps ?? maxSteps;
+    const systemText = `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}`;
     const messages: WorkerMessage[] = [
-      {
-        role: "system",
-        content: `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}`,
-      },
+      { role: "system", content: systemText },
       { role: "user", content: task.intent },
     ];
+    // ── 上下文预算治理（移植自 ZCode compact，src/context/autocompact.ts）──────
+    // 每轮模型请求前：先 microcompact 清旧工具结果（便宜），超阈值再 auto compact
+    // 把历史换成摘要。压缩请求是这里单独发的一次无工具调用，不走工人循环，
+    // 天然不会递归压缩；失败连续 3 次熔断，当轮继续用原历史。
+    const toolNameByCallId = new Map<string, string>();
+    let consecutiveCompactFailures = 0;
+    /**
+     * 把历史就地换成模型写的结构化摘要。请求 = system + 原历史 + 摘要提示词；
+     * 成功后 messages 只剩 [system, 摘要 user]，锚点注入在下一轮系统提示里照常重建。
+     */
+    async function compactHistoryOnce(decision: AutoCompactDecision, step: number): Promise<boolean> {
+      const compactMessages: WorkerMessage[] = [
+        { role: "system", content: systemText },
+        ...messages.slice(1).map((message) => ({ ...message })),
+        { role: "user", content: buildCompactPrompt() },
+      ];
+      let summaryText: string;
+      try {
+        const turn = await complete({ messages: compactMessages, tools: [] });
+        noteUsage(task.id, turn, activeModel);
+        summaryText = turn.text;
+      } catch (err) {
+        log("warn", `工人（${task.id}）压缩请求失败：${(err as Error).message}`);
+        return false;
+      }
+      if (!hasCompactSummaryBlock(summaryText)) return false;
+      const summary = formatCompactSummary(summaryText);
+      if (summary === "") return false;
+      const summaryMessage = buildCompactSummaryMessage(summary, { suppressFollowup: true });
+      const postTokens = estimateMessageTokens([
+        { role: "system", content: systemText },
+        { role: "user", content: summaryMessage },
+      ]);
+      messages.length = 0;
+      messages.push({ role: "system", content: systemText }, { role: "user", content: summaryMessage });
+      try {
+        appendEvent(deps.db, {
+          task_id: task.id,
+          type: "context_compacted",
+          payload: {
+            trigger: "auto",
+            reason: decision.reason,
+            pre_tokens_estimate: decision.tokenCount,
+            post_tokens_estimate: postTokens,
+            threshold: decision.threshold,
+            context_window: decision.contextWindow,
+            step,
+          },
+        });
+      } catch { /* 账本失败不影响对话继续 */ }
+      log("info", `工人（${task.id}）第 ${step} 步 auto compact：约 ${decision.tokenCount} → ${postTokens} tokens，历史已换成摘要继续`);
+      return true;
+    }
     for (let step = 1; step <= budget; step += 1) {
+      // ── 上下文预算治理（先便宜后贵）────────────────────────────────────────
+      const autoConfig = {
+        enabled: deps.config.context.autocompact_enabled,
+        contextWindow: deps.config.context.context_window,
+      };
+      if (deps.config.context.microcompact_enabled) {
+        // microcompact 阈值 = auto compact 阈值的 90%（与 2000 token buffer 取小），
+        // 让「清旧结果」先于「整段摘要」发生。
+        const micro = maybeMicrocompactMessages({
+          messages,
+          config: { thresholdTokens: buildDefaultMicrocompactThreshold(getAutoCompactThreshold(autoConfig)) },
+          resolveToolResultName: (message) => toolNameByCallId.get(message.tool_call_id ?? ""),
+        });
+        if (micro.decision.reason === "applied") {
+          for (let i = 0; i < messages.length; i += 1) messages[i] = micro.messages[i]!;
+          try {
+            appendEvent(deps.db, {
+              task_id: task.id,
+              type: "context_microcompacted",
+              payload: {
+                step,
+                cleared: micro.decision.clearedMessageCount ?? 0,
+                saved_tokens: micro.decision.tokensSaved ?? 0,
+              },
+            });
+          } catch { /* 账本失败不影响对话继续 */ }
+          log("info", `工人（${task.id}）第 ${step} 步 microcompact：清 ${micro.decision.clearedMessageCount} 条旧工具结果，省约 ${micro.decision.tokensSaved} tokens`);
+        }
+      }
+      const compactDecision = shouldAutoCompact({
+        messages,
+        config: autoConfig,
+        consecutiveFailures: consecutiveCompactFailures,
+      });
+      if (compactDecision.shouldCompact) {
+        if (await compactHistoryOnce(compactDecision, step)) {
+          consecutiveCompactFailures = 0;
+        } else {
+          consecutiveCompactFailures += 1;
+          log("warn", `工人（${task.id}）第 ${step} 步 auto compact 没拿到摘要（连续 ${consecutiveCompactFailures} 次），本轮继续用原历史`);
+        }
+      }
       // 长程任务检查点：每步保存进度，超时后可断点续跑
       try {
         const { getLongTaskManager } = await import("../longtask/index.ts");
@@ -996,6 +1101,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             function: { name: call.name, arguments: call.arguments },
           })),
         });
+        // 记下每个 tool_call_id 对应的工具名：microcompact 只清可清理工具的旧结果。
+        for (const call of turn.toolCalls) toolNameByCallId.set(call.id, call.name);
       } else if (turn.text !== "") {
         messages.push({ role: "assistant", content: turn.text });
       }

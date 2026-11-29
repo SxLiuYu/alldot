@@ -125,6 +125,16 @@ export interface DotCoreConfig {
     zcode_foreman: boolean;
   };
   /**
+   * 本机工人的上下文预算治理（src/context/autocompact.ts，移植自 ZCode compact）。
+   * context_window 是当前模型池模型的上下文窗口；auto compact 在「有效窗口 − 13K
+   * buffer」处触发，microcompact 在阈值 90% 处先清旧工具结果。
+   */
+  context: {
+    context_window: number;
+    autocompact_enabled: boolean;
+    microcompact_enabled: boolean;
+  };
+  /**
    * 练习文件夹（B.4 之外的唯一一个新增字段，最小那只手要用）。
    * null = 没配，手直接拒绝执行（fail-closed），不会回落到任何默认目录。
    */
@@ -205,6 +215,7 @@ export function defaultConfig(): DotCoreConfig {
       lock_ttl_ms: 900000,
       zcode_foreman: false,
     },
+    context: { context_window: 200_000, autocompact_enabled: true, microcompact_enabled: true },
     practice: { root: null },
     say: { enabled: false },
     notify: {
@@ -668,6 +679,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     },
     exec: { whitelist: [...config.exec.whitelist] },
     dispatch: { ...config.dispatch },
+    context: { ...config.context },
     practice: { ...config.practice },
     say: { ...config.say },
     notify: { ...config.notify },
@@ -700,6 +712,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     },
     exec: { ...base.exec, ...override.exec },
     dispatch: { ...base.dispatch, ...override.dispatch },
+    context: { ...base.context, ...override.context },
     practice: { ...base.practice, ...override.practice },
     say: { ...base.say, ...override.say },
     notify: { ...base.notify, ...override.notify },
