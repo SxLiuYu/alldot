@@ -55,5 +55,8 @@ build/patches/ds-bot/backup/
 
 .runtime/
 
+# 内嵌 ZCode 引擎（单文件，从 ZCode 安装目录复制；闭源 bundle 不入库）
+build/runtime/
+
 # Windows PowerShell 在测试重定向 HOME/USERPROFILE 后会把模块缓存写进 cwd
 Microsoft/

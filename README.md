@@ -120,7 +120,13 @@ node build/tools/cold-start-rehearsal.mjs
 
 ## ZCode 工头
 
-ZCode 是可插拔的外部编码 agent，不是第二套执行系统。`DelegationManager` 把编码里程碑连同目标、声明范围、`done_when`、token/时间预算和验收命令交给 ZCode；`ZCodeBridge` 的 loopback 钩子把 `PreToolUse`、`PermissionRequest`、`PostToolUse` 与 MCP 调用送回 dot-core，由同一个六档闸门、同一张 `steps/approvals/events` 表和同一条哈希链判定与记账。
+alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。
+
+内嵌方式：把 `zcode.cjs` 放进 `build/runtime/zcode/zcode.cjs`（从 ZCode 安装目录 `resources/glm/zcode.cjs` 复制一份即可）。探测顺序：环境变量 `ZCODE_CJS`/`ZCODE_EXE` 显式指定 → 内嵌引擎 → 标准安装路径（`%LOCALAPPDATA%\Programs\ZCode`）。三处都没有时工头自动回落本机子工人，alldot 其余功能不受影响。
+
+注意：`zcode.cjs` 是 ZCode 的闭源 bundle，自用复制没有问题；对外分发 alldot 安装包时需遵循其许可，安装器默认不打包这个文件。
+
+`DelegationManager` 把编码里程碑连同目标、声明范围、`done_when`、token/时间预算和验收命令交给 ZCode；`ZCodeBridge` 的 loopback 钩子把 `PreToolUse`、`PermissionRequest`、`PostToolUse` 与 MCP 调用送回 dot-core，由同一个六档闸门、同一张 `steps/approvals/events` 表和同一条哈希链判定与记账。
 
 - 固定 `--mode guarded`、`--output-format stream-json`；危险且不受控的直接网络/桌面工具通过 `--disallowed-tools` 移除。
 - 每次运行使用临时 `HOME`/`USERPROFILE`，只只读复制 `~/.zcode/v2` 的必要凭据；不写 `~/.zcode`、`~/.dsh`、`~/.allbot`。
