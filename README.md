@@ -136,6 +136,10 @@ node build/tools/cold-start-rehearsal.mjs
 移植产生的上下文事件（`context_compacted` / `context_microcompacted` /
 `local_subagent_started` / `local_subagent_completed`）都进哈希链账本。
 
+配套工具：`node build/tools/verify-all.mjs` 一键跑完全量验收（测试/类型/门禁）；
+`node build/tools/daily-report.mjs [--days N] [--json]` 出账本日报（真实使用阶段
+的数据面，含注入侦测命中计数）。
+
 ## ZCode 工头
 
 alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。

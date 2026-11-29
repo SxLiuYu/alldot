@@ -27,6 +27,8 @@ import { tmpdir } from "node:os";
 const ROOT = process.cwd();
 const GLOBAL_TSC = "C:/allbot-public/node_modules/typescript/bin/tsc";
 const EXTRA_TSC_CANDIDATES = [
+  "D:/AI项目/aidang/node_modules/typescript/bin/tsc",
+  "D:/AI项目/openclaw-clients/electron_desktop/node_modules/typescript/bin/tsc",
   "/usr/local/code-server-4.104.0/node_modules/typescript/bin/tsc",
   "/opt/runtime/nodejs/node_modules/typescript/bin/tsc",
 ];
@@ -67,6 +69,7 @@ function findTsc() {
 function findTypeRoots() {
   if (process.env.TYPE_ROOTS) return process.env.TYPE_ROOTS;
   const candidates = [
+    "D:/AI项目/laopodada/laopodada-main/node_modules/@types",
     "/opt/runtime/nodejs/node_modules/@types",
     "/usr/local/code-server-4.104.0/node_modules/@types",
   ];
