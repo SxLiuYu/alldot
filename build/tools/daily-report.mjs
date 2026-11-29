@@ -4,16 +4,17 @@
  *
  * 从账本（node:sqlite 只读）汇总最近 N 天：
  * - 任务：每日新建 / done / failed / awaiting_approval，成功率
- * - 步骤与花费：spend_ledger 的 token 合计（按日）
+ * - 花费：spend_ledger 的 token 合计（按日）
  * - 新能力观测：context_compacted / context_microcompacted / 后台子代理 /
  *   injection_suspected 的计数（0 也列出来，证明「没发生」也是被观测的）
  * - 失败原因 Top：state_reason 聚合，只看 failed
  *
- * 用法：node build/tools/daily-report.mjs [--days 7] [--db <路径>] [--json]
- * 只读打开账本；不写任何文件。
+ * 用法：node build/tools/daily-report.mjs [--days 7] [--db <路径>] [--json] [--push-feishu]
+ * 只读打开账本；--push-feishu 把日报推到飞书群机器人（webhook 地址优先用参数，
+ * 没给就读 dot-core 配置里的 notify.feishu_webhook），发送格式与桥的推送完全一致。
  */
 
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,8 +22,8 @@ import { pathToFileURL } from "node:url";
 
 const DEFAULT_DB = join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 
-function parseArgv(argv) {
-  const out = { days: 7, db: DEFAULT_DB, json: false };
+function parseArgv(argv, env = process.env) {
+  const out = { days: 7, db: DEFAULT_DB, json: false, pushFeishu: env.FEISHU_WEBHOOK ?? "" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--days") out.days = Math.max(1, Number.parseInt(argv[++i] ?? "7", 10) || 7);
@@ -30,12 +31,27 @@ function parseArgv(argv) {
     else if (arg === "--db") out.db = argv[++i] ?? out.db;
     else if (arg.startsWith("--db=")) out.db = arg.slice(5);
     else if (arg === "--json") out.json = true;
+    else if (arg === "--push-feishu") out.pushFeishu = argv[++i] ?? "";
+    else if (arg.startsWith("--push-feishu=")) out.pushFeishu = arg.slice(15);
     else {
       console.error(`未知参数：${arg}`);
       process.exit(2);
     }
   }
+  if (out.pushFeishu === "") out.pushFeishu = readDotConfigFeishuWebhook();
   return out;
+}
+
+function readDotConfigFeishuWebhook() {
+  const path = join(homedir(), ".allbot", "dot", "config.json");
+  try {
+    if (!existsSync(path)) return "";
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    const webhook = config?.notify?.feishu_webhook;
+    return typeof webhook === "string" ? webhook.trim() : "";
+  } catch {
+    return "";
+  }
 }
 
 function dayBounds(days, now = new Date()) {
@@ -142,7 +158,7 @@ export function buildDailyReport(dbPath, { days = 7, now = new Date() } = {}) {
     md.push("| 日期 | 新建 | done | failed | 等人 | tokens | 压缩 | 后台子代理 |");
     md.push("|---|---:|---:|---:|---:|---:|---:|---:|");
     for (const day of perDay) {
-      const subagents = (day.local_subagent_started ?? 0);
+      const subagents = day.local_subagent_started ?? 0;
       const compactions = (day.context_compacted ?? 0) + (day.context_microcompacted ?? 0);
       md.push(`| ${day.day} | ${day.created} | ${day.done} | ${day.failed} | ${day.awaiting} | ${day.tokens} | ${compactions} | ${subagents} |`);
     }
@@ -169,6 +185,42 @@ export function buildDailyReport(dbPath, { days = 7, now = new Date() } = {}) {
   }
 }
 
+/**
+ * 推到飞书群机器人。webhook 载荷与成功判据和 dot-core/bridge/push.ts 的
+ * createFeishuWebhookSender 完全一致：{msg_type:"text",content:{text}}，
+ * 返回体里 code/StatusCode 为 0 才算成功。日报一天一次，用子进程发，避免
+ * 让本工具常驻事件循环。
+ */
+export function pushViaFeishu(markdown, webhook, fetchImpl = null) {
+  if (webhook === undefined || webhook === null || webhook.trim() === "") {
+    return { ok: false, detail: "没配飞书 webhook：--push-feishu <地址> 或在 ~/.allbot/dot/config.json 的 notify.feishu_webhook 里填" };
+  }
+  const doFetch = fetchImpl ?? fetch;
+  const request = doFetch(webhook.trim(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ msg_type: "text", content: { text: markdown } }),
+  });
+  if (typeof request?.then !== "function") {
+    // 注入的假 fetch 返回了普通对象（测试用）
+    return finishFeishu(request, webhook);
+  }
+  return request.then(
+    (response) => finishFeishu(response, webhook),
+    (error) => ({ ok: false, detail: `发不出去：${error.message}` }),
+  );
+}
+
+async function finishFeishu(response, webhook) {
+  try {
+    const body = await response.text().catch(() => "");
+    const ok = response.ok === true && /"(?:code|StatusCode)"\s*:\s*0\b/.test(body);
+    return { ok, detail: ok ? "已发" : `HTTP ${response.status}：${body.slice(0, 160)}`, webhook };
+  } catch (error) {
+    return { ok: false, detail: `发不出去：${error.message}`, webhook };
+  }
+}
+
 function main() {
   const args = parseArgv(process.argv.slice(2));
   if (!existsSync(args.db)) {
@@ -182,6 +234,11 @@ function main() {
   }
   if (args.json) console.log(JSON.stringify(report.data, null, 2));
   else console.log(report.markdown);
+  if (args.pushFeishu !== "") {
+    void pushViaFeishu(report.markdown, args.pushFeishu).then((pushed) => {
+      console.log(`飞书推送：${pushed.ok ? "已发" : `没发出去（${pushed.detail}）`}`);
+    });
+  }
 }
 
 const isDirectRun = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
