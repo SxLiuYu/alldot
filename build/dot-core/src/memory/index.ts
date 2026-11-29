@@ -124,6 +124,12 @@ export class MemoryStore {
     return Math.min(score, 1);
   }
 
+  /** 整理后整体替换并落盘（src/memory/llm-extract.ts 的 consolidateMemories 用）。 */
+  replaceAll(entries: readonly MemoryEntry[]): void {
+    this.entries = [...entries];
+    this.save();
+  }
+
   /** 获取所有用户偏好记忆（注入系统提示词用）。 */
   userPreferences(): string[] {
     return this.entries

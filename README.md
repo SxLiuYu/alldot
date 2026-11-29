@@ -118,6 +118,23 @@ node build/tools/cold-start-rehearsal.mjs
 
 也可使用 `build/dot-core/tsconfig.phase1.json` 只检查本期新增代码及其依赖。
 
+## Agent 能力（移植自 ZCode 开源版）
+
+2026-11-29 起陆续把 [zai-org/ZCode](https://github.com/zai-org/ZCode)（Apache-2.0）的
+成熟 agent 能力移植进本机工人，全部按 alldot 的零依赖架构与治理口径适配：
+
+| 能力 | 模块 | 说明 |
+|---|---|---|
+| 上下文压缩 | `src/context/autocompact.ts` | auto compact（阈值=窗口−输出预留−buffer，九节结构化摘要）+ microcompact（清旧工具结果保最近 5 组）；估算器对中文校准（CJK 按 1 token） |
+| 后台子代理 | `src/dispatch/background-agent.ts` | delegate 支持 `background`：立刻返回派出，终态作为系统通知注入父对话；停滞提醒（15 分钟首报、指数退避、等审批不算无进展）；`subagent_send`/`subagent_stop` 管理 |
+| 只读探查代理 | 同上 | delegate 支持 `agent: "explore"`：工具面收窄 + 只读判档，专做检索分析 |
+| 记忆提炼与整理 | `src/memory/llm-extract.ts` | 用模型提炼记忆（对照已有清单防重，NOTHING_TO_SAVE 哨兵），规则提取兜底；整理（dream 时机门槛 24h/10min，只合并完全重复） |
+| 提示词分节 | `src/context/sections.ts` | 环境块（平台/Shell/cmd.exe 提醒/git 快照）+ 项目指示文件（AGENTS.md，声明优先于默认行为，8KB 截断） |
+| 工具目录搜索 | `src/context/tool-search.ts` | 阈值门控（>30 个工具才启用 tool_search）；当前 ~10 个工具，休眠 |
+
+移植产生的上下文事件（`context_compacted` / `context_microcompacted` /
+`local_subagent_started` / `local_subagent_completed`）都进哈希链账本。
+
 ## ZCode 工头
 
 alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。
