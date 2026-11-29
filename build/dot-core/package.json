@@ -1,6 +1,6 @@
 {
   "name": "dot-core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "dot 合并方案的大脑插件：账本是唯一写入口，手与上下文都从这里接。allbot 走 jiti 直载 TypeScript，源码直载、不打包（方案 B.4）。",
