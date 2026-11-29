@@ -512,6 +512,8 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
       }
       const next = nextDeliverable(db, task.id);
       if (next !== null) lines.push(`下一步：${next.guidance}`);
+      lines.push("硬性要求：交付物必须用 files 的 write 真实写出文件（或用 exec 真实跑出结果），" +
+        "只把内容说在回话里不算交付；结算会按契约逐项核对，缺一件任务就不算完成。");
       contractText = lines.join("\n");
     }
   } catch {
@@ -658,28 +660,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     SUBAGENT_STOP_TOOL_NAME,
     ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
   ];
-  /** explore 只读代理的工具面：practice（判档限读）+ recall + skillbook，没有 desktop/browser/exec。 */
-  const readOnlyDecls: unknown[] = [
-    PRACTICE_TOOL_DECL,
-    ...(enableRecall ? [RECALL_TOOL_DECL] : []),
-    ...(enableSkills
-      ? [
-          {
-            type: "function",
-            function: {
-              name: SKILLBOOK_TOOL_DEFINITION.name,
-              description: SKILLBOOK_TOOL_DEFINITION.description,
-              parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
-            },
-          },
-        ]
-      : []),
-  ];
-  const readOnlyNames: string[] = [
-    "practice",
-    ...(enableRecall ? [RECALL_TOOL_NAME] : []),
-    ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
-  ];
+  /**
+   * explore 只读代理的工具面：与常规子工人同一套（含 files / exec 的真实手），
+   * 但判档换成只读包装——tier ≥ 2 的动作（写文件、mkdir、提交类）一律拒。
+   * 2026-11-29 dogfooding 修正：原来只给 practice/recall/skillbook，explore
+   * 连 docs 的 files read 都做不了，探查代理名存实亡。读动作（files read /
+   * rg / git status）是 1 档照常放行，写动作由包装判档拦下。
+   */
+  const readOnlyDecls: unknown[] = [...toolDecls];
+  const readOnlyNames: string[] = [...toolNames];
   /**
    * 「换只手也没用」的硬失败：权限不够、被拒、要人接管、任务已经不在。
    * 遇到这些就别再试别的工具了 —— 2026-11-25 真机：飞书报没权限之后，
