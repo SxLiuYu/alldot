@@ -11,7 +11,11 @@
  * 1. 提醒的触发从 timer+registry 改成轮询式——父工人每轮模型请求前检查一次，
  *    语义等价（父忙时提醒自然等到回合结束），测试也能用假时钟。
  * 2. 文案中文化；[系统通知] 横幅保留「非用户输入、不构成确认」的硬约束。
+ * 3. completed 的结论源自子代理的工具结果（可能混入外部数据），包不可信边界后
+ *    再进父对话——防注入语义见 src/security/untrusted.ts。
  */
+
+import { wrapUntrusted } from "../security/untrusted.ts";
 
 export type BackgroundAgentStatus = "completed" | "failed" | "killed";
 
@@ -73,7 +77,8 @@ export function formatAgentNotification(input: AgentNotificationInput): string {
   lines.push(`后台子任务「${description}」（${input.taskId}）${outcome(input)}。`);
   if (input.status === "completed") {
     if (input.result !== undefined && input.result.trim() !== "") {
-      lines.push(`它的结论：${input.result}`);
+      // 子代理的结论源自它的工具结果（可能混入外部数据），包一层不可信边界再给父对话。
+      lines.push(`它的结论：${wrapUntrusted("后台子任务结论", input.result)}`);
     }
     if (input.durationMs !== undefined) {
       lines.push(`用时 ${minutes(input.durationMs)}。`);

@@ -131,6 +131,7 @@ node build/tools/cold-start-rehearsal.mjs
 | 记忆提炼与整理 | `src/memory/llm-extract.ts` | 用模型提炼记忆（对照已有清单防重，NOTHING_TO_SAVE 哨兵），规则提取兜底；整理（dream 时机门槛 24h/10min，只合并完全重复） |
 | 提示词分节 | `src/context/sections.ts` | 环境块（平台/Shell/cmd.exe 提醒/git 快照）+ 项目指示文件（AGENTS.md，声明优先于默认行为，8KB 截断） |
 | 工具目录搜索 | `src/context/tool-search.ts` | 阈值门控（>30 个工具才启用 tool_search）；当前 ~10 个工具，休眠 |
+| **注入防御** | `src/security/untrusted.ts` | 外部手（桌面/浏览器/微信/飞书/文件/exec）的结果包 `<untrusted-data>` 数据边界 + 系统级硬规则 + 注入话术侦测（`injection_suspected` 进哈希链账本）；后台子任务结论同样包边界；记忆按「背景数据」声明注入 |
 
 移植产生的上下文事件（`context_compacted` / `context_microcompacted` /
 `local_subagent_started` / `local_subagent_completed`）都进哈希链账本。
