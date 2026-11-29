@@ -30,7 +30,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$logDir = 'C:/Users/1/.allbot/dot/logs'
+$logDir = Join-Path $env:USERPROFILE '.allbot/dot/logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # build/tools → <repo>
@@ -171,6 +171,6 @@ foreach ($svc in $services) {
 Write-Host ''
 Write-Host ("结果：{0}/{1} 个服务在跑" -f $okCount, $services.Count)
 if ($okCount -lt $services.Count) {
-    Write-Host '缺的服务等于对应的那只手/那条路调了就是「干不了」。日志在 C:\Users\1\.allbot\dot\logs' -ForegroundColor Yellow
+    Write-Host '缺的服务等于对应的那只手/那条路调了就是「干不了」。日志在 %USERPROFILE%\.allbot\dot\logs' -ForegroundColor Yellow
 }
 if ($okCount -eq $services.Count) { exit 0 } else { exit 1 }
