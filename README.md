@@ -140,6 +140,11 @@ node build/tools/cold-start-rehearsal.mjs
 `node build/tools/daily-report.mjs [--days N] [--json]` 出账本日报（真实使用阶段
 的数据面，含注入侦测命中计数）。
 
+渠道与开源：`build/tools/telegram-bridge.mjs` 是 Telegram 渠道适配器（消息 → 桥
+/mcp → brain_task/brain_reply，允许名单安全默认）；`node build/tools/pack-governance.mjs`
+把治理内核（六档闸门+哈希链账本+审批+快照）组装成可独立发布的包
+（`dist/governance-kernel/`，含 README 与冒烟测试）。
+
 ## ZCode 工头
 
 alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。
