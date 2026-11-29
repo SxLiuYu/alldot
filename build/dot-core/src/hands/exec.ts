@@ -19,7 +19,7 @@
  * 二档的 exec 直接跑，账本里照常记 step 与结果。
  */
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { isAbsolute, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import { DEFAULT_EXEC_WHITELIST, normalizeProgramName } from "../gate/policy.ts";
@@ -207,48 +207,79 @@ const execSpec: HandSpec<ExecContext> = {
     );
 
     return new Promise<HandActResult>((resolvePromise, rejectPromise) => {
-      execFile(
-        program,
-        args,
-        {
-          cwd: ctx.cwd,
-          timeout,
-          windowsHide: true,
-          maxBuffer: 4 * 1024 * 1024,
-          // 环境里带上 UTF-8，免得中文输出在 Windows 上乱码
-          env: { ...process.env, PYTHONIOENCODING: "utf-8", LANG: "en_US.UTF-8" },
-        },
-        (err, stdout, stderr) => {
-          const out = String(stdout ?? "");
-          const errText = String(stderr ?? "");
-          const rawCode = (err as { code?: unknown } | null)?.code;
-          const exitCode = typeof rawCode === "number" ? rawCode : null;
-          const timedOut = err !== null && (err as { killed?: boolean }).killed === true;
-          const merged = [out, errText].filter((s) => s !== "").join("\n").trim();
-          const clipped =
-            merged.length > MAX_OUTPUT_CHARS
-              ? `${merged.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）`
-              : merged;
+      // 用 spawn 而不是 execFile：Windows 上 execFile 的 stdio ["ignore",…] 不生效
+      // （2026-11-29 真机：rg 无路径 + 管道 stdin 挂满 120 秒被超时中止；同样的
+      // 参数换 spawn + stdin ignore 后 46ms 正常退出）。
+      const child = spawn(program, args, {
+        cwd: ctx.cwd,
+        windowsHide: true,
+        // stdin 直接关掉：rg / cat 这类程序发现 stdin 非 TTY 且没给路径时会改读
+        // stdin，管道 stdin 就永远等不到 EOF。关掉后这类命令立即以空输入结束；
+        // 要搜文件就写明路径。
+        stdio: ["ignore", "pipe", "pipe"],
+        // 环境里带上 UTF-8，免得中文输出在 Windows 上乱码
+        env: { ...process.env, PYTHONIOENCODING: "utf-8", LANG: "en_US.UTF-8" },
+      });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      let killedForBuffer = false;
+      let settled = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill();
+      }, timeout);
 
-          if (err !== null) {
-            // 命令跑起来了但退出码非零（测试不通过就是这种）：记账为失败步，
-            // 正文把输出带上，模型下一轮能照着改。
-            rejectPromise(
-              new PracticeError(
-                timedOut ? "timeout" : "command_failed",
-                timedOut
-                  ? `命令超过 ${timeout} 毫秒没结束，已中止：${cmd}`
-                  : `命令退出码 ${exitCode ?? String(rawCode ?? "非零")}：${cmd}\n${clipped || "(没有输出)"}`,
-              ),
-            );
-            return;
-          }
-          resolvePromise({
-            data: { cmd, cwd: ctx.cwdRel, exit_code: 0, stdout: clipped },
-            summary: `$ ${cmd}（在 ${ctx.cwdRel}）\n${clipped || "(没有输出)"}`,
-          });
-        },
-      );
+      const finish = (exitCode: number | null, failed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const merged = [stdout, stderr].filter((s) => s !== "").join("\n").trim();
+        const clipped =
+          merged.length > MAX_OUTPUT_CHARS
+            ? `${merged.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）`
+            : merged;
+        if (failed) {
+          rejectPromise(
+            new PracticeError(
+              timedOut ? "timeout" : "command_failed",
+              timedOut
+                ? `命令超过 ${timeout} 毫秒没结束，已中止：${cmd}`
+                : `命令退出码 ${exitCode ?? "非零"}：${cmd}\n${clipped || "(没有输出)"}`,
+            ),
+          );
+          return;
+        }
+        resolvePromise({
+          data: { cmd, cwd: ctx.cwdRel, exit_code: 0, stdout: clipped },
+          summary: `$ ${cmd}（在 ${ctx.cwdRel}）\n${clipped || "(没有输出)"}`,
+        });
+      };
+
+      child.stdout?.on("data", (chunk) => {
+        stdout += chunk;
+        // 超过 maxBuffer 同量级就中止（execFile 的 maxBuffer 语义：超限算失败）
+        if (stdout.length > 4 * 1024 * 1024) {
+          killedForBuffer = true;
+          child.kill();
+        }
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk;
+        if (stderr.length > 4 * 1024 * 1024) {
+          killedForBuffer = true;
+          child.kill();
+        }
+      });
+      child.on("error", (error) => {
+        // ENOENT：白名单校验过了但机器上没有这个程序
+        settled = true;
+        clearTimeout(timer);
+        rejectPromise(new PracticeError("command_failed", `程序跑不起来（${error.message}）：${cmd}`));
+      });
+      child.on("close", (code) => {
+        finish(code, timedOut || killedForBuffer || code !== 0);
+      });
     });
   },
 

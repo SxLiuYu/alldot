@@ -187,3 +187,25 @@ test("命令手：wc 算只读、第 1 档直接跑（真机上被白名单拦�
     f.cleanup();
   }
 });
+
+test("命令手：rg 不带路径不会挂在 stdin 上（stdin ignore，2026-11-29 真机教训）", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    const started = Date.now();
+    // rg 在 stdin 非 TTY 且没给路径时会改读 stdin：管道 stdin 下永远等不到 EOF，
+    // 真机上挂满 120 秒被超时中止。stdin 关掉后应立即以空输入结束。
+    const out = await runExecHand(
+      { db: f.db.db, config: f.config },
+      { taskId, action: "run", params: { cmd: 'rg -N --no-heading "标题"' } },
+    );
+    const elapsed = Date.now() - started;
+    // 关键断言：不再挂满超时窗口（修前 120058ms），命令立即以 rg 自己的退出码结束
+    assert.ok(elapsed < 30_000, `rg 不该挂在 stdin 上：耗时 ${elapsed}ms`);
+    assert.notEqual(out.errorCode, "timeout", "不得以超时收场");
+    // rg 正常运行过：退出码 2 + 「No files were searched」（空目录 + stdin 已关）
+    assert.match(out.text, /No files were searched|程序跑不起来|不存在/);
+  } finally {
+    f.cleanup();
+  }
+});
