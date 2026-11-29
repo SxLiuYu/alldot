@@ -37,16 +37,13 @@ const { defaultConfig, loadConfig } = await import("../dot-core/src/config.ts");
 const { IdentityTable } = await import("../dot-core/src/hands/identity.ts");
 const { skillIndexPath } = await import("../dot-core/src/skills/index.ts");
 const { createLiveAutoApproveMaxTier } = await import("../dot-core/src/runtime/live-config.ts");
-const {
-  FILES_TOOL_NAME,
-  FILES_TOOL_DESCRIPTION,
-  FILES_TOOL_PARAMETERS,
-  runFilesHand,
-  EXEC_TOOL_NAME,
-  EXEC_TOOL_DESCRIPTION,
-  EXEC_TOOL_PARAMETERS,
-  runExecHand,
-} = await import("../dot-core/src/hands/index.ts");
+// 注意：FILES_TOOL_DESCRIPTION/PARAMETERS 定义在 hands/hand-tool.ts，
+// hands/index.ts 不再导出它们——从定义处导入，否则解构出 undefined，
+// 模型看到的 files 工具声明是残缺的（dogfooding 2026-11-29 真机定位）。
+const { FILES_TOOL_NAME, FILES_TOOL_DESCRIPTION, FILES_TOOL_PARAMETERS } = await import("../dot-core/src/hands/hand-tool.ts");
+const { EXEC_TOOL_NAME, EXEC_TOOL_DESCRIPTION, EXEC_TOOL_PARAMETERS } = await import("../dot-core/src/hands/exec.ts");
+const { runFilesHand } = await import("../dot-core/src/hands/files.ts");
+const { runExecHand } = await import("../dot-core/src/hands/exec.ts");
 
 const dotDir = join(homedir(), ".allbot", "dot");
 const ledgerDir = join(dotDir, "ledger");
