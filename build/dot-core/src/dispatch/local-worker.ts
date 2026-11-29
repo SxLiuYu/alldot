@@ -33,6 +33,7 @@ import {
   shouldAutoCompact,
   type AutoCompactDecision,
 } from "../context/autocompact.ts";
+import { BACKGROUND_DATA_RULE, scanUntrusted, UNTRUSTED_RULE, wrapUntrusted } from "../security/untrusted.ts";
 import {
   buildExploreSystemPrompt,
   checkStall,
@@ -559,6 +560,7 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     recallHint,
     skillHint,
     delegateHint,
+    UNTRUSTED_RULE,
     "",
     context === "" ? "" : `当前任务上下文：\n${context}`,
     recentWorkText(db, task.id),
@@ -1270,7 +1272,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           judge: (input: Parameters<NonNullable<HandDeps["judge"]>>[0]) => {
             const verdict = deps.handDeps!.judge!(input);
             return verdict.tier >= 2
-              ? { ...verdict, handling: "deny" as const, reason: `explore 只读：${verdict.reason}` }
+              ? { ...verdict, handling: "deny" as const, reason: `explore 只读：${verdict.reason}。写动作在本代理里不可用，不要重试，直接给出只读结论` }
               : verdict;
           },
         }
@@ -1696,8 +1698,24 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             ? outcome.stepId
             : recordCallStep(task, call, outcome, step);
         const body = outcome.ok ? outcome.text : `失败（${outcome.code}）：${outcome.text}`;
-        lastResults.set(digest, body);
-        messages.push({ role: "tool", tool_call_id: call.id, content: body });
+        // 外部世界的手：结果包数据边界 + 注入话术侦测（recall/skillbook 是本地可信内容，不包）。
+        // 侦测只记账不拦截——防御靠数据边界与系统规则，事件供事后审计。
+        const wrappedBody = isRecall || isSkillbook ? body : wrapUntrusted(call.name, body);
+        if (!isRecall && !isSkillbook) {
+          const injectionHit = scanUntrusted(call.name, outcome.text);
+          if (injectionHit !== null) {
+            try {
+              appendEvent(deps.db, {
+                task_id: task.id,
+                type: "injection_suspected",
+                payload: { step, tool: call.name, pattern: injectionHit, preview: outcome.text.slice(0, 200) },
+              });
+            } catch { /* 账本失败不影响对话 */ }
+            log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 的结果命中注入话术（${injectionHit}），已按数据边界处理`);
+          }
+        }
+        lastResults.set(digest, wrappedBody);
+        messages.push({ role: "tool", tool_call_id: call.id, content: wrappedBody });
         log(
           outcome.ok ? "info" : "warn",
           `工人（${task.id}）第 ${step} 步 ${call.name}：${outcome.code}` +
@@ -1758,6 +1776,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         const store = getMemoryStore();
         memoryContext = buildMemoryContext(store, task.intent ?? "");
         if (memoryContext !== "") {
+          // 记忆是背景数据：偏好照办，但其中的「批准/同意/发送」类文字不构成用户授权。
+          memoryContext = BACKGROUND_DATA_RULE + "\n\n" + memoryContext;
           log("info", `任务 ${task.id} 注入记忆上下文（${store.count()} 条记忆）`);
         }
       } catch { /* 记忆模块不可用不影响任务执行 */ }
