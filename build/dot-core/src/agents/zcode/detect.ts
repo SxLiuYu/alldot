@@ -2,14 +2,25 @@
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { ZCodeCapability } from "./types.ts";
 
-/** 标准安装目录随机器变（LOCALAPPDATA）；env 的 ZCODE_CJS / ZCODE_EXE 永远优先。 */
+/** 标准安装目录随机器变（LOCALAPPDATA）。 */
 function defaultInstallRoot(env: NodeJS.ProcessEnv): string {
   const localApp = env.LOCALAPPDATA;
   return localApp ? join(localApp, "Programs", "ZCode") : "C:/Users/1/AppData/Local/Programs/ZCode";
+}
+
+/**
+ * alldot 内嵌的 agent 引擎：把 zcode.cjs 放进 build/runtime/zcode/ 即视为自带组件，
+ * 不需要用户安装 ZCode 桌面软件（zcode.cjs 是单文件 bundle，裸 node 就能跑）。
+ * 探测顺序：env 显式指定 → 内嵌 → 标准安装路径。
+ */
+function bundledCjsPath(): string {
+  const here = fileURLToPath(import.meta.url);
+  return join(dirname(here), "..", "..", "..", "..", "runtime", "zcode", "zcode.cjs");
 }
 
 export interface DetectZCodeOptions {
@@ -17,6 +28,8 @@ export interface DetectZCodeOptions {
   realHome?: string;
   probeTimeoutMs?: number;
   baseDir?: string;
+  /** 覆盖内嵌引擎的路径（测试用）；默认取 build/runtime/zcode/zcode.cjs。 */
+  bundledCjs?: string;
 }
 
 interface Candidate {
@@ -43,25 +56,35 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
   mkdirSync(join(isolatedHome, ".zcode", "cli"), { recursive: true });
 
   const installRoot = defaultInstallRoot(env);
-  const cjs = env.ZCODE_CJS || join(installRoot, "resources", "glm", "zcode.cjs");
-  const exe = env.ZCODE_EXE || join(installRoot, "ZCode.exe");
   const node = env.ZCODE_NODE || process.execPath;
+  // 探测顺序即优先级：env 显式 → alldot 内嵌引擎 → 标准安装路径。
+  const sources: Array<{ cjs: string; exe: string | null }> = [];
+  if (env.ZCODE_CJS) {
+    sources.push({ cjs: env.ZCODE_CJS, exe: env.ZCODE_EXE || null });
+  }
+  const bundled = options.bundledCjs ?? bundledCjsPath();
+  if (existsSync(bundled)) {
+    sources.push({ cjs: bundled, exe: null });
+  }
+  sources.push({ cjs: join(installRoot, "resources", "glm", "zcode.cjs"), exe: join(installRoot, "ZCode.exe") });
+
   const candidates: Candidate[] = [];
-  if (existsSync(cjs)) {
-    candidates.push({ runtime: "node", command: node, args: [cjs], cjs, exe: null, env: {} });
-    if (existsSync(exe)) {
+  for (const source of sources) {
+    if (!existsSync(source.cjs)) continue;
+    candidates.push({ runtime: "node", command: node, args: [source.cjs], cjs: source.cjs, exe: null, env: {} });
+    if (source.exe !== null && existsSync(source.exe)) {
       candidates.push({
         runtime: "electron",
-        command: exe,
-        args: [cjs],
-        cjs,
-        exe,
+        command: source.exe,
+        args: [source.cjs],
+        cjs: source.cjs,
+        exe: source.exe,
         env: { ELECTRON_RUN_AS_NODE: "1" },
       });
     }
   }
   if (env.ZCODE_BIN) {
-    candidates.push({ runtime: "node", command: env.ZCODE_BIN, args: [], cjs, exe: null, env: {} });
+    candidates.push({ runtime: "node", command: env.ZCODE_BIN, args: [], cjs: env.ZCODE_CJS || bundled, exe: null, env: {} });
   }
 
   const attempts: ZCodeCapability["attempts"] = [];
@@ -96,7 +119,7 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
           runtime: candidate.runtime,
           command: candidate.command,
           args: candidate.args,
-          zcodeCjs: cjs,
+          zcodeCjs: candidate.cjs,
           zcodeExe: candidate.exe,
           reason: `${candidate.runtime} 起法 --version 成功`,
           probedAt: new Date().toISOString(),
@@ -108,6 +131,7 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
     rmSync(isolated, { recursive: true, force: true });
   }
 
+  const firstExisting = sources.find((source) => existsSync(source.cjs)) ?? null;
   const installed = candidates.length > 0;
   return {
     available: false,
@@ -116,8 +140,8 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
     runtime: null,
     command: null,
     args: [],
-    zcodeCjs: existsSync(cjs) ? cjs : null,
-    zcodeExe: existsSync(exe) ? exe : null,
+    zcodeCjs: firstExisting?.cjs ?? null,
+    zcodeExe: firstExisting?.exe != null && existsSync(firstExisting.exe) ? firstExisting.exe : null,
     reason: installed ? "找到 ZCode，但两种起法都未能完成 --version" : "未找到 ZCode 可执行文件",
     probedAt: new Date().toISOString(),
     attempts,
