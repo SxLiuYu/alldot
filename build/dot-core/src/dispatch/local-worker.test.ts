@@ -103,8 +103,8 @@ test("本机工人：模型要 write → 文件真写进练习文件夹，账本
     // 第一次调用带了工具声明，第二次是「拿到工具结果之后」的续问。
     assert.equal(seen.length, 2);
     assert.equal(Array.isArray(seen[0]?.tools), true);
-    // practice + delegate（delegate 是父工人才能用的：把一块活交给子工人）
-    assert.equal((seen[0]?.tools as unknown[]).length, 2);
+    // practice + delegate + subagent_send/stop（后台子任务管理，父工人专用）
+    assert.equal((seen[0]?.tools as unknown[]).length, 4);
     assert.ok((seen[1]?.messages ?? 0) > (seen[0]?.messages ?? 0), "工具结果要喂回模型");
   } finally {
     f.cleanup();
@@ -271,8 +271,8 @@ test("本机工人：额外的手（desktop 等）会被列进工具表，并按
     const tools = seen[0]?.tools as Array<{ function: { name: string } }>;
     assert.deepEqual(
       tools.map((t) => t.function.name),
-      ["practice", "desktop", "delegate"],
-      "工具表要有练习手 + 额外的手 + delegate（父工人才能派子任务）",
+      ["practice", "desktop", "delegate", "subagent_send", "subagent_stop"],
+      "工具表要有练习手 + 额外的手 + delegate + 后台子任务管理（父工人专用）",
     );
     assert.equal(seenCalls.length, 1);
     assert.equal(seenCalls[0]?.action, "status");

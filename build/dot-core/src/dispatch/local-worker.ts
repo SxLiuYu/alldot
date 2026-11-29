@@ -16,9 +16,9 @@
  * 于是 scheduler 一行都不用改：把 subagent 换成这个就行。
  */
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
 import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, appendEvent, listSteps } from "../ledger/index.ts";
 import {
@@ -33,10 +33,27 @@ import {
   shouldAutoCompact,
   type AutoCompactDecision,
 } from "../context/autocompact.ts";
+import {
+  buildExploreSystemPrompt,
+  checkStall,
+  formatAgentNotification,
+  formatStallNotification,
+  DEFAULT_STALL_FIRST_MS,
+  DEFAULT_STALL_MAX_INTERVAL_MS,
+} from "./background-agent.ts";
 import { parseContract, nextDeliverable } from "../plan/contract.ts";
 import { autoPlan } from "../plan/auto-plan.ts";
 import type { DotCoreConfig } from "../config.ts";
-import { buildInjection, executeRecallTool, RECALL_TIER, RECALL_TOOL_DEFINITION, RECALL_TOOL_NAME } from "../context/index.ts";
+import { buildInjection, executeRecallTool, workspaceFromDeclared, RECALL_TIER, RECALL_TOOL_DEFINITION, RECALL_TOOL_NAME } from "../context/index.ts";
+import { buildEnvSection, collectInstructionFiles, renderInstructionAnnouncement } from "../context/sections.ts";
+import {
+  formatToolSearchResults,
+  searchToolDeclarations,
+  shouldEnableToolSearch,
+  TOOL_SEARCH_DECL,
+  TOOL_SEARCH_TOOL_NAME,
+  type ToolDeclarationLike,
+} from "../context/tool-search.ts";
 import { executeSkillbook, SKILLBOOK_TOOL_DEFINITION, SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
 import { runPracticeHand, type HandDeps, type HandOutcome } from "../hands/hand.ts";
 import type { HandToolSpec } from "../hands/hand-tool.ts";
@@ -97,6 +114,56 @@ export const DELEGATE_TOOL_DECL = {
           items: { type: "string" },
           description: "要沿用的 ZCode 技能名（只链接，不复制）",
         },
+        background: {
+          type: "boolean",
+          description: "true = 后台跑：立刻返回「已派出」，完成/失败/被停时作为系统通知回到你的对话（移植自 ZCode 的后台 subagent）",
+        },
+        agent: {
+          type: "string",
+          enum: ["general", "explore"],
+          description: "general=常规子工人（默认）；explore=只读探查代理（禁一切写操作，专做检索分析，快进快出）",
+        },
+      },
+    },
+  },
+} as const;
+
+/** 后台子任务的引导/停止工具（父工人可见；对齐 ZCode 的 TaskStop / 消息 steering）。 */
+export const SUBAGENT_SEND_TOOL_NAME = "subagent_send";
+export const SUBAGENT_SEND_TOOL_DECL = {
+  type: "function",
+  function: {
+    name: SUBAGENT_SEND_TOOL_NAME,
+    description:
+      "给一个还在跑的后台子任务捎话（引导它调整方向）。只交付消息，不打断它当前这一轮。" +
+      "子任务做完会自动把结论通知你。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id", "message"],
+      properties: {
+        task_id: { type: "string", description: "后台子任务的任务号（派出时给你的）" },
+        message: { type: "string", description: "要转达的引导：补充信息、修正方向、新的约束" },
+      },
+    },
+  },
+} as const;
+
+export const SUBAGENT_STOP_TOOL_NAME = "subagent_stop";
+export const SUBAGENT_STOP_TOOL_DECL = {
+  type: "function",
+  function: {
+    name: SUBAGENT_STOP_TOOL_NAME,
+    description:
+      "停止一个还在跑的后台子任务。只在有具体理由认为它卡死（比如在等一个永远不会来的输入）时用；" +
+      "测试、构建、带 sleep 的轮询跑得久是正常的。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "要停止的后台子任务号" },
+        reason: { type: "string", description: "为什么停（写进账本和通知）" },
       },
     },
   },
@@ -155,6 +222,26 @@ export interface ModelTurn {
 export interface ModelUsage {
   input_tokens: number;
   output_tokens: number;
+}
+
+/** 后台子任务的登记行（父 runLoop 持有；移植自 ZCode 后台 subagent 的任务快照）。 */
+export interface BackgroundChildRun {
+  taskId: string;
+  description: string;
+  agent: "general" | "explore";
+  startedAt: number;
+  /** 进展时间：模型请求/回复、工具调用结束都会推它（background-stall 的口径）。 */
+  lastProgressAt: number;
+  /** 停滞钟上次看到的进展时间；落后即说明有新进展，提醒计数清零。 */
+  progressSeen: number;
+  reminders: number;
+  /** 上一次停滞提醒的时刻；停滞钟据此推下一次到期（background-stall 的 dueAt）。 */
+  lastReminderAt?: number;
+  aborted: boolean;
+  stoppedBy?: "model";
+  outcome?: { status: "ok" | "error"; error?: string; text?: string };
+  inbox: { drain(): string[]; push(message: string): void };
+  promise: Promise<{ status: "ok" | "error"; error?: string; text?: string }>;
 }
 
 /**
@@ -217,6 +304,33 @@ export interface LocalWorkerDeps {
    * 回落到本机子工人，行为与没接 ZCode 时一致。
    */
   zcode?: ZCodeForeman;
+}
+
+/** 记忆整理的时机记录（~/.allbot/dot/memory-timings.json）。 */
+interface MemoryTimings {
+  lastConsolidatedAtMs: number;
+  lastScanAtMs: number;
+}
+
+function readMemoryTimings(): MemoryTimings {
+  try {
+    const raw = readFileSync(join(homedir(), ".allbot", "dot", "memory-timings.json"), "utf8");
+    const parsed = JSON.parse(raw) as Partial<MemoryTimings>;
+    return {
+      lastConsolidatedAtMs: Number(parsed.lastConsolidatedAtMs) || 0,
+      lastScanAtMs: Number(parsed.lastScanAtMs) || 0,
+    };
+  } catch {
+    return { lastConsolidatedAtMs: 0, lastScanAtMs: 0 };
+  }
+}
+
+function writeMemoryTimings(timings: MemoryTimings): void {
+  try {
+    const file = join(homedir(), ".allbot", "dot", "memory-timings.json");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(timings), "utf8");
+  } catch { /* 写不了就算了，下次再试 */ }
 }
 
 /** 模型给的数组参数：接受 JSON 数组，也接受单个字符串。 */
@@ -403,6 +517,19 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     contractText = ""; // 契约解析失败不耽误干活
   }
 
+  // ── 分节：环境块 + 项目指示文件（移植自 ZCode context/sections）──────────────
+  // 环境块含平台/Shell/git 快照（cmd.exe 提醒原样保留）；AGENTS.md 等项目指示
+  // 带优先级声明注入。失败不影响主提示词。
+  let sectionText = "";
+  try {
+    const workspace = workspaceFromDeclared(task);
+    const env = buildEnvSection({ workspace });
+    const instructions = renderInstructionAnnouncement(collectInstructionFiles(workspace));
+    sectionText = [env, instructions].filter((part) => part !== "").join("\n\n");
+  } catch {
+    sectionText = "";
+  }
+
   return [
     "你是 dot 的工人，只做当前这一个任务。规矩：",
     `0) 现在是 ${nowText}（北京时间）。要算日期时间就按这个算，别为了问日期去开浏览器或桌面。`,
@@ -436,6 +563,8 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     context === "" ? "" : `当前任务上下文：\n${context}`,
     recentWorkText(db, task.id),
     contractText,
+    sectionText === "" ? "" : `── 环境 ──
+${sectionText}`,
   ]
     .filter((line) => line !== "")
     .join("\n");
@@ -508,9 +637,47 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
     ...extraHands.map((hand) => hand.name),
   ];
-  /** 父工人能用的工具表（比子任务多的只有 delegate）。 */
-  const parentDecls: unknown[] = [...toolDecls, DELEGATE_TOOL_DECL];
-  const parentNames: string[] = [...toolNames, DELEGATE_TOOL_NAME];
+  // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
+  // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
+  const toolSearchEnabled = shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
+  const toolSearchDecls = [...toolDecls, DELEGATE_TOOL_DECL, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
+  /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
+  const parentDecls: unknown[] = [
+    ...toolDecls,
+    DELEGATE_TOOL_DECL,
+    SUBAGENT_SEND_TOOL_DECL,
+    SUBAGENT_STOP_TOOL_DECL,
+    ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
+  ];
+  const parentNames: string[] = [
+    ...toolNames,
+    DELEGATE_TOOL_NAME,
+    SUBAGENT_SEND_TOOL_NAME,
+    SUBAGENT_STOP_TOOL_NAME,
+    ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
+  ];
+  /** explore 只读代理的工具面：practice（判档限读）+ recall + skillbook，没有 desktop/browser/exec。 */
+  const readOnlyDecls: unknown[] = [
+    PRACTICE_TOOL_DECL,
+    ...(enableRecall ? [RECALL_TOOL_DECL] : []),
+    ...(enableSkills
+      ? [
+          {
+            type: "function",
+            function: {
+              name: SKILLBOOK_TOOL_DEFINITION.name,
+              description: SKILLBOOK_TOOL_DEFINITION.description,
+              parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
+            },
+          },
+        ]
+      : []),
+  ];
+  const readOnlyNames: string[] = [
+    "practice",
+    ...(enableRecall ? [RECALL_TOOL_NAME] : []),
+    ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
+  ];
   /**
    * 「换只手也没用」的硬失败：权限不够、被拒、要人接管、任务已经不在。
    * 遇到这些就别再试别的工具了 —— 2026-11-25 真机：飞书报没权限之后，
@@ -551,13 +718,13 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     return {};
   }
 
-  async function executePractice(taskId: string, call: ToolCallRequest): Promise<HandOutcome> {
+  async function executePractice(taskId: string, call: ToolCallRequest, handDeps: LocalWorkerDeps["handDeps"] = deps.handDeps): Promise<HandOutcome> {
     const args = argsOf(call);
     return await runPracticeHand(
       {
         db: deps.db,
         config: deps.config,
-        ...deps.handDeps,
+        ...handDeps,
         logger: log,
       },
       {
@@ -766,7 +933,55 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
    * 跑在同一个进程里（阻塞等待）。合并方案（定稿第 675 行）原来打算用 allbot 的 subagent，
    * 这套安装里解析不到，所以自己给一层。
    */
-  async function runDelegate(task: TaskRow, call: ToolCallRequest, step: number): Promise<string> {
+  /**
+   * 给在跑的后台子任务捎话（message-steering 语义：只交付消息，不打断当前轮）。
+   */
+  async function runSubagentSend(task: TaskRow, call: ToolCallRequest, step: number, background: { runs: Map<string, BackgroundChildRun> } | null): Promise<string> {
+    const args = argsOf(call);
+    const target = typeof args["task_id"] === "string" ? args["task_id"].trim() : "";
+    const message = typeof args["message"] === "string" ? args["message"].trim() : "";
+    const refuse = (text: string): string => {
+      recordCallStep(task, call, { ok: false, code: "bad_action", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "subagent_manage", sideEffect: "safe", resultRef: null, snapshotRef: null }, step);
+      return text;
+    };
+    if (background === null) return refuse("后台子任务管理只在父工人里可用。");
+    if (target === "" || message === "") return refuse("subagent_send 需要 task_id 和 message。");
+    const run = background.runs.get(target);
+    if (run === undefined || run.outcome !== undefined) return refuse(`没有在跑的后台子任务 ${target}（它可能已经结束）。`);
+    run.inbox.push(message);
+    const text = `已捎话给 ${target}：${message.slice(0, 160)}`;
+    recordCallStep(task, call, { ok: true, code: "ok", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "subagent_manage", sideEffect: "safe", resultRef: null, snapshotRef: null }, step);
+    return text;
+  }
+
+  /**
+   * 停止在跑的后台子任务（TaskStop 语义：置位后子循环下一轮退出，终态走通知）。
+   */
+  async function runSubagentStop(task: TaskRow, call: ToolCallRequest, step: number, background: { runs: Map<string, BackgroundChildRun> } | null): Promise<string> {
+    const args = argsOf(call);
+    const target = typeof args["task_id"] === "string" ? args["task_id"].trim() : "";
+    const reason = typeof args["reason"] === "string" ? args["reason"].trim() : "";
+    const refuse = (text: string): string => {
+      recordCallStep(task, call, { ok: false, code: "bad_action", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "subagent_manage", sideEffect: "safe", resultRef: null, snapshotRef: null }, step);
+      return text;
+    };
+    if (background === null) return refuse("后台子任务管理只在父工人里可用。");
+    if (target === "") return refuse("subagent_stop 需要 task_id。");
+    const run = background.runs.get(target);
+    if (run === undefined || run.outcome !== undefined) return refuse(`没有在跑的后台子任务 ${target}。`);
+    run.aborted = true;
+    run.stoppedBy = "model";
+    const text = `已请求停止 ${target}${reason === "" ? "" : `：${reason.slice(0, 160)}`}。它的终态会作为系统通知回到你的对话。`;
+    recordCallStep(task, call, { ok: true, code: "ok", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "subagent_manage", sideEffect: "safe", resultRef: null, snapshotRef: null }, step);
+    return text;
+  }
+
+  async function runDelegate(
+    task: TaskRow,
+    call: ToolCallRequest,
+    step: number,
+    background: { runs: Map<string, BackgroundChildRun> } | null,
+  ): Promise<string> {
     const args = argsOf(call);
     const brief = typeof args["brief"] === "string" ? args["brief"].trim() : "";
     const refuse = (text: string): string => {
@@ -780,6 +995,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     };
     if (brief === "") return refuse("delegate 需要 brief：写清要做什么、做完怎么算成。");
     if (brief.length > 2000) return refuse("brief 太长了（超过 2000 字），只写这一小块要做什么、怎么算成。");
+    const backgroundRun = args["background"] === true;
+    const agentType: "general" | "explore" = args["agent"] === "explore" ? "explore" : "general";
+    if (backgroundRun && background === null) {
+      return refuse("后台子任务只在父工人里可用（子工人不能再派后台任务）。");
+    }
 
     // 子任务沿用父任务的声明（工作区等），但不继承契约：契约是父任务自己的验收口径。
     let declared: Record<string, unknown> = {};
@@ -798,12 +1018,75 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const child = createTask(deps.db, { parent_id: task.id, intent: brief, declared, source: "delegate" });
     log("info", `工人（${task.id}）第 ${step} 步派了子任务 ${child.id}：${brief.slice(0, 80)}`);
 
+    // ── 后台子代理（移植自 ZCode 后台 subagent）────────────────────────────
+    // 立刻返回「已派出」，子任务在后台跑；终态作为系统通知注入父对话。
+    // background 路径暂不接 ZCode 工头：0.18 无钩子通道时后台 ZCode 没法
+    // 逐工具记账，也拿不到结构化收尾；后台只走本机子工人。
+    if (backgroundRun && background !== null) {
+      const nowMs = Date.now();
+      const inbox: string[] = [];
+      const childPrompt =
+        agentType === "explore"
+          ? buildExploreSystemPrompt("你是被父任务派来做只读探查的子代理。做完用一段话给出检索发现，直接回话，不要写成文件。")
+          : "你是被父任务派来做一块独立活的子工人。做完用一句话给结论：做成了什么、放在哪里、怎么验的。" +
+            "子任务里没有人守着，不能要求人批：遇到需要批准的动作就停下来说明，别硬试。";
+      const run: BackgroundChildRun = {
+        taskId: child.id,
+        description: brief,
+        agent: agentType,
+        startedAt: nowMs,
+        lastProgressAt: nowMs,
+        progressSeen: nowMs,
+        reminders: 0,
+        aborted: false,
+        inbox: {
+          drain(): string[] { const out = [...inbox]; inbox.length = 0; return out; },
+          push(message: string): void { inbox.push(message); },
+        },
+        promise: Promise.resolve({ status: "ok" as const }),
+      };
+      run.promise = runLoop(child, childPrompt, {
+        isSub: true,
+        maxSteps: DELEGATE_MAX_STEPS,
+        onProgress: () => { run.lastProgressAt = Date.now(); },
+        inbox: run.inbox,
+        isAborted: () => run.aborted,
+        readOnlyJudge: agentType === "explore",
+      });
+      void run.promise
+        .then((outcome) => { run.outcome = outcome; })
+        .catch((err: unknown) => { run.outcome = { status: "error", error: (err as Error).message }; });
+      background.runs.set(child.id, run);
+      try {
+        appendEvent(deps.db, {
+          task_id: task.id,
+          type: "local_subagent_started",
+          payload: { child_task_id: child.id, agent: agentType, description: brief.slice(0, 200), step },
+        });
+      } catch { /* 账本失败不影响派出 */ }
+      log("info", `子任务 ${child.id} 已派出后台跑（${agentType}），完成时通知父对话`);
+      const text =
+        `后台子任务 ${child.id} 已派出（${agentType === "explore" ? "只读探查" : "常规"}）：${brief.slice(0, 160)}。` +
+        `它完成/失败/被停时会有一条系统通知自动回到你的对话；期间可以用 subagent_send 给它捎话（task_id=${child.id}），` +
+        `确有理由认为它卡死时用 subagent_stop 停止。`;
+      recordCallStep(
+        task,
+        call,
+        { ok: true, code: "ok", text, taskId: task.id, stepId: null, approvalId: null, tier: 1, rule: "delegate.background", sideEffect: "safe", resultRef: null, snapshotRef: null },
+        step,
+      );
+      return text;
+    }
+
     // ── 编码工头：契约齐全 + ZCode 可用时先交给它；unavailable 才回落本机子工人 ──
+    // explore 只读代理与后台路径不走 ZCode 工头（见上）。
     const doneWhen = stringList(args["done_when"]);
     const acceptance = stringList(args["acceptance_commands"]);
     const zcodeWorkspace = typeof declared["workspace"] === "string" ? declared["workspace"].trim() : "";
     let zcodeMilestoneId: string | null = null;
     if (
+      !backgroundRun &&
+      agentType === "general" &&
       deps.zcode !== undefined &&
       doneWhen.length > 0 &&
       acceptance.length > 0 &&
@@ -888,11 +1171,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     }
 
     const started = Date.now();
+    const blockingPrompt =
+      agentType === "explore"
+        ? buildExploreSystemPrompt("你是被父任务派来做只读探查的子代理。做完用一段话给出检索发现，直接回话，不要写成文件。")
+        : "你是被父任务派来做一块独立活的子工人。做完用一句话给结论：做成了什么、放在哪里、怎么验的。" +
+          "子任务里没有人守着，不能要求人批：遇到需要批准的动作就停下来说明，别硬试。";
     const outcome = await runLoop(
       child,
-      "你是被父任务派来做一块独立活的子工人。做完用一句话给结论：做成了什么、放在哪里、怎么验的。" +
-        "子任务里没有人守着，不能要求人批：遇到需要批准的动作就停下来说明，别硬试。",
-      { isSub: true, maxSteps: DELEGATE_MAX_STEPS },
+      blockingPrompt,
+      { isSub: true, maxSteps: DELEGATE_MAX_STEPS, readOnlyJudge: agentType === "explore" },
     );
     const minutes = ((Date.now() - started) / 60000).toFixed(1);
     // 子任务没人守着：它在这期间要出来的请示卡（第 4 档命令之类）一律撤回，
@@ -950,7 +1237,18 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   async function runLoop(
     task: TaskRow,
     extraSystemPrompt: string,
-    sub: { isSub: boolean; maxSteps?: number } = { isSub: false },
+    sub: {
+      isSub: boolean;
+      maxSteps?: number;
+      /** 后台编排：模型请求/回复、工具调用结束都算一次进展（background-stall 的口径）。 */
+      onProgress?: () => void;
+      /** 父任务给在跑子任务的引导消息；每轮模型请求前全部并入（message-steering）。 */
+      inbox?: { drain(): string[] };
+      /** subagent_stop 置位后，循环在下一轮开头退出。 */
+      isAborted?: () => boolean;
+      /** explore 只读代理：判档把一切写动作拒掉（工具表不额外裁剪，红线在提示词+判档双层）。 */
+      readOnlyJudge?: boolean;
+    } = { isSub: false },
   ): Promise<{ status: "ok" | "error"; error?: string; text?: string }> {
     // 这一轮用的模型跟着任务档位走（外层 complete 只是缺省）。
     const complete = completeFor(task.profile);
@@ -960,14 +1258,30 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const seenCalls = new Map<string, number>();
     /** 每个调用上一次的正文；重复时原样再喂一遍（同一任务自己的上一次）。 */
     const lastResults = new Map<string, string>();
-    const decls = sub.isSub ? toolDecls : parentDecls;
-    const names = sub.isSub ? toolNames : parentNames;
+    // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
+    // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
+    const explore = sub.readOnlyJudge === true;
+    const decls = sub.isSub ? (explore ? readOnlyDecls : toolDecls) : parentDecls;
+    const names = sub.isSub ? (explore ? readOnlyNames : toolNames) : parentNames;
     const budget = sub.maxSteps ?? maxSteps;
+    const runHandDeps = explore && deps.handDeps !== undefined && deps.handDeps.judge !== undefined
+      ? {
+          ...deps.handDeps,
+          judge: (input: Parameters<NonNullable<HandDeps["judge"]>>[0]) => {
+            const verdict = deps.handDeps!.judge!(input);
+            return verdict.tier >= 2
+              ? { ...verdict, handling: "deny" as const, reason: `explore 只读：${verdict.reason}` }
+              : verdict;
+          },
+        }
+      : deps.handDeps;
     const systemText = `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}`;
     const messages: WorkerMessage[] = [
       { role: "system", content: systemText },
       { role: "user", content: task.intent },
     ];
+    /** 本 runLoop（父）派出的、还没把终态通知注入对话的后台子任务。 */
+    const background = sub.isSub ? null : { runs: new Map<string, BackgroundChildRun>() };
     // ── 上下文预算治理（移植自 ZCode compact，src/context/autocompact.ts）──────
     // 每轮模型请求前：先 microcompact 清旧工具结果（便宜），超阈值再 auto compact
     // 把历史换成摘要。压缩请求是这里单独发的一次无工具调用，不走工人循环，
@@ -1022,6 +1336,96 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
       return true;
     }
     for (let step = 1; step <= budget; step += 1) {
+      // ── 后台子任务治理（移植自 ZCode subagent：steering / 完成通知 / 停滞提醒）──
+      if (sub.inbox !== undefined) {
+        for (const steer of sub.inbox.drain()) {
+          messages.push({ role: "user", content: `[父任务捎话] ${steer}` });
+          log("info", `子任务（${task.id}）收到父任务捎话：${steer.slice(0, 80)}`);
+        }
+      }
+      if (sub.isAborted?.() === true) {
+        log("warn", `子任务（${task.id}）被父任务停止，循环退出`);
+        return { status: "error", error: "子任务被父任务停止" };
+      }
+      sub.onProgress?.();
+      if (background !== null && background.runs.size > 0) {
+        // 让刚完成/刚被停的子任务有机会落终态：给未定结局的子任务最多 50ms 收尾
+        // （快子任务的整条链都是微任务+一两下 fs，远用不满）；没落完的留给下一次
+        // 轮询，语义与 ZCode 的「父忙时提醒排队等回合结束」一致。
+        const unsettled = [...background.runs.values()].filter((run) => run.outcome === undefined);
+        if (unsettled.length > 0) {
+          await Promise.race([
+            Promise.allSettled(unsettled.map((run) => run.promise.catch(() => undefined))),
+            new Promise<void>((resolve) => setTimeout(resolve, 200)),
+          ]);
+        }
+        const nowMs = Date.now();
+        // 完成通知：终态 → 系统通知注入父对话（completion-notification 语义），只注入一次
+        for (const [childId, run] of [...background.runs]) {
+          if (run.outcome === undefined) continue;
+          const status: "completed" | "failed" | "killed" =
+            run.outcome.status === "ok" ? "completed" : run.aborted ? "killed" : "failed";
+          messages.push({
+            role: "user",
+            content: formatAgentNotification({
+              taskId: childId,
+              description: run.description,
+              status,
+              error: run.outcome.error,
+              result: run.outcome.text,
+              durationMs: nowMs - run.startedAt,
+              stoppedBy: run.aborted ? "model" : undefined,
+            }),
+          });
+          try {
+            appendEvent(deps.db, {
+              task_id: task.id,
+              type: "local_subagent_completed",
+              payload: {
+                child_task_id: childId,
+                status,
+                duration_ms: nowMs - run.startedAt,
+                error: run.outcome.error ?? null,
+              },
+            });
+          } catch { /* 账本失败不影响对话继续 */ }
+          log("info", `后台子任务 ${childId} 结束（${status}），通知已注入父对话`);
+          background.runs.delete(childId);
+        }
+        // 停滞提醒：进展 = 新的模型请求/回复或工具调用结束；等待审批不算无进展；
+        // 有新进展（lastProgressAt 前进）时提醒计数清零——对齐 background-stall 语义。
+        for (const [childId, run] of [...background.runs]) {
+          if (run.lastProgressAt > run.progressSeen) {
+            run.reminders = 0;
+            run.progressSeen = run.lastProgressAt;
+          }
+          let waitingApproval = false;
+          try {
+            waitingApproval = getTask(deps.db, childId)?.state === "awaiting_approval";
+          } catch { /* 查不到按不在等处理 */ }
+          const stall = checkStall({
+            lastProgressAt: run.lastProgressAt,
+            now: nowMs,
+            reminders: run.reminders,
+            lastReminderAt: run.lastReminderAt,
+            waitingApproval,
+          });
+          if (!stall.due) continue;
+          run.reminders += 1;
+          run.lastReminderAt = nowMs;
+          messages.push({
+            role: "user",
+            content: formatStallNotification({
+              taskId: childId,
+              description: run.description,
+              runningForMs: nowMs - run.startedAt,
+              noProgressForMs: stall.noProgressForMs,
+              nextReportInMs: stall.nextReportInMs,
+            }),
+          });
+          log("info", `后台子任务 ${childId} 已 ${Math.round(stall.noProgressForMs / 60000)} 分钟无进展，提醒已注入父对话`);
+        }
+      }
       // ── 上下文预算治理（先便宜后贵）────────────────────────────────────────
       const autoConfig = {
         enabled: deps.config.context.autocompact_enabled,
@@ -1081,6 +1485,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         return { status: "error", error: `模型调用失败：${(err as Error).message}` };
       }
       noteUsage(task.id, turn, activeModel);
+      sub.onProgress?.();
       if (turn.toolCalls.length > 0) {
         // 每轮把「要了哪些工具」原样打出来。2026-11-25 两次复测里，账本上是 no_steps、
         // 日志里只有一句「第 N 步没有要工具」，中间四轮要了什么完全看不到——
@@ -1107,8 +1512,51 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         messages.push({ role: "assistant", content: turn.text });
       }
       if (turn.toolCalls.length === 0) {
+        // 收工前把还在跑的后台子任务收完（最多 15 分钟），终态通知并入收尾文本；
+        // 超时未完的不杀，让它们继续跑完并写自己的账本。
+        let tail = "";
+        if (background !== null && background.runs.size > 0) {
+          const deadline = Date.now() + 15 * 60_000;
+          while (background.runs.size > 0 && Date.now() < deadline) {
+            for (const [childId, run] of [...background.runs]) {
+              if (run.outcome === undefined) continue;
+              const status: "completed" | "failed" | "killed" =
+                run.outcome.status === "ok" ? "completed" : run.aborted ? "killed" : "failed";
+              tail += `${formatAgentNotification({
+                taskId: childId,
+                description: run.description,
+                status,
+                error: run.outcome.error,
+                result: run.outcome.text,
+                durationMs: Date.now() - run.startedAt,
+                stoppedBy: run.aborted ? "model" : undefined,
+              })}\n`;
+              try {
+                appendEvent(deps.db, {
+                  task_id: task.id,
+                  type: "local_subagent_completed",
+                  payload: {
+                    child_task_id: childId,
+                    status,
+                    duration_ms: Date.now() - run.startedAt,
+                    error: run.outcome.error ?? null,
+                  },
+                });
+              } catch { /* 账本失败不影响收尾 */ }
+              background.runs.delete(childId);
+            }
+            if (background.runs.size === 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+          for (const [childId, run] of [...background.runs]) {
+            tail += `后台子任务 ${childId}（${run.description.slice(0, 80)}）仍在跑，本次先收工；它的结论稍后会写进它自己的任务账本。\n`;
+            log("warn", `父任务 ${task.id} 收工，后台子任务 ${childId} 未等完`);
+            background.runs.delete(childId);
+          }
+          tail = tail.trim();
+        }
         log("info", `工人（${task.id}）第 ${step} 步没有要工具，收工：${turn.text.slice(0, 120)}`);
-        return { status: "ok", text: turn.text };
+        return { status: "ok", text: tail === "" ? turn.text : `${turn.text}\n\n${tail}` };
       }
       // 同一个调用重复出现 = 模型在原地打转（真机见过：连着十几次 list 同一个目录，
       // 每次都说「接下来建目录」，然后又说同样的话）。
@@ -1118,9 +1566,33 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         const hand = handByName.get(call.name);
         const isRecall = enableRecall && call.name === RECALL_TOOL_NAME;
         const isSkillbook = enableSkills && call.name === SKILLBOOK_TOOL_NAME;
+        // 后台子任务管理（移植自 ZCode 的 steering / TaskStop）：父工人专用。
+        if (call.name === SUBAGENT_SEND_TOOL_NAME && !sub.isSub) {
+          const text = await runSubagentSend(task, call, step, background);
+          lastResults.set(`${call.name}|${call.arguments}`, text);
+          messages.push({ role: "tool", tool_call_id: call.id, content: text });
+          continue;
+        }
+        if (call.name === SUBAGENT_STOP_TOOL_NAME && !sub.isSub) {
+          const text = await runSubagentStop(task, call, step, background);
+          lastResults.set(`${call.name}|${call.arguments}`, text);
+          messages.push({ role: "tool", tool_call_id: call.id, content: text });
+          continue;
+        }
+        // tool_search：工具目录检索（只读，不落步骤，对齐 dot_recall 的处理方式）。
+        if (call.name === TOOL_SEARCH_TOOL_NAME && !sub.isSub) {
+          const searchArgs = argsOf(call);
+          const query = typeof searchArgs["query"] === "string" ? searchArgs["query"] : "";
+          const limitRaw = Number(searchArgs["limit"]);
+          const results = searchToolDeclarations(toolSearchDecls, query, Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 8);
+          const text = formatToolSearchResults(results);
+          lastResults.set(`${call.name}|${call.arguments}`, text);
+          messages.push({ role: "tool", tool_call_id: call.id, content: text });
+          continue;
+        }
         // delegate：父工人把一块活交给子工人（子任务、独立上下文）。子工人没有这个工具。
         if (call.name === DELEGATE_TOOL_NAME && !sub.isSub) {
-          const text = await runDelegate(task, call, step);
+          const text = await runDelegate(task, call, step, background);
           lastResults.set(`${call.name}|${call.arguments}`, text);
           messages.push({ role: "tool", tool_call_id: call.id, content: text });
           continue;
@@ -1211,7 +1683,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         }
         const outcome =
           call.name === "practice"
-            ? await executePractice(task.id, call)
+            ? await executePractice(task.id, call, runHandDeps)
             : isRecall
               ? executeRecall(task.id, call)
               : isSkillbook
@@ -1324,15 +1796,48 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           try {
             const { getMemoryStore } = await import("../memory/index.ts");
             const { autoExtract } = await import("../memory/auto-extract.ts");
+            const { extractWithModel, evaluateAutoConsolidateTiming, consolidateMemories } = await import("../memory/llm-extract.ts");
             const mStore = getMemoryStore();
-            autoExtract(mStore, {
+            const memoryCtx = {
               userMessages: [task.intent],
               taskIntent: task.intent ?? "",
               resultSummary: result.status === "ok" ? "任务成功完成" : undefined,
               success: result.status === "ok",
               error: result.error,
               taskId: task.id,
+            };
+            // 先用模型提炼（对照已有记忆防重）；模型没给出候选再回落规则提取。
+            // 只在用本机模型池时启用：注入 complete 的调用方（测试/委派）的模型脚本
+            // 里没有提炼回合，多打一次会打乱调用计数——那时回落规则提取。
+            let llmAdded = 0;
+            if (deps.complete === undefined) {
+              try {
+                llmAdded = await extractWithModel(mStore, memoryCtx, completeFor(task.profile), modelFor(task.profile));
+              } catch { /* 模型提炼失败回落规则 */ }
+            }
+            if (llmAdded === 0) {
+              autoExtract(mStore, memoryCtx);
+            }
+            // 整理（dream 的时机门槛）：24 小时最少一次，扫描节流 10 分钟；
+            // 只合并内容完全重复的条目，宁多勿漏的口径不变。
+            const now = Date.now();
+            const timings = readMemoryTimings();
+            const timing = evaluateAutoConsolidateTiming({
+              lastConsolidatedAtMs: timings.lastConsolidatedAtMs,
+              lastScanAtMs: timings.lastScanAtMs,
+              nowMs: now,
             });
+            if (timing.decision === "run") {
+              const before = mStore.all().length;
+              const consolidated = consolidateMemories(mStore.all());
+              mStore.replaceAll(consolidated.entries);
+              writeMemoryTimings({ lastConsolidatedAtMs: now, lastScanAtMs: now });
+              if (consolidated.merged > 0) {
+                log("info", `记忆整理：${before} 条合并为 ${consolidated.entries.length} 条（去重 ${consolidated.merged}）`);
+              }
+            } else {
+              writeMemoryTimings({ ...timings, lastScanAtMs: now });
+            }
           } catch { /* 不影响 */ }
           return result;
         }),
