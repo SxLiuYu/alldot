@@ -133,6 +133,27 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         },
       },
     },
+    context: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        context_window: {
+          type: "number",
+          default: D.context.context_window,
+          description: "模型池模型的上下文窗口（token）；auto compact 与 microcompact 的分母",
+        },
+        autocompact_enabled: {
+          type: "boolean",
+          default: D.context.autocompact_enabled,
+          description: "超过阈值时把历史换成模型写的结构化摘要（保留 system 与锚点）",
+        },
+        microcompact_enabled: {
+          type: "boolean",
+          default: D.context.microcompact_enabled,
+          description: "到达阈值 90% 时先清旧的工具结果（保留最近 5 组）",
+        },
+      },
+    },
     practice: {
       type: "object",
       additionalProperties: false,

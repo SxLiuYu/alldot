@@ -95,5 +95,10 @@
     "voice": "alloy",
     "max_asr_seconds": 58,
     "max_tts_chars": 450
+  },
+  "context": {
+    "context_window": 200000,
+    "autocompact_enabled": true,
+    "microcompact_enabled": true
   }
 }

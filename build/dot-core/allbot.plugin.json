@@ -221,6 +221,24 @@
           }
         }
       },
+      "context": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "context_window": {
+            "type": "number",
+            "default": 200000
+          },
+          "autocompact_enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "microcompact_enabled": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
       "practice": {
         "type": "object",
         "additionalProperties": false,
