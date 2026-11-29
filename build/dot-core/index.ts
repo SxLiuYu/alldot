@@ -112,7 +112,7 @@ import {
 } from "./src/plugin-api.ts";
 
 /** 与 package.json 的 version 一致（有测试比对）。 */
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 export const PLUGIN_ID = "dot-core";
 
 export interface DotCoreOptions {
