@@ -22,8 +22,21 @@ jobs:
         run: npm ci
 
       # 全量测试自包含：不连模型池、不碰真实 ~/.allbot（runner 隔离 HOME）。
+      # 失败时把失败测试名写成注解，便于无日志权限时从 check-runs 读到。
       - name: Run tests
-        run: npm test
+        shell: bash
+        run: |
+          set +e
+          npm test > test-output.txt 2>&1
+          code=$?
+          tail -40 test-output.txt
+          if [ "$code" -ne 0 ]; then
+            grep -E '^not ok|# fail|# pass|Error:|AssertionError|RUN_TESTS_SUMMARY' test-output.txt | head -25 | while IFS= read -r line; do
+              safe=$(printf '%s' "$line" | tr '%' '_')
+              echo "::error::$safe"
+            done
+          fi
+          exit "$code"
 
       # run-tests.mjs 会优先用本地 node_modules/typescript 与 @types/node。
       - name: Type check
