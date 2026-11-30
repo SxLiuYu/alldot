@@ -19,6 +19,11 @@
  *   POST /dot/bridge/v1/reply（只回答：brain_reply 的大脑一侧，不建任务）
  *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
  *   GET  /dot/bridge/v1/health
+ *   GET|POST /dot/bridge/v1/settings（自动同意档位；5/6 档永远要人点）
+ *   GET  /dot/bridge/v1/patches（待部署的自我优化补丁）
+ *   POST /dot/bridge/v1/deploy（备份→打补丁→全量测试→回滚或写 reload-request）
+ *   POST /dot/bridge/v1/feedback（用户好评/差评，写 user_feedback 事件）
+ *   POST /dot/bridge/v1/tasks/<id>/resume（暂停任务重新排队）
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
