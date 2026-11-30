@@ -858,14 +858,13 @@ const execSpec: HandSpec<ExecContext> = {
           return;
         }
         if (failed) {
-          rejectPromise(
-            new PracticeError(
-              timedOut ? "timeout" : "command_failed",
-              timedOut
-                ? `命令超过 ${timeout} 毫秒没结束，已中止：${cmd}`
-                : `命令退出码 ${exitCode ?? "非零"}：${cmd}\n${clipped || "(没有输出)"}`,
-            ),
-          );
+          const code = timedOut ? "timeout" : killedForBuffer ? "output_too_large" : "command_failed";
+          const detail = timedOut
+            ? `命令超过 ${timeout} 毫秒没结束，已中止：${cmd}`
+            : killedForBuffer
+              ? `命令输出超过 4 MB，已中止防止撑爆内存：${cmd}\n把范围缩小（看行段用 sed -n 'A,Bp'，搜索加 -g 过滤）再跑。`
+              : `命令退出码 ${exitCode ?? "非零"}：${cmd}\n${clipped || "(没有输出)"}`;
+          rejectPromise(new PracticeError(code, detail));
           return;
         }
         resolvePromise({
@@ -877,21 +876,25 @@ const execSpec: HandSpec<ExecContext> = {
         });
       };
 
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk;
-        // 超过 maxBuffer 同量级就中止（execFile 的 maxBuffer 语义：超限算失败）
-        if (stdout.length > 4 * 1024 * 1024) {
+      // 累积上限：超过 MAX_BUFFER_BYTES 就中止，且**不再往字符串里加**。
+      // 2026-12-01 真机：cat 一个超大输出时单个 chunk 就有几百 MB，
+      // 旧逻辑先 `stdout += chunk` 再判断，累加那一下就把 Node 的字符串撑爆
+      // （`Cannot create a string longer than 0x1fffffe8 characters`），
+      // 报成 unexpected 而不是可读的「输出太大」。先判再加就躲开了。
+      const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+      const collect = (which: "stdout" | "stderr", chunk: Buffer | string) => {
+        const size = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+        const current = which === "stdout" ? stdout : stderr;
+        if (current.length + size > MAX_BUFFER_BYTES) {
           killedForBuffer = true;
           child.kill();
+          return;
         }
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk;
-        if (stderr.length > 4 * 1024 * 1024) {
-          killedForBuffer = true;
-          child.kill();
-        }
-      });
+        if (which === "stdout") stdout += chunk;
+        else stderr += chunk;
+      };
+      child.stdout?.on("data", (chunk) => collect("stdout", chunk));
+      child.stderr?.on("data", (chunk) => collect("stderr", chunk));
       child.on("error", (error) => {
         // ENOENT：白名单校验过了但机器上没有这个程序
         settled = true;
