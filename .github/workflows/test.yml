@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   test:
     runs-on: windows-latest
@@ -35,6 +39,12 @@ jobs:
               safe=$(printf '%s' "$line" | tr '%' '_')
               echo "::error::$safe"
             done
+          fi
+          # 失败详情写进 issue，匿名 API 可读（仓库无日志下载权限）。
+          if [ "$code" -ne 0 ]; then
+            body=$(tail -120 test-output.txt | sed 's/^/    /')
+            gh issue create --title "CI 测试失败诊断（$(git rev-parse --short HEAD)）" \
+              --body "失败输出：<pre>$body</pre>" || true
           fi
           exit "$code"
 
