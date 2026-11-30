@@ -62,11 +62,12 @@ function pausedWithDeliverable(minBytes = 20, forbid = "待补：占位") {
   return settledWithDeliverable("paused", "契约没完成：还有 1 个交付物没交（d1）", minBytes, forbid);
 }
 
-test("isRecheckable：契约暂停与步数耗尽的失败可重验，其它失败不行", () => {
+test("isRecheckable：契约暂停、步数耗尽、模型中断可重验，其它失败不行", () => {
   assert.equal(isRecheckable("契约没完成：还有 1 个交付物"), true);
   assert.equal(isRecheckable("工人会话报错：到 40 步还没收工"), true);
+  assert.equal(isRecheckable("工人会话报错：模型调用失败"), true);
   assert.equal(isRecheckable("等审批"), false);
-  assert.equal(isRecheckable("工人会话报错：模型调用失败"), false);
+  assert.equal(isRecheckable("有 2 步没成功"), false);
   assert.equal(isRecheckable(null), false);
 });
 
@@ -122,7 +123,7 @@ test("契约重验：failed 步数耗尽但交付达标，合法转 done", () =>
     assert.equal(r.action, "done", r.detail);
     const after = getTask(f.db, taskId)!;
     assert.equal(after.state, "done");
-    assert.match(after.state_reason ?? "", /原 failed 因步数耗尽/);
+    assert.match(after.state_reason ?? "", /原 failed 因会话中断/);
   } finally {
     rmSync(ws, { recursive: true, force: true });
     f.cleanup();
@@ -132,7 +133,7 @@ test("契约重验：failed 步数耗尽但交付达标，合法转 done", () =>
 test("契约重验：非可重验理由的任务跳过，list 只列可重验的", () => {
   const f = freshDb();
   const task = createTask(f.db, { intent: "x", source: "test", state: "running", declared: {} });
-  setTaskState(f.db, task.id, "failed", { reason: "模型调用失败", expect: ["running"] });
+  setTaskState(f.db, task.id, "failed", { reason: "有 2 步没成功", expect: ["running"] });
   try {
     assert.deepEqual(listRecheckable(f.db), []);
     assert.equal(recheckOne(f.db, task.id).action, "skipped");
