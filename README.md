@@ -16,7 +16,11 @@
 
 ### 1. 安装
 
-当前**没有发布版安装包**（GitHub Releases 尚未上传资产）。从源码装：克隆仓库后跑一键初始化，它会自动备份并配好 allbot.json、dot 配置、keeper-start.json，最后给出六组件红绿：
+两种方式：
+
+**A. 用发布包（推荐）**：到 [Releases](https://github.com/SxLiuYu/alldot/releases) 下载 `alldot-0.3.0-win-x64.zip`，解压后双击 `setup.exe` 按向导装。包里自带便携 Node 24.22.3，不用另装 Node。
+
+**B. 从源码装**：克隆仓库后跑一键初始化，它会自动备份并配好 allbot.json、dot 配置、keeper-start.json，最后给出六组件红绿（需要本机已有 Node 24+）：
 
 ```bat
 node build\tools\setup.mjs --check   :: 先只读检查
