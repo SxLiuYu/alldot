@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * recheck-contract.mjs —— CLI 包装：给「活干完但结算判错」的任务重验契约并转 done。
- * 覆盖 paused（禁词误伤）与 failed（步数耗尽但交付已达标）两类。
+ * 覆盖 paused（禁词误伤）与 failed（步数耗尽 / 模型中断但交付已达标）。
  * 核心逻辑在 dot-core/src/maintenance/recheck-contract.ts（可单测）。
  *
  * 用法（Node 24，带 --experimental-strip-types 才能 import .ts）：
