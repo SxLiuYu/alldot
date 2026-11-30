@@ -150,6 +150,7 @@ node build/tools/cold-start-rehearsal.mjs
 
 配套工具：`node build/tools/verify-all.mjs` 一键跑完全量验收（测试/类型/门禁）；
 `node build/tools/reload-check.mjs` 只读体检「改了 dot-core 后网关是否还在跑旧代码」（退出码 1 要重启网关）；
+`node build/tools/approval-watch.mjs [--overdue] [--json]` 只读巡检当前卡住的审批（等了多久、关联任务状态，`--overdue` 只看过期的，`--fail-if-pending` 有 pending 就退出码 1）；
 `node build/tools/daily-report.mjs [--days N] [--json]` 出账本日报（真实使用阶段
 的数据面，含注入侦测命中计数）。
 

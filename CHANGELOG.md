@@ -6,6 +6,7 @@
 
 ### 新增
 - 运维工具 `build/tools/reload-check.mjs`：只读比对核心源码 mtime 与网关启动时间，提示「改了 dot-core 要重启网关」，避免真机继续跑旧代码
+- 运维工具 `build/tools/approval-watch.mjs`：只读巡检当前卡住的审批（等待时长/关联任务状态/是否过 pending_until），支持 `--overdue` / `--json` / `--fail-if-pending`
 - 桥只读接口 `GET /dot/bridge/v1/self-improve`：暴露自我优化状态（开关/今日处置/最近提案）
 - 运维工具 `build/tools/recheck-contract.mjs`：重验「活干完但结算判错」的任务并合法转 done，支持 `--dry`
 - CI 纳入 S1–S27 离线门禁（排除真机偶发项 S23），防 S24/S27 这类长期腐化
