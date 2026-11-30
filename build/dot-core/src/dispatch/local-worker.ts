@@ -235,6 +235,31 @@ export function intentExpectsDeliverable(intent: string): boolean {
   );
 }
 
+/**
+ * 打转收尾的自述是不是「承认没做成」。
+ *
+ * 2026-11-30 真机踩坑：模型写「现在没做完：文档已经用 files.write 写出 xxx.md；
+ * 随后我核对了……确认……」——整段是在回顾已经做完的活，但旧逻辑只看有没有
+ * 「没做」三个字就判失败，任务活干完了还被记 failed。
+ *
+ * 规则：
+ * - 明确的能力否定（做不到/完不成/无法/没能）永远算没做成；
+ * - 「还差」算没做成，除非同一句里给出已完成的结果；
+ * - 「没做完/没有做」若后面跟着完成信号（已经/写好了/写出了/做完了…），
+ *   视为「起初没做完、后来做完了」的回顾，不算失败；
+ * - 其余单独的否定词仍算没做成。
+ */
+export function wrapUpSaysIncomplete(text: string): boolean {
+  if (/做不到|完不成|无法实现|无法完成|没能|没能做|均未|尚未完成/.test(text)) return true;
+  const completed = /已经|已完成|完成了|做完了|做好了|写好了|写出了|写完了|建好了|创建好/.test(text);
+  const neg = /还差|没做完|没有做|未完成|失败|不能/.test(text);
+  if (!neg) return false;
+  if (!completed) return true;
+  // 「还差 X」即便有完成信号也多半是真没做完（还差一步）；「没做完：已经…」才是回顾。
+  if (/还差/.test(text) && !/(还差[^。；]{0,40}(已经|已完成|做完了|写好了))/.test(text)) return true;
+  return false;
+}
+
 export interface ToolCallRequest {
   id: string;
   name: string;
@@ -964,8 +989,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const text = turn.text.trim();
     log("info", `工人（${task.id}）收尾自述：${text.slice(0, 160) === "" ? "（空）" : text.slice(0, 160)}`);
     if (text === "") return { status: "error", error: `工人在原地打转，收尾也没回话：${detail}` };
-    // 「还差 / 没做 / 做不到 / 失败 / 不能」这类话 = 它自己承认没做成，那就老实判失败
-    if (/还差|没做|没有做|做不到|完不成|失败|不能|无法/.test(text)) {
+    // 「还差 / 没做 / 做不到 / 失败 / 不能」这类话 = 它自己承认没做成，那就老实判失败。
+    // 用纯函数判定：回顾式自述（「现在没做完：已经写出…」）不算失败（2026-11-30 真机）。
+    if (wrapUpSaysIncomplete(text)) {
       return { status: "error", error: `工人打转，自述还没做完：${text.slice(0, 200)}` };
     }
     return { status: "ok" };
