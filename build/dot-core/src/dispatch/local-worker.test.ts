@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { migrate } from "../ledger/index.ts";
 import { beginStep, endStep, listMilestones, listSteps, putArtifact, updateMilestone } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
+import { getTask } from "../ledger/records.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete, wrapUpSaysIncomplete } from "./local-worker.ts";
@@ -1297,6 +1298,21 @@ test("microcompact 用配置里的绝对阈值：历史一大就清旧工具结�
 
     const ev = f.db.db.prepare("select count(*) c from events where task_id=? and type='context_microcompacted'").get(taskId) as { c: number };
     assert.ok(ev.c >= 1, `配置阈值 100 应触发 microcompact，实际 ${ev.c} 次`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("系统提示词：读代码用 cat/rg/sed，不用 node -e / python -c（2026-11-30 真机）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "分析 judge.ts 的判定顺序，只用文字回答" });
+    const task = getTask(f.db.db, taskId);
+    assert.ok(task);
+    const { systemPrompt } = await import("./local-worker.ts");
+    const text = systemPrompt(f.db.db, task, ["exec", "files"]);
+    assert.match(text, /只读分析代码时.*cat \/ rg \/ sed/);
+    assert.match(text, /别用 node -e 或 python -c 动态执行源码/);
   } finally {
     f.cleanup();
   }
