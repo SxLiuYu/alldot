@@ -7,8 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
-  issues: write
+  contents: write
 
 jobs:
   test:
@@ -21,41 +20,28 @@ jobs:
           node-version: '24'
           cache: npm
 
-      # 只装类型检查用的 devDependencies，版本由 package-lock.json 固定。
       - name: Install dependencies
         run: npm ci
 
-      # 全量测试自包含：不连模型池、不碰真实 ~/.allbot（runner 隔离 HOME）。
-      # 失败时用 curl + 内置 token 建 issue，匿名 API 可读（仓库无日志下载权限）。
+      # 失败时把完整测试输出推到 ci-diag 分支，仓库管理员可直接 git 读取。
       - name: Run tests
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           npm test > test-output.txt 2>&1
           code=$?
           tail -30 test-output.txt
           if [ "$code" -ne 0 ]; then
-            node -e '
-              const fs = require("fs");
-              const t = fs.readFileSync("test-output.txt", "utf8");
-              const lines = t.split(/\r?\n/);
-              const key = lines.filter(l => /^not ok|# fail|Error:|AssertionError|RUN_TESTS_SUMMARY/.test(l)).slice(0, 25);
-              const tail = lines.slice(-60);
-              const body = "失败摘要：\n```\n" + key.join("\n") + "\n```\n\n最后 60 行：\n```\n" + tail.join("\n") + "\n```";
-              fs.writeFileSync("issue-body.json", JSON.stringify({ title: "CI 测试失败诊断 " + process.env.GITHUB_SHA, body }));
-            '
-            curl -sS -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              -H "Content-Type: application/json" \
-              --data-binary @issue-body.json \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/issues" || true
+            git config user.name "ci-diag"
+            git config user.email "ci-diag@local"
+            git checkout --orphan ci-diag
+            git rm -rf --cached . -q
+            cp test-output.txt ci-failure.log
+            git add -f ci-failure.log
+            git commit -q -m "CI failure $(git rev-parse --short HEAD)"
+            git push -q -f origin ci-diag || true
           fi
           exit "$code"
 
-      # run-tests.mjs 会优先用本地 node_modules/typescript 与 @types/node。
       - name: Type check
         run: npm run typecheck
