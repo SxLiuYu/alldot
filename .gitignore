@@ -17,6 +17,7 @@ config.json
 
 # build artifacts
 build/package/alldot-dist/
+build/package/*.zip
 build/installer/setup.exe
 build/ui/dist/
 tmp/
