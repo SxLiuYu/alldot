@@ -7,3 +7,4 @@ muse-features.md | # Meta Muse 产品功能分析
 手机端与语音接入.md | # alldot 手机端与语音接入
 手机远程访问-固定域名方案.md | # alldot 公网固定入口：复用 relay 域名 + /dot 子路径（2026-11-26 实测可用）
 运行拓扑与启动顺序.md | # 运行拓扑与启动顺序
+token成本-阈值对照-20261130.md | # 长任务 token 成本：microcompact 阈值对照实测（24000 最优）

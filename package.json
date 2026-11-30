@@ -1,0 +1,18 @@
+{
+  "name": "alldot",
+  "version": "0.3.0",
+  "private": true,
+  "description": "个人 AI 助手：让 LLM 自己动手处理文件、浏览器、桌面操作等日常任务",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node build/tools/run-tests.mjs",
+    "typecheck": "node build/tools/run-tests.mjs --tsc"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.2",
+    "@types/node": "^24.0.0"
+  }
+}

@@ -1,0 +1,30 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # 只装类型检查用的 devDependencies，版本由 package-lock.json 固定。
+      - name: Install dependencies
+        run: npm ci
+
+      # 全量测试自包含：不连模型池、不碰真实 ~/.allbot（runner 隔离 HOME）。
+      - name: Run tests
+        run: npm test
+
+      # run-tests.mjs 会优先用本地 node_modules/typescript 与 @types/node。
+      - name: Type check
+        run: npm run typecheck
