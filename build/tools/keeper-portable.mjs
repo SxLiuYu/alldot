@@ -6,6 +6,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -149,6 +150,25 @@ const dsbot = probes.dsbot || {};
 if (bool(dsbot.running)) row("dsbot", "green", String(dsbot.detail || "在跑"));
 else row("dsbot", "yellow", `没在跑；${dsbot.detail || ""}。脸没开，审批没人点`, "你自己打开 ds-bot（keeper 不代拉）");
 
+// 磁盘阈值：与 keeper.ps1 同口径——默认 5120/2048/800 MB，
+// 若 ~/.allbot/dot/config.json 的 keepalive.disk.*_gb 配了，就乘 1024 覆盖。
+// 2026-11-30 parity 实测：便携实现原先硬编码 800，PowerShell 读配置得 819.2，漂移。
+let diskWarnMb = 5120;
+let diskRedMb = 2048;
+let diskPauseMb = 800;
+const configPath = args["-ConfigPath"] || join(homedir(), ".allbot", "dot", "config.json");
+if (existsSync(configPath)) {
+  try {
+    const cfg = JSON.parse(readFileSync(configPath, "utf8"));
+    const diskCfg = cfg?.keepalive?.disk ?? {};
+    if (typeof diskCfg.warn_gb === "number") diskWarnMb = diskCfg.warn_gb * 1024;
+    if (typeof diskCfg.red_gb === "number") diskRedMb = diskCfg.red_gb * 1024;
+    if (typeof diskCfg.pause_gb === "number") diskPauseMb = diskCfg.pause_gb * 1024;
+  } catch {
+    // 配置坏掉就用默认值，和 PowerShell 的 try/catch 行为一致。
+  }
+}
+
 const disk = plan.disk || {};
 let freeMb = disk.freeMb === null || disk.freeMb === undefined ? null : number(disk.freeMb, null);
 const ledgerFreeMb = disk.ledgerFreeMb === undefined ? null : number(disk.ledgerFreeMb, null);
@@ -162,15 +182,16 @@ if (freeMb === null) {
   diskDetail = `读不到剩余空间${disk.detail ? `：${disk.detail}` : ""}`;
   diskAction = "人工看一眼磁盘";
 } else {
+  const fmt = (n) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
   diskDetail = `剩 ${freeMb} MB`;
-  if (freeMb < 800) {
+  if (freeMb < diskPauseMb) {
     diskState = "red"; pauseAdmission = true;
-    diskDetail += "；低于 800 MB：请求 dot-core 停接新任务（admission=paused_disk）";
+    diskDetail += `；低于 ${fmt(diskPauseMb)} MB：请求 dot-core 停接新任务（admission=paused_disk）`;
     diskAction = "清盘，或把账本挪到别的盘";
-  } else if (freeMb < 2048) {
-    diskState = "red"; diskDetail += "；低于 2048 MB"; diskAction = "清盘，或把账本挪到别的盘";
-  } else if (freeMb < 5120) {
-    diskState = "yellow"; diskDetail += "；低于 5120 MB"; diskAction = "留意磁盘";
+  } else if (freeMb < diskRedMb) {
+    diskState = "red"; diskDetail += `；低于 ${fmt(diskRedMb)} MB`; diskAction = "清盘，或把账本挪到别的盘";
+  } else if (freeMb < diskWarnMb) {
+    diskState = "yellow"; diskDetail += `；低于 ${fmt(diskWarnMb)} MB`; diskAction = "留意磁盘";
   } else diskState = "green";
 }
 titledRow("disk", "磁盘剩余", diskState, diskDetail, diskAction);

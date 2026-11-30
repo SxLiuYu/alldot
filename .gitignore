@@ -6,6 +6,8 @@ node_modules/
 *.db-wal
 *.db-shm
 *.jsonl
+# 脱敏合成 fixture：只有 request/header 的 102 个工具名，无会话正文
+!build/tools/fixtures/dsbot-session.v4.jsonl
 *.log
 
 # secrets
