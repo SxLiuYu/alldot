@@ -10,3 +10,4 @@ muse-features.md | # Meta Muse 产品功能分析
 token成本-阈值对照-20261130.md | # 长任务 token 成本：microcompact 阈值对照实测（24000 最优）
 真实使用指南.md | # alldot 真实使用指南
 自动压缩机制-速览.md | # 自动压缩机制速览（microcompact 源码解读）
+契约重验工具.md | # 契约重验工具（结算错配的合法修复路径）
