@@ -8,9 +8,61 @@
  * setTaskState 合法转 done（写 task_state_changed 事件、保留哈希链）。不直接 UPDATE state。
  */
 
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+
 import type { LedgerDb } from "../ledger/db.ts";
 import { getTask, setTaskState } from "../ledger/records.ts";
-import { checkContract } from "../plan/contract.ts";
+import { declaredWorkspaceOf } from "../hands/files.ts";
+import { checkContract, parseContract } from "../plan/contract.ts";
+
+const VAGUE_FORBID_WORDS = ["占位", "待补", "待填", "TODO", "FIXME"];
+const SAFE_FORBID_PATTERN = "TODO|FIXME|待补内容|内容待写|此处省略|略";
+
+/** 与 run-dispatcher 的 normalizeForbid 同口径：纯裸词拼接才收敛。 */
+export function safeForbidOf(raw: string): string | null {
+  const parts = raw.split("|").map((s) => s.trim());
+  const allVague = parts.length > 1 && parts.every((p) => VAGUE_FORBID_WORDS.includes(p));
+  if (allVague || VAGUE_FORBID_WORDS.includes(raw)) return SAFE_FORBID_PATTERN;
+  return null;
+}
+
+/**
+ * 复核「未完成项是否只是旧禁词误伤」。
+ * 只有当每个未完成项都满足：file 类型、证据是「命中禁止模式」、旧模式是纯裸词拼接、
+ * 用收敛后的正则重读文件内容不再命中、且文件存在/字节达标/时间戳合格，才返回 true。
+ */
+export function onlyStaleForbidMisses(db: LedgerDb, taskId: string): boolean {
+  const task = getTask(db, taskId);
+  if (task === null) return false;
+  const contract = parseContract(task);
+  if (contract === null) return false;
+  const report = checkContract(db, taskId);
+  if (report === null || report.outstanding.length === 0) return false;
+  const ws = declaredWorkspaceOf(task);
+  if (ws === null) return false;
+
+  for (const id of report.outstanding) {
+    const d = contract.deliverables.find((x) => x.id === id);
+    const res = report.deliverables.find((x) => x.deliverableId === id);
+    if (d === undefined || res === undefined || d.type !== "file" || d.path === undefined) return false;
+    if (!res.evidence.includes("命中禁止模式")) return false;
+    const oldForbid = d.content_forbid ?? "";
+    const safe = safeForbidOf(oldForbid);
+    if (safe === null) return false;
+    const abs = isAbsolute(d.path) ? resolve(d.path) : resolve(ws, d.path);
+    try {
+      const content = readFileSync(abs, "utf8");
+      if (d.min_bytes !== undefined && Buffer.byteLength(content, "utf8") < d.min_bytes) return false;
+      const created = Date.parse(task.created_at);
+      if (Number.isFinite(created) && statSync(abs).mtimeMs + 1000 < created) return false;
+      if (new RegExp(safe).test(content)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface RecheckResult {
   taskId: string;
@@ -40,7 +92,8 @@ export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckRe
   const brokenHard = report.constraints.filter(
     (c) => c.severity === "hard" && !c.satisfied && !c.configError,
   );
-  if (report.outstanding.length > 0 || brokenHard.length > 0) {
+  const staleForbid = report.outstanding.length > 0 && onlyStaleForbidMisses(db, taskId);
+  if ((report.outstanding.length > 0 && !staleForbid) || brokenHard.length > 0) {
     return {
       taskId,
       action: "kept",
@@ -48,9 +101,11 @@ export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckRe
     };
   }
   const origin =
-    task.state === "paused"
-      ? "原 paused 因禁词误伤"
-      : "原 failed 因会话中断但交付已达标";
+    task.state === "paused" && staleForbid
+      ? "原 paused 因契约禁词过时误伤（已按收敛规则复核）"
+      : task.state === "paused"
+        ? "原 paused 因禁词误伤"
+        : "原 failed 因会话中断但交付已达标";
   const reason = `契约重验通过：${report.deliverables.length} 个交付物齐全、硬约束全满足（${origin}）`;
   if (dry) return { taskId, action: "done", detail: `[dry] 将转 done：${reason}` };
   const after = setTaskState(db, taskId, "done", {

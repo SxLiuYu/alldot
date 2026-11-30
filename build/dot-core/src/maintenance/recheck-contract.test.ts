@@ -112,6 +112,42 @@ test("契约重验：dry 不写库，但仍报告可处理", () => {
   }
 });
 
+test("契约重验：旧禁词误伤「占位符」，按收敛规则复核后转 done", () => {
+  const { f, ws, taskId } = settledWithDeliverable(
+    "paused",
+    "契约没完成：还有 1 个交付物没交（d1）",
+    20,
+    "待补|待填|占位|TODO",
+  );
+  try {
+    writeFileSync(join(ws, "说明.md"), "正文用了占位符这个技术术语，内容扎实。".repeat(10), "utf8");
+    const r = recheckOne(f.db, taskId);
+    assert.equal(r.action, "done", r.detail);
+    assert.match(getTask(f.db, taskId)!.state_reason ?? "", /禁词过时误伤/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+    f.cleanup();
+  }
+});
+
+test("契约重验：真有偷懒标记时不翻案，保持 paused", () => {
+  const { f, ws, taskId } = settledWithDeliverable(
+    "paused",
+    "契约没完成：还有 1 个交付物没交（d1）",
+    20,
+    "待补|待填|占位|TODO",
+  );
+  try {
+    writeFileSync(join(ws, "说明.md"), "正文第一段。\n（待补内容：稍后写）\n" + "实质内容。".repeat(20), "utf8");
+    const r = recheckOne(f.db, taskId);
+    assert.equal(r.action, "kept", r.detail);
+    assert.equal(getTask(f.db, taskId)!.state, "paused");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+    f.cleanup();
+  }
+});
+
 test("契约重验：failed 步数耗尽但交付达标，合法转 done", () => {
   const { f, ws, taskId } = settledWithDeliverable(
     "failed",
