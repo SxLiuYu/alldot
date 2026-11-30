@@ -16,9 +16,11 @@
 - keeper 便携实现读 `keepalive.disk.*_gb` 配置，与 PowerShell 同口径，修 parity 漂移
 - S27 方案哈希按 LF 内容计算，加 `.gitattributes` 固定行尾，跨平台一致
 - S1 补脱敏合成 fixture（仅工具名、无会话正文），消除 skipped
+- 安装器生成的 config 用 `practice.root` 而非旧顶层 `workspace`，新用户装完文件手不再被拒；显式写 microcompact 阈值 24000
 
 ### 文档
-- 补 `docs/真实使用指南.md`（六节）；INDEX 收录，README 指向
+- 补 `docs/真实使用指南.md`（六节）、`docs/契约重验工具.md`；INDEX 收录，README 指向
+- README 说清源码安装需先装 allbot 本体；补全桥路由清单注释
 
 ## [0.3.0] - 2026-11-30
 
