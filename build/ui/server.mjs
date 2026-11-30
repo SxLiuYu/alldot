@@ -290,7 +290,12 @@ const server = createServer(async (req, res) => {
   try {
     // 页面（从内存发，exe 里没有独立 html 文件）
     if (req.method === "GET" && (path === "/" || path === "/index.html")) {
-      const body = Buffer.from(PAGE, "utf8");
+      // 用户目录由服务端注入，不在页面里写死本机路径（对外发布用）。
+      const injected = PAGE.replace(
+        "</head>",
+        `<script>window.__ALLDOT_HOME__=${JSON.stringify(HOME)};</script></head>`,
+      );
+      const body = Buffer.from(injected, "utf8");
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": body.length,

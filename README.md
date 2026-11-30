@@ -94,13 +94,13 @@ powershell -File build/installer/compile-installer.ps1
 ## 系统要求
 
 - Windows 10/11（64 位）
-- Node.js 22+（分发包自带便携版）
-- .NET Framework 4.x（Windows 自带）
+- Node.js 24+（账本用 `node:sqlite`；分发包自带便携版）
+- .NET Framework 4.x（安装器用，Windows 自带）
 - 一个 OpenAI 兼容的 LLM API
 
 ## 离线验收
 
-离线门禁覆盖 S1–S27，不需要网络、模型 API Key、ds-bot、Windows-MCP、Playwright、真实 Chrome 或真 ZCode。要求 Node.js ≥22.5；数据库只使用 `node:sqlite`，测试只使用 `node:test`，不需要 `npm install`。
+离线门禁覆盖 S1–S27，不需要网络、模型 API Key、ds-bot、Windows-MCP、Playwright、真实 Chrome 或真 ZCode。要求 Node.js ≥24（账本用 `node:sqlite`）；测试只使用 `node:test`，不需要 `npm install`。
 
 在仓库根目录依次运行：
 

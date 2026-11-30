@@ -25,13 +25,8 @@ import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 
 const ROOT = process.cwd();
-const GLOBAL_TSC = "C:/allbot-public/node_modules/typescript/bin/tsc";
-const EXTRA_TSC_CANDIDATES = [
-  "D:/AI项目/aidang/node_modules/typescript/bin/tsc",
-  "D:/AI项目/openclaw-clients/electron_desktop/node_modules/typescript/bin/tsc",
-  "/usr/local/code-server-4.104.0/node_modules/typescript/bin/tsc",
-  "/opt/runtime/nodejs/node_modules/typescript/bin/tsc",
-];
+// tsc 只从两处找：TSC 环境变量显式指定，或仓库内 node_modules。
+// 以前有一串本机全局路径兜底，对外发布时都是死路径，已去掉。
 const SCAN_DIRS = ["build/dot-core", "build/dot-bridge", "build/tools", "build/_canary"];
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "out"]);
 
@@ -62,22 +57,13 @@ function findTsc() {
   if (process.env.TSC && existsSync(process.env.TSC)) return process.env.TSC;
   const local = join(ROOT, "node_modules", "typescript", "bin", "tsc");
   if (existsSync(local)) return local;
-  for (const candidate of [GLOBAL_TSC, ...EXTRA_TSC_CANDIDATES]) if (existsSync(candidate)) return candidate;
   return null;
 }
 
 function findTypeRoots() {
   if (process.env.TYPE_ROOTS) return process.env.TYPE_ROOTS;
-  // 本地 node_modules/@types 优先——CI 全新 clone 后就靠它。
-  // 本机那几个全局候选是历史遗留，留作兜底。
   const local = join(ROOT, "node_modules", "@types");
   if (existsSync(join(local, "node", "package.json"))) return local;
-  const candidates = [
-    "D:/AI项目/laopodada/laopodada-main/node_modules/@types",
-    "/opt/runtime/nodejs/node_modules/@types",
-    "/usr/local/code-server-4.104.0/node_modules/@types",
-  ];
-  for (const candidate of candidates) if (existsSync(join(candidate, "node", "package.json"))) return candidate;
   return null;
 }
 
