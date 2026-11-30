@@ -243,6 +243,30 @@ test("命令手：pwd/ls/head/tail/wc 在 Windows 上走内置实现，不再 sp
   }
 });
 
+test("命令手：head/tail -c 按字节截取，中文不截成乱码（2026-11-30 真机 head -c 400 ENOENT）", async () => {
+  const f = fixture();
+  try {
+    // 每行 4 个汉字 = 12 字节 + 1 换行 = 13 字节；取 20 字节应拿到第 1 行全文 + 第 2 行开头，
+    // 且不会出现 U+FFFD（字节落在汉字中间时用字符边界收敛）。
+    const taskId = taskWithWorkspace(f, f.workspace);
+    const deps = { db: f.db.db, config: f.config };
+    writeFileSync(join(f.workspace, "bytes.txt"), "一二三四\n五六七八\n九十十一\n", "utf8");
+
+    const headBytes = await runExecHand(deps, { taskId, action: "run", params: { cmd: "head -c 20 bytes.txt" } });
+    assert.equal(headBytes.ok, true, headBytes.text);
+    assert.match(headBytes.text, /一二三四/, "head -c 应真的按字节给内容");
+    assert.doesNotMatch(headBytes.text, /九十十一/, "20 字节不该给到第三行");
+    assert.doesNotMatch(headBytes.text, /\uFFFD/, "按字节截取不能把汉字截成乱码");
+
+    const tailBytes = await runExecHand(deps, { taskId, action: "run", params: { cmd: "tail -c 13 bytes.txt" } });
+    assert.equal(tailBytes.ok, true, tailBytes.text);
+    assert.match(tailBytes.text, /九十十一/, "tail -c 应拿到最后一行");
+    assert.doesNotMatch(tailBytes.text, /\uFFFD/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("命令手：rg 没找到匹配（退出码 1）按正常结果回，不当失败（2026-11-30）", async () => {
   const f = fixture();
   try {

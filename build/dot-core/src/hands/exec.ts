@@ -58,10 +58,17 @@ function builtinReadonlyCommand(
     }
     return abs;
   };
-  const numFlag = (): number => {
-    const i = args.findIndex((a) => a === "-n" || a === "--lines");
+  const numFlag = (): { n: number; byBytes: boolean } => {
+    const ni = args.findIndex((a) => a === "-n" || a === "--lines");
+    const ci = args.findIndex((a) => a === "-c" || a === "--bytes");
+    // head -c N 看前 N 字节（真机用过 `head -c 400 data_archive/...`）；
+    // 早先这里只认 -n，把 -c 当普通 flag 忽略、按默认 10 行返回，模型拿到静默错的结果。
+    const i = ci >= 0 ? ci : ni;
     const raw = i >= 0 ? Number(args[i + 1]) : NaN;
-    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 10;
+    return {
+      n: Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 10,
+      byBytes: ci >= 0,
+    };
   };
 
   if (norm === "pwd") {
@@ -75,26 +82,48 @@ function builtinReadonlyCommand(
     return { data: { cmd: `ls ${target}`, cwd: cwdRel, exit_code: 0, stdout: text }, summary: `$ ls ${target}\n${text}` };
   }
   if (norm === "head" || norm === "tail") {
-    const n = numFlag();
+    const { n, byBytes } = numFlag();
     // 通配符展开后可能一次给多个文件（`head -n 5 docs/*.md`）：按文件分段给，
     // 不能只取最后一个——那样模型看到的是「静默只给一份」，它分不清是文件太少还是工具坏了。
     const files = args.filter((a) => !a.startsWith("-") && !/^\d+$/.test(a));
     if (files.length === 0) throw new PracticeError("bad_action", `${program} 要带文件路径`);
     const sections = files.map((file) => {
       const abs = resolveIn(file);
-      const lines = readFileSync(abs, "utf8").split(/\r?\n/);
-      // 文件末尾的换行会 split 出一个空元素：tail 取最后 N 行时会只拿到这个空串。
-      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-      const picked = norm === "head" ? lines.slice(0, n) : lines.slice(Math.max(0, lines.length - n));
-      return { file, body: picked.join("\n") };
+      let body: string;
+      if (byBytes) {
+        // Buffer 按字节截，但边界落在多字节字符中间时 toString 会吐 U+FFFD。
+        // 用 fatal 解码试探，逐字节收敛到完整字符边界（模型读中文时不看到乱码）。
+        const buf = readFileSync(abs);
+        const dec = new TextDecoder("utf-8", { fatal: true });
+        body = "";
+        if (norm === "head") {
+          let end = Math.min(n, buf.length);
+          while (end > 0) {
+            try { body = dec.decode(buf.subarray(0, end)); break; } catch { end -= 1; }
+          }
+        } else {
+          let start = Math.max(0, buf.length - n);
+          while (start < buf.length) {
+            try { body = dec.decode(buf.subarray(start)); break; } catch { start += 1; }
+          }
+        }
+      } else {
+        const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+        // 文件末尾的换行会 split 出一个空元素：tail 取最后 N 行时会只拿到这个空串。
+        if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+        const picked = norm === "head" ? lines.slice(0, n) : lines.slice(Math.max(0, lines.length - n));
+        body = picked.join("\n");
+      }
+      return { file, body };
     });
+    const label = byBytes ? "前/后 N 字节" : "前/后 N 行";
     const text =
       sections.length === 1
         ? (sections[0] as { body: string }).body
         : sections.map((s) => `==> ${s.file} <==\n${s.body}`).join("\n\n");
     return {
       data: { cmd: `${program} ${files.join(" ")}`, cwd: cwdRel, exit_code: 0, stdout: text },
-      summary: `$ ${program} ${files.join(" ")}（前/后 ${n} 行）\n${text}`,
+      summary: `$ ${program} ${files.join(" ")}（${label}）\n${text}`,
     };
   }
   if (norm === "cat") {
