@@ -279,6 +279,24 @@ test("盘紧：keep.json 剩 300MB → 建任务 409 且一条 tasks 都不多",
   }
 });
 
+test("/self-improve：只读状态接口返回 total/byType/recent，POST 被拒", async () => {
+  const h = await startHarness();
+  try {
+    const got = await call(h, "GET", "/dot/bridge/v1/self-improve");
+    assert.equal(got.status, 200);
+    assert.equal(got.json.ok, true);
+    assert.equal(typeof got.json.status.total, "number");
+    assert.ok(got.json.status.byType && typeof got.json.status.byType === "object");
+    assert.ok(Array.isArray(got.json.status.recent));
+    assert.ok(got.json.status.recent.length <= 10, "最近提案最多 10 条");
+
+    const post = await call(h, "POST", "/dot/bridge/v1/self-improve", {});
+    assert.equal(post.status, 405);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("健康检查与参数校验", async () => {
   const h = await startHarness();
   try {

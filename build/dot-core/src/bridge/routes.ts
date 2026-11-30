@@ -17,6 +17,7 @@
  *   POST /dot/bridge/v1/tasks/<id>/replan（人改主意：写一次 user_changed_mind 重排）
  *   POST /dot/bridge/v1/notify（转交给桥，再转 8797 send_to_bot）
  *   POST /dot/bridge/v1/reply（只回答：brain_reply 的大脑一侧，不建任务）
+ *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
  *   GET  /dot/bridge/v1/health
  */
 
@@ -70,6 +71,7 @@ import {
 import type { SayRewrite } from "../say/index.ts";
 import { deployPendingPatch } from "../selfimprove/deploy.ts";
 import { listPendingPatches } from "../selfimprove/apply.ts";
+import { readSelfImproveStatus } from "../selfimprove/status.ts";
 import type { SelfImproveConfigSlice } from "../selfimprove/types.ts";
 
 export const BRIDGE_ROUTE_BASE = "/dot/bridge/v1";
@@ -907,6 +909,17 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       }
       if (rest === "/settings") {
         await handleSettings(req, res);
+        return true;
+      }
+      // 只读：自我优化状态（开关/上限/今日处置/最近提案）。之前被 cancel 的任务
+      // 就是补这个接口；状态函数早就有，这里只把它接出来，不写任何东西。
+      if (rest === "/self-improve") {
+        if (method !== "GET") {
+          res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        sendJson(res, 200, { ok: true, status: readSelfImproveStatus(db) });
         return true;
       }
       if (rest === "/patches") {
