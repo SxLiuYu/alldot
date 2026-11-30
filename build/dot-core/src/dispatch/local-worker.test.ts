@@ -23,7 +23,7 @@ import { beginStep, endStep, listMilestones, listSteps, putArtifact, updateMiles
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
-import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete } from "./local-worker.ts";
+import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete, wrapUpSaysIncomplete } from "./local-worker.ts";
 
 function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; practiceRoot: string; cleanup: () => void } {
   const t = makeTempDb();
@@ -367,6 +367,22 @@ test("本机工人：同一个动作反复要（原地打转）→ 第 3 次就�
   } finally {
     f.cleanup();
   }
+});
+
+test("打转收尾：回顾式自述「现在没做完：已经写出…」不算失败（2026-11-30 真机）", () => {
+  // 真机原话：整段是在讲已经做完的活，旧正则只看「没做完」三个字就判 failed。
+  const recap = "现在没做完：文档已经用 files.write 写出 docs/源码解读.md；随后我用真实读取核对了字段行号，确认无误。";
+  assert.equal(wrapUpSaysIncomplete(recap), false, "回顾式完成自述不该判失败");
+
+  assert.equal(wrapUpSaysIncomplete("做完了"), false);
+  assert.equal(wrapUpSaysIncomplete("任务已完成，三段核对都做完了"), false);
+
+  // 真正的没做成仍要判失败
+  assert.equal(wrapUpSaysIncomplete("还差两个文件没写"), true);
+  assert.equal(wrapUpSaysIncomplete("做不到，这个环境没有对应工具"), true);
+  assert.equal(wrapUpSaysIncomplete("没做完，我停在这里"), true);
+  assert.equal(wrapUpSaysIncomplete("失败：无法连接模型"), true);
+  assert.equal(wrapUpSaysIncomplete(""), false, "空文本由调用方另判，不算未完成");
 });
 
 test("本机工人：打转后收尾说「做完了」→ 按成功算（重复的一步不算失败）", async () => {
