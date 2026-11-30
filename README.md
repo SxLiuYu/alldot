@@ -27,7 +27,7 @@ node build\tools\setup.mjs --check   :: 先只读检查
 node build\tools\setup.mjs           :: 全量装（幂等）
 ```
 
-详细说明见 `build/dot-core/安装说明.md`（一键装失败时按手工路径逐项来）。
+详细说明见 `build/dot-core/安装说明.md`（一键装失败时按手工路径逐项来）。装好之后怎么用（派活、审批、日报、常见卡住点）见 [真实使用指南](docs/真实使用指南.md)。
 安装器与界面 exe 的源码在 `build/installer/`、`build/ui/`，推 `v*` tag 时 GitHub Actions 会自动编译并传到 Releases；本地也可按 `build/package/build-dist.ps1` 自行打包。
 
 ### 2. 配置模型
