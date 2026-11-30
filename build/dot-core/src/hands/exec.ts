@@ -21,7 +21,7 @@
 
 import { spawn } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
-import { isAbsolute, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import { DEFAULT_EXEC_WHITELIST, normalizeProgramName } from "../gate/policy.ts";
 import {
@@ -529,12 +529,17 @@ function contextOf(deps: HandDeps, task: TaskRow, req: HandRequest): ExecContext
   if (root === null) {
     throw new PracticeError("workspace_missing", "任务没声明工作区（declared.workspace）：命令不知道该在哪儿跑");
   }
-  const rawCwd = typeof req.params?.["cwd"] === "string" ? (req.params["cwd"] as string) : ".";
-  const cwdRel = rawCwd.trim() === "" ? "." : rawCwd.trim();
-  if (isAbsolute(cwdRel) || /^[A-Za-z]:/.test(cwdRel)) {
-    throw new PracticeError("bad_path", `cwd 只收工作区内的相对路径，收到绝对路径：${cwdRel}`);
-  }
   const rootAbs = resolve(root);
+  const rawCwd = typeof req.params?.["cwd"] === "string" ? (req.params["cwd"] as string) : ".";
+  let cwdRel = rawCwd.trim() === "" ? "." : rawCwd.trim();
+  // 模型爱把「任务里给的工作区」整条填进 cwd（第十一轮两次 bad_path）。files 手早有
+  // 根内绝对路径折算，这里对齐：根内的绝对路径折成相对，根外的照旧拒，围栏不放宽。
+  if (isAbsolute(cwdRel) || /^[A-Za-z]:/.test(cwdRel)) {
+    const rel = relative(rootAbs, resolve(cwdRel));
+    if (rel === "") cwdRel = ".";
+    else if (!rel.startsWith("..") && !isAbsolute(rel)) cwdRel = rel.split(sep).join("/");
+    else throw new PracticeError("outside_root", `cwd 跑出工作区了：${cwdRel}`);
+  }
   const cwdAbs = resolve(rootAbs, cwdRel);
   if (cwdAbs !== rootAbs && !cwdAbs.startsWith(rootAbs + sep)) {
     throw new PracticeError("outside_root", `cwd 跑出工作区了：${cwdRel}`);

@@ -487,3 +487,28 @@ test("命令手：管道左侧的正则含 | 引号内 → 识别成 head 简写
     f.cleanup();
   }
 });
+
+test("命令手：cwd 填工作区自己的绝对路径 → 折算成 .，不报 bad_path", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    mkdirSync(join(f.workspace, "sub"), { recursive: true });
+    writeFileSync(join(f.workspace, "sub", "a.txt"), "root-file\n", "utf8");
+    const deps = { db: f.db.db, config: f.config };
+
+    const rootAbs = await runExecHand(deps, { taskId, action: "run", params: { cmd: "ls", cwd: f.workspace } });
+    assert.equal(rootAbs.ok, true, `工作区根目录本身不该被拒：${rootAbs.text}`);
+    assert.match(rootAbs.text, /sub\//);
+
+    const subAbs = await runExecHand(deps, { taskId, action: "run", params: { cmd: "ls", cwd: join(f.workspace, "sub") } });
+    assert.equal(subAbs.ok, true, `工作区内子目录绝对路径也不该被拒：${subAbs.text}`);
+    assert.match(subAbs.text, /a\.txt/);
+
+    // 根外绝对路径照旧拒（prepare 的 catch 把它映射成 failed，正文里写清越界）
+    const outside = await runExecHand(deps, { taskId, action: "run", params: { cmd: "ls", cwd: tmpdir() } });
+    assert.equal(outside.ok, false);
+    assert.match(outside.text, /跑出工作区/, outside.text);
+  } finally {
+    f.cleanup();
+  }
+});
