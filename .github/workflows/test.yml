@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   test:
@@ -30,5 +30,22 @@ jobs:
         run: npm test
 
       # run-tests.mjs 会优先用本地 node_modules/typescript 与 @types/node。
+      # 失败时把完整输出推到 ci-diag 分支，仓库管理员可直接 git 读取。
       - name: Type check
-        run: npm run typecheck
+        shell: bash
+        run: |
+          set +e
+          npm run typecheck > tsc-output.txt 2>&1
+          code=$?
+          tail -30 tsc-output.txt
+          if [ "$code" -ne 0 ]; then
+            git config user.name "ci-diag"
+            git config user.email "ci-diag@local"
+            git checkout --orphan ci-diag
+            git rm -rf --cached . -q
+            cp tsc-output.txt ci-tsc-failure.log
+            git add -f ci-tsc-failure.log
+            git commit -q -m "CI tsc failure $(git rev-parse --short HEAD)"
+            git push -q -f origin ci-diag || true
+          fi
+          exit "$code"
