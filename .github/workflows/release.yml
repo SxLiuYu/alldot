@@ -44,19 +44,15 @@ jobs:
           $mb = [math]::Round((Get-Item "alldot-$ver-win-x64.zip").Length / 1MB, 1)
           Write-Host "zip: alldot-$ver-win-x64.zip ($mb MB)"
 
+      - name: 从 CHANGELOG 生成 release notes
+        shell: bash
+        run: node build/tools/release-notes.mjs "${{ github.ref_name }}" > release-notes.md
+
       - name: 建 release 并上传资产
         uses: softprops/action-gh-release@v2
         with:
           name: alldot ${{ github.ref_name }}
-          body: |
-            alldot ${{ github.ref_name }} 自动发布。
-
-            资产：
-            - `alldot-*-win-x64.zip`：完整分发包，含便携 Node 24、界面 exe、安装器
-            - `alldot-ui.exe`：单独界面程序
-            - `setup.exe`：单独安装器
-
-            源码安装见仓库 README。
+          body_path: release-notes.md
           files: |
             alldot-*.zip
             build/ui/dist/alldot.exe
