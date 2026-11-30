@@ -229,6 +229,11 @@ export const TOOL_ALIASES: Record<string, string> = {
  * 启发式：宁可漏判（守门不触发）也不误判（把分析任务逼着写文件）。
  */
 export function intentExpectsDeliverable(intent: string): boolean {
+  // 纯分析语境里提到 `.ts`/`.md` 只是「读哪个文件」，不是要产出文件。
+  // 2026-12-01 真机：任务写「只读分析 judge.ts，只用文字回答」被扩展名规则
+  // 误判成要交付物，步数过半时催它 write 文件，与用户要求相反。
+  const analysisOnly = /只读|只分析|仅分析|只看|只用文字|不用写|不要写|不要改|没有文件产出/.test(intent);
+  if (analysisOnly && !/(写|生成|创建|保存|产出)[^。\n]{0,20}(文件|文档|报告)/.test(intent)) return false;
   if (/\.(md|txt|mjs|cjs|js|ts|tsx|jsx|py|json|csv|html|htm|yaml|yml|bat|ps1)\b/i.test(intent)) return true;
   return /(写|建|生成|保存|导出|创建|新建|输出|整理|归档|补充|更新|修复)[^。\n]{0,30}(文件|文档|报告|清单|说明|指南|表格|页面|脚本|手册|笔记)/.test(
     intent,
@@ -1505,18 +1510,31 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         !midRunNudgeDone &&
         sub.isSub !== true &&
         writeActionCalls === 0 &&
-        step >= Math.ceil(budget * 0.6) &&
-        intentExpectsDeliverable(task.intent)
+        step >= Math.ceil(budget * 0.6)
       ) {
         midRunNudgeDone = true;
-        log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍是零写入，提醒尽快动笔`);
-        messages.push({
-          role: "user",
-          content:
-            `（进度提醒）已经用了 ${step}/${budget} 步，你到现在还没有写入任何交付物。` +
-            "别再扩大搜索范围了：**现在就用 files 的 write 把已经确认的内容写到声明的文件路径**，" +
-            "哪怕只写当前能确认的部分，之后再用 edit 补。先把东西落盘，再决定是否继续查。",
-        });
+        if (intentExpectsDeliverable(task.intent)) {
+          log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍是零写入，提醒尽快动笔`);
+          messages.push({
+            role: "user",
+            content:
+              `（进度提醒）已经用了 ${step}/${budget} 步，你到现在还没有写入任何交付物。` +
+              "别再扩大搜索范围了：**现在就用 files 的 write 把已经确认的内容写到声明的文件路径**，" +
+              "哪怕只写当前能确认的部分，之后再用 edit 补。先把东西落盘，再决定是否继续查。",
+          });
+        } else {
+          // 纯分析/纯问答任务（2026-12-01 真机）：没有交付物可催，模型会一直
+          // 扩大范围读下去（一个分析任务读了 79 步还在继续）。这里提醒它
+          // 「材料够了就收工」，不强制，给结论即可。
+          log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍在只读分析，提醒够用就收工`);
+          messages.push({
+            role: "user",
+            content:
+              `（进度提醒）已经用了 ${step}/${budget} 步，读了这么多材料应该够回答了。` +
+              "别再扩大搜索范围：**现在就用一句话给出你的结论**——这个任务只要文字回答，" +
+              "没让你写文件。哪怕结论不完整也说清已知的部分，直接收工。",
+          });
+        }
       }
       if (background !== null && background.runs.size > 0) {
         // 让刚完成/刚被停的子任务有机会落终态：给未定结局的子任务最多 50ms 收尾
