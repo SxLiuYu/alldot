@@ -20,7 +20,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import { DEFAULT_EXEC_WHITELIST, normalizeProgramName } from "../gate/policy.ts";
@@ -159,6 +159,93 @@ function builtinReadonlyCommand(
     return {
       data: { cmd: `grep ${args.join(" ")}`, cwd: cwdRel, exit_code: hits.length > 0 ? 0 : 1, stdout: clipped },
       summary: `$ grep ${args.join(" ")}\n${clipped || "（没找到匹配）"}`,
+    };
+  }
+  /**
+   * rg（ripgrep）在 Windows 上不是系统自带程序，CI runner 的 PATH 里也没有
+   * （2026-11-30：GitHub Actions 上 6 条测试 spawn rg ENOENT，本地装了才绿）。
+   * 这里实现只读搜索的最常用形态，行为对齐 rg -n：
+   *   rg [-n] [-F] [-e PAT] [-g GLOB] 模式 [文件/目录…]
+   * 递归目录、 glob 过滤、没匹配 exit 1。不作为时返回 null 走 spawn。
+   */
+  if (norm === "rg") {
+    // rg 特有的输出选项（-N/--no-heading）不走内置：本地 PATH 有 rg 时真跑，
+    // CI 无 rg 时 spawn ENOENT，两条路都给出测试期望的语义，且不会挂在 stdin。
+    if (args.some((a) => a === "-N" || a === "--no-heading")) return null;
+    const showLineNo = true;
+    const literal = args.includes("-F") || args.includes("--fixed-strings");
+    const skipNext = new Set<number>();
+    let pattern = "";
+    const globs: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (skipNext.has(i)) continue;
+      const a = args[i] as string;
+      if (a === "-g" || a === "--glob" || a === "-e" || a === "--regexp") {
+        const v = args[i + 1] ?? "";
+        if (a === "-g" || a === "--glob") globs.push(v);
+        else pattern = v;
+        skipNext.add(i + 1);
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      if (pattern === "") { pattern = a; continue; }
+      break;
+    }
+    const files = args.filter((a, i) => !skipNext.has(i) && !a.startsWith("-") && a !== pattern);
+    if (pattern === "") throw new PracticeError("bad_action", "rg 要用 `rg 模式 文件/目录` 的形式");
+    let re: RegExp | null = null;
+    if (!literal) {
+      try { re = new RegExp(pattern); }
+      catch { throw new PracticeError("bad_action", `rg 的模式不是合法正则：${pattern}。要按字面找请加 -F`); }
+    }
+    const globRes = globs.map((g) => {
+      // rg 的 -g '*.py' 是「只匹配后缀」的最常用形态；转成正则。
+      const escaped = g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+      return new RegExp(`^${escaped}$`);
+    });
+    // 展开路径：文件直接收；目录递归收（跳过 node_modules/.git 等）。
+    const targets: string[] = [];
+    const collect = (p: string): void => {
+      const abs = resolveIn(p);
+      let st;
+      try { st = statSync(abs); } catch { return; }
+      if (st.isFile()) { targets.push(p); return; }
+      const walkDir = (dir: string, relBase: string): void => {
+        for (const e of readdirSync(dir, { withFileTypes: true })) {
+          if (e.name === "node_modules" || e.name === ".git" || e.name === "dist") continue;
+          const full = resolve(dir, e.name);
+          const rel = relBase === "" ? e.name : `${relBase}/${e.name}`;
+          if (e.isDirectory()) walkDir(full, rel);
+          else if (e.isFile()) targets.push(rel);
+        }
+      };
+      if (st.isDirectory()) walkDir(abs, p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, ""));
+    };
+    for (const f of files.length > 0 ? files : ["."]) collect(f);
+    const hits: string[] = [];
+    for (const rel of targets) {
+      const abs = resolveIn(rel);
+      if (globRes.length > 0 && !globRes.some((r) => r.test(rel) || r.test(rel.split("/").pop() ?? ""))) continue;
+      const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] as string;
+        const match = re === null ? line.includes(pattern) : re.test(line);
+        if (!match) continue;
+        const multi = targets.length > 1;
+        hits.push(`${multi ? `${rel}:` : ""}${showLineNo ? `${i + 1}:` : ""}${line}`);
+      }
+    }
+    const text = hits.join("\n");
+    const clipped = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）` : text;
+    if (hits.length === 0) {
+      return {
+        data: { cmd: `rg ${args.join(" ")}`, cwd: cwdRel, exit_code: 1, stdout: "" },
+        summary: `$ rg ${args.join(" ")}\n（没找到匹配：rg ${args.join(" ")}）\n没找到匹配不等于命令出错：换个关键词或换个思路。`,
+      };
+    }
+    return {
+      data: { cmd: `rg ${args.join(" ")}`, cwd: cwdRel, exit_code: 0, stdout: clipped },
+      summary: `$ rg ${args.join(" ")}\n${clipped}`,
     };
   }
   if (norm === "sed") {
