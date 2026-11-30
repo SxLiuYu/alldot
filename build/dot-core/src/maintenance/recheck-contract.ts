@@ -119,6 +119,33 @@ export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckRe
     : { taskId, action: "done", detail: reason };
 }
 
+export interface RecheckCliArgs {
+  dry: boolean;
+  help: boolean;
+  ids: string[];
+  error: string | null;
+}
+
+/**
+ * 解析重验工具的命令行参数（纯函数，便于单测）。
+ *
+ * 2026-12-01 真机：敲 `--help` 想看用法，旧逻辑把 `--` 开头的参数全过滤掉后
+ * 执行了全量翻案——帮助请求触发了批量写库。这里显式识别 --help/--dry，
+ * 未知 --flag 直接报错退出，绝不静默当成「无参数」跑全量。
+ */
+export function parseRecheckArgs(argv: readonly string[]): RecheckCliArgs {
+  const dry = argv.includes("--dry");
+  const help = argv.includes("--help") || argv.includes("-h");
+  const ids: string[] = [];
+  for (const a of argv) {
+    if (a === "--dry" || a === "--help" || a === "-h") continue;
+    if (a.startsWith("--")) return { dry, help, ids, error: `未知参数：${a}` };
+    ids.push(a);
+  }
+  // 帮助请求优先：即使同时给了任务 id 也不解析，杜绝误执行。
+  return { dry, help, ids: help ? [] : ids, error: null };
+}
+
 /** 列出所有可重验的任务 id（paused 契约误伤 / failed 步数耗尽）。 */
 export function listRecheckable(db: LedgerDb): string[] {
   const rows = db.prepare("select id, state, state_reason from tasks where state in ('paused','failed')").all() as Array<{
