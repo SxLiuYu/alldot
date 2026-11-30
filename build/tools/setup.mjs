@@ -115,8 +115,8 @@ function report(step, ok, detail, warn = false) {
 
 function preflight() {
   const major = Number(process.versions.node.split(".")[0]);
-  if (!(major >= 22)) {
-    report("Node 版本", false, `${process.versions.node}，要 22+（22.5 起才能裸跑 .ts）`);
+  if (!(major >= 24)) {
+    report("Node 版本", false, `${process.versions.node}，要 24+（账本用 node:sqlite，22 的实验版 API 不同）`);
     return false;
   }
   report("Node 版本", true, process.versions.node);

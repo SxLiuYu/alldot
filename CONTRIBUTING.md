@@ -5,7 +5,7 @@ alldot 是一个本机运行的个人 AI 助手（allbot + ds-bot + ZCode 引擎
 ## 环境要求
 
 - Windows 10/11（桌面手、计划任务、注册表等依赖 Windows）
-- Node.js 22+（直接加载 `.ts`，不需要打包）
+- Node.js 24+（账本用 `node:sqlite`，本机实测 24.13.0；22 的实验版 API 不同）
 - 测试覆盖 ledger / 闸门 / 命令手 / 工人循环等，不连真实模型池
 
 ## 开发循环
