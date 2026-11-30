@@ -12,7 +12,7 @@
 #   uninstall.exe      卸载程序
 
 param(
-    [string]$NodeVersion = "22.12.0",
+    [string]$NodeVersion = "24.22.3",
     [switch]$SkipDownload,
     [switch]$Clean
 )
