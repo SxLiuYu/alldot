@@ -48,6 +48,27 @@ jobs:
         shell: bash
         run: node build/tools/release-notes.mjs "${{ github.ref_name }}" > release-notes.md
 
+      # action-gh-release 对已存在的 release 默认不更新正文；先删旧 release，
+      # 让这次重建拿到最新的 notes（资产也一起重建，overwrite_files 因此不再需要）。
+      - name: 删除已有 release（若存在）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          OLD=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).id||'')}catch{console.log('')}})")
+          if [ -n "$OLD" ]; then
+            echo "删除旧 release id=$OLD"
+            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$OLD" || true
+          else
+            echo "没有旧 release"
+          fi
+
       - name: 建 release 并上传资产
         uses: softprops/action-gh-release@v2
         with:
