@@ -47,7 +47,10 @@ jobs:
             const r = require("./gate.json");
             console.log(`gate: passed=${r.passed} skipped=${r.skipped} failed=${r.failed}`);
             if (!r.ok) {
-              for (const c of r.checks) if (!c.ok && !c.skipped) console.log("FAIL", c.id, JSON.stringify(c.evidence||"").slice(0,400));
+              for (const c of r.checks) if (!c.ok && !c.skipped) {
+                const msg = `${c.id} ${c.name}: ${JSON.stringify(c.evidence||"").slice(0,300)}`.replace(/%/g,"_").replace(/\r?\n/g," ");
+                console.log(`::error::${msg}`);
+              }
               process.exit(1);
             }
           '
