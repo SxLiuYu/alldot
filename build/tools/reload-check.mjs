@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CORE_DIRS = ["src/gate", "src/hands", "src/dispatch", "src/plan", "src/bridge", "src/dispatch"];
+const CORE_DIRS = ["src/gate", "src/hands", "src/dispatch", "src/plan", "src/bridge"];
 const CORE_FILES = ["index.ts", "src/config.ts"];
 
 /** 递归收集核心运行时 .ts 文件。排除测试夹具，避免改测试误报。 */
