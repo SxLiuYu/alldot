@@ -141,10 +141,12 @@ export interface DotCoreConfig {
     autocompact_enabled: boolean;
     microcompact_enabled: boolean;
     /**
-     * microcompact 的绝对阈值（token 估算）。0 = 按窗口自动算（默认，约 77K）。
+     * microcompact 的绝对阈值（token 估算）。0 = 按窗口自动算（约 77K）。
      * 2026-11-30 真机：自动阈值太高，历史涨到 39K 时旧工具结果一条都没清，
      * 每轮重发全部历史，input 随步数线性涨（一个 2 函数任务烧 139 万 token）。
-     * 设一个小值（例如 24000）让旧结果早点被清，成本就稳住。
+     * 默认值定为 24000——三组实测的平衡点：默认 77K 烧 1392k token，
+     * 24000 只烧 577k（-59%）且产物更大，12000 清太频繁导致打转失败。
+     * 设 0 可回到自动阈值（特殊场景才用）。
      */
     microcompact_threshold_tokens: number;
   };
@@ -238,7 +240,8 @@ export function defaultConfig(): DotCoreConfig {
       context_window: 131_072,
       autocompact_enabled: true,
       microcompact_enabled: true,
-      microcompact_threshold_tokens: 0,
+      // 24000 = 2026-11-30 三组实测的平衡点，默认就让新用户拿到；设 0 回退自动阈值。
+      microcompact_threshold_tokens: 24_000,
     },
     practice: { root: null },
     say: { enabled: false },

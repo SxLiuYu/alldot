@@ -101,6 +101,6 @@
     "context_window": 131072,
     "autocompact_enabled": true,
     "microcompact_enabled": true,
-    "microcompact_threshold_tokens": 0
+    "microcompact_threshold_tokens": 24000
   }
 }
