@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -38,11 +38,8 @@ jobs:
       - name: Phase1 gate (S1-S22, S24-S27)
         shell: bash
         run: |
-          set +e
           IDS=$(node -e "const a=[];for(let i=1;i<=27;i++){if(i===23)continue;a.push('S'+i)}console.log(a.join(','))")
-          node build/tools/accept-phase1.mjs --only "$IDS" --json > gate.json 2>gate.err
-          gen_code=$?
-          if [ "$gen_code" -ne 0 ]; then echo "gate runner exit=$gen_code"; tail -20 gate.err; fi
+          node build/tools/accept-phase1.mjs --only "$IDS" --json > gate.json
           node -e '
             const r = require("./gate.json");
             console.log(`gate: passed=${r.passed} skipped=${r.skipped} failed=${r.failed}`);
@@ -54,16 +51,3 @@ jobs:
               process.exit(1);
             }
           '
-          code=$?
-          if [ "$code" -ne 0 ]; then
-            # 失败详情推到 ci-diag 分支，无日志权限时可用 git 读。
-            git config user.name "ci-diag"
-            git config user.email "ci-diag@local"
-            git checkout --orphan ci-diag
-            git rm -rf --cached . -q
-            cp gate.json ci-gate-failure.json
-            git add -f ci-gate-failure.json
-            git commit -q -m "gate failure $(git rev-parse --short HEAD)"
-            git push -q -f origin ci-diag || true
-          fi
-          exit "$code"
