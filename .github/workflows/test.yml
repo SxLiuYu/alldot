@@ -32,3 +32,16 @@ jobs:
       # typeRoots 用仓库内 node_modules/@types，本地/CI 同一套。
       - name: Type check
         run: npm run typecheck
+
+      # S1–S27 离线门禁。S23 是真机 ZCode 委派，本机实测有偶发失败且
+      # runner 没有 ZCode，单独留给开发机跑；其余检查全上，防 S24/S27 这类长期腐化。
+      - name: Phase1 gate (S1-S22, S24-S27)
+        shell: bash
+        run: |
+          IDS=$(node -e "const a=[];for(let i=1;i<=27;i++){if(i===23)continue;a.push('S'+i)}console.log(a.join(','))")
+          node build/tools/accept-phase1.mjs --only "$IDS" --json > gate.json
+          node -e '
+            const r = require("./gate.json");
+            console.log(`gate: passed=${r.passed} skipped=${r.skipped} failed=${r.failed}`);
+            if (!r.ok) { for (const c of r.checks) if (!c.ok && !c.skipped) console.log("FAIL", c.id, JSON.stringify(c.evidence||"").slice(0,400)); process.exit(1); }
+          '
