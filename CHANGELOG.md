@@ -27,7 +27,7 @@
 - 安装器生成的 config 用 `practice.root` 而非旧顶层 `workspace`，新用户装完文件手不再被拒；显式写 microcompact 阈值 24000
 
 ### 文档
-- 补 `docs/真实使用指南.md`（六节）、`docs/契约重验工具.md`、`docs/契约结算与重验-速览.md`；INDEX 收录，README 指向
+- 补 `docs/真实使用指南.md`（六节）、`docs/契约重验工具.md`、`docs/契约结算与重验-速览.md`、`docs/dogfood-2026-12-01.md`（当晚真机踩坑与修复对照）；INDEX 收录，README 指向
 - README 说清源码安装需先装 allbot 本体；补全桥路由清单注释
 
 ## [0.3.0] - 2026-11-30
