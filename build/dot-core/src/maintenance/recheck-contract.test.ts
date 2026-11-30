@@ -18,6 +18,7 @@ function freshDb() {
 import {
   isRecheckable,
   listRecheckable,
+  parseRecheckArgs,
   recheckOne,
 } from "./recheck-contract.ts";
 
@@ -176,4 +177,26 @@ test("契约重验：非可重验理由的任务跳过，list 只列可重验的
   } finally {
     f.cleanup();
   }
+});
+
+test("parseRecheckArgs：--help 不触发全量翻案，未知 flag 报错", () => {
+  // 真机踩坑：敲 --help 想看用法，旧逻辑过滤 -- 开头参数后执行了全量写库。
+  const help = parseRecheckArgs(["--help"]);
+  assert.equal(help.help, true);
+  assert.deepEqual(help.ids, [], "帮助请求不能带任何任务 id");
+  assert.equal(help.error, null);
+
+  const shortHelp = parseRecheckArgs(["-h", "task_x"]);
+  assert.equal(shortHelp.help, true);
+  assert.deepEqual(shortHelp.ids, [], "帮助请求优先，不解析任务 id");
+
+  const unknown = parseRecheckArgs(["--force", "task_x"]);
+  assert.equal(unknown.error, "未知参数：--force");
+  assert.deepEqual(unknown.ids, [], "未知 flag 不能悄悄退化成全量");
+
+  const normal = parseRecheckArgs(["--dry", "task_a", "task_b"]);
+  assert.equal(normal.dry, true);
+  assert.equal(normal.help, false);
+  assert.equal(normal.error, null);
+  assert.deepEqual(normal.ids, ["task_a", "task_b"]);
 });
