@@ -140,6 +140,13 @@ export interface DotCoreConfig {
     context_window: number;
     autocompact_enabled: boolean;
     microcompact_enabled: boolean;
+    /**
+     * microcompact 的绝对阈值（token 估算）。0 = 按窗口自动算（默认，约 77K）。
+     * 2026-11-30 真机：自动阈值太高，历史涨到 39K 时旧工具结果一条都没清，
+     * 每轮重发全部历史，input 随步数线性涨（一个 2 函数任务烧 139 万 token）。
+     * 设一个小值（例如 24000）让旧结果早点被清，成本就稳住。
+     */
+    microcompact_threshold_tokens: number;
   };
   /**
    * 练习文件夹（B.4 之外的唯一一个新增字段，最小那只手要用）。
@@ -227,7 +234,12 @@ export function defaultConfig(): DotCoreConfig {
     // glm-5.3-flash）声明的 contextWindow 都是 131072。按 20 万算预算，auto compact
     // 要到约 187K 才触发，而那之前模型就已经吃不下——长任务多半死在这里。
     // 取 131072 作默认，按真实窗口算「阈值 − 13K buffer」。
-    context: { context_window: 131_072, autocompact_enabled: true, microcompact_enabled: true },
+    context: {
+      context_window: 131_072,
+      autocompact_enabled: true,
+      microcompact_enabled: true,
+      microcompact_threshold_tokens: 0,
+    },
     practice: { root: null },
     say: { enabled: false },
     notify: {
@@ -338,6 +350,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "keepalive",
     "exec",
     "dispatch",
+    "context",
     "practice",
     "say",
     "notify",
@@ -541,6 +554,32 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (d["pushback_no_action"] !== undefined) {
       out.dispatch.pushback_no_action = boolAt(`${path}.dispatch.pushback_no_action`, d["pushback_no_action"]);
+    }
+  }
+
+  if (root["context"] !== undefined) {
+    const c = objectAt(`${path}.context`, root["context"], [
+      "context_window",
+      "autocompact_enabled",
+      "microcompact_enabled",
+      "microcompact_threshold_tokens",
+    ]);
+    if (c["context_window"] !== undefined) {
+      out.context.context_window = numberAt(`${path}.context.context_window`, c["context_window"], 8192, 1_000_000);
+    }
+    if (c["autocompact_enabled"] !== undefined) {
+      out.context.autocompact_enabled = boolAt(`${path}.context.autocompact_enabled`, c["autocompact_enabled"]);
+    }
+    if (c["microcompact_enabled"] !== undefined) {
+      out.context.microcompact_enabled = boolAt(`${path}.context.microcompact_enabled`, c["microcompact_enabled"]);
+    }
+    if (c["microcompact_threshold_tokens"] !== undefined) {
+      out.context.microcompact_threshold_tokens = numberAt(
+        `${path}.context.microcompact_threshold_tokens`,
+        c["microcompact_threshold_tokens"],
+        0,
+        1_000_000,
+      );
     }
   }
 

@@ -157,6 +157,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.context.microcompact_enabled,
           description: "到达阈值 90% 时先清旧的工具结果（保留最近 5 组）",
         },
+        microcompact_threshold_tokens: {
+          type: "number",
+          default: D.context.microcompact_threshold_tokens,
+          description: "清理旧工具结果的绝对阈值（token 估算）；0=按窗口自动算，设小值(如 24000)可压低长任务成本",
+        },
       },
     },
     practice: {

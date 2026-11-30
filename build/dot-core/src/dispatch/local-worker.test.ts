@@ -1243,3 +1243,45 @@ test("步数过半催笔：一直只读不写 → 中途收到一次提醒，催
     f.cleanup();
   }
 });
+
+test("microcompact 用配置里的绝对阈值：历史一大就清旧工具结果，不靠 77K 的自动阈值", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "整理点东西", state: "running" });
+    f.config.context.microcompact_enabled = true;
+    f.config.context.microcompact_threshold_tokens = 100; // 极低，几步就超
+
+    const bigResult = "x".repeat(2000);
+    const complete: ModelComplete = async ({ messages }) => {
+      // 历史里已经有 4 组 assistant+tool 后收工
+      const toolResults = messages.filter((m) => m.role === "tool").length;
+      if (toolResults >= 8) return { text: "完事", toolCalls: [] };
+      return {
+        text: "再看一眼",
+        toolCalls: [{ id: `c${toolResults}`, name: "files", arguments: JSON.stringify({ action: "read", path: `f${toolResults}.txt` }) }],
+      };
+    };
+    const fakeHand = {
+      name: "files",
+      description: "假 files，返回大结果",
+      parameters: { type: "object", properties: {} },
+      run: async () => ({ ok: true, code: "ok", text: bigResult }),
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 12,
+      extraHands: [fakeHand as never],
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "整理" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok");
+
+    const ev = f.db.db.prepare("select count(*) c from events where task_id=? and type='context_microcompacted'").get(taskId) as { c: number };
+    assert.ok(ev.c >= 1, `配置阈值 100 应触发 microcompact，实际 ${ev.c} 次`);
+  } finally {
+    f.cleanup();
+  }
+});

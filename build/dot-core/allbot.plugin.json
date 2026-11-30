@@ -240,6 +240,11 @@
           "microcompact_enabled": {
             "type": "boolean",
             "default": true
+          },
+          "microcompact_threshold_tokens": {
+            "type": "number",
+            "default": 0,
+            "description": "旧工具结果的清理阈值（token 估算）；0=按窗口自动算，设小值(如 24000)可压低长任务成本"
           }
         }
       },
