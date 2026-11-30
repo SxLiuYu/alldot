@@ -1,0 +1,65 @@
+name: release
+
+# 长期发版方案：推一个 v* tag 即自动编译资产、建 release、上传。
+# 不需要 PAT，用 runner 自带的 GITHUB_TOKEN（contents: write）。
+# 用法：
+#   git tag -a v0.3.0 -m "说明" && git push origin v0.3.0
+# 重跑/改资产：删掉 tag 重推，或在 Actions 里 Re-run（资产会被覆盖）。
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: 编译界面 exe
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build/ui/build-ui.ps1 -NoInstall -SkipSign
+
+      - name: 编译安装器
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build/installer/compile-installer.ps1
+
+      - name: 打包分发包（含便携 Node 24）
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build/package/build-dist.ps1 -Clean
+
+      - name: 压缩 zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          Compress-Archive -Path 'build/package/alldot-dist' -DestinationPath "alldot-$ver-win-x64.zip" -Force
+          $mb = [math]::Round((Get-Item "alldot-$ver-win-x64.zip").Length / 1MB, 1)
+          Write-Host "zip: alldot-$ver-win-x64.zip ($mb MB)"
+
+      - name: 建 release 并上传资产
+        uses: softprops/action-gh-release@v2
+        with:
+          name: alldot ${{ github.ref_name }}
+          body: |
+            alldot ${{ github.ref_name }} 自动发布。
+
+            资产：
+            - `alldot-*-win-x64.zip`：完整分发包，含便携 Node 24、界面 exe、安装器
+            - `alldot-ui.exe`：单独界面程序
+            - `setup.exe`：单独安装器
+
+            源码安装见仓库 README。
+          files: |
+            alldot-*.zip
+            build/ui/dist/alldot.exe
+            build/installer/setup.exe
+          fail_on_unmatched_files: true
+          overwrite_files: true
