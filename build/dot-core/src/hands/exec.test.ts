@@ -357,6 +357,12 @@ test("命令手：sed 只放行读取形态（-n 'N,Mp'），-i 写形态直接�
 
     const subst = await runExecHand(deps, { taskId, action: "run", params: { cmd: "sed 's/a/b/' e.txt" } });
     assert.equal(subst.ok, false, "没有 -n 的替换形态也要拒");
+
+    // 分号多段（读大文件常用，2026-12-01 真机因不支持白耗两步）
+    const multi = await runExecHand(deps, { taskId, action: "run", params: { cmd: "sed -n '1,30p;200,300p' e.txt" } });
+    assert.equal(multi.ok, true, multi.text);
+    assert.match(multi.text, /line1/);
+    assert.match(multi.text, /第 200-300 行/, "多段要标出各段行号，模型才知道哪段是哪段");
   } finally {
     f.cleanup();
   }
