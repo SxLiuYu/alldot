@@ -14,7 +14,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1206,6 +1206,39 @@ test("工具名归一：模型喊 command → 按 exec 执行，不吃「没有�
     assert.deepEqual(hits, ["pwd"], "command 应按 exec 的 schema 真跑一次");
     // extraHands 是裸的 HandToolSpec（不走 runHandShell），账本本来就不落步骤；
     // 这里钉的是「名字归一之后确实交给了 exec」，不是记账链路。
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("步数过半催笔：一直只读不写 → 中途收到一次提醒，催它先把交付物落盘", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "写一份说明文件 docs/report.md", state: "running" });
+    // 模型一直只读同一份文件、从不写；到第 3/5 步（60%）应收到催笔提醒。
+    // id 每次不同是为了绕开「重复调用短路」——那条分支不走正常 hand。
+    const complete: ModelComplete = async () => ({
+      text: "看",
+      toolCalls: [{ id: `r${Math.random()}`, name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }],
+    });
+    writeFileSync(join(f.practiceRoot, "src0.txt"), "内容", "utf8");
+    const nudgeLogs: string[] = [];
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: {
+        judge: () => ({ tier: 1 as const, reason: "t", rule: "t", handling: "allow" as const, sideEffect: "safe" as const, judgeNeeded: false }),
+      },
+      maxSteps: 5,
+      logger: (_level, msg) => { if (msg.includes("零写入")) nudgeLogs.push(msg); },
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写说明文件" });
+    await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    // 提醒只注入一次（midRunNudgeDone），用 logger 直接数
+    assert.equal(nudgeLogs.length, 1, `催笔提醒应恰好注入一次：${nudgeLogs.join(" | ")}`);
+    assert.match(nudgeLogs[0] ?? "", /3\/5 步/, "提醒要说清用了几步");
   } finally {
     f.cleanup();
   }
