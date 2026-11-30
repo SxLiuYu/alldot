@@ -1,0 +1,191 @@
+{
+  "ok": false,
+  "passed": 24,
+  "skipped": 1,
+  "failed": 1,
+  "checks": [
+    {
+      "id": "S1",
+      "name": "质量基线 fail=0 / skipped 有据",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "tests=825 pass=825 fail=0 skipped=0 tempRootCleaned=true homeIsolated=true in 112374ms (112375ms)"
+    },
+    {
+      "id": "S2",
+      "name": "六档判定与执行适配器",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "六档正反例通过；档1/2/3真实执行，档2先快照，档3持锁；6 类执行性语法均落档4 (169ms)"
+    },
+    {
+      "id": "S3",
+      "name": "档5 交人且卡片逐字一致",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "tier=5 decision=human approval=apv_44ff033d54cb5748e79205e7 question=这一步你来 state=等待输入 (114ms)"
+    },
+    {
+      "id": "S4",
+      "name": "档6 直接拒并记账",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "tier=6 rule=dangerous step=step_ad81d768d5252f9d0f4a3c99 approvals=0 话术逐字一致 (91ms)"
+    },
+    {
+      "id": "S5",
+      "name": "MCP 审批幂等与执行一次",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "brain_task=task_84d479b383222a9cd2fee3a8 approval=apv_c689f77a08c42b92049e309d 双击仅一次条件更新，执行次数=1 (232ms)"
+    },
+    {
+      "id": "S6",
+      "name": "审批 TTL 过期不可批准",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "approval=apv_b9f3ac14165819df8c4cfe10 status=expired 过期后 approved 条件更新 changes=0 (87ms)"
+    },
+    {
+      "id": "S7",
+      "name": "90 秒等待超时与批准续跑",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "默认等待=90000ms；超时任务=awaiting_approval；批准 epoch=1 续跑，已完成步 step_77f2954f0c82467d9cd831c0 未重做 (180ms)"
+    },
+    {
+      "id": "S8",
+      "name": "崩溃恢复 / epoch 围栏 / 不重放",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "unknown=step_1669802b5323bca7cecc4163 interrupted+approval；replayable/safe queued attempt=1；steps 不增加；旧 epoch stale_writer (120ms)"
+    },
+    {
+      "id": "S9",
+      "name": "events 哈希链篡改检出",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "篡改 seq=1 后 brokenAt=1 reason=hash_mismatch (88ms)"
+    },
+    {
+      "id": "S10",
+      "name": "压缩后锚点与全文取回",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "压缩前后 anchor 等长且不变；8 条决定全在；summary=300 字；artifact=c03e4b5949a2 可取回全文 (137ms)"
+    },
+    {
+      "id": "S11",
+      "name": "预算 80%/100% 与重启重建",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "80% 事件仅一次；100% state=paused/budget_exhausted；spend_ledger=1000；第二连接可重建锚点 (90ms)"
+    },
+    {
+      "id": "S12",
+      "name": "声明范围快照回退",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "snapshot=snap_95eaf1ace43c780f53ae6214 恢复 scope/inside.txt；范围外 outside.txt 保持 after；snapshot_restored 已上链 (106ms)"
+    },
+    {
+      "id": "S13",
+      "name": "ZCode 探测与降级",
+      "ok": true,
+      "status": "SKIP",
+      "evidence": "real=not_installed reason=未找到 ZCode 可执行文件; fixture=zcode-fixture/1.0.0 (85ms)",
+      "skipped": "真 ZCode 未安装或不可用；补上 ZCODE_CJS/ZCODE_EXE 后运行 node build/tools/accept-phase1.mjs --only S13,S23"
+    },
+    {
+      "id": "S14",
+      "name": "配置隔离与进程/临时目录清理",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "~/.zcode、~/.dsh、~/.allbot 前后哈希一致；activeProcesses=0；临时 home/run 目录无残留 (592ms)"
+    },
+    {
+      "id": "S15",
+      "name": "ZCode 越档 exit 2 与 rejected 记账",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "exit=2 step=step_79f1063288e484022892bdda status=failed tier=6 decision=rejected；里程碑未完成、无成功步骤 (308ms)"
+    },
+    {
+      "id": "S16",
+      "name": "PermissionRequest 审批外包",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "PermissionRequest approval=apv_9276d8f87398faac5871f69a；无人批时 exit=2；双击仅一次 changed；续跑成功 step=step_b7089618b765a1b67c3ce4ab (1065ms)"
+    },
+    {
+      "id": "S17",
+      "name": "统一账本与连续哈希链",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "同一 tasks/steps/events：4 步，read+files+zcode；chain=31 条连续；唯一 DB=C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\alldot-accept-phase1-oPZzDc\\s17-5G0x7t\\ledger\\dot.db (611ms)"
+    },
+    {
+      "id": "S18",
+      "name": "里程碑委派契约与结构化收尾",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "契约缺 done_when 被拒；越范围 Write 被档4拦下且文件不存在；正常包范围/done_when/budget/验收命令齐全，summary 与收尾 artifact 已写回 (1057ms)"
+    },
+    {
+      "id": "S19",
+      "name": "MCP 能力双向复用与技能记录",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "MCP browser step=step_2f2e2206c29ae538f2989297 tier=3；ledger query step=step_742f46accbb72e16f4c27bd2 tier=1；skill=demo-skill 以链接复用并记账 (417ms)"
+    },
+    {
+      "id": "S20",
+      "name": "ZCode 子 agent 归因",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "无主 session 被 block 且零步骤；子 agent step parent_id=fixture-parent-call-1，task/milestone/session 归因一致 (606ms)"
+    },
+    {
+      "id": "S21",
+      "name": "resume 不重做/不重复计费",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "--resume fixture-resume-session；原 step=step_b256e4ddd0370554980e507f subject 仅 1 行；spend 1→2 且无重复 id (911ms)"
+    },
+    {
+      "id": "S22",
+      "name": "ZCode 不可用的同构本地降级",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "ZCode absent → local 子助手完成；两路径 final steps 字段完全同构，milestones 均为 done+summary，验收命令均通过 (789ms)"
+    },
+    {
+      "id": "S24",
+      "name": "双实现共享规格与 parity",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "同一 keeper-base-plan.json 与原 45 条断言约束两套实现；parity 测试通过。Windows 直接比较 PS/portable，非 Windows 仅未执行真实 PS (1864ms)"
+    },
+    {
+      "id": "S25",
+      "name": "可注入降级的续跑幂等与计费",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "注入 localAgent 首次动作后崩溃；同 delegationId resume 仅执行第二动作，第三轮复用收尾；writes=1/1、usage 123 仅 1 条 (296ms)"
+    },
+    {
+      "id": "S26",
+      "name": "冷启动场景重复与无残留",
+      "ok": true,
+      "status": "PASS",
+      "evidence": "相同 ZCode 场景两次结果（steps/milestone）完全一致；全局配置哈希不变；无历史 acceptance/run-tests 临时根残留。外层三命令双跑由 cold-start-rehearsal 复核 (1135ms)"
+    },
+    {
+      "id": "S27",
+      "name": "文档/方案差异一致",
+      "ok": false,
+      "status": "FAIL",
+      "evidence": "FAIL after 2ms: AssertionError [ERR_ASSERTION]: dot-合并方案-详细版.md 被修改；方案判定标准不许静默改动\n+ actual - expected\n\n+ '6cdb1a83e341b1e21a5006c9cbab04a03fe755d8d84b695630b8acb4c4fc7b8e'\n- '4f258219d0f23dba5987447ccc33485a744cebca0c0ce783b82165e7f135e7f1'\n\n    at s27 (file:///D:/a/alldot/alldot/build/tools/phase1/checks.mjs:1159:12)\n    at runPhase1Checks (file:///D:/a/alldot/alldot/build/tools/phase1/checks.mjs:1213:28)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async file:///D:/a/alldot/alldot/build/tools/accept-phase1.mjs:34:12"
+    }
+  ]
+}
