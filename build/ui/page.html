@@ -212,7 +212,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
 <footer>
   <div class="opts" id="opts">
     <label>工作区</label>
-    <input id="workspace" placeholder="允许它动手的文件夹，不填就只做不用落盘的事" value="C:/Users/1/Documents/练习">
+    <input id="workspace" placeholder="允许它动手的文件夹，不填就只做不用落盘的事" value="">
     <button class="iconbtn" id="useDesktop">用桌面</button>
     <label>认真度</label>
     <select id="profile">
@@ -728,7 +728,7 @@ $("say").addEventListener("keydown", function (e) {
 });
 $("say").addEventListener("input", autoGrow);
 $("btnOpts").onclick = function () { $("opts").classList.toggle("on"); };
-$("useDesktop").onclick = function () { $("workspace").value = "C:/Users/1/Desktop"; };
+$("useDesktop").onclick = function () { $("workspace").value = (window.__ALLDOT_HOME__ || "") + "/Desktop"; };
 
 /* 自动同意：读桥的 /settings（0=关，1..4=该档及以下不用人点）。
    真正的开关在 dot-core 里，改完 20 秒生效，关掉这个窗口也照样生效。 */
