@@ -310,10 +310,14 @@ namespace AlldotInstaller
             File.WriteAllText(Path.Combine(allbotDir, "allbot.json"), allbotJson, Encoding.UTF8);
 
             // config.json — dot-core 配置
+            // practice.root 才是最小那只手认的字段（顶层 workspace 是旧写法，
+            // 装完会让 practice.root=null、文件手拒绝所有动作）。context 段显式
+            // 写 24000，与实测最优阈值一致，免得以后改默认值影响已装用户。
             var dotJson = "{\n" +
                 "  \"budget\": { \"tokens\": 2000000 },\n" +
                 "  \"approvals\": { \"auto_approve_max_tier\": 1 },\n" +
-                "  \"workspace\": \"" + _workspace.Replace("\\", "\\\\") + "\"\n" +
+                "  \"practice\": { \"root\": \"" + _workspace.Replace("\\", "\\\\") + "\" },\n" +
+                "  \"context\": { \"context_window\": 131072, \"autocompact_enabled\": true, \"microcompact_enabled\": true, \"microcompact_threshold_tokens\": 24000 }\n" +
                 "}";
             File.WriteAllText(Path.Combine(dotDir, "config.json"), dotJson, Encoding.UTF8);
         }
