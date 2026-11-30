@@ -8,22 +8,38 @@
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-const tag = process.argv[2] ?? "";
-const version = tag.replace(/^v/, "");
-const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8");
 
-const lines = changelog.split(/\r?\n/);
-const start = lines.findIndex((l) => /^## \[/.test(l) && l.includes(`[${version}]`));
-if (start < 0) {
-  console.log(`alldot ${tag}\n\n完整变更见仓库 CHANGELOG.md。`);
-  process.exit(0);
+/** 从 changelog 文本里提取版本段；找不到返回 null。纯函数，便于测试。 */
+export function extractVersionSection(changelog, version) {
+  const lines = changelog.split(/\r?\n/);
+  const start = lines.findIndex((l) => /^## \[/.test(l) && l.includes(`[${version}]`));
+  if (start < 0) return null;
+  const end = lines.findIndex((l, i) => i > start && /^## \[/.test(l));
+  return lines.slice(start, end < 0 ? undefined : end).join("\n").trim();
 }
-const end = lines.findIndex((l, i) => i > start && /^## \[/.test(l));
-const section = lines.slice(start, end < 0 ? undefined : end).join("\n").trim();
 
-console.log(`alldot ${tag}\n`);
-console.log(section);
-console.log("\n---\n\n资产：完整分发包（含便携 Node 24）、界面 exe、安装器。源码安装见 README。");
+/** 拼出完整 release notes。 */
+export function buildReleaseNotes(changelog, tag) {
+  const version = tag.replace(/^v/, "");
+  const section = extractVersionSection(changelog, version);
+  if (section === null) return `alldot ${tag}\n\n完整变更见仓库 CHANGELOG.md。`;
+  return `alldot ${tag}\n\n${section}\n\n---\n\n资产：完整分发包（含便携 Node 24）、界面 exe、安装器。源码安装见 README。`;
+}
+
+function main() {
+  const tag = process.argv[2] ?? "";
+  const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8");
+  console.log(buildReleaseNotes(changelog, tag));
+}
+
+const invokedDirectly = (() => {
+  try {
+    return process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+  } catch {
+    return true;
+  }
+})();
+if (invokedDirectly) main();
