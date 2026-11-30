@@ -541,6 +541,32 @@ test("命令手：通配符展开后不丢引号——rg 'a|b' 的正则不被�
   }
 });
 
+test("命令手：超大输出报 output_too_large，不再把 Node 字符串撑爆（2026-12-01 真机）", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    const allowJudge = () => ({
+      tier: 1 as const,
+      reason: "测试放行",
+      rule: "test.allow",
+      handling: "allow" as const,
+      sideEffect: "replayable" as const,
+      judgeNeeded: false,
+    });
+    // 5 MB 输出：旧逻辑先 `stdout += chunk` 再判阈值，真机上超过 512MB 时直接抛
+    // unexpected；这里用 5MB 验证累积前就拦下，文案可读。
+    const out = await runExecHand(
+      { db: f.db.db, config: f.config, judge: allowJudge },
+      { taskId, action: "run", params: { cmd: "node -e \"process.stdout.write('x'.repeat(5e6))\"" } },
+    );
+    assert.equal(out.ok, false);
+    assert.equal(out.errorCode, "output_too_large", out.text);
+    assert.match(out.text, /输出超过 4 MB/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("命令手：管道接 sed -n 'A,Bp' 读取形态（第十二轮 rg | sed 被拒）", async () => {
   const f = fixture();
   try {
