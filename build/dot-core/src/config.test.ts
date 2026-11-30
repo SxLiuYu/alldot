@@ -216,3 +216,17 @@ test("启动断言：compaction.mode 不是 safeguard 必须抛（两套压缩�
 test("启动断言：拿不到 api.config 就拒绝加载（fail-closed）", () => {
   assert.throws(() => assertStartup(undefined), StartupAssertionError);
 });
+
+test("context 段能解析：microcompact_threshold_tokens 覆盖默认，0 保持自动算", () => {
+  const parsed = parseConfig({ context: { microcompact_threshold_tokens: 24000 } });
+  assert.equal(parsed.context.microcompact_threshold_tokens, 24000);
+  // 其余 context 字段保持缺省
+  assert.equal(parsed.context.context_window, 131072);
+  assert.equal(parsed.context.microcompact_enabled, true);
+
+  const zero = parseConfig({ context: { microcompact_threshold_tokens: 0 } });
+  assert.equal(zero.context.microcompact_threshold_tokens, 0);
+
+  // 写错键名当场炸
+  assert.throws(() => parseConfig({ context: { microcompact_threshhold_tokens: 1 } }), /未知|unexpected|unknown/i);
+});

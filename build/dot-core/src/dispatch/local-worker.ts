@@ -1574,11 +1574,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         contextWindow: deps.config.context.context_window,
       };
       if (deps.config.context.microcompact_enabled) {
-        // microcompact 阈值 = auto compact 阈值的 90%（与 2000 token buffer 取小），
-        // 让「清旧结果」先于「整段摘要」发生。
+        // microcompact 阈值：配置给了绝对值就用它（0 = 自动算），否则 = auto 阈值的 90%。
+        // 2026-11-30 真机：自动算出的 ~77K 太高，历史涨到 39K 时旧结果一条没清，
+        // 每轮重发全部历史让 input 随步数线性涨。配置一个低阈值可把成本压住。
+        const autoThreshold = getAutoCompactThreshold(autoConfig);
+        const configured = deps.config.context.microcompact_threshold_tokens;
+        const microThreshold = configured > 0 ? configured : buildDefaultMicrocompactThreshold(autoThreshold);
         const micro = maybeMicrocompactMessages({
           messages,
-          config: { thresholdTokens: buildDefaultMicrocompactThreshold(getAutoCompactThreshold(autoConfig)) },
+          config: { thresholdTokens: microThreshold },
           resolveToolResultName: (message) => toolNameByCallId.get(message.tool_call_id ?? ""),
         });
         if (micro.decision.reason === "applied") {
