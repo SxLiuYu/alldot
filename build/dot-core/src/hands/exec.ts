@@ -210,7 +210,7 @@ export const EXEC_TOOL_NAME = "exec";
 
 export const EXEC_TOOL_DESCRIPTION =
   "在工作区里跑一条命令（跑测试、跑构建、看 git 状态、读代码）。不带 shell：不要用重定向、&&；" +
-  "管道只支持看头尾/数行（`某命令 | head -n 50`、`| tail -n 50`、`| wc -l`），其它后处理（sort/uniq/xargs）请拆开跑。" +
+  "管道只支持看头尾/数行/看行段（`某命令 | head -n 50`、`| tail -n 50`、`| wc -l`、`| sed -n '1,120p'`），其它后处理（sort/uniq/xargs）请拆开跑。" +
   "可执行程序必须在白名单里（git/node/npm/npx/pnpm/yarn/tsc/eslint/prettier/rg/ls/cat/head/tail/pwd/echo/grep/wc/sed/python）。" +
   "看代码的常用写法（都能直接用）：`cat 文件` 看全文、`rg 关键词 目录` 搜索、`sed -n '100,150p' 文件` 看指定行段、" +
   "`head -n 50 文件`/`tail -n 50 文件` 看头尾、`wc -l 文件` 数行。这些只读命令直接跑；会改东西的命令要人批。" +
@@ -310,25 +310,43 @@ function hasShellSyntaxOutsideQuotes(cmd: string): boolean {
  * 不需要 shell——这里解析出左侧命令，act 执行完自己截取。
  * 左侧再含任何 shell 语法、或右侧不是 -n N 形态，一律返回 null（照旧拒）。
  */
-function parsePipelineShorthand(cmd: string): { left: string; op: "head" | "tail" | "wc"; n: number } | null {
-  const m = /^(.*?)\s+?\|\s*(head|tail|wc)(.*)$/.exec(cmd);
+type PipeOp = "head" | "tail" | "wc" | "sed";
+interface PipeSpec {
+  op: PipeOp;
+  n: number;
+  /** sed -n 'A,Bp' 的行范围（1 基、含端点）；只有 op=sed 时用。 */
+  from?: number;
+  to?: number;
+}
+
+function parsePipelineShorthand(cmd: string): { left: string; pipe: PipeSpec } | null {
+  const m = /^(.*?)\s+?\|\s*(head|tail|wc|sed)(.*)$/.exec(cmd);
   if (m === null) return null;
   const left = (m[1] ?? "").trim();
-  const op = m[2] as "head" | "tail" | "wc";
+  const op = m[2] as PipeOp;
   const rest = (m[3] ?? "").trim();
   // 用引号感知的判断：left 里的 `rg "a|b"` 那个 | 是正则的「或」，不是管道。
   if (left === "" || hasShellSyntaxOutsideQuotes(left)) return null;
   let n = 10;
   if (rest !== "") {
     const nm = /^(?:-n\s*|-)(\d+)$/.exec(rest);
-    if (nm === null) {
-      // wc -l / -c / -w / -m 也放行（只数行数的最常用）
-      if (op === "wc" && /^-[lwcm]$/.test(rest)) return { left, op, n: 0 };
+    if (nm !== null) {
+      n = Number(nm[1]);
+    } else if (op === "wc" && /^-[lwcm]$/.test(rest)) {
+      return { left, pipe: { op, n: 0 } };
+    } else if (op === "sed") {
+      // 只认读取形态 `sed -n 'A,Bp'` / `sed -n 'Np'`；写用法（-i/s/...）在 act 里另拒。
+      const sm = /^-n\s+['"]?(\d+)(?:,(\d+))?p['"]?$/.exec(rest);
+      if (sm === null) return null;
+      const from = Number(sm[1]);
+      const to = sm[2] === undefined ? from : Number(sm[2]);
+      if (!(from > 0) || !(to >= from)) return null;
+      return { left, pipe: { op, n: to - from + 1, from, to } };
+    } else {
       return null;
     }
-    n = Number(nm[1]);
   }
-  return { left, op, n: Number.isFinite(n) && n > 0 ? n : 10 };
+  return { left, pipe: { op, n: Number.isFinite(n) && n > 0 ? n : 10 } };
 }
 
 /**
@@ -468,7 +486,9 @@ function expandGlobsInCommand(
       !t.text.startsWith("!") &&
       !GLOB_PATTERN_OPTS.has(prev);
     if (!looksLikeGlob) {
-      out.push(t.quoted && /\s/.test(t.text) ? `"${t.text}"` : t.text);
+      // 带引号的 token 一律补回引号：正则 `rg 'a|b'` 里没有空格，旧逻辑只给含空格的
+      // token 补引号，展开别的通配符后 `|` 裸露出来被误判 shell 语法（第十二轮实测）。
+      out.push(t.quoted ? `"${t.text.replace(/"/g, '\\"')}"` : t.text);
       continue;
     }
     const hits = expandGlob(t.text, cwd);
@@ -500,11 +520,12 @@ function expandGlobsInCommand(
 }
 
 /** 把命令输出按管道后处理（head/tail/wc）截一遍。 */
-function trimByPipe(text: string, pipe: { op: "head" | "tail" | "wc"; n: number }): string {
+function trimByPipe(text: string, pipe: PipeSpec): string {
   const lines = text.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
   if (pipe.op === "wc") return String(lines.length);
   if (pipe.op === "head") return lines.slice(0, pipe.n).join("\n");
+  if (pipe.op === "sed") return lines.slice((pipe.from ?? 1) - 1, pipe.to ?? pipe.n).join("\n");
   return lines.slice(Math.max(0, lines.length - pipe.n)).join("\n");
 }
 
@@ -561,7 +582,7 @@ const execSpec: HandSpec<ExecContext> = {
     if (pipe !== null && req.params !== undefined && typeof req.params === "object") {
       const params = req.params as Record<string, unknown>;
       params["cmd"] = pipe.left;
-      params["__pipe"] = { op: pipe.op, n: pipe.n, original: originalCmd };
+      params["__pipe"] = { ...pipe.pipe, original: originalCmd };
     }
     try {
       const ctx = contextOf(_deps, task, req);
@@ -647,9 +668,15 @@ const execSpec: HandSpec<ExecContext> = {
       const p = req.params as Record<string, unknown> | undefined;
       const raw = p?.["__pipe"];
       if (raw !== null && typeof raw === "object") {
-        const r = raw as { op?: string; n?: number; original?: string };
-        if ((r.op === "head" || r.op === "tail" || r.op === "wc") && typeof r.n === "number") {
-          return { op: r.op as "head" | "tail" | "wc", n: r.n, original: typeof r.original === "string" ? r.original : cmd };
+        const r = raw as { op?: string; n?: number; from?: number; to?: number; original?: string };
+        if ((r.op === "head" || r.op === "tail" || r.op === "wc" || r.op === "sed") && typeof r.n === "number") {
+          return {
+            op: r.op as PipeOp,
+            n: r.n,
+            from: typeof r.from === "number" ? r.from : undefined,
+            to: typeof r.to === "number" ? r.to : undefined,
+            original: typeof r.original === "string" ? r.original : cmd,
+          };
         }
       }
       return null;

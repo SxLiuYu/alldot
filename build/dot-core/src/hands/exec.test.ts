@@ -512,3 +512,45 @@ test("命令手：cwd 填工作区自己的绝对路径 → 折算成 .，不报
     f.cleanup();
   }
 });
+
+test("命令手：通配符展开后不丢引号——rg 'a|b' 的正则不被误判 shell 语法", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    mkdirSync(join(f.workspace, "backend"), { recursive: true });
+    mkdirSync(join(f.workspace, "tools"), { recursive: true });
+    writeFileSync(join(f.workspace, "backend", "a.py"), "materialize\n", "utf8");
+    writeFileSync(join(f.workspace, "tools", "b.py"), "mat_store\n", "utf8");
+    const deps = { db: f.db.db, config: f.config };
+    const out = await runExecHand(deps, {
+      taskId,
+      action: "run",
+      params: { cmd: "rg -n 'materialize|_mat_store' backend/*.py tools/*.py" },
+    });
+    assert.equal(out.ok, true, `展开通配符后引号里的 | 不能变裸的：${out.text}`);
+    assert.match(out.text, /a\.py/);
+    assert.match(out.text, /b\.py/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("命令手：管道接 sed -n 'A,Bp' 读取形态（第十二轮 rg | sed 被拒）", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    writeFileSync(join(f.workspace, "lines.txt"), "1 甲\n2 乙\n3 丙\n4 丁\n", "utf8");
+    const deps = { db: f.db.db, config: f.config };
+    const out = await runExecHand(deps, {
+      taskId,
+      action: "run",
+      params: { cmd: "rg -n '.' lines.txt | sed -n '2,3p'" },
+    });
+    assert.equal(out.ok, true, `sed 读取管道该放行：${out.text}`);
+    assert.match(out.text, /2:2 乙/);
+    assert.match(out.text, /3:3 丙/);
+    assert.doesNotMatch(out.text, /4:4 丁/, "只留 2-3 行");
+  } finally {
+    f.cleanup();
+  }
+});

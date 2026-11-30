@@ -1406,6 +1406,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // 「全读不写收工」守门用：动了手但全是读，交付物多半没写出来。
     let writeActionCalls = 0;
     let noWritePushbacks = 0;
+    /** 步数过半仍只读未写时，提醒一次催动笔（第十二轮 74 步全探测没写，到上限才失败）。 */
+    let midRunNudgeDone = false;
     // 本 run 委托过子工人：写入发生在子任务账本里，父任务的零写入不打回。
     let delegated = false;
     /**
@@ -1468,6 +1470,26 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         return { status: "error", error: "子任务被父任务停止" };
       }
       sub.onProgress?.();
+      // 步数过半催笔（2026-11-30 第十二轮真机）：deepseek 探索欲强，74 步全在读、一次没写，
+      // 到上限才失败，产物根本没有。已有的「全读不写守门」只在模型宣布收工时触发，
+      // 它一直不收工就帮不上。这里在 60% 步数处插一条提醒，只一次，不强制不打断。
+      if (
+        !midRunNudgeDone &&
+        sub.isSub !== true &&
+        writeActionCalls === 0 &&
+        step >= Math.ceil(budget * 0.6) &&
+        intentExpectsDeliverable(task.intent)
+      ) {
+        midRunNudgeDone = true;
+        log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍是零写入，提醒尽快动笔`);
+        messages.push({
+          role: "user",
+          content:
+            `（进度提醒）已经用了 ${step}/${budget} 步，你到现在还没有写入任何交付物。` +
+            "别再扩大搜索范围了：**现在就用 files 的 write 把已经确认的内容写到声明的文件路径**，" +
+            "哪怕只写当前能确认的部分，之后再用 edit 补。先把东西落盘，再决定是否继续查。",
+        });
+      }
       if (background !== null && background.runs.size > 0) {
         // 让刚完成/刚被停的子任务有机会落终态：给未定结局的子任务最多 50ms 收尾
         // （快子任务的整条链都是微任务+一两下 fs，远用不满）；没落完的留给下一次
