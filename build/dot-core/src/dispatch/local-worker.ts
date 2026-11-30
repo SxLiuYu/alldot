@@ -631,6 +631,8 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     "   · 读代码、写代码、改配置、看项目文件 → 一律用 files 的 read / write / list。",
     "     不要用浏览器打开本地文件（file: 协议被拦），不要用桌面截图看代码——2026-11-26 真机上工人",
     "     读完目录后去开浏览器和桌面想「看一眼代码」，browser 报 file: 被拦、desktop 超时，白花 6 步。",
+    "     只读分析代码时，用 exec 的 cat / rg / sed 看就行；别用 node -e 或 python -c 动态执行源码——",
+    "     那会被判成执行性动作弹审批，命令里带 dot 路径时还会被直接拒，白耗步骤（2026-11-30 真机）。",
     "6) 点击、输入、提交这类动作会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
     "6.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files。",
     "     不要为了「先看一眼」去开浏览器或桌面——2026-11-25 真机上，建一条飞书日程之前先开了干净浏览器和桌面，" +
