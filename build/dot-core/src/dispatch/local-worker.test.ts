@@ -24,7 +24,7 @@ import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { getTask } from "../ledger/records.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
-import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete, wrapUpSaysIncomplete } from "./local-worker.ts";
+import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
 
 function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; practiceRoot: string; cleanup: () => void } {
   const t = makeTempDb();
@@ -1256,6 +1256,43 @@ test("步数过半催笔：一直只读不写 → 中途收到一次提醒，催
     // 提醒只注入一次（midRunNudgeDone），用 logger 直接数
     assert.equal(nudgeLogs.length, 1, `催笔提醒应恰好注入一次：${nudgeLogs.join(" | ")}`);
     assert.match(nudgeLogs[0] ?? "", /3\/5 步/, "提醒要说清用了几步");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("意图判定：纯分析提到 .ts 不算要交付物，写文档才算（2026-12-01 真机）", () => {
+  assert.equal(intentExpectsDeliverable("只读分析 judge.ts，只用文字回答"), false);
+  assert.equal(intentExpectsDeliverable("不要写代码，只分析 src/a.py"), false);
+  assert.equal(intentExpectsDeliverable("写一份 docs/report.md"), true);
+  assert.equal(intentExpectsDeliverable("分析 judge.ts 并写一份 docs/report.md"), true);
+});
+
+test("步数过半催收工：纯分析任务一直只读 → 提醒够用就给结论，不催写文件", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "只读分析 judge.ts，只用文字回答", state: "running" });
+    const complete: ModelComplete = async () => ({
+      text: "看",
+      toolCalls: [{ id: `r${Math.random()}`, name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }],
+    });
+    writeFileSync(join(f.practiceRoot, "src0.txt"), "内容", "utf8");
+    const nudgeLogs: string[] = [];
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: {
+        judge: () => ({ tier: 1 as const, reason: "t", rule: "t", handling: "allow" as const, sideEffect: "safe" as const, judgeNeeded: false }),
+      },
+      maxSteps: 5,
+      logger: (_level, msg) => { if (msg.includes("只读分析")) nudgeLogs.push(msg); },
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "分析" });
+    await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(nudgeLogs.length, 1, `分析任务也该恰好提醒一次：${nudgeLogs.join(" | ")}`);
+    assert.match(nudgeLogs[0] ?? "", /3\/5 步/);
   } finally {
     f.cleanup();
   }
