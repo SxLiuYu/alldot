@@ -1,11 +1,11 @@
 /**
- * src/maintenance/recheck-contract.ts —— 给「契约没完成」而 paused 的任务重验契约。
+ * src/maintenance/recheck-contract.ts —— 给「活干完了但结算判错」的任务重验契约并合法转 done。
  *
- * 背景（2026-11-30）：t0 两个源码解读任务因 content_forbid 把业务术语「占位」
- * 误伤而 paused；文件早已补全、禁词也清了，只是账本状态没回头。
- * 只处理 state=paused 且 state_reason 含「契约没完成」的任务；重验必须交付物
- * 齐全且硬约束全过，才用 setTaskState 合法转 done（写 task_state_changed 事件、
- * 保留哈希链）。不直接 UPDATE state。
+ * 两类历史错配（2026-11-30）：
+ *  1. paused：content_forbid 把业务术语「占位」误伤，文件其实早就补全；
+ *  2. failed：到 40 步还没收工判失败，但交付物已写出、契约其实满足。
+ * 只处理明确属于这两类的任务；重验必须交付物齐全且硬约束全过，才用
+ * setTaskState 合法转 done（写 task_state_changed 事件、保留哈希链）。不直接 UPDATE state。
  */
 
 import type { LedgerDb } from "../ledger/db.ts";
@@ -18,17 +18,22 @@ export interface RecheckResult {
   detail: string;
 }
 
-/** 判断一个 paused 任务是否属于「契约没完成」这一类。 */
-export function isContractPaused(reason: string | null): boolean {
-  return (reason ?? "").includes("契约没完成");
+/** 判断一个任务的失败理由是否属于「结算错配」可重验类型。 */
+export function isRecheckable(reason: string | null): boolean {
+  const r = reason ?? "";
+  // paused：契约误伤（禁词把业务术语当占位骨架）
+  if (r.includes("契约没完成")) return true;
+  // failed：步数耗尽但活可能已干完；这类才允许重验
+  if (/步还没收工/.test(r)) return true;
+  return false;
 }
 
 /** 重验单个任务。dry=true 只报告不写库。 */
 export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckResult {
   const task = getTask(db, taskId);
   if (task === null) return { taskId, action: "skipped", detail: "任务不存在" };
-  if (task.state !== "paused" || !isContractPaused(task.state_reason)) {
-    return { taskId, action: "skipped", detail: `state=${task.state}，非契约暂停` };
+  if (!["paused", "failed"].includes(task.state) || !isRecheckable(task.state_reason)) {
+    return { taskId, action: "skipped", detail: `state=${task.state}，理由=${(task.state_reason ?? "").slice(0, 40)}，非可重验类型` };
   }
   const report = checkContract(db, taskId);
   if (report === null) return { taskId, action: "skipped", detail: "契约解析不出来" };
@@ -42,24 +47,25 @@ export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckRe
       detail: `还有 ${report.outstanding.length} 个交付物、${brokenHard.length} 条硬约束没过`,
     };
   }
-  const reason =
-    `契约重验通过：${report.deliverables.length} 个交付物齐全、硬约束全满足（原 paused 因禁词误伤）`;
+  const origin = task.state === "paused" ? "原 paused 因禁词误伤" : "原 failed 因步数耗尽但交付已达标";
+  const reason = `契约重验通过：${report.deliverables.length} 个交付物齐全、硬约束全满足（${origin}）`;
   if (dry) return { taskId, action: "done", detail: `[dry] 将转 done：${reason}` };
   const after = setTaskState(db, taskId, "done", {
     reason,
     blocked_on: null,
-    expect: ["paused"],
+    expect: [task.state as "paused" | "failed"],
   });
   return after === null
     ? { taskId, action: "race", detail: "状态竞态，未改" }
     : { taskId, action: "done", detail: reason };
 }
 
-/** 列出所有「契约没完成」而 paused 的任务 id。 */
-export function listContractPaused(db: LedgerDb): string[] {
-  const rows = db.prepare("select id, state_reason from tasks where state='paused'").all() as Array<{
+/** 列出所有可重验的任务 id（paused 契约误伤 / failed 步数耗尽）。 */
+export function listRecheckable(db: LedgerDb): string[] {
+  const rows = db.prepare("select id, state, state_reason from tasks where state in ('paused','failed')").all() as Array<{
     id: string;
+    state: string;
     state_reason: string | null;
   }>;
-  return rows.filter((r) => isContractPaused(r.state_reason)).map((r) => r.id);
+  return rows.filter((r) => isRecheckable(r.state_reason)).map((r) => r.id);
 }
