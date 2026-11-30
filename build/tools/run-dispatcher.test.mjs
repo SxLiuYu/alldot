@@ -14,6 +14,10 @@ test("禁词收敛：裸的宽泛词换成精确模式，避免误伤「占位�
   // 用户显式写的正则原样尊重
   assert.equal(normalizeForbid("TODO|FIXME|待补内容"), "TODO|FIXME|待补内容");
   assert.equal(normalizeForbid("^骨架$"), "^骨架$");
+  // 纯裸词拼成的正则同样收敛（手写最常见，仍会误伤「占位符」）
+  const joined = normalizeForbid("待补|待填|占位|TODO");
+  assert.match(joined, /待补内容/, `纯裸词正则应收敛：${joined}`);
+  assert.doesNotMatch(joined, /(^|\|)占位(\||$)/, "不能再有裸的「占位」项");
   // 普通词不动
   assert.equal(normalizeForbid("没做完"), "没做完");
 });

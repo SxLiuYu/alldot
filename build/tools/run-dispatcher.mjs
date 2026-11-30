@@ -152,12 +152,18 @@ function dispatch(intent, workspace, contract, profile) {
  * 把用户传的禁词模式收敛到「明确的偷懒标记」，避免误伤正常业务术语。
  * 2026-11-30 真机：`--forbid-content 占位` 把正文里「停牌占位价」「SQL 占位符」
  * 也判成未交付，两个写了 16KB 真内容的任务被误判 paused。
- * 这里只对纯文字（没有正则元字符）做收敛；用户显式写正则则原样尊重。
+ * 纯裸词、以及「纯裸词用 | 拼成的正则」都收敛（手写最常见的形态）；
+ * 混了别的词或带锚点/分组的正则原样尊重。
  */
 const VAGUE_FORBID_WORDS = ["占位", "待补", "待填", "TODO", "FIXME"];
+const SAFE_FORBID_PATTERN = "TODO|FIXME|待补内容|内容待写|此处省略|略";
 function normalizeForbid(raw) {
-  if (/[|()[\]{}*+?^$\\]/.test(raw)) return raw; // 已经是正则，别动
-  if (VAGUE_FORBID_WORDS.includes(raw)) return "TODO|FIXME|待补内容|内容待写|此处省略|略";
+  if (/[|()[\]{}*+?^$\\]/.test(raw)) {
+    const parts = raw.split("|").map((s) => s.trim());
+    const allVague = parts.length > 1 && parts.every((p) => VAGUE_FORBID_WORDS.includes(p));
+    return allVague ? SAFE_FORBID_PATTERN : raw;
+  }
+  if (VAGUE_FORBID_WORDS.includes(raw)) return SAFE_FORBID_PATTERN;
   return raw;
 }
 
