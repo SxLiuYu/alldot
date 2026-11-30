@@ -122,6 +122,19 @@ function Get-NowUtc {
     return [datetime]::UtcNow
 }
 
+# 无窗口起子进程（2026-11-29）：CreateNoWindow 下控制台根本不创建，连「闪一下」都没有；
+# 子进程有自己的（不可见）控制台，keeper 退出后服务照常活。只用于拉起长驻服务/脚本，
+# 不改脚本退出码语义。
+function Start-HiddenProcess {
+    param([string]$FileName, [string]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
 function Format-Iso {
     param([datetime]$At)
     return $At.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
@@ -1055,7 +1068,7 @@ function Invoke-KeeperActions {
             switch ($a.id) {
                 'start_gateway' {
                     $cmdPath = [string](Get-Prop -Obj $startables -Name 'gatewayPath' '')
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $cmdPath + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $cmdPath + '"')
                     $rec.ok = $true
                     $rec.detail = '已起 gateway.cmd'
                 }
@@ -1087,7 +1100,7 @@ function Invoke-KeeperActions {
                         $rec.ok = $false
                         $rec.detail = '重启失败：找不到 gateway.cmd（' + $cmdPath + '），部署请求保留'
                     } else {
-                        Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $cmdPath + '"')) -WindowStyle Hidden
+                        $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $cmdPath + '"')
                         try { Remove-Item -LiteralPath $ReloadRequestPath -Force -ErrorAction SilentlyContinue } catch { }
                         $rec.ok = $true
                         $rec.detail = ('已按部署请求重启网关（按端口停 ' + [string]$stopped + ' 个；冷启动约 150 秒）')
@@ -1100,10 +1113,11 @@ function Invoke-KeeperActions {
                     if (-not (Test-Path $upLogDir)) { New-Item -ItemType Directory -Force -Path $upLogDir | Out-Null }
                     $upLog = Join-Path $upLogDir ('dot-up-' + [datetime]::Now.ToString('HHmmss') + '.log')
                     # 用 WaitForExit 设上限：dot-up 可能要等 90 秒才有端口，但绝不能把 keeper 拖死。
-                    $upProc = Start-Process -FilePath 'powershell.exe' `
-                        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $StackUpScript, '-SkipGateway') `
-                        -WindowStyle Hidden -PassThru `
-                        -RedirectStandardOutput $upLog -RedirectStandardError ($upLog + '.err')
+                    # 2026-11-29：CreateNoWindow 起进程（控制台不创建，无闪烁）；重定向改走
+                    # cmd /s /c（start_t0_hidden.vbs 验证过的引号写法）。powershell.exe 写
+                    # 重定向文件仍是系统 ANSI 编码，后面读的时候照旧按 Default 读。
+                    $upArgs = '/s /c ""powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "' + $StackUpScript + '" -SkipGateway > "' + $upLog + '" 2> "' + $upLog + '.err""'
+                    $upProc = Start-HiddenProcess 'cmd.exe' $upArgs
                     $null = $upProc.WaitForExit(300000)
                     # 不认 ExitCode（Start-Process -PassThru 拿到的对象退出后 ExitCode 可能是空，
                     # 2026-11-25 实测过），直接按端口复查：五个「手」服务几个在跑才是事实。
@@ -1124,27 +1138,27 @@ function Invoke-KeeperActions {
                 }
                 'start_bridge' {
                     # 桥的入口是 node build/dot-bridge/index.mjs（build/dot-bridge/README.md）
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $a.cmd + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $a.cmd + '"')
                     $rec.ok = $true
                     $rec.detail = '已起 dot-bridge（' + $a.cmd + '）'
                 }
                 'start_windows_mcp' {
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $a.cmd + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $a.cmd + '"')
                     $rec.ok = $true
                     $rec.detail = '已按配置拉起 Windows-MCP（未改 config.toml）'
                 }
                 'start_playwright' {
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $a.cmd + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $a.cmd + '"')
                     $rec.ok = $true
                     $rec.detail = '已拉起 Playwright MCP'
                 }
                 'start_clean_browser' {
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $a.cmd + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $a.cmd + '"')
                     $rec.ok = $true
                     $rec.detail = '已拉起干净浏览器（8932）'
                 }
                 'start_wechat' {
-                    Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $a.cmd + '"')) -WindowStyle Hidden
+                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $a.cmd + '"')
                     $rec.ok = $true
                     $rec.detail = '已拉起微信手（wechat-mcp HTTP 8933）'
                 }
@@ -1209,9 +1223,9 @@ function Invoke-Keeper {
         $tunnelScript = Join-Path $DotRoot 'build\tools\tunnel-keepalive.ps1'
         if (Test-Path $tunnelScript) {
             try {
-                $tp = Start-Process -FilePath 'powershell.exe' `
-                    -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $tunnelScript) `
-                    -WindowStyle Hidden -PassThru
+                # 2026-11-29：CreateNoWindow 直接拉（控制台不创建，无闪烁），VBS 中转那层
+                # 不需要了。WaitForExit(60000) 兜底不变。
+                $tp = Start-HiddenProcess 'powershell.exe' ('-NoProfile -ExecutionPolicy Bypass -File "' + $tunnelScript + '"')
                 $null = $tp.WaitForExit(60000)
             } catch { }
         }

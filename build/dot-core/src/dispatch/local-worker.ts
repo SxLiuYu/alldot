@@ -196,6 +196,44 @@ export const PROFILE_MODELS: Record<string, string> = {
 export const DEFAULT_MAX_STEPS = 40;
 /** 同一个调用重复到第几次就判定「原地打转」并停下。 */
 export const REPEAT_LIMIT = 4;
+/**
+ * 零动手收工的打回上限：全程没执行过任何动手操作就宣布完成时，打回这么多次后放行。
+ * 纯问答/纯分析任务靠它兜底，不会无限转；dispatch.pushback_no_action=false 可整体关掉。
+ */
+export const NO_ACTION_PUSHBACK_LIMIT = 2;
+/** 模型调用失败（超时/网络）时的总尝试次数。只用于瞬时错误；http 4xx 不重试。 */
+export const MODEL_CALL_ATTEMPTS = 3;
+
+/**
+ * 工具名别名 → 我们的手。2026-11-30 真机：deepseek 按训练里的习惯喊 `command`
+ * （第八轮第 59 步「没有这个工具：command」），白白吃一步还把上下文搞乱。
+ * 只做名字归一，参数照旧按 exec 的 schema 校验；`shell`/`bash` 也指到 exec，
+ * 它那条「这里不经过 shell」的报错正是模型需要看到的。
+ */
+export const TOOL_ALIASES: Record<string, string> = {
+  command: "exec",
+  run_command: "exec",
+  exec_command: "exec",
+  execute: "exec",
+  shell: "exec",
+  bash: "exec",
+  cmd: "exec",
+  terminal: "exec",
+};
+
+
+/**
+ * 意图是否明说要产出文件。给「全读不写收工」守门用：
+ * 显式写了扩展名（.md/.py/…）或「写/建/生成…＋文件类词」都算；
+ * 纯问答/纯分析（「1+1 等于几」「对比一下这两个方案」）不算。
+ * 启发式：宁可漏判（守门不触发）也不误判（把分析任务逼着写文件）。
+ */
+export function intentExpectsDeliverable(intent: string): boolean {
+  if (/\.(md|txt|mjs|cjs|js|ts|tsx|jsx|py|json|csv|html|htm|yaml|yml|bat|ps1)\b/i.test(intent)) return true;
+  return /(写|建|生成|保存|导出|创建|新建|输出|整理|归档|补充|更新|修复)[^。\n]{0,30}(文件|文档|报告|清单|说明|指南|表格|页面|脚本|手册|笔记)/.test(
+    intent,
+  );
+}
 
 export interface ToolCallRequest {
   id: string;
@@ -508,12 +546,28 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
                 d.match !== undefined && d.match !== "" ? `，输出要匹配 /${d.match}/` : ""
               }`
             : "";
-        lines.push(`  交付物 ${d.id}：${d.description}（类型：${d.type}，完成条件：${d.done_when}${extra}）`);
+        // 内容要求写进提示词（2026-11-30 真机：契约只在结算时核对，工人不知道，
+        // 写了骨架就收工，被打回两次还是写骨架）。
+        const contentReq =
+          d.type === "file" && (d.min_bytes !== undefined || (d.content_forbid !== undefined && d.content_forbid !== ""))
+            ? `；内容要求：${d.min_bytes !== undefined ? `至少 ${d.min_bytes} 字节` : ""}${
+                d.content_forbid !== undefined && d.content_forbid !== ""
+                  ? `${d.min_bytes !== undefined ? "，" : ""}内容里不许出现匹配 /${d.content_forbid}/ 的占位文本`
+                  : ""
+              }`
+            : "";
+        lines.push(`  交付物 ${d.id}：${d.description}（类型：${d.type}，完成条件：${d.done_when}${extra}${contentReq}）`);
       }
       const next = nextDeliverable(db, task.id);
       if (next !== null) lines.push(`下一步：${next.guidance}`);
       lines.push("硬性要求：交付物必须用 files 的 write 真实写出文件（或用 exec 真实跑出结果），" +
         "只把内容说在回话里不算交付；结算会按契约逐项核对，缺一件任务就不算完成。");
+      // 写文件的正确做法（2026-11-30 真机总结）：分片写——先写第一节带正文，
+      // 后面每节用一次 write 把整篇（已有内容 + 新节）一次写全，不是只写新增的一段。
+      lines.push("写文件的正确做法（重要）：先用一次 write 写出第一节（带正文，不要只写标题）；" +
+        "之后每补一节，就用一次 write 把整篇内容（前面已写好的全部 + 新的一节）一次写全，" +
+        "覆盖同一路径（传 overwrite=true）。不要写「待补」「占位」「TODO」这类骨架文字，" +
+        "也不要分很多次只写一小段——每次 write 都要让文件更完整一步。写完最后一节再收工。");
       contractText = lines.join("\n");
     }
   } catch {
@@ -1249,6 +1303,56 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const seenCalls = new Map<string, number>();
     /** 每个调用上一次的正文；重复时原样再喂一遍（同一任务自己的上一次）。 */
     const lastResults = new Map<string, string>();
+    // ── 跨 run 的已读清单（2026-11-30 适配 deepseek 的重读惯性）─────────────
+    // 真机账本实测：同一个文件在 4 个 run_epoch 里被成功读了 48 次。任务每推进一步
+    // 里程碑就重排（epoch+1），而上面两张表按 run 建、重排即清空——模型于是把整套
+    // 文件又读一遍。deepseek 的倾向是「读够了才敢写」，不给它一份「已经读过什么」
+    // 的账，它永远在重读。这里从账本把本任务历史成功的读取出来：新 run 里第一次
+    // 再要读同一个文件时直接短路（把上次的结果原样喂回去），提示词里同时列出清单。
+    const priorReads = new Map<string, { label: string; resultRef: string; count: number }>();
+    if (!sub.isSub) {
+      try {
+        for (const s of listSteps(deps.db, task.id)) {
+          if (s.status !== "succeeded" || s.result_ref === null) continue;
+          const argsText = s.args_ref === null ? null : (() => {
+            try {
+              const art = getArtifact(deps.db, s.args_ref);
+              return art.found ? art.content : null;
+            } catch { return null; }
+          })();
+          let action = "";
+          let label = "";
+          if (argsText !== null) {
+            try {
+              const outer = JSON.parse(argsText) as Record<string, unknown>;
+              // 账本里 args artifact 的形状是 {worker, tool, tool_call_id, step_no, args:{...}}：
+              // 真参数在嵌套的 args 里。2026-11-30 调试实测：直接读顶层 action 永远是空，
+              // 已读清单一条都收不到，短路永不命中。
+              const inner =
+                outer["args"] !== null && typeof outer["args"] === "object" && !Array.isArray(outer["args"])
+                  ? (outer["args"] as Record<string, unknown>)
+                  : outer;
+              action = typeof inner["action"] === "string" ? inner["action"] : "";
+              label =
+                (typeof inner["path"] === "string" && inner["path"]) ||
+                (typeof inner["pattern"] === "string" && inner["pattern"]) ||
+                (typeof inner["query"] === "string" && inner["query"]) ||
+                "(没写路径)";
+            } catch { continue; }
+          }
+          // 只收读类动作；写动作不短路（overwrite 同一路径是正常操作）。
+          if (!["read", "list", "glob", "grep"].includes(action)) continue;
+          // 匹配键用「动作|路径」，不复刻手内部的 subject_key——实测手那边对 req
+          // 做过规范化，两边算出来的哈希对不上（2026-11-30 调试：同一动作三个不同哈希）。
+          const matchKey = `${action}|${label}`;
+          const cur = priorReads.get(matchKey);
+          if (cur === undefined) priorReads.set(matchKey, { label, resultRef: s.result_ref, count: 1 });
+          else cur.count += 1;
+        }
+      } catch { /* 账本读不到不影响干活 */ }
+    }
+    /** 本 run 已经执行过（或短路返回过）的 subjectKey，避免同 run 内误短路。 */
+    const executedThisRun = new Set<string>();
     // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
     // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
     const explore = sub.readOnlyJudge === true;
@@ -1266,7 +1370,22 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           },
         }
       : deps.handDeps;
-    const systemText = `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}`;
+    // 已读清单进提示词：让模型知道「这些文件我已经读过」，不必也不敢再读一遍。
+    // 这是 deepseek 的读→写切换关键：账本里它曾把同一批文件读 48 次都不敢动笔。
+    const priorReadsNotice = (() => {
+      if (priorReads.size === 0) return "";
+      const items = [...priorReads.values()]
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 12)
+        .map((r) => `  · ${r.label}${r.count > 1 ? `（读过 ${r.count} 次）` : ""}`);
+      return (
+        "这个任务之前几轮已经读过下面这些文件（内容都在账本里，需要时用 dot_recall 按明细哈希取回）：\n" +
+        items.join("\n") +
+        "\n**不要再读它们**——直接基于已知内容开始写交付物。只有清单里完全没有的文件才读，且最多再读 3 个。" +
+        "读完 3 个文件必须动笔，边写边补；写作过程中不许再回头重读。"
+      );
+    })();
+    const systemText = `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}${priorReadsNotice === "" ? "" : `\n\n${priorReadsNotice}`}`;
     const messages: WorkerMessage[] = [
       { role: "system", content: systemText },
       { role: "user", content: task.intent },
@@ -1279,6 +1398,16 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // 天然不会递归压缩；失败连续 3 次熔断，当轮继续用原历史。
     const toolNameByCallId = new Map<string, string>();
     let consecutiveCompactFailures = 0;
+    // 收工守门计数：本 run 真正动手过几次（手/practice/委托给子工人），打回过几次。
+    // 只认「执行了」：dot_recall / skillbook / tool_search 是查资料，不算动手。
+    let realActionCalls = 0;
+    let noActionPushbacks = 0;
+    // 有持久效果的动作（sideEffect ≠ safe：写文件、建目录、跑了会改东西的命令）。
+    // 「全读不写收工」守门用：动了手但全是读，交付物多半没写出来。
+    let writeActionCalls = 0;
+    let noWritePushbacks = 0;
+    // 本 run 委托过子工人：写入发生在子任务账本里，父任务的零写入不打回。
+    let delegated = false;
     /**
      * 把历史就地换成模型写的结构化摘要。请求 = system + 原历史 + 摘要提示词；
      * 成功后 messages 只剩 [system, 摘要 user]，锚点注入在下一轮系统提示里照常重建。
@@ -1469,11 +1598,31 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           status: "running",
         });
       } catch { /* 检查点模块不可用不影响 */ }
-      let turn: ModelTurn;
-      try {
-        turn = await complete({ messages, tools: decls });
-      } catch (err) {
-        return { status: "error", error: `模型调用失败：${(err as Error).message}` };
+      let turn: ModelTurn | null = null;
+      let callError: Error | null = null;
+      // 模型调用带重试（2026-11-30）：真机上同一批任务三次死在
+      // 「模型调用失败：This operation was aborted」——一次超时就把整个任务判死，
+      // 前十几步全白做。超时/网络抖动是瞬时的，重试一次往往就过去了。
+      // 只重试 timeout/unreachable；http 4xx（key 错、模型名错）重试没用，直接失败。
+      for (let attempt = 1; attempt <= MODEL_CALL_ATTEMPTS; attempt += 1) {
+        try {
+          turn = await complete({ messages, tools: decls });
+          callError = null;
+          break;
+        } catch (err) {
+          callError = err as Error;
+          const kind = err instanceof ModelPoolError ? err.kind : "unreachable";
+          const retryable = kind === "timeout" || kind === "unreachable";
+          if (!retryable || attempt >= MODEL_CALL_ATTEMPTS) break;
+          log(
+            "warn",
+            `工人（${task.id}）第 ${step} 步模型调用失败（${kind}），第 ${attempt}/${MODEL_CALL_ATTEMPTS} 次重试：${callError.message}`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+        }
+      }
+      if (turn === null) {
+        return { status: "error", error: `模型调用失败：${callError?.message ?? "未知错误"}` };
       }
       noteUsage(task.id, turn, activeModel);
       sub.onProgress?.();
@@ -1503,6 +1652,81 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         messages.push({ role: "assistant", content: turn.text });
       }
       if (turn.toolCalls.length === 0) {
+        // 收工守门（2026-11-29）：一句「做完了」但全程没真正动过手 → 打回重做。
+        // 2026-11-29 真机复盘：deepseek-v4.1-flash 有时不调工具就宣布完成，
+        // 账本里 no_steps 任务却是 ok。打回有上限，纯问答任务最终放行，不无限转。
+        if (
+          deps.config.dispatch.pushback_no_action &&
+          realActionCalls === 0 &&
+          noActionPushbacks < NO_ACTION_PUSHBACK_LIMIT
+        ) {
+          noActionPushbacks += 1;
+          const lastChance = noActionPushbacks >= NO_ACTION_PUSHBACK_LIMIT;
+          log(
+            "warn",
+            `工人（${task.id}）第 ${step} 步没动手就宣布完成，打回重做（第 ${noActionPushbacks}/${NO_ACTION_PUSHBACK_LIMIT} 次）：${turn.text.slice(0, 120)}`,
+          );
+          try {
+            appendEvent(deps.db, {
+              task_id: task.id,
+              type: "worker_pushback_no_action",
+              payload: {
+                step,
+                pushback: noActionPushbacks,
+                limit: NO_ACTION_PUSHBACK_LIMIT,
+                preview: turn.text.slice(0, 200),
+              },
+            });
+          } catch { /* 账本失败不影响对话 */ }
+          messages.push({
+            role: "user",
+            content: lastChance
+              ? "（收工检查）你两次宣布完成，但本次任务至今没有执行过任何动手操作。最后一次机会：要么现在真正动手把任务需要的步骤做完（写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop），做完再收工；要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
+              : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作——查资料、想思路不算动手，只把内容说在回话里也不算交付。请现在真正去做：写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop，做完任务需要的步骤再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。",
+          });
+          continue;
+        }
+        // 全读不写守门（2026-11-30 真机 dogfooding 新发现）：读了一堆文件、一步
+        // 都没写，然后一句「做完了」收工——结算按「写类步骤都成功或跳过」判，
+        // 零写入天然满足，任务被判 done 但交付物根本不存在（task_0696 实测 148 步
+        // 全是 files 读）。任务意图明说要产出文件时打回让它真写；纯分析任务不拦。
+        if (
+          deps.config.dispatch.pushback_no_action &&
+          realActionCalls > 0 &&
+          writeActionCalls === 0 &&
+          !delegated &&
+          noWritePushbacks < NO_ACTION_PUSHBACK_LIMIT &&
+          intentExpectsDeliverable(task.intent)
+        ) {
+          noWritePushbacks += 1;
+          log(
+            "warn",
+            `工人（${task.id}）第 ${step} 步只读未写就宣布完成（${realActionCalls} 步动手全是读），打回补交付（第 ${noWritePushbacks}/${NO_ACTION_PUSHBACK_LIMIT} 次）`,
+          );
+          try {
+            appendEvent(deps.db, {
+              task_id: task.id,
+              type: "worker_pushback_no_write",
+              payload: {
+                step,
+                pushback: noWritePushbacks,
+                limit: NO_ACTION_PUSHBACK_LIMIT,
+                real_actions: realActionCalls,
+                preview: turn.text.slice(0, 200),
+              },
+            });
+          } catch { /* 账本失败不影响对话 */ }
+          messages.push({
+            role: "user",
+            content:
+              `（交付检查）你宣布完成，但到现在为止没有产生任何一次真实写入——${realActionCalls} 步动手全是读。` +
+              `任务要的交付物是写出来的文件：${task.intent.slice(0, 80)}。` +
+              "**不要再读任何文件了**，你已有的信息够写。现在就用 files 的 write 把整篇内容一次写全到声明的路径" +
+              "（传 overwrite=true 覆盖之前的骨架），每一节都要是真实内容，不许出现「待补」「占位」。写完再收工。" +
+              "如果交付物确实不是文件（比如只是回答一个问题），请明确说明成品在哪，我会放行。",
+          });
+          continue;
+        }
         // 收工前把还在跑的后台子任务收完（最多 15 分钟），终态通知并入收尾文本；
         // 超时未完的不杀，让它们继续跑完并写自己的账本。
         let tail = "";
@@ -1554,6 +1778,12 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
       // 处理分两档：第二次起**不再真执行**（只把上次结果再说一遍并明确要求别再重复，
       // 免得白白多写一步、多拍一次快照）；到 REPEAT_LIMIT 次判定打转、停下。
       for (const call of turn.toolCalls) {
+        // 名字归一（2026-11-30）：模型喊 command/shell 时按 exec 处理，见 TOOL_ALIASES。
+        const aliasTarget = TOOL_ALIASES[call.name];
+        if (aliasTarget !== undefined && handByName.get(aliasTarget) !== undefined) {
+          log("info", `工人（${task.id}）第 ${step} 步把工具名 ${call.name} 认成 ${aliasTarget}`);
+          call.name = aliasTarget;
+        }
         const hand = handByName.get(call.name);
         const isRecall = enableRecall && call.name === RECALL_TOOL_NAME;
         const isSkillbook = enableSkills && call.name === SKILLBOOK_TOOL_NAME;
@@ -1583,6 +1813,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         }
         // delegate：父工人把一块活交给子工人（子任务、独立上下文）。子工人没有这个工具。
         if (call.name === DELEGATE_TOOL_NAME && !sub.isSub) {
+          // 派活也算动手：子工人去真做，父工人收工不该被守门打回。
+          realActionCalls += 1;
+          delegated = true;
           const text = await runDelegate(task, call, step, background);
           lastResults.set(`${call.name}|${call.arguments}`, text);
           messages.push({ role: "tool", tool_call_id: call.id, content: text });
@@ -1617,6 +1850,43 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               "发/读微信用 wechat，查做法用 skillbook，练习夹用 practice。",
           });
           continue;
+        }
+        // ── 跨 run 已读短路（2026-11-30 适配 deepseek 的重读惯性）──────────────
+        // 同上 priorReads 的注释：任务重排后模型会把整套文件重读一遍，账本实测同一
+        // 文件读 48 次。这里在「本 run 第一次又要求读同一个文件」时不再执行手，
+        // 直接把上次读到的正文原样喂回去，并明确要求动笔。subjectKey 必须与
+        // files 手的 subjectParams（{action, path, overwrite}）逐字一致，否则永不命中。
+        // 只读类才短路；写类（overwrite 同一路径）是正常操作，不拦。
+        if (call.name === "files" && hand !== undefined && priorReads.size > 0) {
+          const readArgs = argsOf(call);
+          const readAction = typeof readArgs["action"] === "string" ? readArgs["action"] : "";
+          const readPath = typeof readArgs["path"] === "string" ? readArgs["path"] : "";
+          const dedupeKey = `files|${call.arguments}`;
+          if ((readAction === "read" || readAction === "list") && readPath !== "" && !executedThisRun.has(dedupeKey)) {
+            const prior = priorReads.get(`${readAction}|${readPath}`);
+            if (prior !== undefined) {
+              executedThisRun.add(dedupeKey);
+              const priorBody = (() => {
+                try {
+                  const art = getArtifact(deps.db, prior.resultRef);
+                  return art.found && art.content !== null ? art.content : "（上次读到的内容已被回收）";
+                } catch {
+                  return "（上次读到的内容读不出来）";
+                }
+              })();
+              const notice =
+                `（${prior.label} 在这个任务的之前轮次已经读过 ${prior.count} 次——里程碑推进后任务重排，` +
+                `你又从头读了一遍。这次不再重复执行，直接给你上次读到的内容）\n\n${priorBody}\n\n` +
+                "这些内容你已经掌握了。**现在动笔写交付物**，不要再读它，也不要再读别的文件来「再确认一遍」。";
+              lastResults.set(`${call.name}|${call.arguments}`, notice);
+              messages.push({ role: "tool", tool_call_id: call.id, content: notice });
+              log(
+                "info",
+                `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：跨轮已读（历史 ${prior.count} 次），跳过不再执行`,
+              );
+              continue;
+            }
+          }
         }
         // 重复检测的键要抹掉「每轮都会变的数字」：模型会把 now 重新算一遍塞进参数，
         // 于是同一个查询每次都差几秒，按原样比较永远看不出它在原地打转
@@ -1672,6 +1942,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             log("warn", `工人（${task.id}）第 ${step} 步身份登记失败：${(err as Error).message}`);
           }
         }
+        // 真正动手才算：practice 与各手；recall/skillbook 是查资料，不计入。
+        if (call.name === "practice" || hand !== undefined) realActionCalls += 1;
         const outcome =
           call.name === "practice"
             ? await executePractice(task.id, call, runHandDeps)
@@ -1680,6 +1952,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               : isSkillbook
                 ? executeSkillbookCall(task.id, call)
                 : await executeHand(hand as HandToolSpec, task.id, call);
+        // 有持久效果才算「写过」：files write/mkdir、practice 写、会改东西的命令。
+        // 读类动作 sideEffect 是 safe，不算。失败的动作不认（写失败不算交付）。
+        if (outcome.ok && outcome.sideEffect !== "safe") writeActionCalls += 1;
         // 手自己记过账（stepId 非空）就用它那条；只读工具（dot_recall / skillbook）按设计不落步骤；
         // 其余（动手前就被拒）由工人补一条，保证「每一次工具调用都有一条带结果的账本步骤」。
         const stepId =
@@ -1903,12 +2178,15 @@ export function createPoolModelComplete(
   opts: { maxTokens?: number; timeoutMs?: number } = {},
 ): ModelComplete {
   void config;
-  // 1200 是工人干活时的默认（工具调用短）。**要长正文的调用**（自我优化提案那种
-  // 「必须吐一段完整 JSON」）得把这个抬高：模型先花 token 想，再输出正文，
-  // 预算全花在思考上时 content 就是空串（2026-11-25 真机：提案连续两次「模型回了空文本」）。
-  const maxTokens = opts.maxTokens ?? 1200;
-  // 默认 120000 不变（工人并发挂起那条真机结论）。只回答通道自己传 55000。
-  const timeoutMs = opts.timeoutMs ?? 120000;
+  // 工人调模型时的输出上限（2026-11-30 重大修正）：原来默认 1200，这是**写文件的
+  // 致命上限**——files write 的 content 在 tool_calls.arguments 里，1200 tokens
+  // 只够写约 800 个汉字。真机账本实测：模型反复写「骨架 + 待补占位」，不是不想写，
+  // 是每次写到一半就被 max_tokens 截断（deepseek 尤其明显，它不会自己分片）。
+  // 提到 8192（与 allbot.json 里模型声明的 maxTokens 一致），一次 write 能写完整文档。
+  const maxTokens = opts.maxTokens ?? 8192;
+  // 输出上限抬高后超时也要放宽：8192 tokens 的中文正文 + 推理，120 秒不够。
+  // 只回答通道自己传 55000（那条路径的参数没变）。
+  const timeoutMs = opts.timeoutMs ?? 180000;
   return async ({ messages, tools }) => {
     let baseUrl: string;
     let apiKey: string;

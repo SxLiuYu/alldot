@@ -509,3 +509,47 @@ test("file 交付物：文件在但早于任务创建 → 不认，理由要说�
     f.cleanup();
   }
 });
+
+test("file 交付物：内容校验——占位骨架与字数不足都不算完成（2026-11-30 dogfooding）", async () => {
+  const f = fixture();
+  try {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const ws = mkdtempSync(join(tmpdir(), "dot-contract-content-"));
+    try {
+      const task = createTask(f.db, {
+        intent: "写说明", source: "test", state: "running",
+        declared: {
+          workspace: ws,
+          contract: {
+            version: 1, goal: "",
+            constraints: [],
+            deliverables: [
+              { id: "skeleton", description: "骨架", type: "file", path: "说明.md", done_when: "写完", min_bytes: 100, content_forbid: "待补：占位" },
+              { id: "good", description: "像样的", type: "file", path: "好的.md", done_when: "写完", min_bytes: 100, content_forbid: "待补：占位" },
+              { id: "badre", description: "正则错的", type: "file", path: "好的.md", done_when: "写完", content_forbid: "([待补" },
+            ],
+          },
+        },
+      });
+      // 文件在建任务之后写：mtime 晚于 created_at，先过时间关，只考内容关
+      writeFileSync(join(ws, "说明.md"), "# 标题\n\n（待补：占位）\n\n（待补：占位）\n", "utf8");
+      writeFileSync(join(ws, "好的.md"), "# 标题\n\n" + "实质内容，讲清楚一件事。".repeat(60), "utf8");
+
+      const report = checkContract(f.db, task.id)!;
+      const byId = new Map(report.deliverables.map((d) => [d.deliverableId, d]));
+      const skeleton = byId.get("skeleton")!;
+      assert.equal(skeleton.completed, false, JSON.stringify(skeleton));
+      assert.match(skeleton.evidence, /至少 100 字节/, "字数先拦（min_bytes 在 content_forbid 之前）");
+      assert.equal(byId.get("good")!.completed, true, JSON.stringify(byId.get("good")));
+      const badre = byId.get("badre")!;
+      assert.equal(badre.completed, false, JSON.stringify(badre));
+      assert.match(badre.evidence, /正则写错/, "正则写错要显式判未交付，不能静默放过");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  } finally {
+    f.cleanup();
+  }
+});

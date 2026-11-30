@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { listSteps, migrate } from "../ledger/index.ts";
+import { appendEvent, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { runFilesHand, workspaceFromIntent } from "./files.ts";
@@ -335,7 +335,9 @@ test("工作区文件手：长文件按 offset 接着读（别再逼工人用 ta
   const f = fixture();
   try {
     const taskId = taskWithWorkspace(f, f.workspace);
-    const body = "A".repeat(5000) + "中间标记" + "B".repeat(5000);
+    // 每屏上限随 HAND_TEXT_LIMIT 变（2026-11-30 从 4000 提到 20000），
+    // 这里造一个三屏都放不下的文件，并从回话里解析 offset，不硬编码内部常量。
+    const body = "A".repeat(50_000) + "中间标记" + "B".repeat(50_000);
     writeFileSync(join(f.workspace, "长文件.txt"), body, "utf8");
 
     const first = await runFilesHand(
@@ -343,23 +345,60 @@ test("工作区文件手：长文件按 offset 接着读（别再逼工人用 ta
       { taskId, action: "read", path: "长文件.txt" },
     );
     assert.equal(first.ok, true, first.text);
-    assert.match(first.text, /共 10004 字符/, "要说清全文多长");
-    assert.match(first.text, /接着读用 offset=3400/, "截断时要告诉下次从哪读");
+    assert.match(first.text, /共 100004 字符/, "要说清全文多长");
     assert.doesNotMatch(first.text, /中间标记/, "第一屏读不到中间那段");
+    const offsetMatch = /offset=(\d+)/.exec(first.text);
+    assert.ok(offsetMatch !== null, `截断时要告诉下次从哪读：${first.text.slice(0, 300)}`);
+    const nextOffset = Number(offsetMatch[1]);
 
-    const second = await runFilesHand(
-      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
-      { taskId, action: "read", path: "长文件.txt", params: { offset: 3400 } },
-    );
-    assert.equal(second.ok, true, second.text);
-    assert.match(second.text, /中间标记/, "第二屏要读到中间那段");
+    // 一直往后读，直到读到中间标记
+    let offset = nextOffset;
+    let sawMiddle = false;
+    for (let i = 0; i < 10 && !sawMiddle; i += 1) {
+      const page = await runFilesHand(
+        { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+        { taskId, action: "read", path: "长文件.txt", params: { offset } },
+      );
+      assert.equal(page.ok, true, page.text);
+      if (/中间标记/.test(page.text)) sawMiddle = true;
+      if (/已到文件末尾/.test(page.text)) break;
+      const m = /offset=(\d+)/.exec(page.text);
+      if (m === null) break;
+      offset = Number(m[1]);
+    }
+    assert.equal(sawMiddle, true, "顺着 offset 读下去要能读到中间那段");
+  } finally {
+    f.cleanup();
+  }
+});
 
-    const third = await runFilesHand(
+test("审批通过后的重排：说「重新排队」，不说「崩溃恢复」", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    writeFileSync(join(f.workspace, "内容.txt"), "第一行内容", "utf8");
+    const first = await runFilesHand(
       { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
-      { taskId, action: "read", path: "长文件.txt", params: { offset: 6800 } },
+      { taskId, action: "read", path: "内容.txt" },
     );
-    assert.equal(third.ok, true, third.text);
-    assert.match(third.text, /已到文件末尾/, "读到尾要说清已经到底了");
+    assert.equal(first.ok, true, first.text);
+
+    // 审批通过 → resume.ts 走 requeueTask：epoch+1，事件里 from=awaiting_approval
+    f.db.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    appendEvent(f.db.db, {
+      task_id: taskId,
+      type: "task_requeued",
+      payload: { task_id: taskId, from: "awaiting_approval", to: "queued", run_epoch: 1, reason: "审批通过" },
+    });
+
+    const again = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "read", path: "内容.txt" },
+    );
+    assert.equal(again.ok, true);
+    assert.match(again.text, /重新排队/, `该说重排而不是崩溃：${again.text}`);
+    assert.doesNotMatch(again.text, /崩溃恢复/);
+    assert.match(again.text, /第一行内容/, "上次的正文照旧要带回来");
   } finally {
     f.cleanup();
   }

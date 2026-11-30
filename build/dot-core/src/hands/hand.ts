@@ -83,11 +83,21 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "wechat",
   "feishu",
 ]);
-/** 返回给模型的正文上限（A.10：手的输出由我们的代码截短）。 */
-export const HAND_TEXT_LIMIT = 4000;
+/**
+ * 返回给模型的正文上限（A.10：手的输出由我们的代码截短）。
+ * 2026-11-30 从 4000 提到 20000：4000 字符只够约 2000 汉字，一个 8500 字符的源码
+ * 文件读进来只能看到约 40%，模型看不到全貌就反复用不同命令重读同一文件
+ * （账本实测同一文件被读 48 次）。20000 字符约 5K tokens，相对 131072 的窗口是安全余量。
+ * 各手若有自己的更严限制（browser snapshot 等）仍以自己的为准。
+ */
+export const HAND_TEXT_LIMIT = 20_000;
 
-/** 崩溃恢复跳过重做时，回带给模型的上一次结果正文上限。 */
-const PRIOR_TEXT_CHARS = 1500;
+/**
+ * 崩溃恢复跳过重做时，回带给模型的上一次结果正文上限。
+ * 2026-11-30 从 1500 提到 8000：只带 1500 字符时模型拿到的信息不全，会换个命令再问一遍
+ * （2026-11-27 真机上同一条任务在 epoch 3 里连着重试 cat/ls/rg 十几步）。
+ */
+const PRIOR_TEXT_CHARS = 8000;
 
 /**
  * 上一步的结果正文（给「同一步之前已经成功过」那条提示用）。
@@ -129,6 +139,30 @@ function priorResultText(db: LedgerDb, ref: string | null): string {
 }
 
 const TERMINAL_TASK_STATES = new Set(["done", "failed", "cancelled"]);
+
+/**
+ * 这个任务的 run_epoch 是怎么涨上去的。
+ *
+ * `run_epoch > 0` 既可能是「进程崩了重来」，也可能是「审批通过后正常重新排队」，
+ * 两者的正确说法完全不同。2026-11-30 真机：审批通过重排后，工人每次重复读文件都收到
+ * 「崩溃恢复：同一步之前已经成功过……没有重做」，它以为自己把什么弄坏了，接着又去读别的。
+ * 事件表里 `task_requeued` 的 `from` 字段能区分：`awaiting_approval` 是审批重排。
+ */
+function requeueNoteFor(db: LedgerDb, taskId: string): string {
+  try {
+    const row = db
+      .prepare(
+        "SELECT payload_json FROM events WHERE task_id = ? AND type = 'task_requeued' ORDER BY seq DESC LIMIT 1",
+      )
+      .get(taskId) as { payload_json?: string } | undefined;
+    if (row === undefined || typeof row.payload_json !== "string") return "崩溃恢复";
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    return payload["from"] === "awaiting_approval" ? "重新排队" : "崩溃恢复";
+  } catch {
+    return "崩溃恢复";
+  }
+}
+
 
 export interface HandDeps {
   db: LedgerDb;
@@ -632,7 +666,11 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
   if (task.run_epoch > 0) {
     const prior = findSucceededStepBySubjectKey(deps.db, task.id, subjectKey);
     if (prior !== null) {
-      const note = `崩溃恢复：同一步之前已经成功过（seq ${prior.seq}），没有重做`;
+      const why = requeueNoteFor(deps.db, task.id);
+      const note =
+        why === "重新排队"
+          ? `重新排队：这一步上一轮已经成功过（seq ${prior.seq}），没有重做`
+          : `崩溃恢复：同一步之前已经成功过（seq ${prior.seq}），没有重做`;
       // 只回一句「结果同上一次」模型是接不上的：它要的是内容，拿不到就换个写法再问一遍
       // （2026-11-27 真机上同一条任务在 epoch 3 里连着重试 cat / ls / rg --files 十几步）。
       // 所以把上次的结果正文带上。
@@ -963,7 +1001,9 @@ const practiceSpec: HandSpec<PracticeContext> = {
             "practice 只管练习文件夹，两边不是一回事。",
         );
       }
-      const MAX_READ = 8000;
+      // 2026-11-30：从 8000 提到和 HAND_TEXT_LIMIT 同一量级——4000/8000 的窗口
+      // 让模型看不全文件，反复重读（账本实测同一文件读 48 次）。
+      const MAX_READ = HAND_TEXT_LIMIT - 600;
       const truncated = content.length > MAX_READ;
       return {
         data: { path: target.rel, bytes: Buffer.byteLength(content), truncated },

@@ -15,8 +15,19 @@ test("探测不到真 ZCode 时返回 not_installed，且不写用户目录", ()
     const home = join(dir, "home");
     mkdirSync(home, { recursive: true });
     const before = hashConfigRoots([join(home, ".zcode")]);
+    // LOCALAPPDATA 也要指到空目录：探测在 env/内嵌都不在时会回退到标准安装路径
+    // （%LOCALAPPDATA%/Programs/ZCode），装了 ZCode 软件的机器上不隔离它，这条永远过不了
+    //（2026-11-29 在装机机器上实测复现）。
+    const emptyAppData = join(dir, "appdata-empty");
+    mkdirSync(emptyAppData, { recursive: true });
     const result = detectZCode({
-      env: { ...process.env, ZCODE_CJS: join(dir, "missing.cjs"), ZCODE_EXE: join(dir, "missing.exe"), ZCODE_BIN: "" },
+      env: {
+        ...process.env,
+        LOCALAPPDATA: emptyAppData,
+        ZCODE_CJS: join(dir, "missing.cjs"),
+        ZCODE_EXE: join(dir, "missing.exe"),
+        ZCODE_BIN: "",
+      },
       realHome: home,
       baseDir: join(dir, "probe"),
       // 内嵌引擎位与本机真实安装都不参与这条断言：它只证明「全都不在」时的行为。

@@ -12,6 +12,7 @@
 
 import { getTask, listPlans, type LedgerDb, type TaskRow } from "../ledger/index.ts";
 import { planTask, type MilestoneInput } from "./index.ts";
+import { parseContract } from "./contract.ts";
 
 /** 模型调用：给提示词，回正文。 */
 export type PlanComplete = (prompt: string) => Promise<string>;
@@ -54,6 +55,35 @@ export async function autoPlan(
   const intent = task.intent;
   if (typeof intent !== "string" || intent.trim() === "") {
     return { ok: false, milestones: [], reason: "任务没有描述，拆不了" };
+  }
+
+  // 2026-11-30 加：契约里只有一件文件交付物时**不拆**，直接按契约建一个里程碑。
+  // 真机账本：写一份文档的任务被拆成 4 个里程碑，每完成一个就重排一次（run_epoch+1），
+  // 每次重排都重建上下文、模型把整套文件重读一遍（同一文件读过 48 次）。
+  // 对上下文连续性弱的模型（deepseek-v4.1-flash）这是致命开销。判断依据用契约
+  // 而不是猜任务复杂度：契约已经写明「交什么、怎么算完成」，不需要模型再拆。
+  const contract = parseContract(task);
+  if (contract !== null && contract.deliverables.length === 1) {
+    const only = contract.deliverables[0]!;
+    if (only.type === "file") {
+      const single = [
+        {
+          title: `写出 ${only.path ?? only.description}`.slice(0, 80),
+          done_when: only.done_when !== "" ? only.done_when : `文件 ${only.path ?? "交付物"} 存在且内容完整`,
+        },
+      ];
+      try {
+        planTask(db, {
+          taskId,
+          goal: intent.slice(0, 200),
+          why: "单交付物任务：按契约建一个里程碑，不拆（减少重排与上下文重建）",
+          milestones: single,
+        });
+        return { ok: true, milestones: single, reason: "契约只有一件文件交付物：不拆，按契约建 1 个里程碑" };
+      } catch (err) {
+        return { ok: false, milestones: single, reason: `planTask 失败：${(err as Error).message}` };
+      }
+    }
   }
 
   // 调模型拆里程碑

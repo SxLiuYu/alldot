@@ -126,6 +126,13 @@ export function tokenizeCommand(command: string): { tokens: string[]; markers: s
 /** 只读程序/子命令：B.9「只读 → 1」。 */
 const READONLY_PROGRAMS = new Set(["cat", "ls", "rg", "grep", "find", "pwd", "echo", "head", "tail", "wc"]);
 const GIT_READONLY_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "ls-files", "branch", "remote", "rev-parse"]);
+/**
+ * 参数怎么写都执行不了代码的只读程序（rg 的 --pre 例外，见 rgPreFlag；find 例外，
+ * 它的 -exec 能跑任意命令，所以不进这份名单，维持原判定路径）。
+ * 2026-11-30 真机 dogfooding：`rg -n -C 10 "智能审批" page.html` 的 -C 被当成
+ * python -C 一类的执行性参数弹成 4 档卡——这些程序的普通旗标没有执行面，不该问。
+ */
+const READONLY_STRICT_PROGRAMS = new Set(["cat", "ls", "rg", "grep", "pwd", "echo", "head", "tail", "wc", "sed"]);
 
 /** 参数形态判定：-c / --eval / -e / -Command 等等于任意执行。 */
 export function executableArgMarkers(argv: readonly string[]): string[] {
@@ -171,20 +178,40 @@ export function execArgVerdict(
     if (typeof obj["args"] === "string") argv.push(obj["args"]);
   }
 
-  let markers: string[] = [];
+  let shellMarkers: string[] = [];
   if (command !== "") {
     const parsed = tokenizeCommand(command);
-    markers = parsed.markers;
+    shellMarkers = parsed.markers;
     if (program === "" && parsed.tokens.length > 0) program = parsed.tokens[0] as string;
     argv = [...argv, ...parsed.tokens.slice(program === (parsed.tokens[0] as string) && program !== "" ? 1 : 0)];
   }
   const execMarkers = executableArgMarkers(argv);
-  markers = [...markers, ...execMarkers];
 
   const inWhitelist = isWhitelistedProgram(program, options);
-  const executableSyntax = markers.length > 0;
   const norm = normalizeProgramName(program);
+  // rg 的 --pre / --pre-glob 会真的起一个预处理进程，等于任意执行；其余旗标改不了这一点。
+  const rgPreFlag = norm === "rg" && argv.some((a) => /^--pre(-glob)?\b/.test(String(a)));
+  const gitReadonly = norm === "git" && argv.some((a) => GIT_READONLY_SUBCOMMANDS.has(a.toLowerCase()));
+  // 只读程序 + 整条命令没有 shell 级管道/重定向/命令替换 → 参数旗标不构成执行面，1 档。
+  const readonlyFastPath =
+    !rgPreFlag && shellMarkers.length === 0 && inWhitelist && (READONLY_STRICT_PROGRAMS.has(norm) || gitReadonly);
+  const markers = [...shellMarkers, ...execMarkers];
+  const executableSyntax = rgPreFlag || (!readonlyFastPath && markers.length > 0);
   const refuseIfUnclear = executableSyntax || !inWhitelist;
+
+  if (readonlyFastPath) {
+    return {
+      program: norm,
+      inWhitelist,
+      executableSyntax: false,
+      markers: [...new Set(markers)],
+      tier: 1,
+      decision: "allow_readonly",
+      reason: `程序 ${norm} 是只读查询类且命令无管道/重定向/命令替换，参数旗标不构成执行面，放行并记账`,
+      refuseIfUnclear: false,
+      argv,
+    };
+  }
 
   let tier: 1 | 2 | 4 = 4;
   let decision: ExecVerdict["decision"] = "ask_non_whitelist";

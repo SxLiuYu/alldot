@@ -400,6 +400,30 @@ test("execArgVerdict：白名单+干净参数才给 1/2 档；名单外程序 4 
   assert.equal(unknown.refuseIfUnclear, true);
 });
 
+test("execArgVerdict：只读程序的普通旗标不再弹 4 档（2026-11-30 真机 rg -C 误卡修复）", () => {
+  // 真机案例：rg -n -C 10 "智能审批" page.html 的 -C 被当成 python -C 一类的执行性参数
+  const rgCtx = execArgVerdict("rg", ["-n", "-C", "10", "智能审批", "build/ui/page.html"]);
+  assert.equal(rgCtx.tier, 1, JSON.stringify(rgCtx));
+  assert.equal(rgCtx.decision, "allow_readonly");
+  assert.equal(execArgVerdict("rg", ["-t", "md", "TODO"]).tier, 1);
+  assert.equal(execArgVerdict("cat", ["a.txt"]).tier, 1);
+  assert.equal(execArgVerdict("ls", ["-la"]).tier, 1);
+  assert.equal(execArgVerdict("", "rg 智能审批 src/ -C 3").tier, 1);
+  // rg --pre 真能起预处理进程，维持 4 档
+  const rgPre = execArgVerdict("rg", ["--pre", "xz -d", "x.gz"]);
+  assert.equal(rgPre.tier, 4, JSON.stringify(rgPre));
+  // shell 管道/重定向/命令替换照旧 4 档
+  assert.equal(execArgVerdict("", "rg x > out.txt").tier, 4);
+  assert.equal(execArgVerdict("", "rg x | wc -l").tier, 4);
+  assert.equal(execArgVerdict("", "cat $(find .)").tier, 4);
+  // find 不进严格只读名单，而且它本就不在白名单（自带 -delete/-exec，见本文件头注释）：一律 4 档
+  assert.equal(execArgVerdict("find", [".", "-exec", "rm", "{}", ";"]).tier, 4);
+  assert.equal(execArgVerdict("find", [".", "-name", "*.js"]).tier, 4);
+  // 执行性语法照旧 4 档
+  assert.equal(execArgVerdict("node", ["-e", "console.log(1)"]).tier, 4);
+  assert.equal(execArgVerdict("python", ["-c", "print(1)"]).tier, 4);
+});
+
 // ────────────────────────────────────────────────────────────────────────────
 // 4. 审批状态机：幂等、条件更新、TTL
 // ────────────────────────────────────────────────────────────────────────────
@@ -566,4 +590,21 @@ test("工作区：核对不了落 4 档 workspace_unknown；证明在外落 4 �
   assert.equal(execUnknown.tier, 4);
   assert.equal(execUnknown.rule, "workspace_unknown");
   assert.equal(execUnknown.judgeNeeded, false);
+});
+
+test("只读搜索里的危险词不误伤：rg 搜 post/delete/token 仍 1 档（2026-11-30 真机）", () => {
+  // 真机案例：rg -nl "post_close" . 的 post 命中 IRREVERSIBLE（发帖）被弹成 4 档
+  const post = judgeTier({ tool: "exec", action: "exec", args: { command: 'rg -nl "post_close" .' } });
+  assert.equal(post.tier, 1, `${post.tier}/${post.rule}`);
+  assert.equal(post.rule, "exec_readonly");
+
+  for (const cmd of ['rg -n "delete" src/', 'grep -r "token" .', 'rg -l "send_message" .', 'cat delete-me.txt']) {
+    const v = judgeTier({ tool: "exec", action: "exec", args: { command: cmd } });
+    assert.equal(v.tier, 1, `${cmd} → ${v.tier}/${v.rule}`);
+  }
+  // 写类命令/危险命令不受影响：rm 命中 DANGER，仍然 6 档拒
+  assert.equal(judgeTier({ tool: "exec", action: "exec", args: { command: "rm -rf build" } }).tier, 6);
+  // 读密码文件仍按身份钱交还人手（5 档），路径判定没被豁免
+  const pwd = judgeTier({ tool: "exec", action: "exec", args: { command: "cat password.txt" } });
+  assert.equal(pwd.tier, 5, `${pwd.tier}/${pwd.rule}`);
 });

@@ -189,3 +189,51 @@ test("autoPlan：里程碑数量上限（超过 5 个也全收，提示词约束
     f.cleanup();
   }
 });
+
+test("autoPlan：契约只有一件文件交付物 → 不拆，按契约建 1 个里程碑（2026-11-30）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "写一份说明文档" });
+    // test-helpers 的 declared_json 是固定的，这里补上契约
+    f.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({
+        workspace: "/tmp/ws",
+        contract: {
+          version: 1,
+          goal: "写说明",
+          constraints: [],
+          deliverables: [
+            { id: "d1", description: "说明文档", type: "file", path: "docs/说明.md", done_when: "文件存在且内容完整" },
+          ],
+        },
+      }),
+      taskId,
+    );
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"},{"title":"e","done_when":"f"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, false, "单交付物不该再去问模型拆解");
+    assert.equal(result.milestones.length, 1, "只建 1 个里程碑");
+    assert.match(result.milestones[0]!.title, /docs\/说明\.md/, "里程碑标题用契约里的路径");
+    assert.equal(listMilestones(f.db, taskId).length, 1, "账本里真的建了 1 个");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：无契约任务照旧交给模型拆 3-5 个", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "整理桌面文件并按月份归档" });
+    const result = await autoPlan(f.db, taskId, async () =>
+      '[{"title":"a","done_when":"a 完成"},{"title":"b","done_when":"b 完成"},{"title":"c","done_when":"c 完成"}]',
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 3, "没契约时照旧让模型拆");
+  } finally {
+    f.cleanup();
+  }
+});

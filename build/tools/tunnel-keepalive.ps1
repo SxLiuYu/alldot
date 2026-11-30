@@ -33,10 +33,13 @@ $stale = Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
     Where-Object { $_.CommandLine -match '18799:127\.0\.0\.1:8799' }
 foreach ($p in $stale) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
 
-# 3) 重连（-f 后台，ExitOnForwardFailure 让端口冲突时立刻退出而不是假活）
-& $sshExe -N -f -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 `
-    -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new `
-    -i $sshKey -R 127.0.0.1:18799:127.0.0.1:8799 $remote 2>$null
+# 3) 重连（Start-Process 分离 + 隐藏窗口。ExitOnForwardFailure 让端口冲突时立刻退出
+#    而不是假活。不用 -f：Windows OpenSSH 的 -f 不会真正后台化，ssh 挂在前台把本脚本
+#    卡死——2026-11-29 实测凌晨的实例这样挂了 8 小时）
+$sshArgs = '-N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15' +
+    ' -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new' +
+    ' -i "' + $sshKey + '" -R 127.0.0.1:18799:127.0.0.1:8799 ' + $remote
+Start-Process -FilePath $sshExe -ArgumentList $sshArgs -WindowStyle Hidden
 
 Start-Sleep -Seconds 2
 $verify = & $sshExe -o BatchMode=yes -o ConnectTimeout=8 -i $sshKey $remote `

@@ -37,6 +37,9 @@ export const DEFAULT_EXEC_WHITELIST: readonly string[] = Object.freeze([
   // 2026-11-27：真机上工人想数 routes.ts 有多少行，`wc` 被白名单拦了，只好改用 tail 一段段啃。
   // gate/exec.ts 的只读集合里本来就有 wc（判 1 档），白名单漏了它而已。
   "wc",
+  // 2026-11-30：sed 只放行读取形态——exec 手只实现 `sed -n 'N,Mp' 文件`，
+  // -i 等写用法在 validate 阶段直接拒。真机上模型想看「第 100-150 行」被白名单拦过。
+  "sed",
 ]);
 
 /**

@@ -23,7 +23,7 @@ import { beginStep, endStep, listMilestones, listSteps, putArtifact, updateMiles
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
-import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, type ModelTurn, type ModelComplete } from "./local-worker.ts";
+import { createLocalWorkerRuntime, createPoolModelComplete, DEFAULT_MODEL, ModelPoolError, type ModelTurn, type ModelComplete } from "./local-worker.ts";
 
 function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; practiceRoot: string; cleanup: () => void } {
   const t = makeTempDb();
@@ -43,13 +43,21 @@ function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; 
 }
 
 /** 按脚本吐回合的假模型；脚本用完就回「不再要工具」。 */
-function scripted(turns: ModelTurn[]): { complete: ModelComplete; seen: Array<{ tools: unknown[]; messages: number }> } {
-  const seen: Array<{ tools: unknown[]; messages: number }> = [];
+function scripted(turns: ModelTurn[]): {
+  complete: ModelComplete;
+  seen: Array<{ tools: unknown[]; messages: number; lastUser?: string; system?: string }>;
+} {
+  const seen: Array<{ tools: unknown[]; messages: number; lastUser?: string; system?: string }> = [];
   let i = 0;
   return {
     seen,
     complete: async ({ messages, tools }) => {
-      seen.push({ tools, messages: messages.length });
+      seen.push({
+        tools,
+        messages: messages.length,
+        lastUser: [...messages].reverse().find((m) => m.role === "user")?.content,
+        system: messages[0]?.role === "system" ? messages[0].content : undefined,
+      });
       const turn = turns[i];
       i += 1;
       return turn ?? { text: "做完了", toolCalls: [] };
@@ -808,6 +816,396 @@ test("delegate：子工人手里没有 delegate（只到一层）", async () => 
     await rt.waitForRun({ runId, timeoutMs: 5000 });
     const childNames = (seen[1]?.tools as Array<{ function: { name: string } }> | undefined)?.map((t) => t.function.name) ?? [];
     assert.deepEqual(childNames, ["practice"], "子工人的工具表里不该有 delegate");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("零动手收工守门：一句「做完了」但没动手 → 打回，真写了文件才放行", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "在练习夹写一个说明文件", state: "running" });
+    const { complete, seen } = scripted([
+      // 1) 模型没调工具就宣布完成 → 被守门打回
+      { text: "做完了。", toolCalls: [] },
+      // 2) 打回后真的动手写
+      { text: "好的，我现在写。", toolCalls: [{ id: "c1", name: "practice", arguments: JSON.stringify({ action: "write", path: "说明.txt", content: "你好" }) }] },
+      // 3) 动过手了，收工放行
+      { text: "写好了：说明.txt", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写一个说明文件" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 3, `收工→打回→动手→收工应该是 3 次模型调用，实际 ${seen.length}`);
+    assert.match(String(seen[1]?.lastUser ?? ""), /收工检查/, "打回的话要喂给模型");
+    assert.equal(existsSync(join(f.practiceRoot, "说明.txt")), true, "文件应该真写出来");
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_action'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 1, "打回要记一条账本事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("零动手收工守门：纯问答任务打回两次后放行，不无限转", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "1+1 等于几", state: "running" });
+    const { complete, seen } = scripted([
+      { text: "答案是 2。", toolCalls: [] },
+      { text: "确实是纯问答，无需动手：答案是 2。", toolCalls: [] },
+      { text: "无需动手，最终答案：2。", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "1+1 等于几" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 3, `打回上限 2 次：1 次收工 + 2 次打回 = 3 次模型调用，实际 ${seen.length}`);
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_action'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 2, "两次打回各记一条事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("零动手收工守门：pushback_no_action=false 时零动手收工照旧放行", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.pushback_no_action = false;
+    const taskId = createTask(f.db.db, { intent: "纯问答", state: "running" });
+    const { complete, seen } = scripted([
+      { text: "直接回答：2。", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "1+1 等于几" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 1, "关着守门：一次收工直接放行");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("零动手收工守门：delegate 派活算动手，父工人收工不被打回", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派活写文件" });
+    const fakeFiles = {
+      name: "files",
+      description: "工作区文件",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run(req: { action?: string; path?: string }) {
+        return {
+          ok: true, code: "ok" as const, text: `写入完成：${req.path ?? ""}`, taskId: parentId,
+          stepId: null, approvalId: null, tier: 2, rule: "test.allow", sideEffect: "replayable" as const,
+          resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      // 1) 父工人：派子任务
+      { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "把结论写进 out.txt，写完说一声" }) }] },
+      // 2) 子工人：调一次手
+      { text: "", toolCalls: [{ id: "c1", name: "files", arguments: JSON.stringify({ action: "write", path: "out.txt" }) }] },
+      // 3) 子工人：收工并给结论
+      { text: "写好了：out.txt，内容是结论", toolCalls: [] },
+      // 4) 父工人：拿到结论后收工（派活已算动手，不该被守门打回）
+      { text: "子任务写完了，我也收工", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeFiles as never],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 4, `父+子正好 4 次模型调用（父收工不被打回），实际 ${seen.length}`);
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_action'")
+      .all(parentId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "派过活的父任务不该有打回事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("全读不写守门：读了文件没写交付物 → 打回，真写出文件才放行", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, {
+      intent: "读 README.md 之后写一份 docs/摘要.md 总结要点",
+      state: "running",
+    });
+    const calls: Array<{ action?: string; path?: string }> = [];
+    const fakeFiles = {
+      name: "files",
+      description: "工作区文件",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run(req: { action?: string; path?: string }) {
+        calls.push({ action: req.action, path: req.path });
+        const isWrite = String(req.action) === "write";
+        return {
+          ok: true, code: "ok" as const, text: isWrite ? `写入完成：${req.path ?? ""}` : "（read 到的正文…）", taskId,
+          stepId: null, approvalId: null, tier: isWrite ? 2 : 1, rule: "test.allow",
+          sideEffect: isWrite ? "replayable" : "safe", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      // 1) 只读一步
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "README.md" }) }] },
+      // 2) 零写入就宣布完成 → 被交付检查打回
+      { text: "做完了，要点是……", toolCalls: [] },
+      // 3) 打回后真写出交付物
+      { text: "", toolCalls: [{ id: "w1", name: "files", arguments: JSON.stringify({ action: "write", path: "docs/摘要.md" }) }] },
+      // 4) 有写入记录了，收工放行
+      { text: "写好了：docs/摘要.md", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeFiles as never],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写摘要" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 4, `读→收工被打回→写→收工应是 4 次模型调用，实际 ${seen.length}`);
+    assert.match(String(seen[2]?.lastUser ?? ""), /交付检查/, "打回的话要喂给模型");
+    assert.ok(calls.some((c) => c.action === "write" && c.path === "docs/摘要.md"), "交付物要真写出来");
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_write'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 1, "打回要记一条账本事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("全读不写守门：纯分析意图零写入照旧放行，不打回", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "对比 1 和 2 哪个大，只要结论", state: "running" });
+    const fakeFiles = {
+      name: "files",
+      description: "工作区文件",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run() {
+        return {
+          ok: true, code: "ok" as const, text: "（读到的内容…）", taskId, stepId: null, approvalId: null,
+          tier: 1, rule: "test.allow", sideEffect: "safe", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "a.txt" }) }] },
+      { text: "结论：2 更大。", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeFiles as never],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "对比" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 2, "纯分析任务不该被交付检查拦");
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type LIKE 'worker_pushback%'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "不该有任何打回事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("跨轮已读短路：任务重排后再读同一文件不真执行，直接给上次内容（2026-11-30 适配 deepseek）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "读 README.md 后写 docs/摘要.md 总结要点", state: "running" });
+    const readPaths: string[] = [];
+    const fakeFiles = {
+      name: "files",
+      description: "工作区文件",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" }, overwrite: { type: "boolean" } } },
+      async run(req: { action?: string; path?: string; overwrite?: boolean }) {
+        const isRead = String(req.action) === "read";
+        if (isRead) readPaths.push(String(req.path ?? ""));
+        return {
+          ok: true, code: "ok" as const,
+          text: isRead ? "README 的正文：讲的是安装步骤和快速开始" : `写入完成：${req.path ?? ""}`,
+          taskId, stepId: null, approvalId: null, tier: isRead ? 1 : 2, rule: "test.allow",
+          sideEffect: isRead ? "safe" : "replayable", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const mk = (turns: ModelTurn[]) => createLocalWorkerRuntime({
+      db: f.db.db, config: f.config, complete: scripted(turns).complete,
+      handDeps: { judge: ALLOW_JUDGE }, extraHands: [fakeFiles as never], maxSteps: 6,
+    });
+
+    // ── 第 1 轮：读一次 + 写一次，正常收工 ──
+    const rt1 = mk([
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "README.md" }) }] },
+      { text: "", toolCalls: [{ id: "w1", name: "files", arguments: JSON.stringify({ action: "write", path: "docs/摘要.md" }) }] },
+      { text: "写好了", toolCalls: [] },
+    ]);
+    const run1 = await rt1.run({ sessionKey: `task:${taskId}`, message: "读后写" });
+    const res1 = await rt1.waitForRun({ runId: run1.runId, timeoutMs: 5000 });
+    assert.equal(res1.status, "ok", String(res1.error ?? ""));
+    assert.equal(readPaths.length, 1, "第 1 轮真读了一次");
+
+    // 模拟里程碑推进后重排：任务回到 running（本地 runtime 不管状态机，这一步只是语义）
+    // ── 第 2 轮（新 run）：再读同一文件 → 应短路，不再真执行 ──
+    const script2 = scripted([
+      { text: "", toolCalls: [{ id: "r2", name: "files", arguments: JSON.stringify({ action: "read", path: "README.md" }) }] },
+      { text: "", toolCalls: [{ id: "w2", name: "files", arguments: JSON.stringify({ action: "write", path: "docs/摘要.md", overwrite: true }) }] },
+      { text: "按已读内容写完", toolCalls: [] },
+    ]);
+    const rt2 = createLocalWorkerRuntime({
+      db: f.db.db, config: f.config, complete: script2.complete,
+      handDeps: { judge: ALLOW_JUDGE }, extraHands: [fakeFiles as never], maxSteps: 6,
+    });
+    const run2 = await rt2.run({ sessionKey: `task:${taskId}`, message: "接着写" });
+    const res2 = await rt2.waitForRun({ runId: run2.runId, timeoutMs: 5000 });
+    assert.equal(res2.status, "ok", String(res2.error ?? ""));
+
+    assert.equal(readPaths.length, 1, `第 2 轮的读应被短路，手不该再被调用（实际读了 ${readPaths.length} 次）`);
+    // 第 2 轮的提示词里要有已读清单
+    const sys2 = String(script2.seen[0]?.system ?? "");
+    assert.match(sys2, /已经读过下面这些文件|已经读过/, "提示词要列出已读清单");
+    assert.match(sys2, /README\.md/, "清单里要有具体文件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("模型调用超时 → 重试后成功（不再一次超时打死整个任务）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "写一个说明文件", state: "running" });
+    let attempts = 0;
+    const turns: ModelTurn[] = [
+      { text: "", toolCalls: [{ id: "c1", name: "practice", arguments: JSON.stringify({ action: "write", path: "说明.txt", content: "你好" }) }] },
+      { text: "写好了", toolCalls: [] },
+    ];
+    let i = 0;
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: async () => {
+        attempts += 1;
+        // 第一次调用抛瞬时超时，第二次正常走脚本
+        if (attempts === 1) throw new ModelPoolError("timeout", "This operation was aborted");
+        return turns[i++] ?? { text: "做完了", toolCalls: [] };
+      },
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.ok(attempts >= 3, `第一次超时+重试后应继续跑（至少 3 次调用），实际 ${attempts}`);
+    assert.equal(existsSync(join(f.practiceRoot, "说明.txt")), true, "重试后动作要真的执行完");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("模型调用 4xx → 不重试，直接失败（重试也没用）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "写文件", state: "running" });
+    let attempts = 0;
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: async () => {
+        attempts += 1;
+        throw new ModelPoolError("http", "模型池回了 401：invalid_api_key", 401);
+      },
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 3,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "error");
+    assert.equal(attempts, 1, `4xx 不该重试，实际调了 ${attempts} 次`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("工具名归一：模型喊 command → 按 exec 执行，不吃「没有这个工具」", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "看下目录", state: "running" });
+    const hits: string[] = [];
+    const fakeExec = {
+      name: "exec",
+      description: "假 exec，只记调用",
+      parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+      run: async (req: { params?: Record<string, unknown> }) => {
+        hits.push(String(req.params?.["cmd"] ?? ""));
+        return { ok: true, code: "ok", text: "（假 exec 执行了）" };
+      },
+    };
+    const { complete } = scripted([
+      { text: "", toolCalls: [{ id: "c1", name: "command", arguments: JSON.stringify({ cmd: "pwd" }) }] },
+      { text: "目录看完了", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 4,
+      extraHands: [fakeExec as never],
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "看下目录" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok");
+    assert.deepEqual(hits, ["pwd"], "command 应按 exec 的 schema 真跑一次");
+    // extraHands 是裸的 HandToolSpec（不走 runHandShell），账本本来就不落步骤；
+    // 这里钉的是「名字归一之后确实交给了 exec」，不是记账链路。
   } finally {
     f.cleanup();
   }
