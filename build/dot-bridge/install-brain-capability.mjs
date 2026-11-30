@@ -8,7 +8,7 @@
 //
 //   node build/dot-bridge/install-brain-capability.mjs                 # 只看计划
 //   node build/dot-bridge/install-brain-capability.mjs --apply         # 真的写
-//   node ... --state C:/Users/1/.dsh/bot/state.json --url http://127.0.0.1:8799/mcp
+//   node ... --state ~/.dsh/bot/state.json --url http://127.0.0.1:8799/mcp
 //
 // 装之前要做的（脚本无法代做）：
 //   1. 关掉 ds-bot；
@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const DEFAULTS = {
-  state: "C:/Users/1/.dsh/bot/state.json",
+  state: join(homedir(), ".dsh", "bot", "state.json"),
   tokenFile: join(homedir(), ".allbot", "dot", "bridge-token"),
   url: "http://127.0.0.1:8799/mcp",
   name: "brain",

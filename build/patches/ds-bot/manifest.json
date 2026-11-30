@@ -2,7 +2,7 @@
   "schema": "dot-ds-bot-patch-manifest/1",
   "version": "0.3.9",
   "target": {
-    "root": "C:/Users/1/.dsh/profiles/desktop/node_modules/ds-bot",
+    "root": "~/.dsh/profiles/desktop/node_modules/ds-bot",
     "file": "src/host/tools.js",
     "package": "package.json"
   },

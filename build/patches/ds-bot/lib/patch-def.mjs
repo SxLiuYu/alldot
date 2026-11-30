@@ -6,20 +6,24 @@
  * 本目录里的脚本默认只在 build/patches/ds-bot/ 内读写。
  */
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 
 export const VERSION = "0.3.9";
 
-// 目标文件（安装时才会用到，本目录脚本默认只读快照/不碰安装）
-export const TARGET_ROOT = "C:/Users/1/.dsh/profiles/desktop/node_modules/ds-bot";
+// 目标文件（安装时才会用到，本目录脚本默认只读快照/不碰安装）。
+// 路径按当前用户家目录算，不写死用户名（对外发布时别人机器上用户名不同）。
+const HOME = homedir().replace(/\\/g, "/");
+const DSH = `${HOME}/.dsh`;
+export const TARGET_ROOT = `${DSH}/profiles/desktop/node_modules/ds-bot`;
 export const TARGET_FILE = "src/host/tools.js";
 export const TARGET_PATH = `${TARGET_ROOT}/${TARGET_FILE}`;
 export const PACKAGE_PATH = `${TARGET_ROOT}/package.json`;
 
 // 协议路径（B.1 数据侧）
-export const MOUTH_POLICY_PATH = "C:/Users/1/.dsh/plugins/dot-bot-policy/policy.json";
-export const GUARD_LOG_PATH = "C:/Users/1/.dsh/bot/dot-guard.jsonl";
+export const MOUTH_POLICY_PATH = `${DSH}/plugins/dot-bot-policy/policy.json`;
+export const GUARD_LOG_PATH = `${DSH}/bot/dot-guard.jsonl`;
 // 口闸心跳： verify 第 4/5 道只看这个文件（施工时由打补丁脚本/看门狗写）
-export const HEARTBEAT_PATH = "C:/Users/1/.dsh/bot/dot-guard-heartbeat.json";
+export const HEARTBEAT_PATH = `${DSH}/bot/dot-guard-heartbeat.json`;
 
 // 标记对：三处业务标记对＋一处 fs-import 标记对，全部纳入 manifest 和 verify ①。
 // fs-import 块被抹掉时 policy.json 定制和 dot-guard.jsonl 日志会静默失效

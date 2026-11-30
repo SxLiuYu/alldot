@@ -10,7 +10,8 @@ import type { ZCodeCapability } from "./types.ts";
 /** 标准安装目录随机器变（LOCALAPPDATA）。 */
 function defaultInstallRoot(env: NodeJS.ProcessEnv): string {
   const localApp = env.LOCALAPPDATA;
-  return localApp ? join(localApp, "Programs", "ZCode") : "C:/Users/1/AppData/Local/Programs/ZCode";
+  // 回退也按当前用户的家目录算，不写死用户名（对外发布时别人机器上路径不同）。
+  return localApp ? join(localApp, "Programs", "ZCode") : join(homedir(), "AppData", "Local", "Programs", "ZCode");
 }
 
 /**
