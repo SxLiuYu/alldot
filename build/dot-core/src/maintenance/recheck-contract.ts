@@ -23,8 +23,8 @@ export function isRecheckable(reason: string | null): boolean {
   const r = reason ?? "";
   // paused：契约误伤（禁词把业务术语当占位骨架）
   if (r.includes("契约没完成")) return true;
-  // failed：步数耗尽但活可能已干完；这类才允许重验
-  if (/步还没收工/.test(r)) return true;
+  // failed：步数耗尽 / 模型调用中断，活可能已补完；这类才允许重验
+  if (/步还没收工/.test(r) || r.includes("模型调用失败")) return true;
   return false;
 }
 
@@ -47,7 +47,10 @@ export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckRe
       detail: `还有 ${report.outstanding.length} 个交付物、${brokenHard.length} 条硬约束没过`,
     };
   }
-  const origin = task.state === "paused" ? "原 paused 因禁词误伤" : "原 failed 因步数耗尽但交付已达标";
+  const origin =
+    task.state === "paused"
+      ? "原 paused 因禁词误伤"
+      : "原 failed 因会话中断但交付已达标";
   const reason = `契约重验通过：${report.deliverables.length} 个交付物齐全、硬约束全满足（${origin}）`;
   if (dry) return { taskId, action: "done", detail: `[dry] 将转 done：${reason}` };
   const after = setTaskState(db, taskId, "done", {
