@@ -218,6 +218,8 @@ test("启动断言：拿不到 api.config 就拒绝加载（fail-closed）", () 
 });
 
 test("context 段能解析：microcompact_threshold_tokens 覆盖默认，0 保持自动算", () => {
+  // 默认就是实测平衡点 24000（2026-11-30），新用户装上去直接拿到。
+  assert.equal(defaultConfig().context.microcompact_threshold_tokens, 24000);
   const parsed = parseConfig({ context: { microcompact_threshold_tokens: 24000 } });
   assert.equal(parsed.context.microcompact_threshold_tokens, 24000);
   // 其余 context 字段保持缺省

@@ -160,7 +160,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         microcompact_threshold_tokens: {
           type: "number",
           default: D.context.microcompact_threshold_tokens,
-          description: "清理旧工具结果的绝对阈值（token 估算）；0=按窗口自动算，设小值(如 24000)可压低长任务成本",
+          description: "清理旧工具结果的绝对阈值（token 估算）；默认 24000（实测平衡点），0=按窗口自动算",
         },
       },
     },
