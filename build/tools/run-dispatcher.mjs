@@ -112,11 +112,24 @@ const subagent = createLocalWorkerRuntime({
   },
 });
 
+/**
+ * 契约任务的默认硬规矩（2026-11-30 真机总结）。
+ *
+ * 这批 dogfooding 里，凡是任务描述写清「只读必要段落、用 rg/sed、禁用 python -c、
+ * 写完即收工」的都干净完成；写宽泛的「整理整个 app.py」就 74 步全在读、
+ * 90 万 token 翻船。把这些规矩固化在这里，不用每次靠派活的人记得手打。
+ * 只给带契约的任务加——纯问答/纯分析任务不该被逼着写文件。
+ */
+const CONTRACT_WORK_RULES =
+  "做事规矩：只读任务点名的必要段落，不要通读整个文件；用 rg -n 定位、sed -n 看段落、files 的 write 落盘；" +
+  "不要用 python -c（它要出请示卡，会把任务卡在等人批）；写完交付物就用一句话收工，不要再反复核对扩大搜索。";
+
 function dispatch(intent, workspace, contract, profile) {
+  const effectiveIntent = contract === null ? intent : `${intent}\n${CONTRACT_WORK_RULES}`;
   const declared = { ...(workspace === undefined ? {} : { workspace }) };
   if (contract !== null) declared.contract = contract;
   const task = createTask(db, {
-    intent,
+    intent: effectiveIntent,
     declared,
     source: "dispatch-cli",
     state: "queued",
@@ -133,6 +146,19 @@ function dispatch(intent, workspace, contract, profile) {
   }
   console.log("由常驻派发器领取执行（如果没有常驻进程在跑，先起一个）。");
   return task.id;
+}
+
+/**
+ * 把用户传的禁词模式收敛到「明确的偷懒标记」，避免误伤正常业务术语。
+ * 2026-11-30 真机：`--forbid-content 占位` 把正文里「停牌占位价」「SQL 占位符」
+ * 也判成未交付，两个写了 16KB 真内容的任务被误判 paused。
+ * 这里只对纯文字（没有正则元字符）做收敛；用户显式写正则则原样尊重。
+ */
+const VAGUE_FORBID_WORDS = ["占位", "待补", "待填", "TODO", "FIXME"];
+function normalizeForbid(raw) {
+  if (/[|()[\]{}*+?^$\\]/.test(raw)) return raw; // 已经是正则，别动
+  if (VAGUE_FORBID_WORDS.includes(raw)) return "TODO|FIXME|待补内容|内容待写|此处省略|略";
+  return raw;
 }
 
 /**
@@ -167,7 +193,7 @@ function parseContractArgs(argv) {
       if (typeof re !== "string" || re.trim() === "") throw new Error("--forbid-content 要给正则");
       const last = deliverables[deliverables.length - 1];
       if (last === undefined) throw new Error("--forbid-content 要跟在 --deliverable 后面");
-      last.content_forbid = re.trim();
+      last.content_forbid = normalizeForbid(re.trim());
     }
   }
   if (deliverables.length === 0) return null;
@@ -196,43 +222,56 @@ function serve() {
   process.on("SIGTERM", stop);
 }
 
-const argv = process.argv.slice(2);
-const mode = argv[0] === "dispatch" ? "dispatch" : "serve";
-if (mode === "dispatch") {
-  const intent = argv[1];
-  if (intent === undefined || intent.trim() === "") {
-    console.error(
-      '用法：run-dispatcher.mjs dispatch "要做的事" [--workspace D:/某目录] ' +
-        "[--deliverable docs/x.md] [--min-bytes 800] [--forbid-content 待补]",
-    );
-    process.exit(2);
+export { parseContractArgs, normalizeForbid, CONTRACT_WORK_RULES };
+
+/** 只在直接执行时跑；被测试 import 时只拿导出的纯函数。 */
+const invokedDirectly = (() => {
+  try {
+    return process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+  } catch {
+    return true;
   }
-  const workspaceIndex = argv.indexOf("--workspace");
-  const workspace = workspaceIndex >= 0 ? resolve(argv[workspaceIndex + 1]) : undefined;
-  if (workspace !== undefined && !existsSync(workspace)) {
-    console.error(`工作区不存在：${workspace}`);
-    process.exit(2);
-  }
-  // --profile cheap|balanced|strong：账本早就有档位字段，工人按档挑模型
-  //（PROFILE_MODELS.strong = glm-5.3-flash）。内容写作类任务用 strong。
-  let profile;
-  const profileIndex = argv.indexOf("--profile");
-  if (profileIndex >= 0) {
-    profile = String(argv[profileIndex + 1] ?? "").trim();
-    if (!["cheap", "balanced", "strong"].includes(profile)) {
-      console.error(`--profile 只认 cheap / balanced / strong，收到：${profile}`);
+})();
+
+if (invokedDirectly) {
+  const argv = process.argv.slice(2);
+  const mode = argv[0] === "dispatch" ? "dispatch" : "serve";
+  if (mode === "dispatch") {
+    const intent = argv[1];
+    if (intent === undefined || intent.trim() === "") {
+      console.error(
+        '用法：run-dispatcher.mjs dispatch "要做的事" [--workspace D:/某目录] ' +
+          "[--deliverable docs/x.md] [--min-bytes 800] [--forbid-content 待补]",
+      );
       process.exit(2);
     }
+    const workspaceIndex = argv.indexOf("--workspace");
+    const workspace = workspaceIndex >= 0 ? resolve(argv[workspaceIndex + 1]) : undefined;
+    if (workspace !== undefined && !existsSync(workspace)) {
+      console.error(`工作区不存在：${workspace}`);
+      process.exit(2);
+    }
+    // --profile cheap|balanced|strong：账本早就有档位字段，工人按档挑模型
+    //（PROFILE_MODELS.strong = glm-5.3-flash）。内容写作类任务用 strong。
+    let profile;
+    const profileIndex = argv.indexOf("--profile");
+    if (profileIndex >= 0) {
+      profile = String(argv[profileIndex + 1] ?? "").trim();
+      if (!["cheap", "balanced", "strong"].includes(profile)) {
+        console.error(`--profile 只认 cheap / balanced / strong，收到：${profile}`);
+        process.exit(2);
+      }
+    }
+    let contract = null;
+    try {
+      contract = parseContractArgs(argv.slice(2));
+    } catch (err) {
+      console.error(`契约参数有误：${err.message}`);
+      process.exit(2);
+    }
+    if (contract !== null) contract.goal = intent.trim().slice(0, 160);
+    dispatch(intent.trim(), workspace, contract, profile);
+  } else {
+    serve();
   }
-  let contract = null;
-  try {
-    contract = parseContractArgs(argv.slice(2));
-  } catch (err) {
-    console.error(`契约参数有误：${err.message}`);
-    process.exit(2);
-  }
-  if (contract !== null) contract.goal = intent.trim().slice(0, 160);
-  dispatch(intent.trim(), workspace, contract, profile);
-} else {
-  serve();
 }
