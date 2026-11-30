@@ -15,7 +15,7 @@
  */
 
 import { listSteps, getTask, getArtifact, type LedgerDb, type TaskRow } from "../ledger/index.ts";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { declaredWorkspaceOf } from "../hands/files.ts";
 
@@ -75,6 +75,13 @@ export interface ContractDeliverable {
   done_when: string;
   /** 绑定到哪个里程碑（seq 号）。不填 = 不归任何里程碑。 */
   milestone_seq?: number;
+  /**
+   * type="file" 的内容校验（2026-11-30 dogfooding 加）：存在 ≠ 交齐——真机出现过
+   * 文件建出来了、五个小节全是「待补：占位」就收工。min_bytes = 内容最少字节数；
+   * content_forbid = 内容不许匹配的正则（命中即未交付，典型是占位骨架）。
+   */
+  min_bytes?: number;
+  content_forbid?: string;
 }
 
 /** 完整的任务契约。存在 tasks.declared_json 的 `contract` 字段里。 */
@@ -381,6 +388,32 @@ export function checkContract(db: LedgerDb, taskId: string): ContractCheckReport
           }
         } else {
           note = `磁盘上没有 ${abs}`;
+        }
+        // 内容校验：文件存在、时间也对，仍可能是占位骨架（2026-11-30 真机：
+        // 交付文件 23 行全是「待补：占位」，任务判 done）。声明了 min_bytes 或
+        // content_forbid 的交付物，这里把内容也验一遍。
+        if (ok && (d.min_bytes !== undefined || (d.content_forbid !== undefined && d.content_forbid !== ""))) {
+          try {
+            const content = readFileSync(abs, "utf8");
+            const bytes = Buffer.byteLength(content, "utf8");
+            if (d.min_bytes !== undefined && bytes < d.min_bytes) {
+              ok = false;
+              note = `${abs} 只有 ${bytes} 字节，契约要求至少 ${d.min_bytes} 字节（像是没写完）`;
+            } else if (d.content_forbid !== undefined && d.content_forbid !== "") {
+              try {
+                if (new RegExp(d.content_forbid).test(content)) {
+                  ok = false;
+                  note = `${abs} 的内容命中禁止模式 /${d.content_forbid}/（像是占位骨架，没有实质内容）`;
+                }
+              } catch {
+                ok = false;
+                note = `content_forbid 正则写错了：/${d.content_forbid}/`;
+              }
+            }
+          } catch (err) {
+            ok = false;
+            note = `${abs} 读不到内容：${(err as Error).message}`;
+          }
         }
         completed = ok;
         evidence = note;

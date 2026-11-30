@@ -18,6 +18,16 @@
 
 下载发布包，解压后运行 `setup.exe`，按向导配置模型 API。
 
+从源码装（开发者路径）：克隆仓库后跑一键初始化，它会自动备份并配好 allbot.json、
+dot 配置、keeper-start.json，最后给出六组件红绿：
+
+```bat
+node build\tools\setup.mjs --check   :: 先只读检查
+node build\tools\setup.mjs           :: 全量装（幂等）
+```
+
+详细说明见 `build/dot-core/安装说明.md`（一键装失败时按手工路径逐项来）。
+
 ### 2. 配置模型
 
 alldot 支持任何 OpenAI 兼容接口：

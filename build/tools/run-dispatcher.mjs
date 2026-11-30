@@ -112,13 +112,66 @@ const subagent = createLocalWorkerRuntime({
   },
 });
 
-function dispatch(intent, workspace) {
-  const declared = workspace === undefined ? {} : { workspace };
-  const task = createTask(db, { intent, declared, source: "dispatch-cli", state: "queued" });
+function dispatch(intent, workspace, contract, profile) {
+  const declared = { ...(workspace === undefined ? {} : { workspace }) };
+  if (contract !== null) declared.contract = contract;
+  const task = createTask(db, {
+    intent,
+    declared,
+    source: "dispatch-cli",
+    state: "queued",
+    ...(profile !== undefined ? { profile } : {}),
+  });
   console.log(`已创建任务 ${task.id}（queued）：${intent.slice(0, 120)}`);
   if (workspace !== undefined) console.log(`  工作区：${workspace}`);
+  if (profile !== undefined) console.log(`  模型档：${profile}`);
+  if (contract !== null) {
+    console.log(`  契约：${contract.deliverables.length} 个交付物、${contract.constraints.length} 条硬约束——结算时逐项核对，缺一件任务转 paused`);
+    for (const d of contract.deliverables) {
+      console.log(`    - ${d.path}${d.min_bytes !== undefined ? `（≥${d.min_bytes} 字节）` : ""}${d.content_forbid !== undefined ? `（内容禁匹配 /${d.content_forbid}/）` : ""}`);
+    }
+  }
   console.log("由常驻派发器领取执行（如果没有常驻进程在跑，先起一个）。");
   return task.id;
+}
+
+/**
+ * 解析契约参数：--deliverable <相对路径>（可多次）、--min-bytes <n> 与
+ * --forbid-content <正则> 只作用于最近一个 --deliverable。
+ * 契约写进 declared_json.contract，结算时 settle.ts 会调 checkContract 逐项核对；
+ * file 交付物真查磁盘（存在 + 改时间 + 内容字节数 + 禁止模式）。
+ */
+function parseContractArgs(argv) {
+  const deliverables = [];
+  const constraints = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--deliverable") {
+      const path = argv[++i];
+      if (typeof path !== "string" || path.trim() === "") throw new Error("--deliverable 要给相对路径");
+      deliverables.push({
+        id: `deliverable-${deliverables.length + 1}`,
+        description: `文件 ${path.trim()} 已真实写出且内容完整`,
+        type: "file",
+        path: path.trim(),
+        done_when: `文件 ${path.trim()} 存在且内容完整`,
+      });
+    } else if (a === "--min-bytes") {
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n <= 0) throw new Error("--min-bytes 要给正整数");
+      const last = deliverables[deliverables.length - 1];
+      if (last === undefined) throw new Error("--min-bytes 要跟在 --deliverable 后面");
+      last.min_bytes = Math.floor(n);
+    } else if (a === "--forbid-content") {
+      const re = argv[++i];
+      if (typeof re !== "string" || re.trim() === "") throw new Error("--forbid-content 要给正则");
+      const last = deliverables[deliverables.length - 1];
+      if (last === undefined) throw new Error("--forbid-content 要跟在 --deliverable 后面");
+      last.content_forbid = re.trim();
+    }
+  }
+  if (deliverables.length === 0) return null;
+  return { version: 1, goal: "", constraints, deliverables };
 }
 
 function serve() {
@@ -148,7 +201,10 @@ const mode = argv[0] === "dispatch" ? "dispatch" : "serve";
 if (mode === "dispatch") {
   const intent = argv[1];
   if (intent === undefined || intent.trim() === "") {
-    console.error('用法：run-dispatcher.mjs dispatch "要做的事" [--workspace D:/某目录]');
+    console.error(
+      '用法：run-dispatcher.mjs dispatch "要做的事" [--workspace D:/某目录] ' +
+        "[--deliverable docs/x.md] [--min-bytes 800] [--forbid-content 待补]",
+    );
     process.exit(2);
   }
   const workspaceIndex = argv.indexOf("--workspace");
@@ -157,7 +213,26 @@ if (mode === "dispatch") {
     console.error(`工作区不存在：${workspace}`);
     process.exit(2);
   }
-  dispatch(intent.trim(), workspace);
+  // --profile cheap|balanced|strong：账本早就有档位字段，工人按档挑模型
+  //（PROFILE_MODELS.strong = glm-5.3-flash）。内容写作类任务用 strong。
+  let profile;
+  const profileIndex = argv.indexOf("--profile");
+  if (profileIndex >= 0) {
+    profile = String(argv[profileIndex + 1] ?? "").trim();
+    if (!["cheap", "balanced", "strong"].includes(profile)) {
+      console.error(`--profile 只认 cheap / balanced / strong，收到：${profile}`);
+      process.exit(2);
+    }
+  }
+  let contract = null;
+  try {
+    contract = parseContractArgs(argv.slice(2));
+  } catch (err) {
+    console.error(`契约参数有误：${err.message}`);
+    process.exit(2);
+  }
+  if (contract !== null) contract.goal = intent.trim().slice(0, 160);
+  dispatch(intent.trim(), workspace, contract, profile);
 } else {
   serve();
 }

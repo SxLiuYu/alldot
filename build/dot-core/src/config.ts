@@ -123,6 +123,13 @@ export interface DotCoreConfig {
      * 关着时 delegate 仍走原来的本机子工人，行为不变。
      */
     zcode_foreman: boolean;
+    /**
+     * 零动手收工守门：模型一句「做完了」但全程没执行过任何动手操作（手/practice/委托）
+     * 时，打回让它真做；最多打回 NO_ACTION_PUSHBACK_LIMIT 次，之后放行
+     * （纯问答/纯分析任务靠这条兜底，不会无限转）。默认开：
+     * 2026-11-29 真机复盘 deepseek-v4.1-flash 有时不调工具就宣布完成。
+     */
+    pushback_no_action: boolean;
   };
   /**
    * 本机工人的上下文预算治理（src/context/autocompact.ts，移植自 ZCode compact）。
@@ -214,8 +221,13 @@ export function defaultConfig(): DotCoreConfig {
       max_concurrent: 1,
       lock_ttl_ms: 900000,
       zcode_foreman: false,
+      pushback_no_action: true,
     },
-    context: { context_window: 200_000, autocompact_enabled: true, microcompact_enabled: true },
+    // 2026-11-30 修正：原来写 200000，但模型池里所有模型（deepseek-v4.1-flash /
+    // glm-5.3-flash）声明的 contextWindow 都是 131072。按 20 万算预算，auto compact
+    // 要到约 187K 才触发，而那之前模型就已经吃不下——长任务多半死在这里。
+    // 取 131072 作默认，按真实窗口算「阈值 − 13K buffer」。
+    context: { context_window: 131_072, autocompact_enabled: true, microcompact_enabled: true },
     practice: { root: null },
     say: { enabled: false },
     notify: {
@@ -496,6 +508,10 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "session_timeout_ms",
       "max_concurrent",
       "lock_ttl_ms",
+      // 2026-11-29 补：interface 与 schema 里都有 zcode_foreman，这里漏了放行，
+      // 配置文件里写它会报「未知字段」（写进配置等于永远开不了）。
+      "zcode_foreman",
+      "pushback_no_action",
     ]);
     if (d["enabled"] !== undefined) out.dispatch.enabled = boolAt(`${path}.dispatch.enabled`, d["enabled"]);
     if (d["interval_ms"] !== undefined) {
@@ -519,6 +535,12 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (out.dispatch.lock_ttl_ms < out.dispatch.interval_ms) {
       fail(`${path}.dispatch.lock_ttl_ms`, "不能小于 interval_ms（否则锁会比扫描间隔先过期）");
+    }
+    if (d["zcode_foreman"] !== undefined) {
+      out.dispatch.zcode_foreman = boolAt(`${path}.dispatch.zcode_foreman`, d["zcode_foreman"]);
+    }
+    if (d["pushback_no_action"] !== undefined) {
+      out.dispatch.pushback_no_action = boolAt(`${path}.dispatch.pushback_no_action`, d["pushback_no_action"]);
     }
   }
 

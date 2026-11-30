@@ -20,6 +20,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import { DEFAULT_EXEC_WHITELIST, normalizeProgramName } from "../gate/policy.ts";
@@ -34,12 +35,186 @@ import {
 import { PracticeError } from "./practice.ts";
 import { declaredWorkspaceOf } from "./files.ts";
 
+/**
+ * Windows 上没有独立 exe 的 unix 只读命令，内置实现（2026-11-30 真机）：
+ * `spawn pwd ENOENT` / `spawn ls ENOENT` / `spawn head ENOENT`——模型按 bash 习惯
+ * 用这些命令，实际是 Git Bash 的内置命令，Windows PATH 里没有。工人只能看到
+ * 「程序跑不起来」，白白多花几步。这里直接实现这几条最常用的只读命令。
+ * 不作为时返回 null，走正常 spawn。
+ */
+function builtinReadonlyCommand(
+  program: string,
+  args: readonly string[],
+  cwd: string,
+  cwdRel: string,
+): HandActResult | null {
+  const norm = normalizeProgramName(program);
+  // 路径必须在工作区内（与 spawn 同一口径）。
+  const resolveIn = (p: string): string => {
+    const abs = isAbsolute(p) ? resolve(p) : resolve(cwd, p);
+    const root = resolve(cwd);
+    if (abs !== root && !abs.startsWith(root + sep)) {
+      throw new PracticeError("outside_root", `路径在工作区外：${p}`);
+    }
+    return abs;
+  };
+  const numFlag = (): number => {
+    const i = args.findIndex((a) => a === "-n" || a === "--lines");
+    const raw = i >= 0 ? Number(args[i + 1]) : NaN;
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 10;
+  };
+
+  if (norm === "pwd") {
+    return { data: { cmd: "pwd", cwd: cwdRel, exit_code: 0, stdout: cwdRel }, summary: `$ pwd（在 ${cwdRel}）\n${cwdRel}` };
+  }
+  if (norm === "ls") {
+    const target = args.find((a) => !a.startsWith("-")) ?? ".";
+    const abs = resolveIn(target);
+    const entries = readdirSync(abs, { withFileTypes: true }).map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
+    const text = entries.join("\n") || "(空目录)";
+    return { data: { cmd: `ls ${target}`, cwd: cwdRel, exit_code: 0, stdout: text }, summary: `$ ls ${target}\n${text}` };
+  }
+  if (norm === "head" || norm === "tail") {
+    const n = numFlag();
+    // 通配符展开后可能一次给多个文件（`head -n 5 docs/*.md`）：按文件分段给，
+    // 不能只取最后一个——那样模型看到的是「静默只给一份」，它分不清是文件太少还是工具坏了。
+    const files = args.filter((a) => !a.startsWith("-") && !/^\d+$/.test(a));
+    if (files.length === 0) throw new PracticeError("bad_action", `${program} 要带文件路径`);
+    const sections = files.map((file) => {
+      const abs = resolveIn(file);
+      const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+      // 文件末尾的换行会 split 出一个空元素：tail 取最后 N 行时会只拿到这个空串。
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      const picked = norm === "head" ? lines.slice(0, n) : lines.slice(Math.max(0, lines.length - n));
+      return { file, body: picked.join("\n") };
+    });
+    const text =
+      sections.length === 1
+        ? (sections[0] as { body: string }).body
+        : sections.map((s) => `==> ${s.file} <==\n${s.body}`).join("\n\n");
+    return {
+      data: { cmd: `${program} ${files.join(" ")}`, cwd: cwdRel, exit_code: 0, stdout: text },
+      summary: `$ ${program} ${files.join(" ")}（前/后 ${n} 行）\n${text}`,
+    };
+  }
+  if (norm === "cat") {
+    // cat 也是 Git Bash 内置命令，Windows PATH 里没有独立 exe（真机 spawn cat ENOENT）。
+    const files = args.filter((a) => !a.startsWith("-"));
+    if (files.length === 0) throw new PracticeError("bad_action", "cat 要带文件路径");
+    const parts = files.map((f) => {
+      const abs = resolveIn(f);
+      return readFileSync(abs, "utf8");
+    });
+    const text = parts.join("\n");
+    const clipped = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）` : text;
+    return { data: { cmd: `cat ${files.join(" ")}`, cwd: cwdRel, exit_code: 0, stdout: clipped }, summary: `$ cat ${files.join(" ")}\n${clipped || "(空文件)"}` };
+  }
+  if (norm === "grep") {
+    // grep 同理（真机 spawn grep ENOENT）。只实现最常用形态：
+    // grep [-n] [-F] [-e] 模式 文件 [文件…]，大小写敏感、按行匹配。
+    const showLineNo = args.includes("-n");
+    const literal = args.includes("-F");
+    let pattern = "";
+    let fileArgs: string[] = [];
+    const eIdx = args.findIndex((a) => a === "-e");
+    if (eIdx >= 0) {
+      pattern = args[eIdx + 1] ?? "";
+      fileArgs = args.filter((a, i) => i !== eIdx && i !== eIdx + 1 && !a.startsWith("-"));
+    } else {
+      const positional = args.filter((a) => !a.startsWith("-"));
+      pattern = positional[0] ?? "";
+      fileArgs = positional.slice(1);
+    }
+    if (pattern === "" || fileArgs.length === 0) {
+      throw new PracticeError("bad_action", "grep 要用 `grep [-n] 模式 文件` 的形式");
+    }
+    // grep 默认是 BRE：`\|` 是「或」、`\(` 是分组。转成 JS 正则的等价写法，
+    // 否则 `grep -n "^def \|^func "` 会被当成字面量，永远匹配不到（2026-11-30 真机）。
+    let re: RegExp | null = null;
+    if (!literal) {
+      const jsPattern = pattern
+        .replace(/\\\|/g, "|")
+        .replace(/\\\(/g, "(")
+        .replace(/\\\)/g, ")")
+        .replace(/\\\{/g, "{")
+        .replace(/\\\}/g, "}");
+      try {
+        re = new RegExp(jsPattern);
+      } catch {
+        throw new PracticeError("bad_action", `grep 的模式不是合法正则：${pattern}。要按字面找请加 -F`);
+      }
+    }
+    const hits: string[] = [];
+    for (const f of fileArgs) {
+      const abs = resolveIn(f);
+      const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] as string;
+        const match = re === null ? line.includes(pattern) : re.test(line);
+        if (match) hits.push(showLineNo ? `${i + 1}:${line}` : line);
+      }
+    }
+    const text = hits.join("\n");
+    const clipped = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）` : text;
+    return {
+      data: { cmd: `grep ${args.join(" ")}`, cwd: cwdRel, exit_code: hits.length > 0 ? 0 : 1, stdout: clipped },
+      summary: `$ grep ${args.join(" ")}\n${clipped || "（没找到匹配）"}`,
+    };
+  }
+  if (norm === "sed") {
+    // 只支持读取形态：`sed -n 'N,Mp' 文件` / `sed -n 'Np' 文件`。
+    // 写形态（-i、s///）在这里直接拒——白名单放它只为了读取行范围。
+    if (!args.includes("-n")) {
+      throw new PracticeError("bad_action", "sed 只支持读取行范围：`sed -n '100,150p' 文件`；改文件请用 files 的 write");
+    }
+    const script = args.find((a) => !a.startsWith("-")) ?? "";
+    const file = args.filter((a) => !a.startsWith("-"))[1];
+    if (file === undefined) throw new PracticeError("bad_action", "sed 要带文件路径");
+    if (!/^(\d+)(,(\d+))?p$/.test(script)) {
+      throw new PracticeError("bad_action", `sed 只认「打印第 N 行/第 N 到 M 行」：${script}。例：sed -n '100,150p' 文件`);
+    }
+    const range = /^(\d+)(,(\d+))?p$/.exec(script)!;
+    const from = Number(range[1]);
+    const to = range[3] !== undefined ? Number(range[3]) : from;
+    const abs = resolveIn(file);
+    const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const picked = lines.slice(Math.max(0, from - 1), Math.max(0, to));
+    const text = picked.join("\n");
+    return {
+      data: { cmd: `sed -n '${script}' ${file}`, cwd: cwdRel, exit_code: 0, stdout: text },
+      summary: `$ sed -n '${script}' ${file}（第 ${from}-${to} 行）\n${text || "(这个范围没有内容)"}`,
+    };
+  }
+  if (norm === "wc") {
+    // 多文件也要认（`wc -l docs/*.md` 展开后是一串文件）：逐个给行数再给合计。
+    const files = args.filter((a) => !a.startsWith("-"));
+    if (files.length === 0) throw new PracticeError("bad_action", "wc 要带文件路径");
+    const rows = files.map((file) => {
+      const abs = resolveIn(file);
+      const content = readFileSync(abs, "utf8");
+      const lineCount = content === "" ? 0 : content.split(/\r?\n/).length - (content.endsWith("\n") ? 1 : 0);
+      return { file, lineCount };
+    });
+    const total = rows.reduce((sum, r) => sum + r.lineCount, 0);
+    const text =
+      rows.length === 1
+        ? `${(rows[0] as { lineCount: number }).lineCount} ${(rows[0] as { file: string }).file}`
+        : `${rows.map((r) => `${r.lineCount} ${r.file}`).join("\n")}\n${total} 合计`;
+    return { data: { cmd: `wc -l ${files.join(" ")}`, cwd: cwdRel, exit_code: 0, stdout: text }, summary: `$ wc -l ${files.join(" ")}\n${text}` };
+  }
+  return null;
+}
+
 export const EXEC_TOOL_NAME = "exec";
 
 export const EXEC_TOOL_DESCRIPTION =
-  "在工作区里跑一条命令（跑测试、跑构建、看 git 状态）。不带 shell：不要用管道、重定向、&&；" +
-  "可执行程序必须在白名单里（git/node/npm/npx/pnpm/yarn/tsc/eslint/prettier/rg/ls/cat/head/tail/pwd/echo/grep/python）。" +
-  "cwd 写工作区内的相对路径。只读命令（git status/diff/log、ls、cat、grep）直接跑；会改东西的命令要人批。";
+  "在工作区里跑一条命令（跑测试、跑构建、看 git 状态、读代码）。不带 shell：不要用重定向、&&；" +
+  "管道只支持看头尾/数行（`某命令 | head -n 50`、`| tail -n 50`、`| wc -l`），其它后处理（sort/uniq/xargs）请拆开跑。" +
+  "可执行程序必须在白名单里（git/node/npm/npx/pnpm/yarn/tsc/eslint/prettier/rg/ls/cat/head/tail/pwd/echo/grep/wc/sed/python）。" +
+  "看代码的常用写法（都能直接用）：`cat 文件` 看全文、`rg 关键词 目录` 搜索、`sed -n '100,150p' 文件` 看指定行段、" +
+  "`head -n 50 文件`/`tail -n 50 文件` 看头尾、`wc -l 文件` 数行。这些只读命令直接跑；会改东西的命令要人批。" +
+  "通配符会替你展开：`rg 关键词 backend/*.py`、`cat docs/*.md` 都能用（引号里的模式不展开，`rg -g '*.py'` 照旧传给 rg）。";
 
 export const EXEC_TOOL_PARAMETERS = {
   type: "object",
@@ -57,7 +232,11 @@ export const EXEC_TOOL_PARAMETERS = {
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 300_000;
-const MAX_OUTPUT_CHARS = 6000;
+// 命令输出给模型看的上限（2026-11-30 从 6000 提到 24000）：
+// 6000 字符只够约 3000 汉字，读一个 8500 字符的源码文件会被截掉后半段——
+// 模型看不到全貌就会反复用不同命令再读，白白烧步数（第七轮 45 次 exec 里很大一部分是来回读）。
+// 24K 字符约 6K tokens，相对 131072 的上下文窗口是安全余量。
+const MAX_OUTPUT_CHARS = 24_000;
 
 interface ExecContext {
   /** 工作区绝对路径。 */
@@ -99,8 +278,235 @@ export function splitCommand(cmd: string): string[] {
   return out;
 }
 
-/** 命令里出现这些字符就当「想用 shell 语法」，直接拒——我们没有 shell。 */
-const SHELL_SYNTAX = /[|&;<>`$]|\$\(/;
+/**
+ * 只检测**引号外**的 shell 元字符（2026-11-30 真机）：
+ * grep/rg 的正则几乎都用 `|` 表示「或」，`grep -n "^def \|^    def"`、
+ * `rg "a|b" .`、`python -c "a;b"` 里的符号都是字面参数，不是 shell 语法。
+ * 旧的正则检测把这类命令一律拒掉（第八轮 15 次 skipped 全是这个），
+ * 模型只好换个写法再撞一次。
+ */
+function hasShellSyntaxOutsideQuotes(cmd: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i] as string;
+    if (quote !== null) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (c === "$" && cmd[i + 1] === "(") return true;
+    if ("|&;<>`$".includes(c)) return true;
+  }
+  return false;
+}
+
+/**
+ * 模型最常写的「取头尾/数行」管道：`<cmd> | head -n N` / `tail -n N` / `wc -l`。
+ * 2026-11-30 真机：一条任务里 10 步栽在这类管道上（`rg x . | head -20`），
+ * 每次都被当 shell 语法拒，模型再换个写法撞一次。head/tail/wc 是纯后处理，
+ * 不需要 shell——这里解析出左侧命令，act 执行完自己截取。
+ * 左侧再含任何 shell 语法、或右侧不是 -n N 形态，一律返回 null（照旧拒）。
+ */
+function parsePipelineShorthand(cmd: string): { left: string; op: "head" | "tail" | "wc"; n: number } | null {
+  const m = /^(.*?)\s+?\|\s*(head|tail|wc)(.*)$/.exec(cmd);
+  if (m === null) return null;
+  const left = (m[1] ?? "").trim();
+  const op = m[2] as "head" | "tail" | "wc";
+  const rest = (m[3] ?? "").trim();
+  // 用引号感知的判断：left 里的 `rg "a|b"` 那个 | 是正则的「或」，不是管道。
+  if (left === "" || hasShellSyntaxOutsideQuotes(left)) return null;
+  let n = 10;
+  if (rest !== "") {
+    const nm = /^(?:-n\s*|-)(\d+)$/.exec(rest);
+    if (nm === null) {
+      // wc -l / -c / -w / -m 也放行（只数行数的最常用）
+      if (op === "wc" && /^-[lwcm]$/.test(rest)) return { left, op, n: 0 };
+      return null;
+    }
+    n = Number(nm[1]);
+  }
+  return { left, op, n: Number.isFinite(n) && n > 0 ? n : 10 };
+}
+
+/**
+ * 通配符自己展开（2026-11-30 真机）：
+ * 模型按 bash 习惯写 `rg -n "daily" backend/*.py`，这里不经过 shell，
+ * `*` 原样传给 rg → `IO error ... os error 123`，它只好换个写法再撞。
+ * 只对只读程序、只对**引号外**、不像选项值的 token 展开，且严格限制在工作区内。
+ * `-g/--glob/-e` 后面那类 token 是程序自己的模式，不展开。
+ */
+const GLOB_PATTERN_OPTS = new Set(["-g", "--glob", "--iglob", "--iglob-case-insensitive", "-e", "--regexp", "-f", "--file"]);
+const GLOB_MAX_HITS = 200;
+/** 只给这些只读程序展开通配符：它们不会因为多收几个路径而写盘。 */
+const GLOB_PROGRAMS = new Set(["cat", "ls", "rg", "grep", "head", "tail", "wc", "sed"]);
+
+interface CommandToken {
+  text: string;
+  quoted: boolean;
+}
+
+/** 拆 token，但保留「这个 token 原来有没有引号」——决定要不要展开通配符。 */
+function tokenizeKeepingQuotes(cmd: string): CommandToken[] {
+  const out: CommandToken[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let has = false;
+  let quoted = false;
+  for (const ch of cmd.trim()) {
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+      quoted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        out.push({ text: cur, quoted });
+        cur = "";
+        has = false;
+        quoted = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) out.push({ text: cur, quoted });
+  return out;
+}
+
+/** 单个路径段的正则：`*` 任意、`?` 单字，其余字面。 */
+function segmentRegex(seg: string): RegExp {
+  let re = "";
+  for (const ch of seg) {
+    if (ch === "*") re += "[^/]*";
+    else if (ch === "?") re += "[^/]";
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`, process.platform === "win32" ? "i" : "");
+}
+
+/**
+ * 展开一个通配符模式，返回**相对 cwd** 的命中路径；展开不了（绝对路径、含 ..、不是通配符）返回 null。
+ * 目录太大/命中太多都截断，不递归（模型写的都是 `backend/*.py` 这种单层）。
+ */
+function expandGlob(pattern: string, cwd: string): string[] | null {
+  if (!/[*?]/.test(pattern)) return null;
+  const norm = pattern.replace(/\\/g, "/");
+  if (norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) return null;
+  const segs = norm.split("/").filter((s) => s !== "" && s !== ".");
+  if (segs.length === 0 || segs.includes("..")) return null;
+
+  let frontier: string[] = [""]; // 相对 cwd 的已展开前缀
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i] as string;
+    const isLast = i === segs.length - 1;
+    const re = /[*?]/.test(seg) ? segmentRegex(seg) : null;
+    const next: string[] = [];
+    for (const prefix of frontier) {
+      const dirAbs = prefix === "" ? cwd : resolve(cwd, prefix);
+      if (re === null) {
+        next.push(prefix === "" ? seg : `${prefix}/${seg}`);
+        continue;
+      }
+      let entries: Array<{ name: string; isDirectory: () => boolean }> = [];
+      try {
+        entries = readdirSync(dirAbs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (e.name.startsWith(".")) continue; // 和 bash 默认一致：`*` 不匹配隐藏文件
+        if (!re.test(e.name)) continue;
+        if (!isLast && !e.isDirectory()) continue;
+        const rel = prefix === "" ? e.name : `${prefix}/${e.name}`;
+        next.push(rel);
+        if (next.length >= GLOB_MAX_HITS) break;
+      }
+      if (next.length >= GLOB_MAX_HITS) break;
+    }
+    frontier = next;
+    if (frontier.length === 0) return [];
+  }
+  // 后面还有其他参数时，目录不是有效「文件」，过滤掉（`backend/*.py` 不会命中目录）
+  return frontier;
+}
+
+/**
+ * 把命令里引号外的通配符 token 换成展开后的相对路径。
+ * 返回 null 表示没有改动；`unmatched` 收集一个都没匹配上的模式（给模型看得懂的话）。
+ */
+function expandGlobsInCommand(
+  cmd: string,
+  cwd: string,
+): { cmd: string; unmatched: string[]; hints: string[] } | { cmd: null; unmatched: string[]; hints: string[] } {
+  const toks = tokenizeKeepingQuotes(cmd);
+  if (toks.length < 2) return { cmd: null, unmatched: [], hints: [] };
+  const program = normalizeProgramName((toks[0] as CommandToken).text);
+  if (!GLOB_PROGRAMS.has(program)) return { cmd: null, unmatched: [], hints: [] };
+
+  const out: string[] = [];
+  const unmatched: string[] = [];
+  const hints: string[] = [];
+  let changed = false;
+  for (let i = 0; i < toks.length; i += 1) {
+    const t = toks[i] as CommandToken;
+    const prev = i > 0 ? (toks[i - 1] as CommandToken).text.toLowerCase() : "";
+    const looksLikeGlob =
+      i > 0 &&
+      !t.quoted &&
+      /[*?]/.test(t.text) &&
+      !t.text.startsWith("-") &&
+      !t.text.startsWith("!") &&
+      !GLOB_PATTERN_OPTS.has(prev);
+    if (!looksLikeGlob) {
+      out.push(t.quoted && /\s/.test(t.text) ? `"${t.text}"` : t.text);
+      continue;
+    }
+    const hits = expandGlob(t.text, cwd);
+    if (hits === null) {
+      out.push(t.text);
+      continue;
+    }
+    if (hits.length === 0) {
+      unmatched.push(t.text);
+      // 给模型看目录里到底有什么，省得它再猜一个后缀撞一次（第十轮 `backend/*.vbs`）。
+      const slash = t.text.lastIndexOf("/");
+      const dir = slash >= 0 ? t.text.slice(0, slash) : ".";
+      try {
+        const names = readdirSync(dir === "." ? cwd : resolve(cwd, dir), { withFileTypes: true })
+          .filter((e) => e.isFile())
+          .slice(0, 12)
+          .map((e) => e.name);
+        if (names.length > 0) hints.push(`${dir} 目录里实际有：${names.join("、")}`);
+      } catch {
+        // 目录本身不存在就不给建议，让 bad_action 的原话说明一切。
+      }
+      out.push(t.text);
+      continue;
+    }
+    changed = true;
+    for (const h of hits) out.push(/\s/.test(h) ? `"${h}"` : h);
+  }
+  return { cmd: changed ? out.join(" ") : null, unmatched, hints };
+}
+
+/** 把命令输出按管道后处理（head/tail/wc）截一遍。 */
+function trimByPipe(text: string, pipe: { op: "head" | "tail" | "wc"; n: number }): string {
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (pipe.op === "wc") return String(lines.length);
+  if (pipe.op === "head") return lines.slice(0, pipe.n).join("\n");
+  return lines.slice(Math.max(0, lines.length - pipe.n)).join("\n");
+}
 
 /** 命令从哪个参数来：`cmd` 为主，`command` 与 `argv` 数组也认（模型各写各的）。 */
 export function commandOf(req: HandRequest): string {
@@ -142,8 +548,28 @@ const execSpec: HandSpec<ExecContext> = {
   badActionText: "exec 只支持 action=run",
 
   prepare(_deps, task, _action, req) {
+    // 管道降级（2026-11-30）：在 validate/gateInput 之前把 `cmd | head -n N`
+    // 改写成 cmd，并把截取方式记在 params.__pipe 上。改写后闸门看到的是左命令，
+    // 判档更准（不至于被管道吓成 4 档），act 执行完自己截取。
+    const originalCmd = commandOf(req);
+    const pipe = parsePipelineShorthand(originalCmd);
+    if (pipe !== null && req.params !== undefined && typeof req.params === "object") {
+      const params = req.params as Record<string, unknown>;
+      params["cmd"] = pipe.left;
+      params["__pipe"] = { op: pipe.op, n: pipe.n, original: originalCmd };
+    }
     try {
-      return { ok: true, ctx: contextOf(_deps, task, req) };
+      const ctx = contextOf(_deps, task, req);
+      // 通配符展开：`rg -n "daily" backend/*.py` 这类写法在无 shell 环境里是死路。
+      // 只读程序 + 引号外 token 才展开，展开结果仍是工作区内相对路径。
+      const globbed = expandGlobsInCommand(commandOf(req), ctx.cwd);
+      if (req.params !== undefined && typeof req.params === "object") {
+        const params = req.params as Record<string, unknown>;
+        if (globbed.cmd !== null) params["cmd"] = globbed.cmd;
+        if (globbed.unmatched.length > 0) params["__glob_unmatched"] = globbed.unmatched;
+        if (globbed.hints.length > 0) params["__glob_hints"] = globbed.hints;
+      }
+      return { ok: true, ctx };
     } catch (err) {
       if (err instanceof PracticeError) return { ok: false, code: err.code === "workspace_missing" ? "workspace_missing" : "failed", text: err.message };
       throw err;
@@ -153,9 +579,23 @@ const execSpec: HandSpec<ExecContext> = {
   validate(_action, req) {
     const cmd = commandOf(req);
     if (cmd === "") return { code: "bad_action", text: "exec 需要 cmd（要跑的命令），例如 {\"cmd\":\"node --test\"}" };
-    if (SHELL_SYNTAX.test(cmd)) {
+    const unmatched = (req.params as Record<string, unknown> | undefined)?.["__glob_unmatched"];
+    if (Array.isArray(unmatched) && unmatched.length > 0) {
+    const pats = unmatched.map((p) => String(p)).join("、");
+    const hintsRaw = (req.params as Record<string, unknown> | undefined)?.["__glob_hints"];
+    const hints = Array.isArray(hintsRaw) ? hintsRaw.map((h) => String(h)) : [];
+    return {
+      code: "bad_action",
+      text:
+        `通配符 ${pats} 在工作区里一个文件都没匹配到。这里不经过 shell，通配符是我们自己展开的：` +
+        `先 \`ls 目录\` 看真实文件名，或者把模式写宽一点（例如 \`backend/*.py\` 换成 \`backend\` + rg 的 -g '*.py'）。` +
+        (hints.length > 0 ? `\n${hints.join("\n")}` : ""),
+    };
+    }
+    if (hasShellSyntaxOutsideQuotes(cmd)) {
       // 光说「不行」模型会换个写法再撞一次。真机上它想的是 `cat x | head`、`rg y | wc -l`。
       // 所以直接给替代写法：一次只跑一条，要看头尾/数行就单独跑。
+      // 引号内的 `|`、`;`（正则与 -c 代码）不算 shell 语法，上面那个函数已经放过。
       return {
         code: "bad_action",
         text:
@@ -197,9 +637,40 @@ const execSpec: HandSpec<ExecContext> = {
 
   act(_action, req, ctx): Promise<HandActResult> {
     const cmd = commandOf(req);
+    // prepare 里识别出的管道后处理（`cmd | head -n N`）。
+    const pipeInfo = (() => {
+      const p = req.params as Record<string, unknown> | undefined;
+      const raw = p?.["__pipe"];
+      if (raw !== null && typeof raw === "object") {
+        const r = raw as { op?: string; n?: number; original?: string };
+        if ((r.op === "head" || r.op === "tail" || r.op === "wc") && typeof r.n === "number") {
+          return { op: r.op as "head" | "tail" | "wc", n: r.n, original: typeof r.original === "string" ? r.original : cmd };
+        }
+      }
+      return null;
+    })();
     const argv = splitCommand(cmd);
     const program = argv[0] as string;
     const args = argv.slice(1);
+    // Windows 上没有独立 exe 的只读命令（pwd/ls/head/tail/wc）走内置实现：
+    // 直接 spawn 会 ENOENT，模型只看到「程序跑不起来」。
+    try {
+      const builtin = builtinReadonlyCommand(program, args, ctx.cwd, ctx.cwdRel);
+      if (builtin !== null) {
+        if (pipeInfo === null) return Promise.resolve(builtin);
+        const builtinData =
+          builtin.data !== null && typeof builtin.data === "object"
+            ? (builtin.data as Record<string, unknown>)
+            : {};
+        const trimmed = trimByPipe(String(builtinData["stdout"] ?? ""), pipeInfo);
+        return Promise.resolve({
+          data: { ...builtinData, cmd: pipeInfo.original, stdout: trimmed },
+          summary: `$ ${pipeInfo.original}（自动执行 ${cmd} 后截取）\n${trimmed || "(没有输出)"}`,
+        });
+      }
+    } catch (err) {
+      return Promise.reject(err instanceof PracticeError ? err : new PracticeError("unexpected", (err as Error).message));
+    }
     const rawTimeout = Number(req.params?.["timeout_ms"]);
     const timeout = Math.min(
       MAX_TIMEOUT_MS,
@@ -239,6 +710,18 @@ const execSpec: HandSpec<ExecContext> = {
           merged.length > MAX_OUTPUT_CHARS
             ? `${merged.slice(0, MAX_OUTPUT_CHARS)}\n…（输出太长，只留前 ${MAX_OUTPUT_CHARS} 字符）`
             : merged;
+        // 「没找到」不是失败（2026-11-30 真机）：rg/grep 没匹配时退出码 1、没有输出，
+        // 这是正常结果。原来按 command_failed 报，模型以为工具坏了，反复换搜索词重试
+        // （一条任务里 12 次 exec 失败有 9 次是这种）。
+        const searchTool = ["rg", "grep"].includes(normalizeProgramName(program));
+        if (failed && searchTool && exitCode === 1 && stderr.trim() === "") {
+          const empty = `（没找到匹配：${cmd}）`;
+          resolvePromise({
+            data: { cmd, cwd: ctx.cwdRel, exit_code: 1, stdout: "" },
+            summary: `$ ${cmd}（在 ${ctx.cwdRel}）\n${empty}\n没找到匹配不等于命令出错：这个文件/目录里确实没有这部分内容，换个关键词或换个思路。`,
+          });
+          return;
+        }
         if (failed) {
           rejectPromise(
             new PracticeError(
@@ -251,8 +734,11 @@ const execSpec: HandSpec<ExecContext> = {
           return;
         }
         resolvePromise({
-          data: { cmd, cwd: ctx.cwdRel, exit_code: 0, stdout: clipped },
-          summary: `$ ${cmd}（在 ${ctx.cwdRel}）\n${clipped || "(没有输出)"}`,
+          data: { cmd: pipeInfo === null ? cmd : pipeInfo.original, cwd: ctx.cwdRel, exit_code: 0, stdout: pipeInfo === null ? clipped : trimByPipe(clipped, pipeInfo) },
+          summary:
+            pipeInfo === null
+              ? `$ ${cmd}（在 ${ctx.cwdRel}）\n${clipped || "(没有输出)"}`
+              : `$ ${pipeInfo.original}（自动执行 ${cmd} 后截取）\n${trimByPipe(clipped, pipeInfo) || "(没有输出)"}`,
         });
       };
 

@@ -218,6 +218,10 @@
           "zcode_foreman": {
             "type": "boolean",
             "default": false
+          },
+          "pushback_no_action": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -227,7 +231,7 @@
         "properties": {
           "context_window": {
             "type": "number",
-            "default": 200000
+            "default": 131072
           },
           "autocompact_enabled": {
             "type": "boolean",

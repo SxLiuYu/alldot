@@ -9,10 +9,17 @@
 // 「网关 Key」页新建一把，再用 --api-key 传进来」。
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 
-const CFG = "C:/Users/1/.allbot/allbot.json";
-const PLUGIN_DIR = "C:/Users/1/Documents/研究/dot/build/dot-core";
-const PRACTICE_ROOT = "C:/Users/1/Documents/练习";
+// 路径默认按本机写死（2026-11-25 装机实测值），但允许环境变量覆盖：
+// 别的机器 clone 到哪里都能装，setup.mjs 一键装也靠这两个变量传进来。
+const HOME = (process.env.ALLDOT_HOME ?? homedir()).replace(/\\/g, "/").replace(/\/$/, "");
+const CFG = `${HOME}/.allbot/allbot.json`;
+const REPO_ROOT = (process.env.ALLDOT_REPO_ROOT ?? dirname(dirname(dirname(fileURLToPath(import.meta.url))))).replace(/\\/g, "/");
+const PLUGIN_DIR = `${REPO_ROOT}/build/dot-core`;
+const PRACTICE_ROOT = (process.env.ALLDOT_PRACTICE_ROOT ?? `${HOME}/Documents/练习`).replace(/\\/g, "/");
 const checkOnly = process.argv.includes("--check");
 const apiKeyIdx = process.argv.indexOf("--api-key");
 const apiKeyArg = apiKeyIdx >= 0 ? (process.argv[apiKeyIdx + 1] ?? "") : "";
@@ -121,10 +128,10 @@ if (!existsSync(PRACTICE_ROOT)) {
   mkdirSync(PRACTICE_ROOT, { recursive: true });
   console.log("建了练习文件夹：", PRACTICE_ROOT);
 }
-mkdirSync("C:/Users/1/.allbot/dot", { recursive: true });
-const dotCfgPath = "C:/Users/1/.allbot/dot/config.json";
+mkdirSync(`${HOME}/.allbot/dot`, { recursive: true });
+const dotCfgPath = `${HOME}/.allbot/dot/config.json`;
 if (!existsSync(dotCfgPath)) {
-  const example = JSON.parse(readFileSync("C:/Users/1/Documents/研究/dot/build/dot-core/config.example.json", "utf8"));
+  const example = JSON.parse(readFileSync(`${REPO_ROOT}/build/dot-core/config.example.json`, "utf8"));
   example.practice = example.practice || {};
   example.practice.root = PRACTICE_ROOT;
   writeFileSync(dotCfgPath, JSON.stringify(example, null, 2) + "\n", "utf8");

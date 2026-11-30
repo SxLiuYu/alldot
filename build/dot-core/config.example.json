@@ -64,7 +64,8 @@
     "session_timeout_ms": 600000,
     "max_concurrent": 1,
     "lock_ttl_ms": 900000,
-    "zcode_foreman": false
+    "zcode_foreman": false,
+    "pushback_no_action": true
   },
   "practice": {
     "root": null
@@ -97,7 +98,7 @@
     "max_tts_chars": 450
   },
   "context": {
-    "context_window": 200000,
+    "context_window": 131072,
     "autocompact_enabled": true,
     "microcompact_enabled": true
   }

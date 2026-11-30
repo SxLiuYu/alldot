@@ -9,12 +9,13 @@
  *   injection_suspected 的计数（0 也列出来，证明「没发生」也是被观测的）
  * - 失败原因 Top：state_reason 聚合，只看 failed
  *
- * 用法：node build/tools/daily-report.mjs [--days 7] [--db <路径>] [--json] [--push-feishu]
- * 只读打开账本；--push-feishu 把日报推到飞书群机器人（webhook 地址优先用参数，
+ * 用法：node build/tools/daily-report.mjs [--days 7] [--db <路径>] [--json] [--save] [--push-feishu [地址]]
+ * 只读打开账本；--save 把日报存到 ~/.allbot/dot/reports/<日期>.md（定时任务用）；
+ * --push-feishu 把日报推到飞书群机器人（webhook 地址优先用参数，
  * 没给就读 dot-core 配置里的 notify.feishu_webhook），发送格式与桥的推送完全一致。
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,7 +24,7 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_DB = join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 
 function parseArgv(argv, env = process.env) {
-  const out = { days: 7, db: DEFAULT_DB, json: false, pushFeishu: env.FEISHU_WEBHOOK ?? "" };
+  const out = { days: 7, db: DEFAULT_DB, json: false, save: false, pushFeishu: env.FEISHU_WEBHOOK ?? "" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--days") out.days = Math.max(1, Number.parseInt(argv[++i] ?? "7", 10) || 7);
@@ -31,6 +32,7 @@ function parseArgv(argv, env = process.env) {
     else if (arg === "--db") out.db = argv[++i] ?? out.db;
     else if (arg.startsWith("--db=")) out.db = arg.slice(5);
     else if (arg === "--json") out.json = true;
+    else if (arg === "--save") out.save = true;
     else if (arg === "--push-feishu") out.pushFeishu = argv[++i] ?? "";
     else if (arg.startsWith("--push-feishu=")) out.pushFeishu = arg.slice(15);
     else {
@@ -234,6 +236,17 @@ function main() {
   }
   if (args.json) console.log(JSON.stringify(report.data, null, 2));
   else console.log(report.markdown);
+  if (args.save) {
+    // 定时任务用：日报按天落盘，另存一份 daily-latest 方便脚本取最新。
+    // 目录在 ~/.allbot/dot/reports/（账本旁边，不进仓库）。
+    const dir = join(homedir(), ".allbot", "dot", "reports");
+    mkdirSync(dir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const file = join(dir, `${today}.md`);
+    writeFileSync(file, report.markdown + "\n", "utf8");
+    writeFileSync(join(dir, "daily-latest.md"), report.markdown + "\n", "utf8");
+    console.log(`已保存：${file}`);
+  }
   if (args.pushFeishu !== "") {
     void pushViaFeishu(report.markdown, args.pushFeishu).then((pushed) => {
       console.log(`飞书推送：${pushed.ok ? "已发" : `没发出去（${pushed.detail}）`}`);

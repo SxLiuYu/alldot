@@ -352,7 +352,13 @@ export function judgeTier(input: GateInput): TierVerdict {
   });
 
   const execArgs = splitExecArgs(exec);
-  const labels = labelText(input, args, exec.program, execArgs.label);
+  // 只读命令（exec 判档 1）的参数只当「搜索目标/文件名」看，不参与危险/不可逆/
+  // 范围词匹配。2026-11-30 真机：`rg -nl "post_close" .` 里的 post 命中 IRREVERSIBLE
+  // （发帖）词表，一条纯搜索被弹成 4 档审批；搜 "delete"/"token" 同理会被拦成 6 档。
+  // 安全面不变：只读程序本身改不了东西；写类命令的 exec 判档不会是 1（rm 等不在白名单）。
+  // 身份/钱仍按路径判（pathText 保留），读 password.txt 照样 5 档。
+  const readonlyExecCommand = isExecTool && exec.tier === 1;
+  const labels = labelText(input, args, exec.program, readonlyExecCommand ? [] : execArgs.label);
   const paths = pathText(input, args, execArgs.path);
 
   // 0) DENY 名单。配置外新出现的工具默认在拒的范围（B.1 白名单口径）。

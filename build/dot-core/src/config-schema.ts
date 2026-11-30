@@ -131,6 +131,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.dispatch.zcode_foreman,
           description: "编码类 delegate 优先交给 ZCode 工头（guarded + 钩子桥 + 同一本账）；默认关，关着走本机子工人",
         },
+        pushback_no_action: {
+          type: "boolean",
+          default: D.dispatch.pushback_no_action,
+          description: "零动手收工守门：全程没执行过任何动手操作就宣布完成时打回重做（最多 2 次，之后放行）；默认开",
+        },
       },
     },
     context: {
