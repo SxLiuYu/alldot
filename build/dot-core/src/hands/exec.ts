@@ -249,7 +249,9 @@ function builtinReadonlyCommand(
     };
   }
   if (norm === "sed") {
-    // 只支持读取形态：`sed -n 'N,Mp' 文件` / `sed -n 'Np' 文件`。
+    // 只支持读取形态：`sed -n 'N,Mp' 文件` / `sed -n 'Np' 文件`，
+    // 也支持分号多段 `sed -n '1,30p;200,300p' 文件`（模型读大文件的常用写法，
+    // 2026-12-01 真机因不支持白耗两步）。
     // 写形态（-i、s///）在这里直接拒——白名单放它只为了读取行范围。
     if (!args.includes("-n")) {
       throw new PracticeError("bad_action", "sed 只支持读取行范围：`sed -n '100,150p' 文件`；改文件请用 files 的 write");
@@ -257,20 +259,33 @@ function builtinReadonlyCommand(
     const script = args.find((a) => !a.startsWith("-")) ?? "";
     const file = args.filter((a) => !a.startsWith("-"))[1];
     if (file === undefined) throw new PracticeError("bad_action", "sed 要带文件路径");
-    if (!/^(\d+)(,(\d+))?p$/.test(script)) {
-      throw new PracticeError("bad_action", `sed 只认「打印第 N 行/第 N 到 M 行」：${script}。例：sed -n '100,150p' 文件`);
+    const rangeRe = /^(\d+)(?:,(\d+))?p$/;
+    const parts = script.split(";");
+    if (parts.length === 0 || parts.some((p) => !rangeRe.test(p))) {
+      throw new PracticeError("bad_action", `sed 只认「打印第 N 行/第 N 到 M 行」，多段用分号隔开：${script}。例：sed -n '100,150p' 文件 或 sed -n '1,30p;200,300p' 文件`);
     }
-    const range = /^(\d+)(,(\d+))?p$/.exec(script)!;
-    const from = Number(range[1]);
-    const to = range[3] !== undefined ? Number(range[3]) : from;
     const abs = resolveIn(file);
     const lines = readFileSync(abs, "utf8").split(/\r?\n/);
     if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-    const picked = lines.slice(Math.max(0, from - 1), Math.max(0, to));
-    const text = picked.join("\n");
+    const chunks: string[] = [];
+    const labels: string[] = [];
+    for (const part of parts) {
+      const range = rangeRe.exec(part)!;
+      const from = Number(range[1]);
+      const to = range[2] !== undefined ? Number(range[2]) : from;
+      if (!(from > 0) || to < from) {
+        throw new PracticeError("bad_action", `sed 行范围不对：${part}（起始行要大于 0，结束行不小于起始行）`);
+      }
+      chunks.push(lines.slice(Math.max(0, from - 1), Math.max(0, to)).join("\n"));
+      labels.push(`${from}-${to}`);
+    }
+    const text =
+      chunks.length === 1
+        ? (chunks[0] as string)
+        : chunks.map((c, i) => `# 第 ${labels[i]} 行\n${c}`).join("\n");
     return {
       data: { cmd: `sed -n '${script}' ${file}`, cwd: cwdRel, exit_code: 0, stdout: text },
-      summary: `$ sed -n '${script}' ${file}（第 ${from}-${to} 行）\n${text || "(这个范围没有内容)"}`,
+      summary: `$ sed -n '${script}' ${file}（第 ${labels.join("、")} 行）\n${text || "(这个范围没有内容)"}`,
     };
   }
   if (norm === "wc") {
@@ -300,6 +315,7 @@ export const EXEC_TOOL_DESCRIPTION =
   "管道只支持看头尾/数行/看行段（`某命令 | head -n 50`、`| tail -n 50`、`| wc -l`、`| sed -n '1,120p'`），其它后处理（sort/uniq/xargs）请拆开跑。" +
   "可执行程序必须在白名单里（git/node/npm/npx/pnpm/yarn/tsc/eslint/prettier/rg/ls/cat/head/tail/pwd/echo/grep/wc/sed/python）。" +
   "看代码的常用写法（都能直接用）：`cat 文件` 看全文、`rg 关键词 目录` 搜索、`sed -n '100,150p' 文件` 看指定行段、" +
+  "大文件一次看多段用 `sed -n '1,30p;200,300p' 文件`（分号隔开）、" +
   "`head -n 50 文件`/`tail -n 50 文件` 看头尾、`wc -l 文件` 数行。这些只读命令直接跑；会改东西的命令要人批。" +
   "通配符会替你展开：`rg 关键词 backend/*.py`、`cat docs/*.md` 都能用（引号里的模式不展开，`rg -g '*.py'` 照旧传给 rg）。";
 

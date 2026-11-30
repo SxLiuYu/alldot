@@ -608,3 +608,30 @@ test("只读搜索里的危险词不误伤：rg 搜 post/delete/token 仍 1 档�
   const pwd = judgeTier({ tool: "exec", action: "exec", args: { command: "cat password.txt" } });
   assert.equal(pwd.tier, 5, `${pwd.tier}/${pwd.rule}`);
 });
+
+test("裸「结算」不再误伤技术文档路径；真金流词照旧交人（2026-12-01 真机）", () => {
+  // 真机：写 docs/契约结算与重验-速览.md 被判 identity_money=5，任务卡住
+  const techDoc = judgeTier({
+    tool: "write",
+    action: "write",
+    args: { path: "docs/契约结算与重验-速览.md" },
+    inWorkspace: true,
+  });
+  assert.equal(techDoc.tier, 2, `技术文档 → ${techDoc.tier}/${techDoc.rule}`);
+  assert.equal(techDoc.rule, "workspace_write");
+
+  for (const intent of ["契约结算与重验", "任务结算规则", "结算错配修复"]) {
+    const v = judgeTier({ tool: "write", action: "write", args: { path: "a.md", intent }, inWorkspace: true });
+    assert.equal(v.tier, 2, `${intent} → ${v.tier}/${v.rule}`);
+  }
+
+  // 真正的钱操作仍有 支付/付款/登录/密码 覆盖，裸词移除不影响这些
+  for (const intent of ["支付订单", "付款确认", "登录后台", "输入密码"]) {
+    const v = judgeTier({ tool: "write", action: "write", args: { path: "a.md", intent }, inWorkspace: true });
+    assert.equal(v.tier, 5, `${intent} → ${v.tier}/${v.rule}`);
+    assert.equal(v.rule, "identity_money");
+  }
+  // 带钱主语的复合词也命中
+  const fund = judgeTier({ tool: "write", action: "write", args: { path: "a.md", intent: "资金结算" }, inWorkspace: true });
+  assert.equal(fund.tier, 5);
+});
