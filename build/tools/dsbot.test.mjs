@@ -242,13 +242,9 @@ test("repair --apply + ack：pristine 重插并真的落盘，verify ④ ⑤ 配
   assert.equal(r.verify.checks[2].ok, true);
 });
 
-test("dump-bot-tools：从 request/header 取 102 个名字", {
-  // fixture 是 ds-bot 的会话明文，故意不入 git（避免敏感信息入库）；本机没放这份
-  // 文件时这条只能跳过——2026-11-29 实测：文件缺失时它以前是必挂（0 !== 102）。
-  skip: existsSync(join(HERE, "fixtures", "dsbot-session.v4.jsonl"))
-    ? false
-    : "fixture dsbot-session.v4.jsonl 不在库里（会话明文不入 git）；要跑这条就把文件放回 build/tools/fixtures/",
-}, () => {
+test("dump-bot-tools：从 request/header 取 102 个名字", () => {
+  // fixture 是脱敏合成件：只有 request/header 里的 102 个工具名，无会话正文，
+  // 所以能入 git、CI 也跑（2026-11-30 补上，S1 基线要求 skipped=0）。
   const r = namesFromSessionFile(join(HERE, "fixtures", "dsbot-session.v4.jsonl"));
   assert.equal(r.length, 102);
   assert.deepEqual(r, TOOLS_102);
