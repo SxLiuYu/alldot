@@ -68,6 +68,10 @@ function findTsc() {
 
 function findTypeRoots() {
   if (process.env.TYPE_ROOTS) return process.env.TYPE_ROOTS;
+  // 本地 node_modules/@types 优先——CI 全新 clone 后就靠它。
+  // 本机那几个全局候选是历史遗留，留作兜底。
+  const local = join(ROOT, "node_modules", "@types");
+  if (existsSync(join(local, "node", "package.json"))) return local;
   const candidates = [
     "D:/AI项目/laopodada/laopodada-main/node_modules/@types",
     "/opt/runtime/nodejs/node_modules/@types",
