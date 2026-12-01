@@ -208,3 +208,80 @@ test("proactive：持久化触发器", () => {
     f.cleanup();
   }
 });
+
+// ── web_change（2026-12-01 补：之前是 TODO 空壳，永不再触发）────────────────
+
+function webFixture(initialBody: string) {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-web-"));
+  let body = initialBody;
+  let status = 200;
+  const fired: string[] = [];
+  const fetchImpl = (async () => ({
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => body,
+  })) as unknown as typeof fetch;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { fetchImpl },
+  );
+  monitor.add({
+    name: "网页监控", type: "web_change", enabled: true,
+    condition: { url: "https://example.com/watch" }, taskTemplate: "页面变了", cooldownSec: 0,
+  });
+  return {
+    monitor, fired, dir,
+    setBody: (v: string) => { body = v; },
+    setStatus: (v: number) => { status = v; },
+    cleanup: () => { monitor.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch {} },
+  };
+}
+
+test("proactive：web_change 首次抓取只记基线，不触发", async () => {
+  const f = webFixture("<html>v1</html>");
+  try {
+    await f.monitor.tick();
+    assert.equal(f.fired.length, 0, "刚加的触发器不该立刻派任务");
+    const t = f.monitor.list()[0];
+    assert.ok(t?.lastHash, "首次抓取要记下内容哈希作基线");
+  } finally { f.cleanup(); }
+});
+
+test("proactive：web_change 内容变了才触发，没变不触发", async () => {
+  const f = webFixture("<html>v1</html>");
+  try {
+    await f.monitor.tick(); // 基线
+    await f.monitor.tick(); // 没变
+    assert.equal(f.fired.length, 0);
+    f.setBody("<html>v2</html>");
+    await f.monitor.tick();
+    assert.deepEqual(f.fired, ["网页监控"], "内容变化要触发一次");
+    await f.monitor.tick(); // 又是同一个新内容
+    assert.equal(f.fired.length, 1, "同一版本不该重复触发");
+  } finally { f.cleanup(); }
+});
+
+test("proactive：web_change 抓取失败（非 2xx）不触发也不改基线", async () => {
+  const f = webFixture("<html>v1</html>");
+  try {
+    await f.monitor.tick(); // 基线 = v1
+    const baseline = f.monitor.list()[0]?.lastHash;
+    f.setStatus(500);
+    f.setBody("<html>error</html>");
+    await f.monitor.tick();
+    assert.equal(f.fired.length, 0, "500 不该触发");
+    assert.equal(f.monitor.list()[0]?.lastHash, baseline, "失败不该把基线换成错误页");
+  } finally { f.cleanup(); }
+});
+
+test("proactive：web_change 的 lastHash 持久化，重启后接着比", async () => {
+  const f = webFixture("<html>v1</html>");
+  try {
+    await f.monitor.tick();
+    const baseline = f.monitor.list()[0]?.lastHash;
+    // 新 monitor 读同一份文件（构造时不注入 fetch 也行，这里不会 tick）
+    const m2 = new ProactiveMonitor(async () => {}, join(f.dir, "triggers.json"));
+    assert.equal(m2.list()[0]?.lastHash, baseline, "哈希要写进 triggers.json");
+  } finally { f.cleanup(); }
+});
