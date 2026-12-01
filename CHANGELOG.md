@@ -5,13 +5,15 @@
 ## [未发布]
 
 ### 新增
-- 运维工具 `build/tools/reload-check.mjs`：只读比对核心源码 mtime 与网关启动时间，提示「改了 dot-core 要重启网关」，避免真机继续跑旧代码
+- 主动监控 `web_change` 触发器：之前是 TODO 空壳永不触发，现实现 fetch + SHA-256 内容对比（首次记基线、变化才触发、非 2xx 不改基线、哈希持久化），12 条测试
+- 文档 `docs/对标Muse待补项现状.md`：分清「代码已补」和「必须用户凭据/本人操作」，避免把测试全绿当成外部项已完成
 - 运维工具 `build/tools/approval-watch.mjs`：只读巡检当前卡住的审批（等待时长/关联任务状态/是否过 pending_until），支持 `--overdue` / `--json` / `--fail-if-pending`
 - 桥只读接口 `GET /dot/bridge/v1/self-improve`：暴露自我优化状态（开关/今日处置/最近提案）
 - 运维工具 `build/tools/recheck-contract.mjs`：重验「活干完但结算判错」的任务并合法转 done，支持 `--dry`
 - CI 纳入 S1–S27 离线门禁（排除真机偶发项 S23），防 S24/S27 这类长期腐化
 
 ### 修复
+- reload-check 改为扫整个 src：目录白名单漏了 proactive/memory/drift 等，改了这些源码会误报「不用重启」、真机继续跑旧代码（覆盖 62→125 个文件）
 - 闸门身份钱词表移除裸「结算」：写 `docs/契约结算与重验-速览.md` 这类技术文档不再被误判第 5 档交人，真金流仍有「支付/付款/登录/密码」覆盖
 - exec 手内置 sed 支持分号多段 `sed -n '1,30p;200,300p'`，读大文件不再因不支持白耗步数
 - exec 手超大输出改为累积前拦下并报 `output_too_large`，不再把 Node 字符串撑爆报 unexpected

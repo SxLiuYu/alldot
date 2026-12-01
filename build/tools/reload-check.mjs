@@ -16,7 +16,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CORE_DIRS = ["src/gate", "src/hands", "src/dispatch", "src/plan", "src/bridge"];
+// 扫整个 src，不再手工维护目录白名单：2026-12-01 踩过——改了 src/proactive/index.ts，
+// 但这里只列了 gate/hands/dispatch/plan/bridge，reload-check 误报「不用重启」，
+// 真机继续跑旧代码。运行时目录会新增（memory/drift/sentinel/selfimprove…），
+// 白名单一定会漏。只排除测试、声明文件和测试夹具目录。
+const EXCLUDED_DIRS = new Set(["__fixtures__", "fixtures", "test", "tests"]);
 const CORE_FILES = ["index.ts", "src/config.ts"];
 
 /** 递归收集核心运行时 .ts 文件。排除测试夹具，避免改测试误报。 */
@@ -27,11 +31,12 @@ export function collectCoreFiles(root = join(ROOT, "dot-core")) {
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       const full = join(dir, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith(".ts") && !e.name.endsWith(".test.ts") && !e.name.endsWith(".d.ts")) out.push(full);
+      if (e.isDirectory()) {
+        if (!EXCLUDED_DIRS.has(e.name)) walk(full);
+      } else if (e.name.endsWith(".ts") && !e.name.endsWith(".test.ts") && !e.name.endsWith(".d.ts")) out.push(full);
     }
   };
-  for (const d of [...new Set(CORE_DIRS)]) walk(join(root, d));
+  walk(join(root, "src"));
   for (const f of CORE_FILES) out.push(join(root, f));
   return [...new Set(out)].filter((p) => { try { statSync(p); return true; } catch { return false; } });
 }

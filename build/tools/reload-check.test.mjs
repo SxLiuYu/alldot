@@ -37,6 +37,11 @@ test("collectCoreFiles / latestCoreMtime：抓运行时文件，排除测试与�
     writeFileSync(join(root, "src", "gate", "keywords.ts"), "export {};\n", "utf8");
     writeFileSync(join(root, "src", "gate", "keywords.test.ts"), "test();\n", "utf8");
     writeFileSync(join(root, "src", "hands", "exec.ts"), "export {};\n", "utf8");
+    // 2026-12-01：白名单漏了 proactive，改了它却误报不用重启。补一条钉住。
+    mkdirSync(join(root, "src", "proactive"), { recursive: true });
+    writeFileSync(join(root, "src", "proactive", "index.ts"), "export {};\n", "utf8");
+    mkdirSync(join(root, "src", "mcp", "__fixtures__"), { recursive: true });
+    writeFileSync(join(root, "src", "mcp", "__fixtures__", "fake.ts"), "export {};\n", "utf8");
     const newer = Date.parse("2026-12-01T02:00:00Z");
     utimesSync(join(root, "src", "hands", "exec.ts"), newer / 1000, newer / 1000);
 
@@ -46,6 +51,8 @@ test("collectCoreFiles / latestCoreMtime：抓运行时文件，排除测试与�
     assert.ok(names.includes("exec.ts"));
     assert.ok(names.includes("index.ts"));
     assert.equal(names.includes("keywords.test.ts"), false, "测试文件不算运行时代码");
+    assert.ok(files.some((f) => f.replace(/\\/g, "/").includes("src/proactive/index.ts")), "proactive 必须扫到");
+    assert.equal(names.includes("fake.ts"), false, "fixture 目录不算运行时代码");
     assert.equal(latestCoreMtime(files), newer);
   } finally {
     rmSync(root, { recursive: true, force: true });

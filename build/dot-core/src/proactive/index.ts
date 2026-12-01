@@ -16,6 +16,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
@@ -44,6 +45,8 @@ export interface Trigger {
   cooldownSec: number;
   /** 上次触发时间 ISO。 */
   lastFired?: string;
+  /** web_change：上次抓到的内容哈希。首次抓取只记基线、不触发。 */
+  lastHash?: string;
   /** 创建时间。 */
   created_at: string;
 }
@@ -57,19 +60,31 @@ export interface MonitorConfig {
 
 // ── 监控器 ────────────────────────────────────────────────────────────────────
 
+export interface ProactiveMonitorOptions {
+  /** 测试用：替掉 fetch（真机用全局 fetch）。 */
+  fetchImpl?: typeof fetch;
+  /** 抓网页的超时毫秒，默认 15 秒。 */
+  fetchTimeoutMs?: number;
+}
+
 export class ProactiveMonitor {
   private readonly triggersPath: string;
   private triggers: Trigger[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly onTrigger: (trigger: Trigger) => Promise<void>;
   private running = new Set<string>();
+  private readonly doFetch: typeof fetch;
+  private readonly fetchTimeoutMs: number;
 
   constructor(
     onTrigger: (trigger: Trigger) => Promise<void>,
     triggersPath?: string,
+    opts: ProactiveMonitorOptions = {},
   ) {
     this.triggersPath = triggersPath ?? join(homedir(), ".allbot", "dot", "triggers.json");
     this.onTrigger = onTrigger;
+    this.doFetch = opts.fetchImpl ?? fetch;
+    this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 15_000;
     this.load();
   }
 
@@ -190,8 +205,25 @@ export class ProactiveMonitor {
       }
 
       case "web_change": {
-        // TODO: fetch URL 并对比 hash（先不实现网络请求，留接口）
-        return false;
+        const url = trigger.condition.url;
+        if (!url) return false;
+        let res: Response;
+        try {
+          res = await this.doFetch(url, { signal: AbortSignal.timeout(this.fetchTimeoutMs) });
+        } catch { return false; }
+        if (!res.ok) return false;
+        const body = await res.text();
+        const hash = createHash("sha256").update(body).digest("hex");
+        if (trigger.lastHash === undefined) {
+          // 首次抓取只记基线不触发：刚加的触发器不该立刻派一个任务。
+          trigger.lastHash = hash;
+          this.save();
+          return false;
+        }
+        if (trigger.lastHash === hash) return false;
+        trigger.lastHash = hash;
+        this.save();
+        return true;
       }
 
       default:
