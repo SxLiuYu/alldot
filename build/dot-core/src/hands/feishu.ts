@@ -259,11 +259,18 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       // 必须把该开哪个权限、去哪儿开说清楚，否则工人会一直重试、人也不知道卡在哪
       // （2026-11-25 实测：读日历通、建日程被拒，就是这个）。
       if (j.code === 99991672 || /scope/i.test(j.msg ?? "")) {
+        // 把飞书原话里方括号包着的 scope 名抠出来（例如 [calendar:calendar]），
+        // 让人照着这个名去开通，不用猜「读写权限」到底是哪一个。
+        const scopes = [...(j.msg ?? "").matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]).filter((s) => s.includes(":"));
+        const scopeText = scopes.length > 0 ? `要开通的具体权限：${scopes.join("、")}。` : "";
         throw new FeishuApiError(
           "scope_missing",
-          `飞书应用没开通这个操作要的权限：${j.msg ?? ""}。` +
-            "请到飞书开放平台这个应用的「权限管理」里开通 calendar 的读写权限并发布版本，" +
-            "否则读可以、写（建/取消日程）一律被拒。这一步只能人做。",
+          `飞书应用没开通这个操作要的权限：${j.msg ?? ""}。${scopeText}` +
+            "怎么开（都要你本人做，代码绕不过去）：" +
+            "① 打开飞书开放平台 open.feishu.cn → 开发者后台 → 找到这个应用（appId 见 ~/.allbot/allbot.json 的 channels.feishu）；" +
+            "② 权限管理 → 搜 calendar 或上面的权限名 → 申请开通对应权限；" +
+            "③ 版本管理与发布 → 新建一个版本并发布，等管理员审核通过、应用更新生效；" +
+            "④ 回 alldot 重新派这条任务。没发布版本前，读日历能通、建/取消日程一律被拒。" ,
         );
       }
       throw new FeishuApiError("api_error", `飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
