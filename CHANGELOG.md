@@ -5,7 +5,14 @@
 ## [未发布]
 
 ### 新增
+- 主动值班闭环完整实现：来源事件结构化出口与去重（第0期）、事项提取与相对日期解析（阶段A）、议程规划/飞书忙闲适配/coordinator/派发 handler 路由/审批续跑/建前查重/网页 diff 归一化（阶段B/C）。默认全关，只有 `config.proactive.agenda.enabled` 且触发器 `agenda.enabled` 才启用；写日历仍走现有第 4 档审批，不自动建日程
+- 主动值班闭环补齐五个缺口：邮件正文通过 `email read` 取真原文（list 不标已读）；飞书 `events` 支持 `page_size/page_token` 分页、忙闲适配循环拉全并过滤取消/拒绝；建日程审批卡展示来源/事项/时间/冲突/原文依据/操作六项；Planner 按重叠分钟数分档，完全冲突给两个备选、轻微重叠默认保留原时间写明冲突（`minorOverlapPolicy`/`minorOverlapMinutes` 可配）；网页完整原始正文按 hash 存 artifacts 可取回，截断只影响提取正文
+- 主动值班第 1 期阶段 A：`src/agenda/date-parser.ts` 解析“明天下午两点/下周三上午10点”等相对时间，信息不足或非法日期返回待确认；`src/agenda/matter-extractor.ts` 用模型提取事项，代码做 JSON 解析、字段校验、证据绑定和一次重试，正文按不可信数据包装，注入命中只记审计不执行
+- 主动值班闭环第 0 期基础设施：`ProactiveMonitor` 增加 `onSourceEvent` 结构化出口（邮件/网页正文、URL、UID、diff），模板路径保留；`SourceEventStore` 把来源事件按 `triggerId+sourceKey+contentHash` 去重，原文按 hash 存 artifacts，写事件带哈希链；账本导出 `queryEvents`/`getEvent`；配置增加 `proactive.agenda`（`autoCreate` 固定 false）。只在 `config.proactive.agenda.enabled` 且触发器 `agenda.enabled` 时启用，默认不改变旧行为
+- 邮箱手 `email`：list/read 只读 1 档（IMAP），send 纯文本 4 档请示卡（SMTP）；凭据从 `~/.allbot/dot/email.json` 读写分开设，未配置时如实说未配置，密码不进账本参数/日志/helper 输出
+- ProactiveMonitor 生产接线（之前是死代码）：默认关，`config.proactive.enabled=true` 才起；新增 email 触发器（首次记 UID 基线、新 UID 才派、每轮最多 5 封）、`{{uid}}/{{subject}}/{{from}}/{{date}}` 插值
 - 本地免费语音引擎：TTS 用 edge-tts、ASR 用 faster-whisper small（本机 CPU，hf-mirror 下载模型），无需 API key 或外部服务器；`config.voice.enabled=true` 即启用，没配 key 时自动回落本地，浏览器 Web Speech 仍是最后兜底
+
 - 主动监控 `web_change` 触发器：之前是 TODO 空壳永不触发，现实现 fetch + SHA-256 内容对比（首次记基线、变化才触发、非 2xx 不改基线、哈希持久化），12 条测试
 - 文档 `docs/对标Muse待补项现状.md`：分清「代码已补」和「必须用户凭据/本人操作」，避免把测试全绿当成外部项已完成
 - 运维工具 `build/tools/approval-watch.mjs`：只读巡检当前卡住的审批（等待时长/关联任务状态/是否过 pending_until），支持 `--overdue` / `--json` / `--fail-if-pending`
@@ -14,6 +21,12 @@
 - CI 纳入 S1–S27 离线门禁（排除真机偶发项 S23），防 S24/S27 这类长期腐化
 
 ### 修复
+- 桥审批拒绝/失效后任务能收口：手机点「拒绝」原只写 approvals/decisions，任务永远停在 awaiting_approval；现在桥答完调 `resumeAfterDecision`，调度器把 rejected/revoked 并入每轮补偿（幂等、有其他 pending 继续等），不另起状态机
+- Windows 停止统一走 `killGroup`（`taskkill /T /F`），健康超时、shutdown、组件循环不再用 `process.kill` 留下占端口的子进程；非 Windows 保留信号逻辑
+- keeper `/health` 不再被首次巡检阻塞：先监听再异步 spawn 巡检、不重叠、关停时终止在途子进程；巡检期间 healthy 状态由 body 如实给出
+- 独立执行器 `/execute` 改 fail-closed：缺 token 直接 503 `token_not_configured`，配了才校验 Bearer，`/health` 继续免鉴权；超时与 2 MiB 输出上限走完整配置链（`timeoutMs` / `maxOutputBytes`），请求只能调小、不能绕过实例上限，非法值回退配置默认值；超限报 `output_too_large`、超时报 `timeout`
+- 邮箱已读状态改从 IMAP `FETCH FLAGS` 读取，不再信 RFC822 头里的伪造 `Flags`；真实 Python helper 用本地假 IMAP 验证 list/read，不连真邮箱
+- 邮件触发器整轮巡检互斥，邮件列表不再跨轮共享；邮箱探针失败时记警告且不建基线，恢复后历史未读仍只记基线，不误派任务
 - reload-check 改为扫整个 src：目录白名单漏了 proactive/memory/drift 等，改了这些源码会误报「不用重启」、真机继续跑旧代码（覆盖 62→125 个文件）
 - 闸门身份钱词表移除裸「结算」：写 `docs/契约结算与重验-速览.md` 这类技术文档不再被误判第 5 档交人，真金流仍有「支付/付款/登录/密码」覆盖
 - exec 手内置 sed 支持分号多段 `sed -n '1,30p;200,300p'`，读大文件不再因不支持白耗步数
@@ -33,6 +46,7 @@
 - 安装器生成的 config 用 `practice.root` 而非旧顶层 `workspace`，新用户装完文件手不再被拒；显式写 microcompact 阈值 24000
 
 ### 文档
+- 修正三处过时描述：飞书写权限已开通并真机验证（建/查/取消 code 0），不再说「只有读权限 / scope_missing 卡住」；语音改为本地免费引擎（edge-tts + faster-whisper），不再说「必须配 `ALLDOT_VOICE_API_KEY` 才能开」；记忆提炼改为模型为主、规则兜底，不再说「只有规则提取、不是模型理解」。同步 `docs/alldot-features.md`、`docs/对标Muse待补项现状.md`、`docs/手机端与语音接入.md`、`docs/飞书日历权限开通.md`、`docs/外部依赖待补清单.md`
 - 补 `docs/真实使用指南.md`（六节）、`docs/契约重验工具.md`、`docs/契约结算与重验-速览.md`、`docs/dogfood-2026-12-01.md`（当晚真机踩坑与修复对照）、`docs/飞书日历权限开通.md`（建/取消日程的权限开通步骤）；INDEX 收录，README 指向
 - README 说清源码安装需先装 allbot 本体；补全桥路由清单注释
 

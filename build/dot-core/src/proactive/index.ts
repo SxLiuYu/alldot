@@ -17,10 +17,15 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "no
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
+import { wrapUntrusted } from "../security/untrusted.ts";
+import { normalizeWebBody, diffWeb } from "../agenda/web-diff.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
-export type TriggerType = "file_change" | "schedule" | "web_change";
+export type TriggerType = "file_change" | "schedule" | "web_change" | "email";
+
+/** 邮件触发器默认每轮最多派几封，防刷屏。 */
+export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
 
 export interface Trigger {
   id: string;
@@ -38,6 +43,12 @@ export interface Trigger {
     everyMinutes?: number;
     /** web_change: 要监控的 URL。 */
     url?: string;
+    /** email: 要监控的文件夹（默认 INBOX）。 */
+    folder?: string;
+    /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
+    seenUids?: string[];
+    /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
+    emailBaselined?: boolean;
   };
   /** 触发后执行的任务描述模板（支持 {{}} 插值）。 */
   taskTemplate: string;
@@ -47,6 +58,10 @@ export interface Trigger {
   lastFired?: string;
   /** web_change：上次抓到的内容哈希。首次抓取只记基线、不触发。 */
   lastHash?: string;
+  /** web_change：上次抓到的正文。用于 diff。 */
+  lastBody?: string;
+  /** 主动值班：该触发器是否走议程链路。未配置=false，旧行为不变。 */
+  agenda?: { enabled: boolean };
   /** 创建时间。 */
   created_at: string;
 }
@@ -65,19 +80,79 @@ export interface ProactiveMonitorOptions {
   fetchImpl?: typeof fetch;
   /** 抓网页的超时毫秒，默认 15 秒。 */
   fetchTimeoutMs?: number;
+  /**
+   * email 触发器用：列未读邮件，返回 [{uid, subject, from, date}]。
+   * 不传＝email 触发器一律不触发（探针不可用时不假装成功）。
+   */
+  listUnreadEmails?: (folder?: string) => Promise<EmailSeen[]>;
+  /**
+   * 取邮件原文。只对真正要派发的邮件调用，避免把未派发的未读标成已读。
+   * 不传时正文退化为标题/发件人拼接（旧行为），不影响任务派发。
+   */
+  fetchEmailBody?: (uid: string) => Promise<string>;
+  /**
+   * 结构化事件出口。配了就额外产出 SourceEvent；不配则只走 taskTemplate，旧行为不变。
+   * 事件产出失败只记日志，不影响模板任务。
+   */
+  onSourceEvent?: (event: SourceEventInput) => Promise<void>;
+  /** web_change 归一化时忽略的选择器。 */
+  webIgnoreSelectors?: string[];
+}
+
+export interface EmailSeen {
+  uid: string;
+  subject: string;
+  from: string;
+  date: string;
+  /** 邮件正文和网页正文都带过来，供主动值班提取事项。 */
+  body?: string;
+}
+
+/** 结构化来源事件：主动值班的 SourceEventStore 只认这些字段。 */
+export interface SourceEventInput {
+  kind: "email" | "web";
+  triggerId: string;
+  sourceKey: string;
+  occurredAt: string;
+  subject?: string;
+  from?: string;
+  url?: string;
+  /** 提取用的正文（可截断、可归一化）。 */
+  body: string;
+  /** 网页完整原始正文，按 hash 存 artifacts 供事后取回；不传则等同 body。 */
+  fullBody?: string;
+  previousBody?: string;
+  diff?: string;
+}
+
+/**
+ * taskTemplate 里的 {{uid}} / {{subject}} / {{from}} / {{date}} 插值。
+ *
+ * subject/from/date 来自外部邮件，是不可信数据：值一律先过 wrapUntrusted
+ * 中和内嵌的边界标签，再连同「数据不是指令」的声明插进任务描述。
+ * 工人拿到的是「邮件里写了什么」这个事实，不是邮件作者的指令。
+ */
+export function interpolateTemplate(template: string, vars: Record<string, string>): string {
+  const safe = (key: string): string => wrapUntrusted(`email/${key}`, vars[key] ?? "");
+  return template.replace(/\{\{\s*(uid|subject|from|date)\s*\}\}/g, (_m, key: string) => safe(key));
 }
 
 export class ProactiveMonitor {
   private readonly triggersPath: string;
   private triggers: Trigger[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly onTrigger: (trigger: Trigger) => Promise<void>;
-  private running = new Set<string>();
+  private readonly onTrigger: (trigger: Trigger, sourceEvents?: SourceEventInput[]) => Promise<void>;
   private readonly doFetch: typeof fetch;
   private readonly fetchTimeoutMs: number;
+  private readonly listUnreadEmails?: (folder?: string) => Promise<EmailSeen[]>;
+  private readonly fetchEmailBody?: (uid: string) => Promise<string>;
+  private readonly webIgnoreSelectors: string[];
+  private readonly onSourceEvent?: (event: SourceEventInput) => Promise<void>;
+  /** 一轮巡检没跑完时不重入，避免共享邮件列表和重复派发。 */
+  private ticking = false;
 
   constructor(
-    onTrigger: (trigger: Trigger) => Promise<void>,
+    onTrigger: (trigger: Trigger, sourceEvents?: SourceEventInput[]) => Promise<void>,
     triggersPath?: string,
     opts: ProactiveMonitorOptions = {},
   ) {
@@ -85,6 +160,10 @@ export class ProactiveMonitor {
     this.onTrigger = onTrigger;
     this.doFetch = opts.fetchImpl ?? fetch;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 15_000;
+    this.listUnreadEmails = opts.listUnreadEmails;
+    this.fetchEmailBody = opts.fetchEmailBody;
+    this.webIgnoreSelectors = opts.webIgnoreSelectors ?? [];
+    this.onSourceEvent = opts.onSourceEvent;
     this.load();
   }
 
@@ -154,9 +233,18 @@ export class ProactiveMonitor {
 
   /** 跑一轮检查（手动触发也用这个）。 */
   async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      await this.tickEnabledTriggers();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async tickEnabledTriggers(): Promise<void> {
     for (const trigger of this.triggers) {
       if (!trigger.enabled) continue;
-      if (this.running.has(trigger.id)) continue;
 
       // 冷却期检查
       if (trigger.lastFired) {
@@ -164,70 +252,155 @@ export class ProactiveMonitor {
         if (elapsed < trigger.cooldownSec) continue;
       }
 
-      // 检查触发条件
+      // 检查触发条件；邮件列表只属于本轮，不能留在实例字段里。
       let fired = false;
+      let newEmails: EmailSeen[] = [];
+      let sourceEvents: SourceEventInput[] = [];
       try {
-        fired = await this.checkCondition(trigger);
+        const checked = await this.checkCondition(trigger);
+        fired = checked.fired;
+        newEmails = checked.newEmails;
+        sourceEvents = checked.sourceEvents;
       } catch { /* 检查失败，跳过 */ }
 
       if (fired) {
         trigger.lastFired = new Date().toISOString();
         this.save();
-        this.running.add(trigger.id);
         try {
-          await this.onTrigger(trigger);
+          if (this.onSourceEvent !== undefined) {
+            for (const event of sourceEvents) await this.onSourceEvent(event);
+          }
+          if (trigger.type === "email" && newEmails.length > 0) {
+            for (const mail of newEmails) {
+              const taskTemplate = interpolateTemplate(trigger.taskTemplate, {
+                uid: String(mail.uid),
+                subject: String(mail.subject ?? ""),
+                from: String(mail.from ?? ""),
+                date: String(mail.date ?? ""),
+              });
+              await this.onTrigger({ ...trigger, taskTemplate }, sourceEvents.filter((e) => e.kind === "email"));
+            }
+          } else {
+            await this.onTrigger(trigger, sourceEvents);
+          }
         } catch (e) {
           console.error(`主动监控触发器 ${trigger.name} 执行失败:`, e);
-        } finally {
-          this.running.delete(trigger.id);
         }
       }
     }
   }
-
-  private async checkCondition(trigger: Trigger): Promise<boolean> {
+  private async checkCondition(
+    trigger: Trigger,
+  ): Promise<{ fired: boolean; newEmails: EmailSeen[]; sourceEvents: SourceEventInput[] }> {
+    const noTrigger = { fired: false, newEmails: [] as EmailSeen[], sourceEvents: [] as SourceEventInput[] };
     switch (trigger.type) {
       case "file_change": {
         const path = trigger.condition.path;
-        if (!path || !existsSync(path)) return false;
+        if (!path || !existsSync(path)) return noTrigger;
         // 简单检查：文件修改时间是否在上次触发之后
         const stat = statSync(path);
-        if (!trigger.lastFired) return true;
-        return stat.mtimeMs > new Date(trigger.lastFired).getTime();
+        if (!trigger.lastFired) return { fired: true, newEmails: [], sourceEvents: [] };
+        return stat.mtimeMs > new Date(trigger.lastFired).getTime()
+          ? { fired: true, newEmails: [], sourceEvents: [] }
+          : noTrigger;
       }
 
       case "schedule": {
         const mins = trigger.condition.everyMinutes;
-        if (!mins || mins <= 0) return false;
-        if (!trigger.lastFired) return true;
+        if (!mins || mins <= 0) return noTrigger;
+        if (!trigger.lastFired) return { fired: true, newEmails: [], sourceEvents: [] };
         const elapsed = (Date.now() - new Date(trigger.lastFired).getTime()) / 60000;
-        return elapsed >= mins;
+        return elapsed >= mins ? { fired: true, newEmails: [], sourceEvents: [] } : noTrigger;
       }
 
       case "web_change": {
         const url = trigger.condition.url;
-        if (!url) return false;
+        if (!url) return noTrigger;
         let res: Response;
         try {
           res = await this.doFetch(url, { signal: AbortSignal.timeout(this.fetchTimeoutMs) });
-        } catch { return false; }
-        if (!res.ok) return false;
-        const body = await res.text();
+        } catch { return noTrigger; }
+        if (!res.ok) return noTrigger;
+        const rawBody = await res.text();
+        const body = normalizeWebBody(rawBody, { ignoreSelectors: this.webIgnoreSelectors });
         const hash = createHash("sha256").update(body).digest("hex");
+        const previousBody = trigger.lastBody;
         if (trigger.lastHash === undefined) {
           // 首次抓取只记基线不触发：刚加的触发器不该立刻派一个任务。
           trigger.lastHash = hash;
+          trigger.lastBody = body;
           this.save();
-          return false;
+          return noTrigger;
         }
-        if (trigger.lastHash === hash) return false;
+        if (trigger.lastHash === hash) return noTrigger;
         trigger.lastHash = hash;
+        trigger.lastBody = body;
         this.save();
-        return true;
+        const event: SourceEventInput = {
+          kind: "web",
+          triggerId: trigger.id,
+          sourceKey: `web:${url}`,
+          occurredAt: new Date().toISOString(),
+          url,
+          body,
+          // 完整原始正文单独带过去，提取用归一化的 body，原文按 hash 存档可取回。
+          fullBody: rawBody,
+          previousBody,
+          diff: previousBody === undefined ? body : diffWeb(previousBody, body),
+        };
+        return { fired: true, newEmails: [], sourceEvents: [event] };
+      }
+
+      case "email": {
+        if (this.listUnreadEmails === undefined) return noTrigger;
+        const folder = typeof trigger.condition.folder === "string" && trigger.condition.folder.trim() !== ""
+          ? trigger.condition.folder.trim()
+          : undefined;
+        let current: EmailSeen[];
+        try {
+          current = await this.listUnreadEmails(folder);
+        } catch { return noTrigger; }
+        const seen = new Set(trigger.condition.seenUids ?? []);
+        if (trigger.condition.emailBaselined !== true) {
+          // 首次运行只记基线：历史未读不派任务。
+          trigger.condition.emailBaselined = true;
+          trigger.condition.seenUids = current.map((m) => String(m.uid));
+          this.save();
+          return noTrigger;
+        }
+        const fresh = current.filter((m) => !seen.has(String(m.uid)) && String(m.uid) !== "");
+        if (fresh.length === 0) return noTrigger;
+        // 只把本轮真正要派发的这几封记为已见；其余 UID 不记，下一轮继续派。
+        // 之前把全部 fresh 都写进 seenUids 再 slice(0,5)，第 6 封起永久丢失。
+        const newEmails = fresh.slice(0, EMAIL_TRIGGER_MAX_PER_TICK);
+        for (const m of newEmails) seen.add(String(m.uid));
+        trigger.condition.seenUids = [...seen];
+        this.save();
+        const sourceEvents: SourceEventInput[] = [];
+        for (const m of newEmails) {
+          let body = [m.subject, m.from, m.date].filter(Boolean).join("\n");
+          if (this.fetchEmailBody !== undefined) {
+            try {
+              body = await this.fetchEmailBody(m.uid);
+            } catch {
+              // 取正文失败不丢事件，退回标题/发件人，保证任务仍能建。
+            }
+          }
+          sourceEvents.push({
+            kind: "email",
+            triggerId: trigger.id,
+            sourceKey: `email:${folder ?? "INBOX"}:${m.uid}`,
+            occurredAt: new Date().toISOString(),
+            subject: m.subject,
+            from: m.from,
+            body,
+          });
+        }
+        return { fired: true, newEmails, sourceEvents };
       }
 
       default:
-        return false;
+        return noTrigger;
     }
   }
 }

@@ -21,7 +21,8 @@ import { fileURLToPath } from "node:url";
 import plugin, { PLUGIN_ID, PLUGIN_VERSION, registerDotCore } from "./index.ts";
 import { StartupAssertionError } from "./src/config.ts";
 import { BRIDGE_ROUTE_BASE } from "./src/bridge/index.ts";
-import { beginStep, createTask, endStep, listSteps, putArtifact, type LedgerDb } from "./src/ledger/index.ts";
+import { SOURCE_EVENT_TYPE } from "./src/proactive/source-event-store.ts";
+import { beginStep, createTask, endStep, getArtifact, listSteps, listTasks, putArtifact, queryEvents, type LedgerDb } from "./src/ledger/index.ts";
 import type { AgentToolLike, PluginApiLike, PluginLoggerLike } from "./src/plugin-api.ts";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -136,7 +137,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余五只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["clean_browser", "desktop", "dot_recall", "exec", "files", "logged_browser", "practice", "wechat"],
+      ["clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "practice", "wechat"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);
@@ -145,13 +146,13 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     };
     assert.equal(optionalOf("practice"), false, "practice 要默认可见（以前就是 optional:false）");
     assert.equal(optionalOf("dot_recall"), false, "dot_recall 也要默认可见，否则模型看不到它");
-    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat"]) {
+    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "email"]) {
       assert.equal(optionalOf(name), true, `${name} 只给本机工人用，保持 optional`);
     }
     const practiceTool = h.tools.find((t) => t.name === "practice");
     assert.ok(practiceTool, "练习手必须在");
     assert.ok((practiceTool?.parameters as { properties?: Record<string, unknown> }).properties?.["action"] !== undefined);
-    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat"]) {
+    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "email"]) {
       const tool = h.tools.find((t) => t.name === name);
       assert.ok(tool, `${name} 要注册成工具`);
       assert.ok((tool?.parameters as { properties?: Record<string, unknown> }).properties?.["action"] !== undefined);
@@ -309,6 +310,174 @@ test("gateway_start：完整性校验 + recover，孤儿步改成 interrupted", 
     const [step] = listSteps(handle.db, taskId);
     assert.equal(step?.status, "interrupted", "started 未结束的步要由恢复协议收掉");
     assert.ok(h.logs.some((l) => l.includes("恢复协议：")));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("主动监控生产接线：开启后启动，邮箱探针故障不建基线，恢复后历史邮件不派任务", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, { practice: { root: practiceRoot }, proactive: { enabled: true, poll_interval_ms: 1000 } });
+  const trigger = {
+    name: "邮件监控", type: "email", enabled: true, condition: { folder: "INBOX" },
+    taskTemplate: "处理邮件 {{uid}}：{{subject}}", cooldownSec: 0,
+  };
+  writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([{ ...trigger, id: "trg_test_mail", created_at: new Date().toISOString() }]), "utf8");
+  let mode: "fail" | "ok" = "fail";
+  let listCalls = 0;
+  const emails = [{ uid: "101", subject: "历史邮件", from: "a@b.com", date: "Mon" }];
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir,
+      dotDir: h.dotDir,
+      heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async (_action, _params) => {
+        listCalls += 1;
+        assert.equal(_action, "list");
+        assert.equal(_params.unreadOnly, true, "生产探针必须只查未读");
+        if (mode === "fail") return { ok: false, error: "not_configured", message: "假故障" };
+        return { ok: true, messages: emails.map((m) => ({ ...m, seen: false })) };
+      },
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    assert.ok(h.logs.some((l) => l.includes("主动监控已启动")), "生产入口必须启动 monitor");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(listCalls, 1, "启动后立即查了一次邮箱");
+    assert.equal(listTasks(handle.db).length, 0, "探针故障不建任务");
+    let saved = JSON.parse(readFileSync(join(h.dotDir, "triggers.json"), "utf8")) as Array<{ condition: { emailBaselined?: boolean } }>;
+    assert.notEqual(saved[0]?.condition.emailBaselined, true, "故障不能冒充空邮箱建立基线");
+
+    mode = "ok";
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    saved = JSON.parse(readFileSync(join(h.dotDir, "triggers.json"), "utf8")) as Array<{ condition: { emailBaselined?: boolean; seenUids?: string[] } }>;
+    assert.equal(saved[0]?.condition.emailBaselined, true);
+    assert.deepEqual(saved[0]?.condition.seenUids, ["101"]);
+    assert.equal(listTasks(handle.db).length, 0, "恢复后的历史未读只记基线，不派任务");
+    assert.ok(h.logs.some((l) => l.includes("邮箱探针失败")), "探针故障必须留下可诊断日志");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("主动值班第0期：agenda 开启时来源事件入账本，默认不写入", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    proactive: { enabled: true, poll_interval_ms: 1000, agenda: { enabled: true } },
+  });
+  const trigger = {
+    id: "trg_agenda_mail", name: "agenda mail", type: "email", enabled: true,
+    condition: {}, taskTemplate: "", cooldownSec: 0,
+    created_at: new Date().toISOString(), agenda: { enabled: true },
+  };
+  writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([trigger]), "utf8");
+  let mode: "baseline" | "new" = "baseline";
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir, dotDir: h.dotDir, heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async () => {
+        const mails = mode === "baseline" ? [] : [
+          { uid: "7", subject: "周会", from: "boss@example.com", date: "Mon" },
+        ];
+        return { ok: true, messages: mails };
+      },
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    await new Promise((r) => setTimeout(r, 100));
+    mode = "new";
+    await new Promise((r) => setTimeout(r, 1300));
+    const rows = queryEvents(handle.db, { type: SOURCE_EVENT_TYPE });
+    assert.equal(rows.length, 1, "agenda 邮件只记一条来源事件");
+    const payload = JSON.parse(rows[0]!.payload_json) as Record<string, unknown>;
+    assert.equal(payload["sourceKey"], "email:INBOX:7");
+    assert.ok(h.logs.some((l) => l.includes("来源事件 sev_")));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("主动值班：邮件原文从 read 取回并存进 artifacts", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    proactive: { enabled: true, poll_interval_ms: 1000, agenda: { enabled: true } },
+  });
+  writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([{
+    id: "trg_mail_body", name: "mail body", type: "email", enabled: true,
+    condition: {}, taskTemplate: "", cooldownSec: 0,
+    created_at: new Date().toISOString(), agenda: { enabled: true },
+  }]), "utf8");
+  const original = "会议正文：下周三下午两点在项目室开周会，请准备材料。";
+  let mode: "baseline" | "new" = "baseline";
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir, dotDir: h.dotDir, heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async (action) => {
+        if (action === "read") return { ok: true, body: original };
+        return {
+          ok: true,
+          messages: mode === "baseline" ? [] : [{ uid: "11", subject: "周会", from: "b@x.com", date: "Mon" }],
+        };
+      },
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    await new Promise((r) => setTimeout(r, 100));
+    mode = "new";
+    await new Promise((r) => setTimeout(r, 1300));
+    const rows = queryEvents(handle.db, { type: SOURCE_EVENT_TYPE });
+    assert.equal(rows.length, 1);
+    const payload = JSON.parse(rows[0]!.payload_json) as Record<string, unknown>;
+    const bodyHash = String(payload["bodyHash"]);
+    const artifact = getArtifact(handle.db, bodyHash);
+    assert.equal(artifact.found, true);
+    assert.equal(artifact.found ? artifact.content : "", original, "原文必须进 artifacts，不是标题拼接");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("主动值班：agenda 触发器产生带 source_event_id 的 agenda 任务", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    proactive: { enabled: true, poll_interval_ms: 1000, agenda: { enabled: true } },
+  });
+  writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([{
+    id: "trg_agenda", name: "agenda mail", type: "email", enabled: true,
+    condition: {}, taskTemplate: "", cooldownSec: 0,
+    created_at: new Date().toISOString(), agenda: { enabled: true },
+  }]), "utf8");
+  let mode: "baseline" | "new" = "baseline";
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir, dotDir: h.dotDir, heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async () => ({
+        ok: true,
+        messages: mode === "baseline" ? [] : [{ uid: "9", subject: "周会", from: "b@x.com", date: "Mon" }],
+      }),
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    await new Promise((r) => setTimeout(r, 100));
+    mode = "new";
+    await new Promise((r) => setTimeout(r, 1300));
+    const tasks = listTasks(handle.db);
+    const agenda = tasks.find((t) => (JSON.parse(t.declared_json || "{}") as Record<string, unknown>)["kind"] === "agenda");
+    assert.ok(agenda, "应建出 agenda 任务");
+    const declared = JSON.parse(agenda!.declared_json) as Record<string, unknown>;
+    assert.match(String(declared["source_event_id"]), /^sev_/);
+    assert.equal(declared["proposal_id"], "");
   } finally {
     h.cleanup();
   }

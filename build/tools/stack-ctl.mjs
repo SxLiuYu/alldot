@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -21,7 +21,7 @@ function parseArgs(argv) {
   return out;
 }
 
-function loadConfig(path) {
+export function loadConfig(path) {
   const parsed = JSON.parse(readFileSync(path, "utf8"));
   const expand = (value) => {
     if (typeof value === "string") {
@@ -67,13 +67,22 @@ function writeJson(path, value) {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+// 钩子由 superviseWithShutdown/stop 的 hooks.onKill 注入，生产环境走默认实现。
+export function describeKillGroup(pid, signal, platform = process.platform) {
+  if (pid === null || pid === undefined) return null;
+  if (platform === "win32") return { command: "taskkill", args: ["/PID", String(pid), "/T", "/F"] };
+  return { command: "process.kill", args: [-pid, signal], fallbackArgs: [pid, signal], signal };
+}
+
 function killGroup(pid, signal) {
+  if (pid === null || pid === undefined) return;
   if (!alive(pid)) return;
-  if (process.platform === "win32") {
-    try { spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch { /* ignore */ }
+  const action = describeKillGroup(pid, signal);
+  if (action.command === "taskkill") {
+    try { spawn(action.command, action.args, { stdio: "ignore", windowsHide: true }); } catch { /* ignore */ }
     return;
   }
-  try { process.kill(-pid, signal); } catch { try { process.kill(pid, signal); } catch { /* gone */ } }
+  try { process.kill(...action.args); } catch { try { process.kill(...action.fallbackArgs); } catch { /* gone */ } }
 }
 
 async function probe(url, timeoutMs = 1200) {
@@ -90,7 +99,12 @@ function componentList(config) {
   return Object.entries(config.components).map(([name, value]) => ({ name, ...value }));
 }
 
-async function supervise(configPath) {
+export function supervise(configPath) {
+  return superviseWithShutdown(configPath);
+}
+
+/** 可注入 shutdown 与 kill 观察器的 supervise，供测试直接驱动关停路径。 */
+export async function superviseWithShutdown(configPath, hooks = {}) {
   const config = loadConfig(configPath);
   const p = paths(config);
   mkdirSync(p.logs, { recursive: true });
@@ -116,9 +130,9 @@ async function supervise(configPath) {
   persist();
 
   function stopChild(state, signal = "SIGTERM") {
-    if (state.pid && alive(state.pid)) {
-      try { process.kill(state.pid, signal); } catch { /* gone */ }
-    }
+    if (state.pid === null || state.pid === undefined || !alive(state.pid)) return;
+    killGroup(state.pid, signal);
+    hooks.onKill?.(describeKillGroup(state.pid, signal), state.pid);
   }
 
   function startComponent(component, state) {
@@ -206,13 +220,16 @@ async function supervise(configPath) {
     for (const state of states.values()) stopChild(state, signal === "SIGINT" ? "SIGINT" : "SIGTERM");
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline && [...states.values()].some((s) => alive(s.pid))) await sleep(100);
-    for (const state of states.values()) if (alive(s.pid)) stopChild(state, "SIGKILL");
+    for (const state of states.values()) if (alive(state.pid)) stopChild(state, "SIGKILL");
     persist();
     try { rmSync(p.pid, { force: true }); } catch { /* ignore */ }
-    process.exit(0);
+    if (!hooks.onShutdown) process.exit(0);
   };
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
-  process.once("SIGINT", () => void shutdown("SIGINT"));
+  hooks.onShutdown?.(shutdown);
+  if (!hooks.onShutdown) {
+    process.once("SIGTERM", () => void shutdown("SIGTERM"));
+    process.once("SIGINT", () => void shutdown("SIGINT"));
+  }
 }
 
 async function start(configPath, asJson) {
@@ -284,19 +301,20 @@ async function status(config, asJson) {
   return ok ? 0 : 1;
 }
 
-async function stop(config, asJson) {
+export async function stop(config, asJson, hooks = {}) {
   const p = paths(config);
   const pid = Number(readFileSyncSafe(p.pid, ""));
   const before = readJson(p.state, { components: [] });
-  if (alive(pid)) killGroup(pid, "SIGTERM");
+  const kill = (target, signal) => {
+    if (!alive(target)) return;
+    killGroup(target, signal);
+    hooks.onKill?.(describeKillGroup(target, signal), target);
+  };
+  if (alive(pid)) kill(pid, "SIGTERM");
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline && alive(pid)) await sleep(100);
-  if (alive(pid)) killGroup(pid, "SIGKILL");
-  for (const component of before.components ?? []) {
-    if (alive(component.pid)) {
-      try { process.kill(component.pid, "SIGKILL"); } catch { /* gone */ }
-    }
-  }
+  if (alive(pid)) kill(pid, "SIGKILL");
+  for (const component of before.components ?? []) kill(component.pid, "SIGKILL");
   try { rmSync(p.pid, { force: true }); } catch { /* ignore */ }
   const result = { ok: !alive(pid), supervisorPid: pid || null, stopped: true };
   if (asJson) console.log(JSON.stringify(result));
@@ -304,21 +322,24 @@ async function stop(config, asJson) {
   return result.ok ? 0 : 1;
 }
 
-const options = parseArgs(process.argv.slice(2));
-if (options.command === "supervise") {
-  await supervise(options.config);
-} else {
-  const config = loadConfig(options.config);
-  let code = 0;
-  if (options.command === "start") code = await start(options.config, options.json);
-  else if (options.command === "stop") code = await stop(config, options.json);
-  else if (options.command === "restart") {
-    await stop(config, true);
-    code = await start(options.config, options.json);
-  } else if (options.command === "status") code = await status(config, options.json);
-  else {
-    console.error("用法：stack-ctl.mjs start|stop|restart|status|supervise --config <json> [--json]");
-    code = 2;
+// 作为 CLI 直接运行时才解析 argv；被测试 import 时保持纯模块。
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.command === "supervise") {
+    await supervise(options.config);
+  } else {
+    const config = loadConfig(options.config);
+    let code = 0;
+    if (options.command === "start") code = await start(options.config, options.json);
+    else if (options.command === "stop") code = await stop(config, options.json);
+    else if (options.command === "restart") {
+      await stop(config, true);
+      code = await start(options.config, options.json);
+    } else if (options.command === "status") code = await status(config, options.json);
+    else {
+      console.error("用法：stack-ctl.mjs start|stop|restart|status|supervise --config <json> [--json]");
+      code = 2;
+    }
+    process.exitCode = code;
   }
-  process.exitCode = code;
 }

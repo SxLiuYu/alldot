@@ -134,10 +134,11 @@ export function createApproval(
     subjectKey?: string;
     status?: string;
     pendingUntil?: string;
+    createdAt?: string;
   },
 ): string {
   const id = input.id ?? randomId("apv");
-  const ts = nowIso();
+  const ts = input.createdAt ?? nowIso();
   db.prepare(
     `INSERT INTO approvals (
        id, task_id, step_id, kind, tier, title, detail_json, subject_key,

@@ -15,6 +15,7 @@
  */
 
 import {
+  appendEvent,
   cancelTask,
   getApproval,
   getTask,
@@ -109,6 +110,17 @@ export function resumeAfterDecision(db: LedgerDb, approvalId: string): DecisionR
         detail: `任务 ${taskId} 还有别的审批单没决，先不动`,
       };
     }
+    // 主动值班任务被否决时，来源标记 dismissed，不再重复提醒。
+    try {
+      const declared = JSON.parse(task.declared_json || "{}") as Record<string, unknown>;
+      if (declared["kind"] === "agenda") {
+        appendEvent(db, {
+          task_id: taskId,
+          type: "agenda_dismissed",
+          payload: { approval_id: approvalId, reason: approval.status },
+        });
+      }
+    } catch { /* 坏 declared 不影响取消 */ }
     const after = cancelTask(db, taskId, `审批 #${approvalId} ${approval.status === "rejected" ? "被拒" : "失效"}，任务终止`);
     return {
       action: after === null ? "left" : "cancelled",

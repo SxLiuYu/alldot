@@ -116,6 +116,24 @@ export {
 } from "./identity.ts";
 
 export {
+  EMAIL_TOOL_NAME,
+  EMAIL_ACTIONS,
+  EMAIL_ACTION_HELP,
+  EMAIL_READONLY_ACTIONS,
+  normalizeEmailAction,
+  isEmailReadOnly,
+  filterEmailParams,
+  validateEmailRequest,
+  createEmailHand,
+  createEmailRunner,
+  type EmailAction,
+  type EmailParams,
+  type EmailConfigLike,
+  type EmailHand,
+  type EmailRunnerOptions,
+} from "./email.ts";
+
+export {
   FILES_TOOL_NAME,
   FILES_ACTIONS,
   FILES_ACTION_HELP,
@@ -206,6 +224,7 @@ const IDENTITY_TRACKED_TOOLS = new Set<string>([
   "clean_browser",
   "wechat",
   "feishu",
+  "email",
   "dot_recall",
 ]);
 

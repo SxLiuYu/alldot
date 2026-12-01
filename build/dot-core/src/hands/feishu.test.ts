@@ -76,21 +76,26 @@ test("动作归一与只读分类", () => {
   assert.equal(isFeishuReadOnly("create"), false);
 });
 
-test("时间解析：ISO 带时区、带空格都认；垃圾输入是 null", () => {
+test("时间解析：数字时间戳、ISO 带时区、带空格都认；垃圾输入是 null", () => {
   const a = parseWhen("2026-11-26T15:00:00+08:00");
   const b = parseWhen("2026-11-26 15:00");
   assert.equal(typeof a, "number");
   assert.equal(typeof b, "number");
   assert.ok((a as number) > 1_700_000_000);
+  assert.equal(parseWhen(1_800_000_000), 1_800_000_000, "忙闲查询传的是秒级时间戳，不能丢");
   assert.equal(parseWhen("明天下午"), null);
   assert.equal(parseWhen(undefined), null);
 });
 
-test("参数裁剪：列日程默认看未来 7 天；建日程只留认识的键", () => {
+test("参数裁剪：列日程默认看未来 7 天；分页参数收口；建日程只留认识的键", () => {
   const now = 1_800_000_000;
   const ev = filterFeishuParams("events", { evil: 1 }, now);
   assert.equal(ev.time_min, now);
   assert.equal(ev.time_max, now + 7 * 24 * 3600);
+  const page = filterFeishuParams("events", { page_size: "1000", page_token: " tok_2 " }, now);
+  assert.equal(page.page_size, 100, "页大小封顶 100");
+  assert.equal(page.page_token, "tok_2");
+  assert.equal(filterFeishuParams("events", { page_size: "abc" }, now).page_size, undefined, "非法页大小丢掉");
   const cr = filterFeishuParams("create", { summary: "开会", start: "2026-11-26 15:00", end: "2026-11-26 16:00", evil: 1 }, now);
   assert.equal(cr.summary, "开会");
   assert.equal(typeof cr.start, "number");
@@ -135,32 +140,48 @@ test("只读：列日历走完七步壳，落一步 succeeded，正文带日历�
   }
 });
 
-test("只读：列日程把时间戳翻成可读时间", async () => {
+test("只读：列日程把时间戳翻成可读时间，page_token 进 URL，分页游标回传", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "看下周日程" });
+    let eventsUrl = "";
     const { impl } = fakeFetch((url) =>
       url.includes("tenant_access_token")
         ? OK_TOKEN
         : url.includes("/events?")
-          ? {
-              code: 0,
-              data: {
-                items: [
-                  {
-                    summary: "和查理开会",
-                    start_time: { timestamp: "1800000000" },
-                    end_time: { timestamp: "1800003600" },
-                  },
-                ],
-              },
-            }
+          ? (() => {
+              eventsUrl = url;
+              return {
+                code: 0,
+                data: {
+                  items: [
+                    {
+                      summary: "和查理开会",
+                      start_time: { timestamp: "1800000000" },
+                      end_time: { timestamp: "1800003600" },
+                    },
+                  ],
+                  has_more: true,
+                  page_token: "tok_next",
+                },
+              };
+            })()
           : { code: 0, data: { calendar_id: "cal_primary" } },
     );
     const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
-    const out = await hand.run({ taskId, action: "events", params: {} });
+    const out = await hand.run({
+      taskId,
+      action: "events",
+      params: { page_size: 100, page_token: "tok_2", time_min: 1800000000, time_max: 1800003600 },
+    });
     assert.equal(out.ok, true, out.text);
     assert.match(out.text, /和查理开会/);
+    assert.match(eventsUrl, /page_size=100/);
+    assert.match(eventsUrl, /page_token=tok_2/);
+    assert.match(eventsUrl, /start_time=1800000000/);
+    const data = (out as { data?: { has_more?: boolean; page_token?: string } }).data;
+    assert.equal(data?.has_more, true);
+    assert.equal(data?.page_token, "tok_next");
   } finally {
     f.cleanup();
   }
@@ -185,6 +206,40 @@ test("建日程：先出请示卡（第 4 档），一个网络请求都不发",
     assert.equal(listApprovals(f.deps.db).length, 1);
     assert.equal(getTask(f.deps.db, taskId)?.state, "awaiting_approval");
     assert.equal(out.tier, 4);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("审批卡：外部注入结构化字段时逐行显示，参数仍附上", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "建日程" });
+    const { impl, calls } = fakeFetch(() => OK_TOKEN);
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const out = await hand.run({
+      taskId,
+      action: "create",
+      params: { summary: "项目周会", start: "2026-11-26 15:00", end: "2026-11-26 16:00" },
+      approval_detail: {
+        title: "建日程请批准",
+        question: "按提案建？",
+        fields: [
+          { label: "来源", value: "sev_1" },
+          { label: "事项", value: "项目周会" },
+          { label: "原文依据", value: "后天下午两点开项目周会" },
+        ],
+      },
+    });
+    assert.equal(out.code, "awaiting_approval");
+    assert.deepEqual(calls, [], "等批准时不碰网络");
+    const approvals = listApprovals(f.deps.db);
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0]?.title, "建日程请批准");
+    const detail = JSON.parse(approvals[0]?.detail_json ?? "{}") as { detail?: string };
+    assert.match(detail.detail ?? "", /来源：sev_1/);
+    assert.match(detail.detail ?? "", /事项：项目周会/);
+    assert.match(detail.detail ?? "", /原文依据：后天下午两点开项目周会/);
   } finally {
     f.cleanup();
   }

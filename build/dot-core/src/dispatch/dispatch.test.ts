@@ -36,6 +36,7 @@ import {
   requeueTask,
   setTaskState,
   acquireLock,
+  verifyLedger,
   type LedgerDb,
 } from "../ledger/index.ts";
 import { createApproval as createApprovalRow, createTask, makeTempDb } from "../ledger/test-helpers.ts";
@@ -925,6 +926,123 @@ test("还有别的未决单：先不重排", async () => {
     const resume = resumeAfterDecision(t.db, first);
     assert.equal(resume.action, "left");
     assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 10b. 桥写下的 rejected/revoked 由派发器这一轮补偿收口（P0 第 1 项） ─────
+
+test("桥写 rejected 后没人点：派发这一轮补偿收口，任务转 cancelled", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "被桥拒的活" });
+    const approvalId = createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    // 模拟桥 /api/approvals/answer 只写 approvals/decisions，不碰任务。
+    assert.equal(decideApproval(t.db, approvalId, { decision: "rejected", decidedBy: "dsbot" }), true);
+    assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
+
+    const fake = fakeRuntime();
+    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+
+    assert.equal(fake.calls.length, 0, "拒绝不是同意：不该再派一次让工人重试同一个动作");
+    assert.equal(getTask(t.db, taskId)?.state, "cancelled");
+    assert.equal(report.status, "idle");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("revoked 同样在派发这一轮收口（rejected/revoked 都要兜住）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "被撤回的活" });
+    const approvalId = createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    // 账本的 status CHECK 允许 revoked；直接写库模拟撤回。
+    t.db.prepare("UPDATE approvals SET status = 'revoked' WHERE id = ?").run(approvalId);
+
+    await makeDispatcher(t.db, testConfig(), fakeRuntime()).tickOnce();
+    assert.equal(getTask(t.db, taskId)?.state, "cancelled");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("补偿扫描幂等：重复 tick 不重复写取消事件", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "重复扫的活" });
+    const approvalId = createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    decideApproval(t.db, approvalId, { decision: "rejected", decidedBy: "dsbot" });
+
+    const dispatcher = makeDispatcher(t.db, testConfig(), fakeRuntime());
+    await dispatcher.tickOnce();
+    assert.equal(getTask(t.db, taskId)?.state, "cancelled");
+    const countCancels = () =>
+      Number(
+        (
+          t.db
+            .prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'task_state_changed' AND task_id = ? AND json_extract(payload_json, '$.to') = 'cancelled'")
+            .get(taskId) as { n?: number }
+        )?.n ?? 0,
+      );
+    const afterFirst = countCancels();
+    assert.equal(afterFirst, 1);
+
+    // 已收口的任务不在 awaiting_approval/paused，下一轮扫不到。
+    await dispatcher.tickOnce();
+    assert.equal(countCancels(), afterFirst, "重复扫描不重复写取消事件");
+    assert.equal(verifyLedger(t.db).ok, true, "事件哈希链仍完整");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("补偿扫描遇到别的 pending 单：先不取消任务（继续等待）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "两张单的活" });
+    const rejected = createApprovalRow(t.db, { taskId, subjectKey: "subj-rejected-sibling" });
+    createApprovalRow(t.db, { taskId, subjectKey: "subj-pending-sibling" });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    decideApproval(t.db, rejected, { decision: "rejected", decidedBy: "dsbot" });
+
+    await makeDispatcher(t.db, testConfig(), fakeRuntime()).tickOnce();
+    assert.equal(
+      getTask(t.db, taskId)?.state,
+      "awaiting_approval",
+      "还有别的 pending 单时不能取消，等所有单都决了再一次收口",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("补偿扫描保留 approved 路径：任务回 queued 且 epoch+1（不回归）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "桥批准的活" });
+    const approvalId = createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    decideApproval(t.db, approvalId, { decision: "approved", decidedBy: "dsbot" });
+
+    // fake runtime 会立刻把 requeue 后的 queued 任务认领并结算（没有 step 会被判 failed），
+    // 所以状态不再停在 queued。用事件证明 approved 分支走过：requeue + epoch 没有重复 bump。
+    await makeDispatcher(t.db, testConfig(), fakeRuntime()).tickOnce();
+    const task = getTask(t.db, taskId);
+    assert.equal(task?.run_epoch, 1, "approved 仍走 requeue，epoch +1");
+    const requeues = t.db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'task_requeued' AND task_id = ?")
+      .get(taskId) as { n?: number };
+    assert.equal(Number(requeues?.n ?? 0), 1, "approved 只 requeue 一次，不被 rejected 分支干扰");
   } finally {
     t.cleanup();
   }

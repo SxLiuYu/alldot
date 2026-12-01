@@ -106,6 +106,11 @@ export interface DispatcherDeps {
    * 不给就不做进程级互斥（单元测试直接构造 Dispatcher 时用）。
    */
   lockKey?: string;
+  /**
+   * 主动值班任务处理器。返回 null 表示这个任务不属于 agenda，走通用工人。
+   * 只处理 declared.kind === "agenda" 的任务；handler 自己负责提案与飞书审批。
+   */
+  agendaHandler?: (task: TaskRow) => Promise<WorkerRunReport | null>;
 }
 
 /**
@@ -153,6 +158,7 @@ export class Dispatcher {
   private readonly waitSliceMs: number;
   private readonly afterSettle: ((input: { taskId: string; outcome: SettleOutcome }) => Promise<unknown>) | null;
   private readonly lockKey: string | null;
+  private readonly agendaHandler: DispatcherDeps["agendaHandler"];
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
@@ -172,6 +178,7 @@ export class Dispatcher {
     this.waitSliceMs = Math.max(1, deps.waitSliceMs ?? DEFAULT_WAIT_SLICE_MS);
     this.afterSettle = deps.afterSettle ?? null;
     this.lockKey = deps.lockKey ?? null;
+    this.agendaHandler = deps.agendaHandler;
   }
 
   get enabled(): boolean {
@@ -425,16 +432,21 @@ export class Dispatcher {
    * 这不是替人做决定，是不让「没人管」变成「永远管不了」。
    */
   /**
-   * 「已经批了、但任务还挂在等人」的单，要有人把它接上。
+   * 扫描「已经有结论、但任务还挂在等人」的审批单，交给 resumeAfterDecision 收口。
    *
    * 2026-11-27 真机：手机上点「同意」走的是桥的 `/api/approvals/answer`，它只往
    * approvals / decisions 两张表写结论（桥从设计上只碰这两张），重排逻辑在网关的
    * routes.ts 里。结果从桥上批准的卡两张都接不上——审批 approved，任务原地停在
    * awaiting_approval，epoch 不动。手机上点同意等于没点。
    *
-   * 这里每轮扫一遍：状态 approved、任务还在 awaiting_approval / paused 的，交给
-   * resumeAfterDecision（它自己会判「还有别的未决单就先不重排」）。已经重排过的
-   * 任务状态不是 awaiting_approval，下一轮自然扫不到，不会重复 bump epoch。
+   * 2026-12-01（P0 第 1 项）：同一条桥路径点「拒绝」把审批写成 rejected，任务同样
+   * 停在 awaiting_approval 没人收口（expired 已有 sweepExpiredApprovals 兜底）。
+   * rejected / revoked 也并入本扫描，按 A.6 口径取消任务。
+   *
+   * 这里每轮扫一遍：状态已决、任务还在 awaiting_approval / paused 的，交给
+   * resumeAfterDecision（它自己会判「还有别的 pending 就先不动」）。已经收口过的
+   * 任务状态不再是 awaiting_approval / paused，下一轮自然扫不到，不会重复 bump epoch
+   * 或重复写取消事件。
    */
   private sweepResolvedApprovals(): string[] {
     let rows: Array<{ id?: string }> = [];
@@ -442,7 +454,8 @@ export class Dispatcher {
       rows = this.db
         .prepare(
           `SELECT a.id AS id FROM approvals a JOIN tasks t ON t.id = a.task_id
-             WHERE a.status = 'approved' AND t.state IN ('awaiting_approval', 'paused')
+             WHERE a.status IN ('approved', 'rejected', 'revoked')
+               AND t.state IN ('awaiting_approval', 'paused')
              LIMIT 20`,
         )
         .all() as Array<{ id?: string }>;
@@ -457,10 +470,10 @@ export class Dispatcher {
         const result = resumeAfterDecision(this.db, id);
         if (result.action !== "left") {
           resumed.push(`${id}→${result.action}`);
-          this.log("info", `审批 ${id} 已批准但任务没重排：补上（${result.detail}）`);
+          this.log("info", `审批 ${id} 已有结论但任务没收口：补上（${result.detail}）`);
         }
       } catch (err) {
-        this.log("warn", `审批 ${id} 补重排失败（下一轮再试）：${(err as Error).message}`);
+        this.log("warn", `审批 ${id} 补收口失败（下一轮再试）：${(err as Error).message}`);
       }
     }
     return resumed;
@@ -535,6 +548,20 @@ export class Dispatcher {
   }
 
   private async runWorker(task: TaskRow, workerId: string, subagent: SubagentRuntimeLike): Promise<WorkerRunReport> {
+    // 主动值班任务走确定性 coordinator，不进通用工人。没有 handler 或任务不是 agenda 就照旧。
+    if (this.agendaHandler !== undefined) {
+      let declared: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(task.declared_json || "{}") as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          declared = parsed as Record<string, unknown>;
+        }
+      } catch { /* 坏 declared 当普通任务 */ }
+      if (declared["kind"] === "agenda") {
+        const handled = await this.agendaHandler(task);
+        if (handled !== null) return handled;
+      }
+    }
     const cfg = this.config.dispatch;
     const sessionKey = `task:${task.id}`;
     const idempotencyKey = `task:${task.id}:${task.run_epoch}`;

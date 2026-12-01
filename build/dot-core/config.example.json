@@ -85,6 +85,22 @@
     "enabled": true,
     "max_proposals_per_day": 2
   },
+  "proactive": {
+    "enabled": false,
+    "poll_interval_ms": 60000,
+    "agenda": {
+      "enabled": false,
+      "calendarId": "charlie",
+      "timezone": "Asia/Shanghai",
+      "defaultDurationMinutes": 30,
+      "workingHours": ["09:00", "18:00"],
+      "autoCreate": false,
+      "ignoreCategories": ["promotion", "notification"],
+      "diffIgnoreSelectors": ["nav", "footer", ".timestamp"],
+      "minorOverlapPolicy": "keep_and_note",
+      "minorOverlapMinutes": 15
+    }
+  },
   "mobile_access": {
     "mode": "loopback",
     "allowed_cidrs": []

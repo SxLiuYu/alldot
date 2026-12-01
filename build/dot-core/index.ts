@@ -25,6 +25,7 @@ import {
   recover,
   appendEvent,
   listTasks,
+  createTask,
   SCHEMA_VERSION,
   verifyLedger,
   type LedgerDb,
@@ -61,6 +62,7 @@ import {
   createPracticeTool,
   createFeishuHand,
   readFeishuCredsFromFile,
+  createEmailHand,
   createWechatHand,
   runFilesHand,
   runExecHand,
@@ -79,6 +81,9 @@ import {
   DESKTOP_TOOL_DESCRIPTION,
   DESKTOP_TOOL_NAME,
   DESKTOP_TOOL_PARAMETERS,
+  EMAIL_TOOL_DESCRIPTION,
+  EMAIL_TOOL_NAME,
+  EMAIL_TOOL_PARAMETERS,
   FILES_TOOL_DESCRIPTION,
   FILES_TOOL_NAME,
   FILES_TOOL_PARAMETERS,
@@ -96,6 +101,11 @@ import {
 import { createRecallPluginTool, RECALL_TOOL_NAME, registerAnchorHook } from "./src/context/index.ts";
 import { afterSettle, createZCodeForeman, Dispatcher } from "./src/dispatch/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatch/local-worker.ts";
+import { ProactiveMonitor } from "./src/proactive/index.ts";
+import { SourceEventStore } from "./src/proactive/source-event-store.ts";
+import { createAgendaHandler } from "./src/agenda/coordinator.ts";
+import type { PlannerConfig } from "./src/agenda/planner.ts";
+import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
 import { createReplyService, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
@@ -131,6 +141,8 @@ export interface DotCoreOptions {
   heartbeatIntervalMs?: number;
   /** 直接给配置对象（测试用；给了就不读文件，也不叠 pluginConfig）。 */
   config?: DotCoreConfig;
+  /** 测试用：替掉邮箱探针，不启动 Python、不连接邮箱。 */
+  proactiveEmailRunner?: ReturnType<typeof createEmailRunner>;
 }
 
 export interface DotCoreHandle {
@@ -419,9 +431,11 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 飞书日历：凭据直接读 allbot.json（跟桥读网关 token 同一个文件，不另存一份）。
   // 没凭据就不挂这只手 —— 挂了也只会每次都回「没凭据」，白占工人工具表一格。
   const feishuCreds = readFeishuCredsFromFile(paths.configPath);
+  let agendaFeishuHand: ReturnType<typeof createFeishuHand> | undefined;
   if (feishuCreds !== null) {
     addHand(FEISHU_TOOL_NAME, () => {
       const hand = createFeishuHand(handDeps, { creds: feishuCreds });
+      agendaFeishuHand = hand;
       return {
         name: FEISHU_TOOL_NAME,
         description: FEISHU_TOOL_DESCRIPTION,
@@ -432,6 +446,18 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   } else {
     log("warn", "飞书手没挂上：allbot.json 里没有 channels.feishu 的 appId/appSecret");
   }
+
+  // 邮箱：没配置也挂上，调用时如实回「未配置」（与方案一致，不假装成功）。
+  // 凭据只在 helper 子进程里读 ~/.allbot/dot/email.json，不进工人参数与账本。
+  addHand(EMAIL_TOOL_NAME, () => {
+    const hand = createEmailHand(handDeps);
+    return {
+      name: EMAIL_TOOL_NAME,
+      description: EMAIL_TOOL_DESCRIPTION,
+      parameters: EMAIL_TOOL_PARAMETERS,
+      run: (req) => hand.run(req),
+    };
+  });
 
   const governor = registerBuiltinHooks(api, { db, config, notify, logger: log });
   log("info", "已注册内置工具钩子（工人会话里每个工具都过闸门并记账；process/subagents 等直接拒）");
@@ -749,6 +775,38 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     lockKey: paths.ledgerPath,
     runtime: subagent === undefined ? undefined : { subagent },
     logger: log,
+    agendaHandler: config.proactive.agenda.enabled && agendaFeishuHand !== undefined
+      ? createAgendaHandler({
+          deps: {
+            db,
+            complete: poolComplete,
+            config: {
+              calendarId: config.proactive.agenda.calendarId,
+              timezone: config.proactive.agenda.timezone,
+              defaultDurationMinutes: config.proactive.agenda.defaultDurationMinutes,
+              workingHours: config.proactive.agenda.workingHours,
+              ignoreCategories: config.proactive.agenda.ignoreCategories,
+              minorOverlapPolicy: config.proactive.agenda.minorOverlapPolicy,
+              minorOverlapMinutes: config.proactive.agenda.minorOverlapMinutes,
+              autoCreate: false,
+            } satisfies PlannerConfig,
+          },
+          feishu: {
+            run: async (req) => {
+              const raw = req as Record<string, unknown>;
+              const out = await agendaFeishuHand!.run({
+                taskId: req.taskId,
+                action: req.action,
+                params: req.params,
+                toolCallId: typeof raw["toolCallId"] === "string" ? raw["toolCallId"] : "",
+                ...(req.approval_detail === undefined ? {} : { approval_detail: req.approval_detail }),
+              });
+              return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data };
+            },
+          },
+          identity: identity,
+        })
+      : undefined,
     afterSettle: async (input) => {
       const report = await afterSettle(
         {
@@ -769,6 +827,80 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   });
   dispatch.start();
   registerHookCompat(api, "gateway_start", () => dispatch.start(), "dot-core.dispatch.start");
+
+  // ── 主动监控：默认关；开了才轮询触发器（含 email）───────────────────────
+  // 2026-12-01 之前 ProactiveMonitor 是死代码（没有任何生产构造/start 调用），
+  // 只加触发器类型不会产生任务。这里补上真正的接线：onTrigger 把插值后的
+  // taskTemplate 交给 createTask（与桥接任务同一条账本入口），source=proactive。
+  // email 探针复用邮箱手的 helper 路子：list --unread-only，不连真邮箱除非用户开了总开关
+  // 且配置了 email.json；探针没配好时返回 false，不假装成功。
+  let proactiveMonitor: ProactiveMonitor | undefined;
+  if (config.proactive.enabled) {
+    const runEmail = opts.proactiveEmailRunner ?? createEmailRunner();
+    const sourceEvents = config.proactive.agenda.enabled ? new SourceEventStore(db) : undefined;
+    const savedEventIds = new Map<string, string>();
+    const monitor = new ProactiveMonitor(
+      async (trigger, events) => {
+        const isAgenda = config.proactive.agenda.enabled && trigger.agenda?.enabled === true;
+        const sourceId = events?.[0] === undefined ? undefined : savedEventIds.get(events[0].sourceKey);
+        if (isAgenda && sourceId === undefined) return; // 事件没保存成功就不建 agenda 任务
+        try {
+          const row = createTask(db, {
+            intent: isAgenda ? `主动值班：${trigger.name}` : trigger.taskTemplate,
+            declared: isAgenda
+              ? { kind: "agenda", source_event_id: sourceId, proposal_id: "" }
+              : { proactive: true, trigger_id: trigger.id, trigger_type: trigger.type },
+            source: "proactive",
+            source_ref: { via: "proactive", trigger: trigger.name },
+          });
+          log("info", `主动监控触发器 ${trigger.name} 建了任务 ${row.id}`);
+        } catch (err) {
+          log("warn", `主动监控触发器 ${trigger.name} 建任务失败：${(err as Error).message}`);
+        }
+      },
+      join(paths.dotDir, "triggers.json"),
+      {
+        webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
+        onSourceEvent: sourceEvents === undefined ? undefined : async (event) => {
+          // 触发器没开 agenda 就只走旧模板路径，不保存来源事件。
+          const trigger = monitor.list().find((t) => t.id === event.triggerId);
+          if (trigger?.agenda?.enabled !== true) return;
+          try {
+            const saved = sourceEvents.record(event);
+            savedEventIds.set(event.sourceKey, saved.event.id);
+            log("info", `来源事件 ${saved.event.id} ${saved.isNew ? "已记录" : "重复跳过"}`);
+          } catch (err) {
+            log("warn", `来源事件保存失败：${(err as Error).message}`);
+          }
+        },
+        fetchEmailBody: async (uid) => {
+          const out = await runEmail("read", { uid });
+          if (out.ok !== true || typeof out["body"] !== "string") throw new Error("邮箱原文读取失败");
+          return out["body"] as string;
+        },
+        listUnreadEmails: async (folder) => {
+          const out = await runEmail("list", { limit: 20, unreadOnly: true, ...(folder ? { folder } : {}) });
+          if (out.ok !== true) {
+            const detail = `邮箱探针失败：${String(out.error ?? "unknown")}`;
+            log("warn", detail);
+            throw new Error(detail);
+          }
+          if (!Array.isArray(out["messages"])) throw new Error("邮箱探针返回格式错误");
+          return (out["messages"] as Array<Record<string, unknown>>).map((m) => ({
+            uid: String(m["uid"] ?? ""),
+            subject: String(m["subject"] ?? ""),
+            from: Array.isArray(m["from"]) ? (m["from"] as unknown[]).join("、") : String(m["from"] ?? ""),
+            date: String(m["date"] ?? ""),
+          }));
+        },
+      },
+    );
+    monitor.start(config.proactive.poll_interval_ms);
+    proactiveMonitor = monitor;
+    log("info", `主动监控已启动（轮询 ${config.proactive.poll_interval_ms} 毫秒，触发器文件 ${join(paths.dotDir, "triggers.json")}）`);
+  } else {
+    log("info", "主动监控未启用（config.proactive.enabled=false）：不轮询、不建自动任务");
+  }
 
   // ── 快照回收：配置里 keepalive.snapshots_max_gb 早就写了，但一直没人执行 ──
   // 2026-11-25 真机上快照目录长到 12 GB，C 盘只剩 10 MB，之后所有写动作全 ENOSPC。
@@ -876,6 +1008,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     dispatch,
     stop: () => {
       dispatch.stop();
+      proactiveMonitor?.stop();
       heartbeat.stop();
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
       if (sweepBoot !== undefined) clearTimeout(sweepBoot);

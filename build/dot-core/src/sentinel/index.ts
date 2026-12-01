@@ -51,6 +51,7 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   native_desktop: { read: true, write: true, exec: false },
   wechat: { read: true, write: true, exec: false },
   feishu: { read: true, write: true, exec: false },
+  email: { read: true, write: true, exec: false },
   exec: { read: false, write: false, exec: true },
   terminal: { read: false, write: false, exec: true },
   brain: { read: true, write: true, exec: false },

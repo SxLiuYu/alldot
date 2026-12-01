@@ -49,6 +49,19 @@ export const FEISHU_TOOL_DESCRIPTION = [
   "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。看日历直接做；建日程会先出请示卡。",
 ].join("");
 
+export const EMAIL_TOOL_NAME = "email";
+
+export const EMAIL_TOOL_DESCRIPTION = [
+  "邮箱：list 列邮件（可选 folder、limit、unread_only）；read 按 uid 读正文（会标已读）；",
+  "send 发纯文本邮件（要 to、subject、body，只发一个收件人）。",
+  "读直接做；发邮件先出请示卡等人同意。凭据读 ~/.allbot/dot/email.json，读写分开设；没配就说未配置。",
+].join("");
+
+export const EMAIL_TOOL_PARAMETERS = parametersFor(
+  ["list", "read", "send"],
+  "list/read 只读；send 发邮件（要人点）",
+);
+
 export const WECHAT_TOOL_DESCRIPTION = [
   "操作这台电脑上的微信（真实微信窗口，靠界面自动化）：list 列会话（第一步就用它）；",
   "messages 读当前会话正文；read 按名字读某个会话；open 按名字打开会话；",

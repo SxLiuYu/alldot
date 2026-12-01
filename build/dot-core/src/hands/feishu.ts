@@ -114,12 +114,24 @@ function textOf(value: unknown): string | undefined {
  * 返回 unix 秒；认不出来返回 null（调用方在动手前就拒，不要瞎猜一个时间）。
  */
 export function parseWhen(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.floor(value);
   const raw = textOf(value);
   if (raw === undefined) return null;
   const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(raw) ? raw.replace(" ", "T") : raw;
   const ms = Date.parse(normalized);
   if (!Number.isFinite(ms)) return null;
   return Math.floor(ms / 1000);
+}
+
+/** 分页大小：飞书日历 events 默认 50、最大 100；非法回退 null。 */
+function parsePageSize(value: unknown): number | null {
+  const n = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  if (!Number.isFinite(n)) return null;
+  return Math.max(1, Math.min(100, Math.floor(n)));
 }
 
 export interface FeishuParams {
@@ -132,6 +144,8 @@ export interface FeishuParams {
   time_min?: number;
   time_max?: number;
   limit?: number;
+  page_size?: number;
+  page_token?: string;
 }
 
 /** 参数白名单裁剪 + 默认时间窗（列日程默认看未来 7 天）。 */
@@ -150,6 +164,10 @@ export function filterFeishuParams(
       limit: 50,
     };
     if (calendarId !== undefined) out.calendar_id = calendarId;
+    const pageSize = parsePageSize(p["page_size"]);
+    if (pageSize !== null) out.page_size = pageSize;
+    const pageToken = textOf(p["page_token"]);
+    if (pageToken !== undefined) out.page_token = pageToken;
     return out;
   }
   if (action === "cancel") {
@@ -304,11 +322,19 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       const qs = new URLSearchParams({
         start_time: String(ctx.params.time_min ?? nowSec()),
         end_time: String(ctx.params.time_max ?? nowSec() + 7 * 24 * 3600),
+        page_size: String(ctx.params.page_size ?? 50),
       });
-      const data = await api<{ items?: Array<Record<string, unknown>> }>(
+      if (ctx.params.page_token !== undefined) qs.set("page_token", ctx.params.page_token);
+      const data = await api<{
+        items?: Array<Record<string, unknown>>;
+        has_more?: boolean;
+        page_token?: string;
+      }>(
         `/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events?${qs.toString()}`,
       );
       const items = data?.items ?? [];
+      const hasMore = data?.has_more === true;
+      const nextPageToken = typeof data?.page_token === "string" && data.page_token !== "" ? data.page_token : null;
       const fmt = (v: unknown): string => {
         if (typeof v !== "object" || v === null) return "?";
         const t = (v as { timestamp?: unknown; date?: unknown }).timestamp ?? (v as { date?: unknown }).date;
@@ -332,7 +358,12 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           items.length === 0
             ? `这段时间（${window}）日历上是空的。换一个时间再查同一件事没有意义，直接照这个结果回答。`
             : `这段时间（${window}）有 ${items.length} 个日程：\n${lines.join("\n")}`,
-        data: { calendar_id: calendarId, count: items.length, items: items.slice(0, 20) },
+        data: {
+          calendar_id: calendarId,
+          count: items.length,
+          items,
+          ...(hasMore ? { has_more: true, page_token: nextPageToken } : {}),
+        },
       };
     }
 
@@ -437,15 +468,23 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       }
     },
 
-    approvalCard(action, _req, ctx, task, verdict) {
+    approvalCard(action, req, ctx, task, verdict) {
+      const supplied = req.approval_detail;
+      const extra = Array.isArray(supplied?.fields) && supplied.fields.length > 0
+        ? supplied.fields
+            .filter((f) => f !== null && typeof f === "object" && typeof f.label === "string" && typeof f.value === "string")
+            .map((f) => `· ${f.label}：${f.value}`)
+            .join("\n")
+        : "";
       return {
         args: { action, params: ctx.params },
-        title: `飞书日历需要批准：${action}`,
+        title: supplied?.title ?? `飞书日历需要批准：${action}`,
         detail: {
-          question: `允许这一步吗：${verdict.reason}`,
-          options: ["同意", "拒绝"],
+          question: supplied?.question ?? `允许这一步吗：${verdict.reason}`,
+          options: supplied?.options ?? ["同意", "拒绝"],
           detail:
-            `${task.intent}\n动作：feishu/${action}` +
+            (supplied?.detail ?? `${task.intent}\n动作：feishu/${action}`) +
+            (extra === "" ? "" : `\n${extra}`) +
             `\n参数：${JSON.stringify(ctx.params).slice(0, 800)}`,
         },
       };

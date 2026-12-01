@@ -40,6 +40,7 @@ import { diskAdmission, readKeepState, type AdmissionDecision, type KeepView } f
 import { buildDoctor, type DoctorConfigError } from "./doctor.ts";
 import { buildDiagnostics } from "./diagnostics.ts";
 import { answerApproval, listApprovals } from "./approvals.ts";
+import { resumeAfterDecision } from "../dispatch/resume.ts";
 import { createFixEnvironment, runFixAction, type FixEnvironment } from "./fix.ts";
 import {
   handleMcpBody,
@@ -67,6 +68,7 @@ import {
   DEFAULT_TIMEOUT_MS,
 } from "./upstream.ts";
 import { readApproval, readArtifact, readLedgerView } from "./view.ts";
+import { openLedger } from "../ledger/index.ts";
 import { createVoiceUpstream, voiceStatus, type VoiceConfig, type VoiceUpstream } from "./voice.ts";
 import { createLocalVoiceUpstream } from "./local-voice.ts";
 import { ConfigError, defaultConfig, loadConfig } from "../config.ts";
@@ -846,6 +848,24 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     }
     const result = answerApproval(paths.ledgerPath, id, answer, now(), approvalsTtlMs);
     if (result.ok) {
+      // 桥只往 approvals / decisions 写结论；收口任务（同意→重排、拒绝/失效→终止）
+      // 走和网关 routes.ts 同一个 resumeAfterDecision，别在这里另写状态机。
+      // 幂等、有其他 pending 时继续等待都由它判；失败只记日志，不影响已落账的审批回执。
+      try {
+        const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
+        try {
+          const resume = resumeAfterDecision(db, id);
+          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${id} 收口：${resume.detail}`);
+        } finally {
+          try {
+            db.close();
+          } catch {
+            // 关不上就算了，进程退出会释放。
+          }
+        }
+      } catch (err) {
+        logger(`[dot-bridge] 审批 ${id} 收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
+      }
       sendJson(res, 200, { ok: true, decision: result.decision });
       return;
     }

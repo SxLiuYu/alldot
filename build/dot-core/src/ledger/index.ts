@@ -41,6 +41,8 @@ export {
   appendEvent,
   verifyChain,
   tailEvents,
+  queryEvents,
+  getEvent,
   hashEvent,
   GENESIS_HASH,
   type AppendedEvent,

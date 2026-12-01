@@ -180,6 +180,28 @@ export interface DotCoreConfig {
    * 开着也只到「写 pending 补丁 + 请示卡」，绝不改源码，见 src/selfimprove/。
    */
   self_improve: { enabled: boolean; max_proposals_per_day: number };
+  /**
+   * 主动监控（src/proactive/）。默认关：开了才会轮询触发器（含 email），
+   * 触发器本身也各自有 enabled 开关。要读真邮箱必须显式开这里并配 ~/.allbot/dot/email.json。
+   */
+  proactive: {
+    enabled: boolean;
+    poll_interval_ms: number;
+    agenda: {
+      enabled: boolean;
+      calendarId: string;
+      timezone: string;
+      defaultDurationMinutes: number;
+      workingHours: [string, string];
+      autoCreate: false;
+      ignoreCategories: string[];
+      diffIgnoreSelectors: string[];
+      /** 轻微重叠处理方式：保留原时间写明（默认）或给备选。 */
+      minorOverlapPolicy: "keep_and_note" | "offer_alternatives";
+      /** 重叠不超过这个分钟数算轻微。 */
+      minorOverlapMinutes: number;
+    };
+  };
   /** 手机接入：默认 loopback（老安装行为不变）。 */
   mobile_access: MobileAccessConfig;
   /** 语音：默认关，开之前要配好环境变量里的上游 key。 */
@@ -254,6 +276,22 @@ export function defaultConfig(): DotCoreConfig {
       poll_sec: 10,
     },
     self_improve: { enabled: true, max_proposals_per_day: 2 },
+    proactive: {
+      enabled: false,
+      poll_interval_ms: 60_000,
+      agenda: {
+        enabled: false,
+        calendarId: "charlie",
+        timezone: "Asia/Shanghai",
+        defaultDurationMinutes: 30,
+        workingHours: ["09:00", "18:00"],
+        autoCreate: false,
+        ignoreCategories: ["promotion", "notification"],
+        diffIgnoreSelectors: ["nav", "footer", ".timestamp"],
+        minorOverlapPolicy: "keep_and_note",
+        minorOverlapMinutes: 15,
+      },
+    },
     mobile_access: { mode: "loopback", allowed_cidrs: [] },
     voice: {
       enabled: false,
@@ -358,6 +396,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "say",
     "notify",
     "self_improve",
+    "proactive",
     "mobile_access",
     "voice",
   ]);
@@ -643,6 +682,65 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
   }
 
+  if (root["proactive"] !== undefined) {
+    const pr = objectAt(`${path}.proactive`, root["proactive"], [
+      "enabled",
+      "poll_interval_ms",
+      "agenda",
+    ]);
+    if (pr["enabled"] !== undefined) out.proactive.enabled = boolAt(`${path}.proactive.enabled`, pr["enabled"]);
+    if (pr["poll_interval_ms"] !== undefined) {
+      out.proactive.poll_interval_ms = Math.floor(
+        numberAt(`${path}.proactive.poll_interval_ms`, pr["poll_interval_ms"], 1000, 24 * 3600 * 1000),
+      );
+    }
+    if (pr["agenda"] !== undefined) {
+      const ag = objectAt(`${path}.proactive.agenda`, pr["agenda"], [
+        "enabled",
+        "calendarId",
+        "timezone",
+        "defaultDurationMinutes",
+        "workingHours",
+        "autoCreate",
+        "ignoreCategories",
+        "diffIgnoreSelectors",
+        "minorOverlapPolicy",
+        "minorOverlapMinutes",
+      ]);
+      const a = out.proactive.agenda;
+      if (ag["enabled"] !== undefined) a.enabled = boolAt(`${path}.proactive.agenda.enabled`, ag["enabled"]);
+      if (ag["calendarId"] !== undefined) a.calendarId = nonEmptyStringAt(`${path}.proactive.agenda.calendarId`, ag["calendarId"]);
+      if (ag["timezone"] !== undefined) a.timezone = nonEmptyStringAt(`${path}.proactive.agenda.timezone`, ag["timezone"]);
+      if (ag["defaultDurationMinutes"] !== undefined) {
+        a.defaultDurationMinutes = Math.floor(
+          numberAt(`${path}.proactive.agenda.defaultDurationMinutes`, ag["defaultDurationMinutes"], 5, 24 * 60),
+        );
+      }
+      if (ag["workingHours"] !== undefined) {
+        const wh = stringListAt(`${path}.proactive.agenda.workingHours`, ag["workingHours"]);
+        if (wh.length !== 2) fail(`${path}.proactive.agenda.workingHours`, "必须是两个时间字符串，如 [\"09:00\", \"18:00\"]");
+        a.workingHours = [wh[0]!, wh[1]!];
+      }
+      if (ag["autoCreate"] !== undefined) {
+        if (boolAt(`${path}.proactive.agenda.autoCreate`, ag["autoCreate"]) !== false) {
+          fail(`${path}.proactive.agenda.autoCreate`, "第一版固定为 false，不允许自动创建日程");
+        }
+      }
+      if (ag["ignoreCategories"] !== undefined) a.ignoreCategories = stringListAt(`${path}.proactive.agenda.ignoreCategories`, ag["ignoreCategories"]);
+      if (ag["diffIgnoreSelectors"] !== undefined) a.diffIgnoreSelectors = stringListAt(`${path}.proactive.agenda.diffIgnoreSelectors`, ag["diffIgnoreSelectors"]);
+      if (ag["minorOverlapPolicy"] !== undefined) {
+        const v = nonEmptyStringAt(`${path}.proactive.agenda.minorOverlapPolicy`, ag["minorOverlapPolicy"]);
+        if (v !== "keep_and_note" && v !== "offer_alternatives") {
+          fail(`${path}.proactive.agenda.minorOverlapPolicy`, "只能是 keep_and_note 或 offer_alternatives");
+        }
+        a.minorOverlapPolicy = v;
+      }
+      if (ag["minorOverlapMinutes"] !== undefined) {
+        a.minorOverlapMinutes = Math.floor(numberAt(`${path}.proactive.agenda.minorOverlapMinutes`, ag["minorOverlapMinutes"], 1, 240));
+      }
+    }
+  }
+
   if (root["mobile_access"] !== undefined) {
     const m = objectAt(`${path}.mobile_access`, root["mobile_access"], ["mode", "allowed_cidrs"]);
     if (m["mode"] !== undefined) {
@@ -748,6 +846,15 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     say: { ...config.say },
     notify: { ...config.notify },
     self_improve: { ...config.self_improve },
+    proactive: {
+      ...config.proactive,
+      agenda: {
+        ...config.proactive.agenda,
+        workingHours: [...config.proactive.agenda.workingHours],
+        ignoreCategories: [...config.proactive.agenda.ignoreCategories],
+        diffIgnoreSelectors: [...config.proactive.agenda.diffIgnoreSelectors],
+      },
+    },
     mobile_access: { ...config.mobile_access, allowed_cidrs: [...config.mobile_access.allowed_cidrs] },
     voice: { ...config.voice },
   };
@@ -781,6 +888,11 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     say: { ...base.say, ...override.say },
     notify: { ...base.notify, ...override.notify },
     self_improve: { ...base.self_improve, ...override.self_improve },
+    proactive: {
+      ...base.proactive,
+      ...override.proactive,
+      agenda: { ...base.proactive.agenda, ...override.proactive.agenda },
+    },
     mobile_access: { ...base.mobile_access, ...override.mobile_access },
     voice: { ...base.voice, ...override.voice },
   };

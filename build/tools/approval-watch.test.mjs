@@ -33,11 +33,13 @@ test("collectPending：按等待时长倒序，overdue 按 pending_until 判定"
     const now = Date.parse("2026-12-01T04:00:00Z");
     const past = new Date(now - 3 * 3_600_000).toISOString();
     const soon = new Date(now + 3_600_000).toISOString();
+    const olderCreated = new Date(now - 4 * 3_600_000).toISOString();
+    const newerCreated = new Date(now - 30 * 60_000).toISOString();
 
     // 久的那个已过期：pending_until 在过去
-    createApproval(t.db, { taskId, title: "旧的过期审批", pendingUntil: past });
+    createApproval(t.db, { taskId, title: "旧的过期审批", pendingUntil: past, createdAt: olderCreated });
     // 新的没过期
-    createApproval(t.db, { taskId, title: "新审批", pendingUntil: soon });
+    createApproval(t.db, { taskId, title: "新审批", pendingUntil: soon, createdAt: newerCreated });
 
     const rows = await collectPending(L, t.db, now);
     assert.equal(rows.length, 2);

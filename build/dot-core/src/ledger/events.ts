@@ -143,6 +143,51 @@ export function verifyChain(db: LedgerDb): ChainStatus {
   return { ok: true, brokenAt: null, reason: null, count: rows.length, lastHash: prev };
 }
 
+/**
+ * 按条件查事件，按 seq 升序。只读。
+ * 给主动值班的来源事件回查用：事件有哈希链，按 type / task_id 过滤不破坏链。
+ */
+export function queryEvents(
+  db: LedgerDb,
+  opts: { type?: string; taskId?: string | null; limit?: number } = {},
+): EventRow[] {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (opts.type !== undefined) {
+    clauses.push("type = ?");
+    params.push(opts.type);
+  }
+  if (opts.taskId !== undefined) {
+    if (opts.taskId === null) clauses.push("task_id IS NULL");
+    else {
+      clauses.push("task_id = ?");
+      params.push(opts.taskId);
+    }
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.max(1, Math.floor(opts.limit ?? 200));
+  const sql = `SELECT seq, ts, task_id, type, payload_json, prev_hash, hash
+       FROM events ${where} ORDER BY seq ASC LIMIT ?`;
+  const rows =
+    params.length === 0
+      ? db.prepare(sql).all(limit)
+      : params.length === 1
+        ? db.prepare(sql).all(params[0] as string, limit)
+        : db.prepare(sql).all(params[0] as string, params[1] as string, limit);
+  return rows as unknown as EventRow[];
+}
+
+/** 按 seq 取单条事件。找不到返回 null。 */
+export function getEvent(db: LedgerDb, seq: number): EventRow | null {
+  const row = db
+    .prepare(
+      `SELECT seq, ts, task_id, type, payload_json, prev_hash, hash
+       FROM events WHERE seq = ?`,
+    )
+    .get(Math.floor(seq)) as unknown as EventRow | undefined;
+  return row ?? null;
+}
+
 /** 最近 n 条事件（状态页/恢复报告取原文用）。 */
 export function tailEvents(db: LedgerDb, n = 20): EventRow[] {
   const rows = db

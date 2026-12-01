@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createApproval, getApproval, openLedger } from "../ledger/index.ts";
+import { createApproval, getApproval, getTask, openLedger } from "../ledger/index.ts";
 import { createBridgeService, type BridgeServiceOptions } from "./index.ts";
 import { makeFixture, type Fixture } from "./test-fixtures.ts";
 
@@ -328,6 +328,121 @@ test("POST /api/approvals/answer：同意落账；重复点回 already_decided �
     const againJson = (await again.json()) as Record<string, any>;
     assert.equal(againJson.ok, false);
     assert.equal(againJson.error, "already_decided");
+  } finally {
+    await service.stop();
+    fx.cleanup();
+  }
+});
+
+test("POST /api/approvals/answer：拒绝后任务终止（P0 第 1 项：桥写 rejected 也要收口）", async () => {
+  const fx = makeFixture();
+  const service = startService(fx);
+  try {
+    const { url } = await service.start();
+    const res = await fetch(`${url}/api/approvals/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...auth(fx) },
+      body: JSON.stringify({ id: fx.seeded.approvalId, answer: "reject" }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as Record<string, any>;
+    assert.deepEqual(json, { ok: true, decision: "reject" });
+
+    const db = openLedger(fx.seeded.ledgerPath);
+    try {
+      assert.equal(getApproval(db, fx.seeded.approvalId)?.status, "rejected");
+      const task = getTask(db, fx.seeded.taskId);
+      assert.equal(task?.state, "cancelled", "拒绝后任务必须已经收口，不能停在 awaiting_approval");
+      const cancels = db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'task_state_changed' AND task_id = ? AND json_extract(payload_json, '$.to') = 'cancelled'")
+        .get(fx.seeded.taskId) as { n?: number };
+      assert.equal(Number(cancels?.n ?? 0), 1, "只写一次取消事件");
+    } finally {
+      db.close();
+    }
+
+    // 幂等：重复点不再收口，不重复写取消事件（此时批单已决，接口回 already_decided）。
+    const again = await fetch(`${url}/api/approvals/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...auth(fx) },
+      body: JSON.stringify({ id: fx.seeded.approvalId, answer: "reject" }),
+    });
+    assert.equal(again.status, 409);
+    const check = openLedger(fx.seeded.ledgerPath);
+    try {
+      const cancels = check
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'task_state_changed' AND task_id = ? AND json_extract(payload_json, '$.to') = 'cancelled'")
+        .get(fx.seeded.taskId) as { n?: number };
+      assert.equal(Number(cancels?.n ?? 0), 1, "重复点不重复写取消事件");
+      assert.equal(getTask(check, fx.seeded.taskId)?.state, "cancelled");
+    } finally {
+      check.close();
+    }
+  } finally {
+    await service.stop();
+    fx.cleanup();
+  }
+});
+
+test("POST /api/approvals/answer：同意后任务回 queued（approved 路径不回归）", async () => {
+  const fx = makeFixture();
+  const service = startService(fx);
+  try {
+    const { url } = await service.start();
+    const res = await fetch(`${url}/api/approvals/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...auth(fx) },
+      body: JSON.stringify({ id: fx.seeded.approvalId, answer: "agree" }),
+    });
+    assert.equal(res.status, 200);
+    const db = openLedger(fx.seeded.ledgerPath);
+    try {
+      const task = getTask(db, fx.seeded.taskId);
+      assert.equal(task?.state, "queued", "同意后任务必须回 queued（重排）");
+      assert.equal(task?.run_epoch, 1, "epoch +1");
+    } finally {
+      db.close();
+    }
+  } finally {
+    await service.stop();
+    fx.cleanup();
+  }
+});
+
+test("POST /api/approvals/answer：同任务还有别的 pending 单时不收口（继续等待）", async () => {
+  const fx = makeFixture();
+  const db = openLedger(fx.seeded.ledgerPath);
+  try {
+    createApproval(db, {
+      task_id: fx.seeded.taskId,
+      tier: 2,
+      title: "同任务的另一张待批单",
+      detail: { question: "另一张单" },
+      subject_key: "subj-bridge-sibling-pending",
+    });
+  } finally {
+    db.close();
+  }
+  const service = startService(fx);
+  try {
+    const { url } = await service.start();
+    const res = await fetch(`${url}/api/approvals/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...auth(fx) },
+      body: JSON.stringify({ id: fx.seeded.approvalId, answer: "reject" }),
+    });
+    assert.equal(res.status, 200);
+    const check = openLedger(fx.seeded.ledgerPath);
+    try {
+      assert.equal(getApproval(check, fx.seeded.approvalId)?.status, "rejected");
+      assert.equal(
+        getTask(check, fx.seeded.taskId)?.state,
+        "awaiting_approval",
+        "还有别的 pending 单时不能取消任务（resumeAfterDecision 判定继续等）",
+      );
+    } finally {
+      check.close();
+    }
   } finally {
     await service.stop();
     fx.cleanup();

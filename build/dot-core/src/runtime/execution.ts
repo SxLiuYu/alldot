@@ -44,6 +44,10 @@ export interface AdapterRequest {
   target: string | null;
   workspace: string | null;
   externalCallId?: string | null;
+  /** 子进程执行超时（毫秒）；由调用方传入，适配器决定是否遵守。 */
+  timeoutMs?: number;
+  /** 累计 stdout+stderr 上限（字节）；超过则终止子进程并返回 output_too_large。 */
+  maxOutputBytes?: number;
 }
 
 export interface AdapterResult {
@@ -76,6 +80,9 @@ export interface GovernedCall extends Omit<GateInput, "args"> {
   /** 第 2 档快照目标；不传则从 path/file_path/target 推断。 */
   snapshotTarget?: string | null;
   workerId?: string | null;
+  /** 执行超时与输出上限，透传给适配器；不进闸门判定。 */
+  timeoutMs?: number;
+  maxOutputBytes?: number;
 }
 
 export type AuthorizationDecision =
@@ -191,6 +198,8 @@ export class GovernedExecutor {
       verdictOverride: _verdictOverride,
       snapshotTarget: _snapshotTarget,
       workerId: _workerId,
+      timeoutMs: _timeoutMs,
+      maxOutputBytes: _maxOutputBytes,
       ...rest
     } = call;
     return rest as GateInput;
@@ -549,6 +558,8 @@ export class GovernedExecutor {
         target: firstPath(call, asArgs(call.args)),
         workspace: resolveWorkspace(authorization.task, call),
         externalCallId: call.externalCallId,
+        timeoutMs: call.timeoutMs,
+        maxOutputBytes: call.maxOutputBytes,
       });
       return this.complete(authorization, result);
     } catch (error) {

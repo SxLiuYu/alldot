@@ -18,6 +18,8 @@ import {
   verifyChain,
   verifyStepsChain,
   appendEvent,
+  queryEvents,
+  getEvent,
   getUserVersion,
   LedgerError,
   type StepInput,
@@ -498,6 +500,31 @@ test("steps 上链：删掉一行也被查出来（missing_row）", () => {
     assert.equal(check.ok, false);
     assert.equal(check.issues[0].kind, "missing_row");
     assert.equal(check.issues[0].stepId, step.id);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("events 查询：按 type/taskId 过滤并按 seq 升序，getEvent 取单条", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "来源回查" });
+    const a = appendEvent(t.db, { type: "source_event_recorded", payload: { n: 1 } });
+    const b = appendEvent(t.db, { type: "matter_extracted", task_id: taskId, payload: { n: 2 } });
+    const c = appendEvent(t.db, { type: "source_event_recorded", task_id: taskId, payload: { n: 3 } });
+
+    const all = queryEvents(t.db);
+    assert.deepEqual(all.map((e) => e.seq), [a.seq, b.seq, c.seq]);
+    const byType = queryEvents(t.db, { type: "source_event_recorded" });
+    assert.deepEqual(byType.map((e) => e.seq), [a.seq, c.seq]);
+    const byTask = queryEvents(t.db, { taskId });
+    assert.deepEqual(byTask.map((e) => e.seq), [b.seq, c.seq]);
+    const byNull = queryEvents(t.db, { taskId: null });
+    assert.deepEqual(byNull.map((e) => e.seq), [a.seq]);
+    assert.equal(getEvent(t.db, b.seq)?.type, "matter_extracted");
+    assert.equal(getEvent(t.db, 99999), null);
+    assert.equal(verifyChain(t.db).ok, true, "查询不能破坏哈希链");
   } finally {
     t.cleanup();
   }

@@ -238,6 +238,53 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         },
       },
     },
+    proactive: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        enabled: {
+          type: "boolean",
+          default: D.proactive.enabled,
+          description: "主动监控总开关；默认关。开了才轮询触发器（文件/定时/网页/邮件），触发器本身也各有 enabled 开关",
+        },
+        poll_interval_ms: {
+          type: "number",
+          default: D.proactive.poll_interval_ms,
+          description: "主动监控轮询间隔毫秒；默认 60000",
+        },
+        agenda: {
+          type: "object",
+          additionalProperties: false,
+          description: "主动值班：邮件/网页变化转飞书日程建议。第一版只出草稿，必须人工审批",
+          properties: {
+            enabled: { type: "boolean", default: false, description: "议程链路总开关；默认关" },
+            calendarId: { type: "string", default: "charlie", description: "目标飞书日历 ID" },
+            timezone: { type: "string", default: "Asia/Shanghai", description: "时间解释时区" },
+            defaultDurationMinutes: { type: "number", default: 30, description: "默认会议时长分钟" },
+            workingHours: {
+              type: "array", items: { type: "string" }, minItems: 2, maxItems: 2,
+              default: ["09:00", "18:00"], description: "工作时段 [开始, 结束]",
+            },
+            autoCreate: { type: "boolean", enum: [false], default: false, description: "第一版固定 false，不允许自动建日程" },
+            ignoreCategories: {
+              type: "array", items: { type: "string" },
+              default: ["promotion", "notification"], description: "默认不建日程的事项类别",
+            },
+            diffIgnoreSelectors: {
+              type: "array", items: { type: "string" },
+              default: ["nav", "footer", ".timestamp"], description: "网页 diff 归一化时忽略的选择器",
+            },
+            minorOverlapPolicy: {
+              type: "string", enum: ["keep_and_note", "offer_alternatives"], default: "keep_and_note",
+              description: "轻微重叠处理方式：保留原时间并写明冲突，或给备选时间",
+            },
+            minorOverlapMinutes: {
+              type: "number", default: 15, description: "重叠不超过这个分钟数算轻微",
+            },
+          },
+        },
+      },
+    },
     mobile_access: {
       type: "object",
       additionalProperties: false,

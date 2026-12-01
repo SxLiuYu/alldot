@@ -173,6 +173,20 @@ function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string
   return !matchesWords(labels, WRITE_ACTION) && matchesWords(labels, READ);
 }
 
+/**
+ * 邮箱明文凭据文件：任何一个工具都不许以「只读」档读走。
+ * DOT_SELF_PATH_RE（:177）只挡「写」，readOnly 分支明确放行读；
+ * 但 email.json 里是明文邮箱密码，cat / files read 读到就是凭据泄露
+ * （2026-12-01 审查实测两条都落 1 档 allow）。这里按路径一律 6 档拒，
+ * 与读写无关，也不碰配置/账本的既有只读放行口径。
+ *
+ * 必须覆盖 email.json 的备份/临时文件：email.json.bak / .backup / .tmp / .temp /
+ * .old / .orig / .save / .swp / .swo / .copy、email.json~、email.json1 等。
+ * old 版用了负向先行 (?![a-z0-9_.-])，把 .bak 这类点号后缀明确放过了，等于留后门。
+ * 这里改成「email.json 后面跟边界，或跟点号/波浪号/数字开头的备份后缀」就拒。
+ */
+const CREDENTIAL_FILE_RE = /\.allbot\/dot\/email\.json(?=$|[\s/"']|[.~]|\d)/i;
+
 /** 改这套系统自己：dot 的配置、账本、桥/插件/口闸文件，直接 6 档（5.6 档 6、B.9 第 3 条）。 */
 const DOT_SELF_PATH_RE = /(?:^|\/)\.allbot\/dot\/|(?:^|\/)\.allbot\/allbot\.json$|(?:^|\/)\.dsh\/(?:plugins\/dot-|bot\/dot-guard\.jsonl$)/i;
 /**
@@ -384,6 +398,12 @@ export function judgeTier(input: GateInput): TierVerdict {
   }
 
   const readOnly = isReadOnlyAction(isExecTool, exec, labels);
+
+  // 0c) 邮箱明文凭据文件：读写都拒（含 exec 的 cat 与 files read 的只读路径）。
+  //     必须排在 dot_self 的 readOnly 放行之前，否则只读分支会让密码被读走。
+  if (CREDENTIAL_FILE_RE.test(paths)) {
+    return v(6, "credential_file", "邮箱明文凭据 email.json 及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
+  }
 
   // 1) 改 dot 自己的配置/账本/口闸文件：直接拒，连问都不问。只读放行（5.6 档 1）。
   //    这一条必须排在 git 之前：否则 git checkout --/restore/add <dot 配置> 会按

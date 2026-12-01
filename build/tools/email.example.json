@@ -1,0 +1,22 @@
+{
+  "_说明": "邮箱配置示例。复制到 ~/.allbot/dot/email.json 后填真实值；不要把真实密码提交到仓库。读取(IMAP)与发送(SMTP)分开配置，缺哪边那只动作就不可用。",
+  "imap": {
+    "host": "imap.example.com",
+    "port": 993,
+    "ssl": true,
+    "user": "you@example.com",
+    "password": "填写你的邮箱授权码或密码",
+    "folder": "INBOX",
+    "timeout": 20
+  },
+  "smtp": {
+    "host": "smtp.example.com",
+    "port": 465,
+    "ssl": true,
+    "user": "you@example.com",
+    "password": "填写你的邮箱授权码或密码",
+    "from": "you@example.com",
+    "timeout": 20,
+    "allow_recipients": []
+  }
+}

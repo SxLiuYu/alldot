@@ -51,6 +51,16 @@ test("config.example.json 与 defaultConfig() 一致（B.4 缺省值）", () => 
   assert.deepEqual(JSON.parse(JSON.stringify(defaultConfig())), example);
 });
 
+test("config.example.json 能被 loadConfig 解析（顶层白名单不能漏字段）", () => {
+  // 只做 deepEqual 会漏检：example 里写了解析器白名单没有的键时，
+  // deepEqual 仍成立，但 loadConfig 会抛「未知字段」（2026-12-01 proactive 就是这么漏的）。
+  const example = JSON.parse(readFileSync(join(ROOT, "config.example.json"), "utf8")) as unknown;
+  const loaded = loadConfig(join(ROOT, "config.example.json"));
+  assert.deepEqual(loaded, parseConfig(example));
+  assert.equal(loaded.proactive.enabled, false);
+  assert.equal(loaded.proactive.poll_interval_ms, 60000);
+});
+
 test("allbot.plugin.json 的 configSchema 与 config-schema.ts 同步", () => {
   const manifest = JSON.parse(readFileSync(join(ROOT, "allbot.plugin.json"), "utf8")) as {
     id: string;

@@ -82,6 +82,7 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "clean_browser",
   "wechat",
   "feishu",
+  "email",
 ]);
 /**
  * 返回给模型的正文上限（A.10：手的输出由我们的代码截短）。
@@ -184,6 +185,16 @@ export interface HandDeps {
   liveSettings?: { autoApproveMaxTier: () => number };
 }
 
+export interface HandApprovalFields {
+  question?: string;
+  options?: string[];
+  detail?: string;
+  /** 审批卡标题；不传用手默认标题。 */
+  title?: string;
+  /** 结构化字段，审批卡逐行展示（主动值班建日程会在这里放来源/事项/时间等）。 */
+  fields?: Array<{ label: string; value: string }>;
+}
+
 export interface HandRequest {
   toolCallId?: string;
   taskId?: string;
@@ -193,6 +204,8 @@ export interface HandRequest {
   overwrite?: boolean;
   /** 非 practice 手（desktop / 浏览器）的原始参数；practice 不读它。 */
   params?: Record<string, unknown>;
+  /** 审批卡结构化展示字段；由调用方（如主动值班 coordinator）注入，手没消费就忽略。 */
+  approval_detail?: HandApprovalFields;
 }
 
 export type HandCode =
@@ -317,6 +330,12 @@ export interface HandSpec<C = unknown> {
   stepArgs?(action: string, req: HandRequest, ctx: C, extra: HandStepExtra): unknown;
   /** 结果 artifact 内容。 */
   resultArtifact?(action: string, req: HandRequest, ctx: C, extra: HandResultExtra): unknown;
+  /**
+   * 结果 artifact 是否并入 actResult.summary（默认 true）。
+   * 涉及凭据/正文的手（email）设 false：summary 是给模型看的即时回话，
+   * 里面含邮件全文，不能进 artifact / dot_recall / 崩溃恢复回带链。
+   */
+  artifactIncludesSummary?: boolean;
   /** 动作成功后、记结果之前的停手检查（验证码交接等）。approvalId 用于「第 3 次先问」这类新单。 */
   afterAct?(
     deps: HandDeps,
@@ -894,7 +913,9 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
       };
     const resultShape =
       shaped !== null && typeof shaped === "object" && !Array.isArray(shaped)
-        ? { ...(shaped as Record<string, unknown>), summary: actResult.summary }
+        ? spec.artifactIncludesSummary === false
+          ? shaped
+          : { ...(shaped as Record<string, unknown>), summary: actResult.summary }
         : shaped;
     const resultArtifact = putArtifact(deps.db, JSON.stringify(resultShape));
     try {

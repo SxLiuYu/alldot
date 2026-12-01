@@ -28,7 +28,7 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
   ┌─────┴─────────────────────────────┐
   │  手（Hands）                      │
   │  files / desktop / browser /      │
-  │  wechat / feishu / practice       │
+  │  wechat / feishu / email / practice│
   └───────────────────────────────────┘
 ```
 
@@ -53,8 +53,10 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 - **超时控制**：默认 2 小时超时，可配置
 - **防打转**：同一动作重复 2 次换做法，4 次强制收尾
 - **硬失败处理**：权限不足等硬错直接停，不让模型硬试
+- **审批收口（2026-12-01）**：桥上点「拒绝/失效」也走与网关同一个 `resumeAfterDecision`，任务转 cancelled；有其他未决审批时继续等。调度器每轮把 rejected/revoked 纳入补偿，幂等不重复写事件
+- **停止完整进程树（2026-12-01）**：Windows 停止统一用 `taskkill /T /F`，健康超时、关停、组件循环都走 `killGroup`，不留占端口的子进程；非 Windows 用进程组信号
 
-### 2. 六只手（Hands）
+### 2. 七只手（Hands）
 
 | 手 | 能力 |
 |---|---|
@@ -64,6 +66,7 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 | **clean_browser** | 干净浏览器：无痕操作 |
 | **wechat** | 读会话/发消息/截图，4 档请示卡 |
 | **feishu** | 发消息/建日程/读文档/多维表格 |
+| **email** | list/read 读邮件（1 档），send 发纯文本（4 档请示卡）；凭据读 `~/.allbot/dot/email.json`，未配置时如实说未配置 |
 
 ### 3. 闸门（Gate）六档安全体系
 
@@ -87,11 +90,12 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
   "files": { "read": true, "write": true, "exec": false },
   "desktop": { "read": true, "write": true, "exec": false },
   "wechat": { "read": true, "write": true, "exec": false },
+  "email": { "read": true, "write": true, "exec": false },
   "exec": { "read": false, "write": false, "exec": true }
 }
 ```
 
-- 13 个默认服务策略
+- 16 个默认服务策略（含 2026-12-01 新增的 email）
 - 运行时可调（改 `~/.allbot/dot/sentinel.json`）
 - 工具派发前强制执行，先于闸门
 
@@ -100,16 +104,19 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 - **记忆存储**：`~/.allbot/dot/memory.jsonl`，每条带类型/范围/置信度
 - **三类记忆**：用户偏好（user）、任务经验（task）、环境上下文（context）
 - **自动注入**：工人开工前，把用户偏好和相关经验拼进系统提示词
-- **自动提炼**：任务完成后，用规则从消息中提取偏好（「以后/总是/不要」→ user 记忆，任务成败 → task 经验）
+- **自动提炼**：任务完成后，先由模型提炼偏好（`src/memory/llm-extract.ts`，对照已有记忆防重、无候选回哨兵词），模型失败才回落到规则提取（「以后/总是/不要」→ user 记忆，任务成败 → task 经验）；另有 dream 整理（24 小时门槛、10 分钟节流、只合并完全重复）。默认开启，无需配置
 - **检索**：按 scope 匹配 + 关键词匹配 + 置信度加权排序
 
 ### 6. 主动监控（Proactive）
 
-- **三种触发器**：文件变化 / 定时 / 网页变化（web_change 已实现 fetch + SHA-256 对比，首次记基线、变化才触发，非 2xx 不改基线）
+- **四种触发器**：文件变化 / 定时 / 网页变化（web_change 已实现 fetch + SHA-256 对比，首次记基线、变化才触发，非 2xx 不改基线）/ 邮件到达（首次记 UID 基线，新 UID 才触发，每轮最多 5 封）
 - **冷却期**：每触发器可设冷却秒数，防重复
-- **轮询模式**：每 30 秒检查一次（不用 fs.watch，Windows 上不可靠）
-- **持久化**：触发器存 `~/.allbot/dot/triggers.json`（含网页哈希基线，重启后接着比）
+- **轮询模式**：每 30 秒检查一次（不用 fs.watch，Windows 上不可靠；实际间隔由 `config.proactive.poll_interval_ms` 定，默认 60 秒）
+- **持久化**：触发器存 `~/.allbot/dot/triggers.json`（含网页哈希基线、邮件已见 UID，重启后接着比）
 - 触发后自动创建任务走正常执行流程
+- **默认关**：`config.proactive.enabled=true` 才起监控；email 触发器还要配好 `~/.allbot/dot/email.json` 才会读邮箱
+- **故障不建基线**：邮箱探针失败时只记警告，不把失败当成「没有未读」；恢复后历史未读仍只记基线，不误派任务。整轮巡检互斥，慢探针不会重叠执行或串用邮件列表
+- **插值**：taskTemplate 支持 `{{uid}}` / `{{subject}}` / `{{from}}` / `{{date}}`（邮件触发器）
 
 ### 7. Agent 个性化
 
@@ -156,14 +163,16 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 - **安装包**：C# WinForms 安装器（.NET 4.0 兼容）
 - **便携版**：`build-dist.ps1` 一键打包
 - **Windows exe**：C# WebView2 嵌入式 UI（877 KB 单文件）
-- **看门狗**：dot-keeper 每 5 分钟巡检，异常自动重启
+- **看门狗**：dot-keeper 每 5 分钟巡检，异常自动重启；首次巡检异步跑，不阻塞 `/health`，关停时终止在途巡检
 - **开机自启**：schtasks 注册
+- **独立执行器默认拒绝未鉴权执行**：executor `/execute` 缺 token 直接 503（`/health` 探活免鉴权）；超时默认 120 秒、输出上限默认 2 MiB（实例配置是硬上限，请求只能调小，非法值回退默认值）
 
 ## 数据文件
 
 | 路径 | 用途 |
 |---|---|
 | `~/.allbot/dot/memory.jsonl` | 跨会话记忆 |
+| `~/.allbot/dot/email.json` | 邮箱凭据（IMAP 读 / SMTP 发分开设，helper 读取时收紧权限，示例只有占位值，真凭据不进仓库） |
 | `~/.allbot/dot/triggers.json` | 主动监控触发器 |
 | `~/.allbot/dot/sentinel.json` | Sentinel 权限策略 |
 | `~/.allbot/dot/profile.json` | Agent 个性化配置 |
@@ -181,7 +190,7 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 | 主动监控 | ✅ | ✅ |
 | Sentinel 权限 | ✅ | ✅ |
 | 跨会话记忆 | ✅ | ✅ |
-| 自动提炼偏好 | ✅ | ✅ |
+| 自动提炼偏好 | ✅ | ✅ 模型提炼为主、规则兜底 |
 | 长程任务 | ✅ | ✅ |
 | 个性化 | ✅ | ✅ |
 | 语音交互 | ✅ 语音消息 | ✅ 本地免费：TTS=edge-tts、ASR=faster-whisper（无需 key/外部服务器），浏览器 Web Speech 兜底 |
@@ -191,10 +200,10 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 | 数据控制 | Meta 托管 | 完全本地 |
 | 费用 | $20-100/月 | 模型 API 费用 |
 
-> 手机端、语音、购物渠道是 2026-11-26 补齐的，详见 [手机端与语音接入.md](手机端与语音接入.md)。
+> 手机端、购物渠道是 2026-11-26 补齐的；语音 2026-11-26 首次接入外部上游，2026-12-01 改为本地免费引擎（edge-tts + faster-whisper），不再必须配 key，详见 [手机端与语音接入.md](手机端与语音接入.md)。
 > 云端 24/7 常驻是架构差异，本机运行补不了，靠手机随时唤起电脑缓解。
 > 2026-12-01 对标核查：网页变化监控、飞书权限引导、待补外部依赖详见 [对标Muse待补项现状.md](对标Muse待补项现状.md) 与 [外部依赖待补清单.md](外部依赖待补清单.md)；飞书写权限、微信 alldot 标记、本地免费语音（edge-tts + whisper）均已真机验证；购物按用户决定只用大陆平台，不接国外商户 API。
 
 ## 测试
 
-615 个测试全部通过（2026-11-26 修掉了 selfimprove 每日上限的 UTC 日期口径 bug）。
+全套测试 947/947 通过（当前工作区 `node build/tools/run-tests.mjs` 本轮实测：947 pass / 0 fail；含邮箱 helper 本地假 IMAP/SMTP 测试、主动监控生产接线等本轮工作区改动）。干净基线 e8e431f 独立复核（`git worktree add /tmp/dot-baseline e8e431f` 后跑同命令）为 846 项、845 通过、1 失败（approval-watch 测试中 age=未知），不是全绿；2026-11-26 为 615 条全过（历史记录，本轮未复跑）。S1–S27 离线门禁（排除真机项 S13/S23）与类型检查本轮均已复跑通过。

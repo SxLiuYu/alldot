@@ -64,6 +64,22 @@
           }
         }
       },
+      "wechat": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "微信那只手（wechat-mcp 的 HTTP 入口）默认开；服务没起时调了就是干不了"
+          },
+          "mcp_url": {
+            "type": "string",
+            "default": "http://127.0.0.1:8933/mcp",
+            "description": "wechat-mcp 的 streamable-HTTP 地址（默认 http://127.0.0.1:8933/mcp）"
+          }
+        }
+      },
       "browser": {
         "type": "object",
         "additionalProperties": false,
@@ -217,11 +233,13 @@
           },
           "zcode_foreman": {
             "type": "boolean",
-            "default": false
+            "default": false,
+            "description": "编码类 delegate 优先交给 ZCode 工头（guarded + 钩子桥 + 同一本账）；默认关，关着走本机子工人"
           },
           "pushback_no_action": {
             "type": "boolean",
-            "default": true
+            "default": true,
+            "description": "零动手收工守门：全程没执行过任何动手操作就宣布完成时打回重做（最多 2 次，之后放行）；默认开"
           }
         }
       },
@@ -231,20 +249,23 @@
         "properties": {
           "context_window": {
             "type": "number",
-            "default": 131072
+            "default": 131072,
+            "description": "模型池模型的上下文窗口（token）；auto compact 与 microcompact 的分母"
           },
           "autocompact_enabled": {
             "type": "boolean",
-            "default": true
+            "default": true,
+            "description": "超过阈值时把历史换成模型写的结构化摘要（保留 system 与锚点）"
           },
           "microcompact_enabled": {
             "type": "boolean",
-            "default": true
+            "default": true,
+            "description": "到达阈值 90% 时先清旧的工具结果（保留最近 5 组）"
           },
           "microcompact_threshold_tokens": {
             "type": "number",
             "default": 24000,
-            "description": "旧工具结果的清理阈值（token 估算）；默认 24000（实测平衡点，成本降 59%），0=按窗口自动算"
+            "description": "清理旧工具结果的绝对阈值（token 估算）；默认 24000（实测平衡点），0=按窗口自动算"
           }
         }
       },
@@ -287,11 +308,6 @@
             "default": "",
             "description": "飞书自定义机器人 webhook 地址；不填则走微信通道"
           },
-          "poll_sec": {
-            "type": "number",
-            "default": 10,
-            "description": "轮询账本的间隔秒数；只推审批与任务结果，不推进度"
-          },
           "wechat_python": {
             "type": "string",
             "default": "",
@@ -305,7 +321,12 @@
           "wechat_marker": {
             "type": "string",
             "default": "alldot",
-            "description": "发送前用来确认当前会话对不对的标记文字"
+            "description": "发送前用来确认当前会话对不对的标记文字（默认 alldot）"
+          },
+          "poll_sec": {
+            "type": "number",
+            "default": 10,
+            "description": "轮询账本的间隔秒数；只推审批与任务结果，不推进度"
           }
         }
       },
@@ -325,19 +346,104 @@
           }
         }
       },
-      "wechat": {
+      "proactive": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "微信那只手（wechat-mcp 的 HTTP 入口）默认开；服务没起时调了就是干不了"
+            "default": false,
+            "description": "主动监控总开关；默认关。开了才轮询触发器（文件/定时/网页/邮件），触发器本身也各有 enabled 开关"
           },
-          "mcp_url": {
-            "type": "string",
-            "default": "http://127.0.0.1:8933/mcp",
-            "description": "wechat-mcp 的 streamable-HTTP 地址（默认 http://127.0.0.1:8933/mcp）"
+          "poll_interval_ms": {
+            "type": "number",
+            "default": 60000,
+            "description": "主动监控轮询间隔毫秒；默认 60000"
+          },
+          "agenda": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "主动值班：邮件/网页变化转飞书日程建议。第一版只出草稿，必须人工审批",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "议程链路总开关；默认关"
+              },
+              "calendarId": {
+                "type": "string",
+                "default": "charlie",
+                "description": "目标飞书日历 ID"
+              },
+              "timezone": {
+                "type": "string",
+                "default": "Asia/Shanghai",
+                "description": "时间解释时区"
+              },
+              "defaultDurationMinutes": {
+                "type": "number",
+                "default": 30,
+                "description": "默认会议时长分钟"
+              },
+              "workingHours": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 2,
+                "maxItems": 2,
+                "default": [
+                  "09:00",
+                  "18:00"
+                ],
+                "description": "工作时段 [开始, 结束]"
+              },
+              "autoCreate": {
+                "type": "boolean",
+                "enum": [
+                  false
+                ],
+                "default": false,
+                "description": "第一版固定 false，不允许自动建日程"
+              },
+              "ignoreCategories": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [
+                  "promotion",
+                  "notification"
+                ],
+                "description": "默认不建日程的事项类别"
+              },
+              "diffIgnoreSelectors": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [
+                  "nav",
+                  "footer",
+                  ".timestamp"
+                ],
+                "description": "网页 diff 归一化时忽略的选择器"
+              },
+              "minorOverlapPolicy": {
+                "type": "string",
+                "enum": [
+                  "keep_and_note",
+                  "offer_alternatives"
+                ],
+                "default": "keep_and_note",
+                "description": "轻微重叠处理方式：保留原时间并写明冲突，或给备选时间"
+              },
+              "minorOverlapMinutes": {
+                "type": "number",
+                "default": 15,
+                "description": "重叠不超过这个分钟数算轻微"
+              }
+            }
           }
         }
       },
@@ -385,7 +491,7 @@
           "api_key_env": {
             "type": "string",
             "default": "ALLDOT_VOICE_API_KEY",
-            "description": "上游 API key 的环境变量名"
+            "description": "上游 API key 的环境变量名（默认 ALLDOT_VOICE_API_KEY）"
           },
           "voice": {
             "type": "string",

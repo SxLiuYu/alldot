@@ -89,6 +89,57 @@ test("判定顺序：身份与钱=5、受保护程序=6、DENY=6、拿不准=4",
   assert.equal(judgeTier({ tool: "mystery", action: "frobnicate" }).tier, 4);
 });
 
+// 2026-12-01 审查：邮箱明文凭据文件读写都拒，只读分支不许放行。
+test("邮箱明文凭据 email.json：cat / files read 都 6 档拒，不受只读放行影响", () => {
+  const cat = judgeTier({
+    tool: "exec", action: "exec", args: { command: "cat ~/.allbot/dot/email.json" },
+  });
+  assert.equal(cat.tier, 6);
+  assert.equal(cat.rule, "credential_file");
+  assert.equal(cat.handling, "deny");
+
+  const read = judgeTier({
+    tool: "files", action: "read", args: { path: "../../.allbot/dot/email.json" },
+    target: "../../.allbot/dot/email.json",
+  });
+  assert.equal(read.tier, 6);
+  assert.equal(read.rule, "credential_file");
+  assert.equal(read.handling, "deny");
+
+  // 备份/临时文件同样含明文密码，读写一律拒（old 版被负向先行放过）。
+  for (const suffix of [".bak", ".backup", ".tmp", ".temp", ".old", ".orig", ".save", ".swp", ".swo", ".copy", "~", "1"]) {
+    const path = `~/.allbot/dot/email.json${suffix}`;
+    const hit = judgeTier({ tool: "exec", action: "exec", args: { command: `cat ${path}` } });
+    assert.equal(hit.tier, 6, `email.json${suffix} 备份文件必须拒读`);
+    assert.equal(hit.rule, "credential_file");
+
+    const readHit = judgeTier({
+      tool: "files", action: "read", args: { path }, target: path,
+    });
+    assert.equal(readHit.tier, 6, `email.json${suffix} 备份文件必须拒读(files)`);
+    assert.equal(readHit.rule, "credential_file");
+  }
+
+  const quoted = judgeTier({
+    tool: "exec", action: "exec", args: { command: "cat \"$HOME/.allbot/dot/email.json\"" },
+  });
+  assert.equal(quoted.tier, 6, "带引号的凭据路径也必须拒");
+  assert.equal(quoted.rule, "credential_file");
+
+  const pythonRead = judgeTier({
+    tool: "exec", action: "exec",
+    args: { command: "python -c \"from pathlib import Path; print(Path('~/.allbot/dot/email.json').read_text())\"" },
+  });
+  assert.equal(pythonRead.tier, 6, "动态脚本读凭据也必须直接拒，不能只走审批");
+  assert.equal(pythonRead.rule, "credential_file");
+
+  // 普通 dot 配置只读仍按原口径放行（credential_file 规则别误伤）。
+  const configRead = judgeTier({
+    tool: "files", action: "read", args: { path: "config.json" }, target: "config.json",
+  });
+  assert.equal(configRead.tier, 1);
+});
+
 test("改 dot 自己（配置/账本/db）→ 6 档直接拒，不落 2 档快照放行", () => {
   const config = judgeTier({
     tool: "write",

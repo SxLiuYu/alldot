@@ -36,7 +36,10 @@
         "--role", "executor",
         "--port", "18800",
         "--db", "${ALLDOT_LEDGER_DB:-.runtime/ledger/dot.db}",
-        "--snapshots", ".runtime/snapshots"
+        "--snapshots", ".runtime/snapshots",
+        "--token", "${ALLDOT_RUNTIME_TOKEN}",
+        "--timeout-ms", "${ALLDOT_EXEC_TIMEOUT_MS:-120000}",
+        "--max-output-bytes", "${ALLDOT_EXEC_MAX_OUTPUT_BYTES:-2097152}"
       ],
       "healthUrl": "http://127.0.0.1:18800/health"
     },
@@ -47,7 +50,10 @@
         "--role", "zcode-adapter",
         "--port", "18801",
         "--db", "${ALLDOT_LEDGER_DB:-.runtime/ledger/dot.db}",
-        "--snapshots", ".runtime/snapshots"
+        "--snapshots", ".runtime/snapshots",
+        "--token", "${ALLDOT_RUNTIME_TOKEN}",
+        "--timeout-ms", "${ALLDOT_EXEC_TIMEOUT_MS:-120000}",
+        "--max-output-bytes", "${ALLDOT_EXEC_MAX_OUTPUT_BYTES:-2097152}"
       ],
       "healthUrl": "http://127.0.0.1:18801/health"
     }
