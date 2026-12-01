@@ -4,6 +4,10 @@
 
 ## 一、代码层已补齐
 
+### 记忆提炼：模型提炼已接入（澄清）
+
+早期文档说「记忆是规则提取、不是模型理解」，这条已过时。`src/memory/llm-extract.ts` 用模型提炼记忆（对照已有记忆防重、无候选回哨兵词），并在 `src/dispatch/local-worker.ts` 任务完成时调用：先 `extractWithModel`，失败回落 `autoExtract` 规则提取；还有 dream 整理（24 小时门槛、10 分钟节流、只合并完全重复）。默认开启，无需配置。Muse 的「自动从交互提取偏好」已对齐。
+
 ### 网页变化监控（原为 TODO 空壳）
 
 `src/proactive/index.ts` 的 `web_change` 之前是 `// TODO ... return false`，永不触发。现已实现：
