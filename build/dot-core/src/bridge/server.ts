@@ -68,6 +68,7 @@ import {
 } from "./upstream.ts";
 import { readApproval, readArtifact, readLedgerView } from "./view.ts";
 import { createVoiceUpstream, voiceStatus, type VoiceConfig, type VoiceUpstream } from "./voice.ts";
+import { createLocalVoiceUpstream } from "./local-voice.ts";
 import { ConfigError, defaultConfig, loadConfig } from "../config.ts";
 import type { SayRewrite } from "../say/index.ts";
 
@@ -281,12 +282,17 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   let listeningPort = opts.port ?? DEFAULT_PORT;
   let actualPort = listeningPort;
 
-  /** 语音上游（懒构造：没配 key 时也不报错，路由按 voiceStatus 走兜底）。 */
+  /**
+   * 语音引擎优先级：显式注入 > 配了 key 的在线上游 > 本机免费引擎（edge-tts + whisper）。
+   * 2026-12-01：不再依赖连不上的 sxliuyu.bond；只要 voice.enabled 就至少能走本地免费引擎。
+   */
   const upstreamVoice: VoiceUpstream | null =
     opts.voiceUpstream ??
     (voice.enabled && voiceStatus(voice).key_present
       ? createVoiceUpstream(voice, process.env, opts.fetchImpl)
-      : null);
+      : voice.enabled
+        ? createLocalVoiceUpstream(voice.voice)
+        : null);
 
   function currentToken(): TokenState {
     return fixedToken ?? (tokenCache as TokenCache).get();
@@ -541,6 +547,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     if (opts.voiceUpstream !== undefined && voice.enabled) {
       st.asr = "upstream";
       st.tts = "upstream";
+      st.reason = null;
+    } else if (voice.enabled && upstreamVoice !== null) {
+      // 没配 key 但本地免费引擎可用（edge-tts + whisper），告诉前端走后端接口。
+      st.asr = "local";
+      st.tts = "local";
       st.reason = null;
     }
     sendJson(res, 200, {

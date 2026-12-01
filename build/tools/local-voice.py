@@ -1,0 +1,75 @@
+"""本地免费语音 helper：TTS 用 edge-tts，ASR 用 faster-whisper（本机 CPU）。
+
+不依赖任何 API key，也不依赖外部服务器。被 dot-core 的 local-voice.ts 以子进程调用。
+用法（由 local-voice.ts 拼参数，不直接给用户用）：
+  python local-voice.py tts <输出mp3路径> <文本>
+  python local-voice.py asr <音频文件路径>
+输出：stdout 最后一行 JSON {"ok":true,...}，失败 {"ok":false,"error":"..."}。
+"""
+
+import json
+import os
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def do_tts(out_path, text):
+    import asyncio
+    import edge_tts
+
+    async def go():
+        # zh-CN 女声，免费；音色可由调用方通过环境变量 ALLDOT_TTS_VOICE 覆盖。
+        voice = os.environ.get("ALLDOT_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
+        await edge_tts.Communicate(text, voice).save(out_path)
+
+    asyncio.run(go())
+    size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+    if size == 0:
+        out({"ok": False, "error": "TTS 输出为空"})
+        return 4
+    out({"ok": True, "bytes": size, "engine": "edge-tts"})
+    return 0
+
+
+def do_asr(audio_path):
+    from faster_whisper import WhisperModel
+
+    model_name = os.environ.get("ALLDOT_ASR_MODEL", "small")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(audio_path, language="zh")
+    text = "".join(seg.text for seg in segments).strip()
+    if text == "":
+        out({"ok": False, "error": "ASR 返回空文本"})
+        return 4
+    out({"ok": True, "text": text, "engine": "faster-whisper", "model": model_name})
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 2:
+        out({"ok": False, "error": "用法: local-voice.py tts <out> <text> | asr <audio>"})
+        return 2
+    mode = args[0]
+    if mode == "tts" and len(args) >= 3:
+        return do_tts(args[1], args[2])
+    if mode == "asr":
+        return do_asr(args[1])
+    out({"ok": False, "error": f"未知模式或参数不足: {mode}"})
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except Exception as e:  # noqa: BLE001
+        out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+        code = 5
+    sys.stdout.flush()
+    os._exit(code)

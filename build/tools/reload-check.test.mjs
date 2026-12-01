@@ -42,7 +42,8 @@ test("collectCoreFiles / latestCoreMtime：抓运行时文件，排除测试与�
     writeFileSync(join(root, "src", "proactive", "index.ts"), "export {};\n", "utf8");
     mkdirSync(join(root, "src", "mcp", "__fixtures__"), { recursive: true });
     writeFileSync(join(root, "src", "mcp", "__fixtures__", "fake.ts"), "export {};\n", "utf8");
-    const newer = Date.parse("2026-12-01T02:00:00Z");
+    // 用未来时间：其余文件创建时间是「现在」，固定过去时间会被它们盖过。
+    const newer = Date.parse("2030-01-01T02:00:00Z");
     utimesSync(join(root, "src", "hands", "exec.ts"), newer / 1000, newer / 1000);
 
     const files = collectCoreFiles(root);
