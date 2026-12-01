@@ -320,7 +320,10 @@ test("缺权限（99991672）：错误正文要告诉人去开通哪个权限，
     assert.equal(out.ok, false);
     assert.match(out.text, /权限/);
     assert.match(out.text, /开放平台/);
-    assert.match(out.text, /只能人做/);
+    assert.match(out.text, /本人做/);
+    assert.match(out.text, /calendar:calendar/, "要把飞书返回的具体 scope 名带出来，人照着开通");
+    assert.match(out.text, /版本管理与发布/, "要说清开通后必须发版才生效");
+    assert.match(out.text, /重新派/, "要说清做完之后回来重派任务");
   } finally {
     tmp.cleanup();
   }
