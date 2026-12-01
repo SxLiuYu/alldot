@@ -5,6 +5,7 @@
 ## [未发布]
 
 ### 新增
+- 本地免费语音引擎：TTS 用 edge-tts、ASR 用 faster-whisper small（本机 CPU，hf-mirror 下载模型），无需 API key 或外部服务器；`config.voice.enabled=true` 即启用，没配 key 时自动回落本地，浏览器 Web Speech 仍是最后兜底
 - 主动监控 `web_change` 触发器：之前是 TODO 空壳永不触发，现实现 fetch + SHA-256 内容对比（首次记基线、变化才触发、非 2xx 不改基线、哈希持久化），12 条测试
 - 文档 `docs/对标Muse待补项现状.md`：分清「代码已补」和「必须用户凭据/本人操作」，避免把测试全绿当成外部项已完成
 - 运维工具 `build/tools/approval-watch.mjs`：只读巡检当前卡住的审批（等待时长/关联任务状态/是否过 pending_until），支持 `--overdue` / `--json` / `--fail-if-pending`

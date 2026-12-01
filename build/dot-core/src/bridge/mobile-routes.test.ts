@@ -68,7 +68,7 @@ test("GET /api/token 返回 token（前端不再手填）", async () => {
   }
 });
 
-test("GET /api/voice/status 报上游不可用（没 key），前端可兜底", async () => {
+test("GET /api/voice/status 无 key 时回落本地免费引擎（不再依赖外部 key）", async () => {
   const { service, dir } = setup({ voiceEnabled: true });
   const { url } = await service.start();
   try {
@@ -78,8 +78,8 @@ test("GET /api/voice/status 报上游不可用（没 key），前端可兜底", 
     assert.equal(res.status, 200);
     const data = (await res.json()) as { key_present: boolean; asr: string; reason: string | null };
     assert.equal(data.key_present, false);
-    assert.equal(data.asr, "browser");
-    assert.match(data.reason ?? "", /ALLDOT_VOICE_API_KEY/);
+    assert.equal(data.asr, "local", "没 key 时走本地 edge-tts + whisper，不再报 browser");
+    assert.equal(data.reason, null);
   } finally {
     await service.stop();
     rmSync(dir, { recursive: true, force: true });
