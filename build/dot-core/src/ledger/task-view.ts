@@ -8,13 +8,23 @@
  *   为什么   → why
  *   卡在谁   → blockedBy（外加 awaiting / locks 两份明细）
  *
- * 外显六态严格照 B.8 末尾那张表（不自行发挥）：
+/** 外显六态严格照 B.8 末尾那张表（不自行发挥）：
  *   queued→待启动（blocked_on=lock 时→阻塞）、running→执行中、
  *   awaiting_approval 或 blocked_on=human→等待输入、paused→阻塞、
  *   done→完成、failed/cancelled→终止。
  * 「running 但有一张待批单」不在此表里：闸门要停的时候应该把任务置 awaiting_approval，
  * 而不是指望状态页替它改写状态。
+ *
+ * 注意优先级：blocked_on=human 在 paused 之前判，所以 paused+needs_workspace
+ * 外显成「等待输入」（契约 3），不是「阻塞」。
  */
+
+/**
+ * blocked_on.reason 里「需要人补文件夹」的前缀（方案 B 契约 4/7）。
+ * 与 dispatch/settle.ts 的 NEEDS_WORKSPACE_PREFIX 同值；这里不反向 import dispatch，
+ * 免得 ledger 层依赖派发层形成环。
+ */
+const NEEDS_WORKSPACE_PREFIX = "needs_workspace:";
 
 import type { LedgerDb } from "./db.ts";
 import { LedgerError } from "./db.ts";

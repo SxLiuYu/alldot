@@ -12,7 +12,7 @@
  * - 默认策略：files=全部，browser=读+写，desktop=读，exec=仅白名单
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 
@@ -97,6 +97,8 @@ function classifyAction(tool: string, action?: string): "read" | "write" | "exec
 export class Sentinel {
   private readonly policyPath: string;
   private policy: SentinelPolicy;
+  /** 上次成功加载的文件指纹；用于 check() 前的按需重载。 */
+  private loadedStat: { mtimeMs: number; size: number } | null = null;
 
   constructor(policyPath?: string) {
     this.policyPath = policyPath ?? join(homedir(), ".allbot", "dot", "sentinel.json");
@@ -104,23 +106,52 @@ export class Sentinel {
     this.load();
   }
 
-  private load(): void {
-    if (!existsSync(this.policyPath)) return;
+  private load(): boolean {
+    if (!existsSync(this.policyPath)) return false;
     try {
       const raw = readFileSync(this.policyPath, "utf8");
       const parsed = JSON.parse(raw) as Partial<SentinelPolicy>;
       // 合并：用户配置覆盖默认
       this.policy = { ...DEFAULT_SENTINEL_POLICY, ...parsed } as SentinelPolicy;
-    } catch { /* 坏文件用默认 */ }
+      const st = statSync(this.policyPath);
+      this.loadedStat = { mtimeMs: st.mtimeMs, size: st.size };
+      return true;
+    } catch { /* 坏文件用默认 */ return false; }
+  }
+
+  /** 策略文件变动时重载；stat/解析失败都保持当前内存值。 */
+  private reloadIfChanged(): void {
+    let st: { mtimeMs: number; size: number };
+    try {
+      const s = statSync(this.policyPath);
+      st = { mtimeMs: s.mtimeMs, size: s.size };
+    } catch {
+      return; // 读不到文件，保持内存值
+    }
+    const prev = this.loadedStat;
+    if (prev !== null && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return;
+    // 先解析再替换内存值：解析失败时旧策略继续生效。
+    if (!existsSync(this.policyPath)) return;
+    try {
+      const raw = readFileSync(this.policyPath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<SentinelPolicy>;
+      this.policy = { ...DEFAULT_SENTINEL_POLICY, ...parsed } as SentinelPolicy;
+      this.loadedStat = st;
+    } catch { /* 损坏/读失败：保持旧策略和旧指纹，下次还会再试 */ }
   }
 
   save(): void {
     mkdirSync(dirname(this.policyPath), { recursive: true });
     writeFileSync(this.policyPath, JSON.stringify(this.policy, null, 2), "utf8");
+    try {
+      const st = statSync(this.policyPath);
+      this.loadedStat = { mtimeMs: st.mtimeMs, size: st.size };
+    } catch { /* 保存后取不到指纹就算了 */ }
   }
 
   /** 检查工具调用是否被 Sentinel 允许。 */
   check(tool: string, action?: string): SentinelVerdict {
+    this.reloadIfChanged();
     const service = normalizeServiceName(tool);
     const category = classifyAction(tool, action);
 

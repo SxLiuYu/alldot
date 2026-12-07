@@ -42,6 +42,7 @@ export {
   verifyChain,
   tailEvents,
   queryEvents,
+  scanEventsDesc,
   getEvent,
   hashEvent,
   GENESIS_HASH,
@@ -139,6 +140,7 @@ export {
   markApprovalExecuted,
   revokeApproval,
   expireDueApprovals,
+  closeOrphanedExecutingApprovals,
   isApprovalStatus,
   type CreateApprovalInput,
   // decisions

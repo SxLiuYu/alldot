@@ -177,6 +177,48 @@ export function queryEvents(
   return rows as unknown as EventRow[];
 }
 
+/**
+ * 倒序分页扫描事件，供兼容旧事件/按 ID 回读使用。
+ * 与 queryEvents 的升序窗口不同：这里从最新 seq 往回找，命中即可停。
+ * maxEvents 是硬上限；扫完仍未命中返回 null，调用方必须报错或按新事件处理，
+ * 不能把「前 10000 条没找到」当成不存在。
+ */
+export function scanEventsDesc<T>(
+  db: LedgerDb,
+  opts: { type?: string; pageSize?: number; maxEvents?: number; match: (event: EventRow) => T | null },
+): T | null {
+  const pageSize = Math.max(1, Math.floor(opts.pageSize ?? 500));
+  const maxEvents = Math.max(pageSize, Math.floor(opts.maxEvents ?? 100_000));
+  let upper: number | null = null;
+  let scanned = 0;
+  const typeClause = opts.type === undefined ? "" : "WHERE type = ?";
+  while (scanned < maxEvents) {
+    const rows = upper === null
+      ? db.prepare(
+          `SELECT seq, ts, task_id, type, payload_json, prev_hash, hash
+           FROM events ${typeClause} ORDER BY seq DESC LIMIT ?`,
+        ).all(...(opts.type === undefined ? [] : [opts.type]), pageSize)
+        : db.prepare(
+          `SELECT seq, ts, task_id, type, payload_json, prev_hash, hash
+           FROM events ${typeClause === "" ? "WHERE" : typeClause + " AND"} seq < ? ORDER BY seq DESC LIMIT ?`,
+        ).all(...(opts.type === undefined ? [] : [opts.type]), upper, pageSize);
+    const events = rows as unknown as EventRow[];
+    if (events.length === 0) return null;
+    for (const event of events) {
+      scanned += 1;
+      if (scanned > maxEvents) {
+        throw new Error(`scanEventsDesc: 扫描超过 ${maxEvents} 条事件仍未命中，拒绝当作不存在`);
+      }
+      const hit = opts.match(event);
+      if (hit !== null && hit !== undefined) return hit;
+    }
+    const lastSeq = Number(events[events.length - 1]!.seq);
+    if (events.length < pageSize || lastSeq <= 1) return null;
+    upper = lastSeq;
+  }
+  throw new Error(`scanEventsDesc: 扫描超过 ${maxEvents} 条事件仍未命中，拒绝当作不存在`);
+}
+
 /** 按 seq 取单条事件。找不到返回 null。 */
 export function getEvent(db: LedgerDb, seq: number): EventRow | null {
   const row = db

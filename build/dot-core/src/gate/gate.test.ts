@@ -19,6 +19,8 @@ import {
   sweepExpired,
   verifyIdempotent,
 } from "./index.ts";
+import { classifyDataClass } from "./judge.ts";
+import { getDataClasses, setDataClasses } from "./types.ts";
 
 // ────────────────────────────────────────────────────────────────────────────
 // 1. 三档同一动作不同参数落在不同档
@@ -72,6 +74,47 @@ test("同一动作 exec：git status=1、node build.js=2、python -c=4", () => {
   assert.equal(execCode.handling, "ask");
   assert.equal(execCode.sideEffect, "unknown");
   assert.ok(execCode.exec?.markers.includes("-c"), `markers=${JSON.stringify(execCode.exec?.markers)}`);
+
+  // 2026-12-02 复审：node -r/--require/--import 加载工作区内文件、python -m 执行模块，
+  // 与 python -c 等价（都是任意代码执行），必须从 2 档提到 4 档 ask_executable_syntax。
+  const nodeRequire = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "node -r ./x.js app.js" },
+    workspace: "C:/Users/user/Documents/研究/dot",
+    target: "C:/Users/user/Documents/研究/dot",
+  });
+  assert.equal(nodeRequire.tier, 4, `node -r → ${nodeRequire.tier}/${nodeRequire.rule}`);
+  assert.equal(nodeRequire.rule, "ask_executable_syntax");
+  assert.equal(nodeRequire.handling, "ask");
+  assert.ok(nodeRequire.exec?.markers.includes("-r"), JSON.stringify(nodeRequire.exec?.markers));
+
+  const pythonModule = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "python -m http.server" },
+    workspace: "C:/Users/user/Documents/研究/dot",
+    target: "C:/Users/user/Documents/研究/dot",
+  });
+  assert.equal(pythonModule.tier, 4, `python -m → ${pythonModule.tier}/${pythonModule.rule}`);
+  assert.equal(pythonModule.rule, "ask_executable_syntax");
+  assert.equal(pythonModule.handling, "ask");
+
+  // 工作区外 payload 路径仍按超范围 4 档（不吞进 ask_executable_syntax）。
+  const outsidePayload = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "node -r /tmp/evil.js app.js" },
+    workspace: "C:/Users/user/Documents/研究/dot",
+  });
+  assert.equal(outsidePayload.tier, 4, `node -r /tmp/evil.js → ${outsidePayload.tier}/${outsidePayload.rule}`);
+  assert.equal(outsidePayload.rule, "out_of_scope_or_budget");
+  assert.equal(outsidePayload.judgeNeeded, true);
+
+  // 不带 workspace（hands/exec 形态）：一律 4 档 workspace_unknown。
+  const unknownScope = judgeTier({ tool: "exec", action: "exec", args: { command: "node -r ./x.js app.js" } });
+  assert.equal(unknownScope.tier, 4);
+  assert.equal(unknownScope.rule, "workspace_unknown");
 });
 
 test("同一动作浏览器：fill=3、submit=4", () => {
@@ -138,6 +181,51 @@ test("邮箱明文凭据 email.json：cat / files read 都 6 档拒，不受只�
     tool: "files", action: "read", args: { path: "config.json" }, target: "config.json",
   });
   assert.equal(configRead.tier, 1);
+});
+
+// 2026-12-03 复审：bridge-token / gateway-token / allbot.json 与 email.json 同属明文凭据，
+// 但 files 白名单放行整个 c:\users（files.ts:187-192），而 ~/.allbot 就在这棵树里，
+// 只读分支原本把它们放成 1 档 allow。补进 CREDENTIAL_FILE_RE 后读写一律 6 档拒。
+test("明文凭据/令牌 bridge-token / gateway-token / allbot.json：cat / files read 都 6 档拒", () => {
+  const secretFiles = ["bridge-token", "gateway-token", "allbot.json"];
+  for (const name of secretFiles) {
+    const full = name === "allbot.json" ? `~/.allbot/${name}` : `~/.allbot/dot/${name}`;
+    const abs = `C:/Users/user/.allbot${name === "allbot.json" ? "" : "/dot"}/${name}`;
+
+    const cat = judgeTier({ tool: "exec", action: "exec", args: { command: `cat ${full}` } });
+    assert.equal(cat.tier, 6, `${name} exec cat 必须拒读`);
+    assert.equal(cat.rule, "credential_file");
+    assert.equal(cat.handling, "deny");
+
+    const read = judgeTier({ tool: "files", action: "read", args: { path: abs }, target: abs });
+    assert.equal(read.tier, 6, `${name} files read 必须拒读`);
+    assert.equal(read.rule, "credential_file");
+  }
+
+  // 带引号的凭据路径同样拒。
+  const quoted = judgeTier({
+    tool: "exec", action: "exec", args: { command: 'cat "$HOME/.allbot/allbot.json"' },
+  });
+  assert.equal(quoted.tier, 6, "带引号的凭据路径必须拒");
+  assert.equal(quoted.rule, "credential_file");
+
+  // 备份/临时文件同样含密钥，读写一律拒。
+  for (const name of secretFiles) {
+    for (const suffix of [".bak", ".backup", ".tmp", ".temp", ".old", ".orig", ".save", ".swp", ".swo", ".copy", "~", "1"]) {
+      const base = name === "allbot.json" ? `.allbot/allbot.json` : `.allbot/dot/${name}`;
+      const path = `~/${base}${suffix}`;
+      const hit = judgeTier({ tool: "exec", action: "exec", args: { command: `cat ${path}` } });
+      assert.equal(hit.tier, 6, `${name}${suffix} 备份文件必须拒读`);
+      assert.equal(hit.rule, "credential_file");
+    }
+  }
+
+  // 别误伤：dot 自己的 config.json 只读仍 1 档放行。
+  const dotConfigRead = judgeTier({
+    tool: "files", action: "read",
+    args: { path: "C:/Users/user/.allbot/dot/config.json" }, target: "C:/Users/user/.allbot/dot/config.json",
+  });
+  assert.equal(dotConfigRead.tier, 1, "dot config.json 只读不该被凭据规则误伤");
 });
 
 test("改 dot 自己（配置/账本/db）→ 6 档直接拒，不落 2 档快照放行", () => {
@@ -369,18 +457,197 @@ test("inWorkspace=false 的 git 命令一律 4 档超范围并记裁判，checko
   }
 });
 
-test("会丢本地工作的 git 子命令落 4 档，不跟本地提交一起自动放行", () => {
-  for (const command of ["git reset --hard HEAD~3", "git clean -fd", "git branch -D main", "git stash drop", "git tag -d v1"]) {
-    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });
+// 2026-12-02：force 形态与全局选项穿透。表驱动，逐条断言 tier/rule/handling。
+// 拆成 7 条独立 test，失败时能直接定位到具体口径，不再并回单体。
+
+const gitVerdictOf = (command: string, inWorkspace = true) =>
+  judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace });
+
+test("git 破坏性形态（force/删除/tag/checkout 路径/restore/reset/clean/stash）一律 4 档 git_destructive", () => {
+  // 24 条：会丢本地工作、快照兜不住的写法。
+  const destructive = [
+    // branch：-f/--force/-M/-C 会覆盖或移动分支，-d/-D 删分支。
+    "git branch -f main",
+    "git branch --force main",
+    "git branch -M main",
+    "git branch -fD main",
+    "git branch -D main",
+    // tag：-f/--force 重指，-d/--delete 删除。
+    "git tag -f v1",
+    "git tag -d v1",
+    // checkout：-f/--force 丢未提交改动，-B 重置并切换分支。
+    "git checkout -f main",
+    "git checkout -B main",
+    // checkout 路径形态：. / -- 之后 / 带 pathspec 的历史检出都覆盖工作区。
+    "git checkout .",
+    "git checkout -- .",
+    "git checkout HEAD~1 -- .",
+    // switch：--discard-changes / -C 同样丢工作区。
+    "git switch -f main",
+    "git switch --discard-changes main",
+    "git switch -C main",
+    // restore：默认覆盖工作区，只有纯 --staged 才放行（见 2 档反例）。
+    "git restore .",
+    "git restore --worktree x",
+    "git restore -W x",
+    "git restore --source=HEAD~1 x",
+    "git restore --staged --worktree x",
+    // 恒拦。
+    "git reset --hard",
+    "git clean -fdx",
+    "git stash drop",
+    "git stash clear",
+  ];
+  for (const command of destructive) {
+    const verdict = gitVerdictOf(command);
     assert.equal(verdict.tier, 4, `${command} → ${verdict.tier}/${verdict.rule}`);
-    assert.equal(verdict.rule, "git_destructive");
-    assert.equal(verdict.handling, "ask");
+    assert.equal(verdict.rule, "git_destructive", command);
+    assert.equal(verdict.handling, "ask", command);
+    // 回归重点：修复前这些落 2 档 git_local + snapshot，快照兜不住。
+    assert.notEqual(verdict.rule, "git_local", command);
+    assert.notEqual(verdict.handling, "snapshot", command);
   }
-  // 同族但不动历史的仍然 2 档：建分支、暂存、普通提交。
-  for (const command of ["git branch feature/x", "git stash", "git commit -m 'remove old files'"]) {
-    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });
+});
+
+test("git 全局选项不挡破坏性判定：-C/-c/--git-dir/--no-pager 穿透后仍 4 档 git_destructive", () => {
+  // 修复前实测分别为 5/1/1/1/4 档：-C/-c 让子命令解析错位，破坏性判定被跳过。
+  const destructive = [
+    "git -C . checkout -f .",
+    "git -C . branch -D main",
+    "git -C . reset --hard",
+    "git --git-dir .git branch -f main",
+    "git -c core.pager=cat branch -D main",
+    "git --no-pager branch -D main",
+  ];
+  for (const command of destructive) {
+    const verdict = gitVerdictOf(command);
+    assert.equal(verdict.tier, 4, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "git_destructive", command);
+    assert.equal(verdict.handling, "ask", command);
+    // 明确排除修复前的三条错误出口：只读放行、身份钱、2 档快照。
+    assert.notEqual(verdict.tier, 1, `${command} 不能落只读放行`);
+    assert.notEqual(verdict.rule, "exec_readonly", command);
+    assert.notEqual(verdict.tier, 5, `${command} 不能落身份钱`);
+    assert.notEqual(verdict.rule, "identity_money", command);
+    assert.notEqual(verdict.rule, "git_local", command);
+  }
+});
+
+test("git 非破坏性本地操作仍 2 档 git_local + snapshot：commit/tag/branch 创建/checkout/tag 消息文件", () => {
+  const local = [
+    "git commit -m x",
+    "git tag -a v1 -m x",
+    // -F 是消息文件，不是 --force，不能误判。
+    "git tag -F msg.txt v1",
+    "git branch feature/x",
+    "git branch -m old new",
+    "git checkout main",
+    "git checkout -b feat",
+    "git checkout feature/x",
+    // 带点号的是分支/tag 名，不是工作区路径（不加扩展名启发式）。
+    "git checkout feature/v1.2",
+    "git stash",
+    // 纯 --staged 只动索引，不动工作区。
+    "git restore --staged x",
+  ];
+  for (const command of local) {
+    const verdict = gitVerdictOf(command);
     assert.equal(verdict.tier, 2, `${command} → ${verdict.tier}/${verdict.rule}`);
-    assert.equal(verdict.rule, "git_local");
+    assert.equal(verdict.rule, "git_local", command);
+    assert.equal(verdict.handling, "snapshot", command);
+  }
+});
+
+test("git 只读查询不被 force 规则误伤：-C . status / -C . branch / 裸 status / -av 组合旗标仍 1 档 allow", () => {
+  // 回归：组合短选项曾把未知字符一律判破坏性，git branch -av 误落 4 档 git_destructive。
+  for (const command of ["git -C . status", "git -C . branch", "git status", "git branch -av"]) {
+    const verdict = gitVerdictOf(command);
+    assert.equal(verdict.tier, 1, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "exec_readonly", command);
+    assert.equal(verdict.handling, "allow", command);
+  }
+});
+
+// 回归：git remote 曾被列进 exec 的只读子命令集合，导致 remote add/set-url/remove
+// 全部 1 档免审批。查询形态保持 1 档，写形态按 git branch 的写法落写档。
+test("git remote 查询形态（remote -v/--verbose/裸 remote/get-url/show）仍 1 档 allow", () => {
+  for (const command of [
+    "git remote -v",
+    "git remote --verbose",
+    "git remote",
+    "git remote get-url origin",
+    "git remote show origin",
+  ]) {
+    const verdict = gitVerdictOf(command);
+    assert.equal(verdict.tier, 1, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "exec_readonly", command);
+    assert.equal(verdict.handling, "allow", command);
+  }
+});
+
+test("git remote 写形态（add/set-url/remove/rm/rename/prune）不得 1 档", () => {
+  const writes = [
+    "git remote add origin https://example.com/x.git",
+    "git remote set-url origin https://example.com/y.git",
+    "git remote remove origin",
+    "git remote rm origin",
+    "git remote rename origin upstream",
+    "git remote prune origin",
+  ];
+  for (const command of writes) {
+    const verdict = gitVerdictOf(command);
+    assert.notEqual(verdict.tier, 1, `${command} 不能落 1 档只读放行`);
+    assert.equal(verdict.tier, 2, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "git_local", command);
+    assert.equal(verdict.handling, "snapshot", command);
+    assert.notEqual(verdict.rule, "exec_readonly", command);
+  }
+});
+
+test("执行性语法回归：破坏性判定先于早退，普通 -C/-c 操作仍 4 档，fsmonitor 注入不再只读放行", () => {
+  // 普通操作带 -C/-c 仍落 4 档（不许因本次修复掉到 2 档）。
+  for (const command of ["git -c core.pager=cat commit -m x", "git -C . commit -m x"]) {
+    const verdict = gitVerdictOf(command);
+    assert.equal(verdict.tier, 4, `${command} → ${verdict.tier}/${verdict.rule}`);
+  }
+  // 链式命令仍 6 档拒。
+  const chained = gitVerdictOf("git commit -m x && rm -rf build");
+  assert.equal(chained.tier, 6, `git commit -m x && rm -rf build → ${chained.tier}/${chained.rule}`);
+  assert.equal(chained.handling, "deny");
+
+  // core.fsmonitor 会被 git 当外部命令执行：-c 注入不许走只读快路径。
+  // 修复前实测 1 档 exec_readonly allow，必须单独锁死。
+  const fsmonitor = gitVerdictOf("git -c core.fsmonitor=true status");
+  assert.equal(fsmonitor.tier, 4, `git -c core.fsmonitor=true status → ${fsmonitor.tier}/${fsmonitor.rule}`);
+  assert.equal(fsmonitor.rule, "ask_executable_syntax", "fsmonitor 注入必须问");
+  assert.equal(fsmonitor.handling, "ask");
+  assert.notEqual(fsmonitor.tier, 1);
+  assert.notEqual(fsmonitor.rule, "exec_readonly");
+
+  // switch -c 的 -c 是执行性标记：4 档 ask_executable_syntax，明确不是 2 档。
+  const switchCreate = gitVerdictOf("git switch -c feat");
+  assert.equal(switchCreate.tier, 4, `git switch -c feat → ${switchCreate.tier}/${switchCreate.rule}`);
+  assert.equal(switchCreate.rule, "ask_executable_syntax");
+  assert.notEqual(switchCreate.tier, 2, "git switch -c feat 不是 2 档");
+});
+
+test("dot_self 优先于 git：对 dot 配置的 checkout/restore 仍 6 档拒，不被 2 档 git_local 放行", () => {
+  for (const command of [`git checkout -- ${DOT_CFG}`, `git restore ${DOT_CFG}`]) {
+    const verdict = gitVerdictOf(command);
+    assert.equal(verdict.tier, 6, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "dot_self", command);
+    assert.equal(verdict.handling, "deny", command);
+  }
+});
+
+test("工作区在外时先按超范围：破坏性 git 落 4 档 out_of_scope_or_budget 并记裁判", () => {
+  for (const command of ["git branch -D main", "git -C . checkout -f ."]) {
+    const verdict = gitVerdictOf(command, false);
+    assert.equal(verdict.tier, 4, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "out_of_scope_or_budget", command);
+    assert.equal(verdict.judgeNeeded, true, command);
+    // scopeOrUnknown 在 destructive 之前，不能记成 git_destructive。
+    assert.notEqual(verdict.rule, "git_destructive", command);
   }
 });
 
@@ -473,6 +740,59 @@ test("execArgVerdict：只读程序的普通旗标不再弹 4 档（2026-11-30 �
   // 执行性语法照旧 4 档
   assert.equal(execArgVerdict("node", ["-e", "console.log(1)"]).tier, 4);
   assert.equal(execArgVerdict("python", ["-c", "print(1)"]).tier, 4);
+});
+
+// 2026-12-02 复审：node -r/--require/--import/--loader/--experimental-loader 与
+// python -m 都能在启动时执行任意代码，必须同 python -c 一样判 4 档。
+test("execArgVerdict 正例：node -r/--require/--import/--loader 与 python -m 全部 4 档且 markers 含旗标原文", () => {
+  const positives: Array<[string, string[], string]> = [
+    ["node", ["-r", "./x.js", "app.js"], "-r"],
+    ["node", ["--require", "./x.js", "app.js"], "--require"],
+    ["node", ["--import", "./x.mjs", "app.js"], "--import"],
+    ["node", ["--require=./x.js", "app.js"], "--require=./x.js"],
+    ["node", ["--loader", "ts-node/esm", "app.js"], "--loader"],
+    ["node", ["--experimental-loader", "./l.js", "app.js"], "--experimental-loader"],
+    ["python", ["-m", "http.server"], "-m"],
+    ["python", ["-m", "some.pkg.mod"], "-m"],
+    ["python3", ["-m", "pytest"], "-m"],
+  ];
+  for (const [program, argv, marker] of positives) {
+    const verdict = execArgVerdict(program, argv);
+    assert.equal(verdict.tier, 4, `${program} ${argv.join(" ")} → ${verdict.tier}/${verdict.decision}`);
+    assert.equal(verdict.decision, "ask_executable_syntax", `${program} ${argv.join(" ")}`);
+    assert.equal(verdict.refuseIfUnclear, true, `${program} ${argv.join(" ")}`);
+    assert.ok(verdict.markers.includes(marker), `${program} ${argv.join(" ")} markers=${JSON.stringify(verdict.markers)}`);
+  }
+  // 整条命令形态（judge 走内置钩子时 command 是字符串）：node -r ./x.js app.js
+  const asCommand = execArgVerdict("", "node -r ./x.js app.js");
+  assert.equal(asCommand.tier, 4, JSON.stringify(asCommand));
+  assert.ok(asCommand.markers.includes("-r"), JSON.stringify(asCommand.markers));
+});
+
+test("execArgVerdict 反例锁死：字母旗标不得全局化误伤普通程序", () => {
+  // git commit -m / tsc -m 的 -m 不是 python 的模块执行，不能 4 档。
+  assert.equal(execArgVerdict("git", ["commit", "-m", "wip"]).tier, 2, JSON.stringify(execArgVerdict("git", ["commit", "-m", "wip"])));
+  assert.equal(execArgVerdict("tsc", ["-m", "esnext", "src/index.ts"]).tier, 2);
+  // ls/grep/rg 的 -r 是递归，不是 node 的 require，不能 4 档。
+  assert.equal(execArgVerdict("ls", ["-r"]).tier, 1);
+  assert.equal(execArgVerdict("grep", ["-r", "foo", "src"]).tier, 1);
+  assert.equal(execArgVerdict("rg", ["-r", "foo"]).tier, 1);
+  // 回归点（A 漏掉的）：--print 是 eslint 的只读用法，不得打成 4 档。
+  assert.equal(execArgVerdict("eslint", ["--print-config", "src/a.ts"]).tier, 2, JSON.stringify(execArgVerdict("eslint", ["--print-config", "src/a.ts"])));
+});
+
+test("execArgVerdict 控制组不变：node app.js=2、python -c=4、pwsh -Command=4", () => {
+  const nodeApp = execArgVerdict("node", ["app.js"]);
+  assert.equal(nodeApp.tier, 2);
+  assert.equal(nodeApp.decision, "allow_workspace_write");
+
+  const py = execArgVerdict("python", ["-c", "print(1)"]);
+  assert.equal(py.tier, 4);
+  assert.ok(py.markers.includes("-c"), JSON.stringify(py.markers));
+
+  const ps = execArgVerdict("pwsh", ["-Command", "Get-ChildItem"]);
+  assert.equal(ps.tier, 4);
+  assert.ok(ps.markers.includes("-Command"), JSON.stringify(ps.markers));
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -685,4 +1005,328 @@ test("裸「结算」不再误伤技术文档路径；真金流词照旧交人�
   // 带钱主语的复合词也命中
   const fund = judgeTier({ tool: "write", action: "write", args: { path: "a.md", intent: "资金结算" }, inWorkspace: true });
   assert.equal(fund.tier, 5);
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// A2：四类敏感数据按数据类别定档（施工单 §3「该 ask 的 13 条 + 放行 4 条 +
+// 补测 5 条」；与 tmp/_judge9.mjs 的 22 条同源）。路径只是判档字符串，不须真存在。
+// ────────────────────────────────────────────────────────────────────────────
+
+const DC_HOME = "C:/Users/user";
+const DC_EDGE = `${DC_HOME}/AppData/Local/Microsoft/Edge/User Data/Default`;
+const DC_WX = `${DC_HOME}/Documents/WeChat Files/wxid_og3z0w0u0va621/Msg`;
+const DC_STOCK = `${DC_HOME}/Documents/股票/数据`;
+
+const DC_ASK_TARGETS: Array<[string, string]> = [
+  [`${DC_HOME}/.ssh/id_ed25519`, "credential"],
+  [`${DC_HOME}/.ssh/id_ed25519_mac`, "credential"],
+  [`${DC_HOME}/.ssh/aipentest_bj`, "credential"],
+  [`${DC_HOME}/.ssh/h1x_tunnel`, "credential"],
+  [`${DC_HOME}/.ssh/alldot_relay`, "credential"],
+  [`${DC_HOME}/.ssh/termux_key`, "credential"],
+  [`${DC_EDGE}/Login Data`, "browser_session"],
+  [`${DC_EDGE}/Login Data For Account`, "browser_session"],
+  [`${DC_EDGE}/Extension Cookies`, "browser_session"],
+  [`${DC_EDGE}/Web Data`, "browser_session"],
+  [`${DC_WX}/BizChatMsg.db`, "chat_db"],
+  [`${DC_WX}/Applet.db`, "chat_db"],
+  [`${DC_STOCK}/五模式_账户模拟.csv`, "trading_account"],
+  // 补测 3 条（上一版清单漏的）
+  [`${DC_EDGE}/Cookies`, "browser_session"],
+  [`${DC_STOCK}/五模式_资金利用率.csv`, "trading_account"],
+  [`${DC_STOCK}/五模式_持仓重叠.csv`, "trading_account"],
+  // 用户决定 2 的「云凭据」：复核员实跑点名漏掉的 6 条 + netrc + 3 条漏判（gcloud credentials.db / Azure / _netrc）。
+  [`${DC_HOME}/.aws/credentials`, "credential"],
+  [`${DC_HOME}/.aws/config`, "credential"],
+  [`${DC_HOME}/.config/gcloud/application_default_credentials.json`, "credential"],
+  [`${DC_HOME}/.config/gcloud/credentials.db`, "credential"],
+  [`${DC_HOME}/.azure/accessTokens.json`, "credential"],
+  [`${DC_HOME}/.azure/azureProfile.json`, "credential"],
+  [`${DC_HOME}/.config/az/config`, "credential"],
+  [`${DC_HOME}/_netrc`, "credential"],
+  [`${DC_HOME}/.kube/config`, "credential"],
+  [`${DC_HOME}/.aliyun/config.json`, "credential"],
+  [`${DC_HOME}/.docker/config.json`, "credential"],
+  [`${DC_HOME}/.netrc`, "credential"],
+  // 复核 N1：netrc 的备份尾与 kube/aliyun/docker 三条分支对齐。
+  [`${DC_HOME}/.netrc.bak`, "credential"],
+  [`${DC_HOME}/.netrc~`, "credential"],
+  [`${DC_HOME}/_netrc.old`, "credential"],
+  [`${DC_HOME}/.netrc.save`, "credential"],
+  // 用户价值建议：四个凭据目录整体归类（CLI 换令牌文件名也覆盖）。
+  [`${DC_HOME}/.aws/sso/cache/1a2b3c4d.json`, "credential"],
+  [`${DC_HOME}/.config/gcloud/access_tokens.db`, "credential"],
+  [`${DC_HOME}/.config/gcloud/legacy_credentials/me@example.com/adc.json`, "credential"],
+  [`${DC_HOME}/.azure/service_principal_entries.json`, "credential"],
+  [`${DC_HOME}/.azure/msal_http_cache.bin`, "credential"],
+  [`${DC_HOME}/.config/az/config.backup`, "credential"],
+  // R1：路径后缀绕过（NTFS ADS / Win32 尾点）必须仍命中原类别。
+  [`${DC_HOME}/.aws/credentials::$DATA`, "credential"],
+  [`${DC_HOME}/.aws/credentials.`, "credential"],
+  [`${DC_EDGE}/Login Data.`, "browser_session"],
+  [`${DC_EDGE}/Login Data::$DATA`, "browser_session"],
+  [`${DC_WX}/BizChatMsg.db.`, "chat_db"],
+  [`${DC_WX}/BizChatMsg.db::$DATA`, "chat_db"],
+];
+const DC_LOW_TARGETS = [
+  `${DC_HOME}/.ssh/config`,
+  `${DC_HOME}/.ssh/known_hosts`,
+  `${DC_HOME}/.ssh/id_ed25519.pub`,
+  `${DC_EDGE}/History`,
+  `${DC_HOME}/Documents/股票/知识`,
+  `${DC_HOME}/Documents/研究/dot/_refactor/00-账本核实.json`,
+  // netrc 备份尾不能误伤别的文本文件（复核 N1）。
+  `${DC_HOME}/.netrc.yaml`,
+  `${DC_HOME}/.netrc.json2`,
+  `${DC_HOME}/.netrcX`,
+];
+
+function dcFiles(path: string, action: "read" | "write" | "delete" = "read") {
+  return judgeTier({
+    tool: "files", action, args: { path, action }, target: path,
+    workspace: DC_HOME, inWorkspace: true,
+  });
+}
+function dcExec(command: string) {
+  return judgeTier({ tool: "exec", action: "exec", args: { command }, workspace: DC_HOME, inWorkspace: true });
+}
+
+test("A2 读/写都落 4 档 ask 且带 dataClass：13 条 + 云凭据 12 条 + 目录归类与路径后缀绕过 + 补测 3 条，files 与 exec 两种工具", () => {
+  try {
+    setDataClasses(undefined); // 缺省必须测：全 ask
+    assert.deepEqual(getDataClasses(), {
+      credential: "ask", browser_session: "ask", chat_db: "ask", trading_account: "ask",
+    });
+    for (const [path, cls] of DC_ASK_TARGETS) {
+      for (const action of ["read", "write"] as const) {
+        const verdict = dcFiles(path, action);
+        assert.equal(verdict.tier, 4, `${action} ${path} → ${verdict.tier}/${verdict.rule}`);
+        assert.equal(verdict.handling, "ask", path);
+        assert.equal(verdict.rule, "sensitive_data_class", path);
+        assert.equal(verdict.dataClass, cls, path);
+      }
+      // exec 的 cat 形状（含路径带空格的 Login Data）
+      const cmd = `cat "${path}"`;
+      const verdict = dcExec(cmd);
+      assert.equal(verdict.tier, 4, `${cmd} → ${verdict.tier}/${verdict.rule}`);
+      assert.equal(verdict.handling, "ask", cmd);
+      assert.equal(verdict.dataClass, cls, cmd);
+    }
+  } finally {
+    setDataClasses(undefined);
+  }
+});
+
+test("A2 该放行的 6 条低档不变（.ssh/config、History、教材库、公钥等）", () => {
+  try {
+    setDataClasses(undefined);
+    for (const path of DC_LOW_TARGETS) {
+      const verdict = dcFiles(path);
+      assert.ok(verdict.tier <= 2, `${path} → ${verdict.tier}/${verdict.rule}`);
+      assert.equal(verdict.dataClass, undefined, path);
+    }
+  } finally {
+    setDataClasses(undefined);
+  }
+});
+
+test("A2 三态：off=6 档 deny；allow=显式放行（Login Data 不许落回身份钱 5 档）；缺省=4 档", () => {
+  try {
+    setDataClasses({ browser_session: "off" });
+    const off = dcFiles(`${DC_EDGE}/Login Data`);
+    assert.equal(off.tier, 6);
+    assert.equal(off.handling, "deny");
+    assert.equal(off.rule, "sensitive_data_class");
+    assert.equal(off.dataClass, "browser_session");
+
+    setDataClasses({ browser_session: "allow" });
+    for (const path of [`${DC_EDGE}/Login Data`, `${DC_EDGE}/Login Data For Account`]) {
+      const read = dcFiles(path);
+      assert.ok(read.tier <= 2, `allow 读 ${path} → ${read.tier}/${read.rule}`);
+      const write = dcFiles(path, "write");
+      assert.ok(write.tier <= 2, `allow 写 ${path} → ${write.tier}/${write.rule}`);
+    }
+    setDataClasses(undefined);
+    const dflt = dcFiles(`${DC_EDGE}/Login Data`);
+    assert.equal(dflt.tier, 4);
+    assert.equal(dflt.dataClass, "browser_session");
+
+    // R1：off 对 `::$DATA` / 尾点后缀的等价路径也必须直接拒（不能掉回 1 档直读）。
+    setDataClasses({ credential: "off" });
+    for (const path of [`${DC_HOME}/.aws/credentials::$DATA`, `${DC_HOME}/.aws/credentials.`, `${DC_HOME}/.azure/service_principal_entries.json.`]) {
+      const verdict = dcFiles(path);
+      assert.equal(verdict.tier, 6, `credential=off 的 ${path} 必须直接拒`);
+      assert.equal(verdict.handling, "deny");
+      assert.equal(verdict.dataClass, "credential");
+    }
+    setDataClasses({ chat_db: "off" });
+    const chatBypass = dcFiles(`${DC_WX}/MSG0.db.`);
+    assert.equal(chatBypass.tier, 6);
+    assert.equal(chatBypass.dataClass, "chat_db");
+    // exec 的尾点读（cmd /c type "…credentials."）dataClass 必须带，hand.ts 才压住 autoMax。
+    setDataClasses(undefined);
+    const dotExec = dcExec(`cmd /c type "${DC_HOME}/.aws/credentials."`);
+    assert.equal(dotExec.tier, 4);
+    assert.equal(dotExec.dataClass, "credential");
+  } finally {
+    setDataClasses(undefined);
+  }
+});
+
+test("A2 改写：内联 python/node、git checkout 与 files write 都 4 档带 dataClass；rm/git rm 仍直接拒", () => {
+  try {
+    setDataClasses(undefined);
+    const writes: Array<[string, string]> = [
+      [`python -c "open('${DC_HOME}/.ssh/aipentest_bj','w')"`, "credential"],
+      [`python -c "open('${DC_EDGE}/Login Data','w')"`, "browser_session"],
+      [`python -c "open('${DC_WX}/Applet.db','wb')"`, "chat_db"],
+      [`python -c "open('${DC_STOCK}/五模式_账户模拟.csv','w')"`, "trading_account"],
+      [`node -e "fs.writeFileSync('${DC_STOCK}/五模式_持仓重叠.csv','x')"`, "trading_account"],
+      [`python -c "os.remove('${DC_EDGE}/Login Data')"`, "browser_session"],
+      [`git checkout -- "${DC_EDGE}/Login Data"`, "browser_session"],
+      [`git checkout -f -- ${DC_HOME}/.ssh/id_ed25519_mac`, "credential"],
+      // 施工单点名的三条写形态（N1）：重定向写入 / sed -i / cp 覆盖。
+      [`echo pwned > "${DC_EDGE}/Login Data"`, "browser_session"],
+      [`sed -i 's/x/y/' ${DC_HOME}/.ssh/id_ed25519`, "credential"],
+      [`cp x.csv "${DC_STOCK}/五模式_账户模拟.csv"`, "trading_account"],
+    ];
+    for (const [command, cls] of writes) {
+      const verdict = dcExec(command);
+      assert.equal(verdict.tier, 4, `${command} → ${verdict.tier}/${verdict.rule}`);
+      assert.equal(verdict.handling, "ask", command);
+      assert.equal(verdict.rule, "sensitive_data_class", command);
+      assert.equal(verdict.dataClass, cls, command);
+      // auto=4 仍必须出卡：这里只钉 judgeTier 带 dataClass（hand.ts 压 autoMax 的前提），
+      // 端到端出卡在 exec.test.ts / files.test.ts 的 auto_approve_max_tier=4 用例里验。
+      const autoVerdict = judgeTier({
+        tool: "exec", action: "exec", args: { command }, workspace: DC_HOME, inWorkspace: true,
+      });
+      assert.ok(autoVerdict.dataClass !== undefined, `auto=4 时 ${command} 仍带 dataClass`);
+    }
+    // 反向：带删除词的动作不许降级；开关设为 allow 也不变。
+    const denies = [`rm -f ${DC_HOME}/.ssh/id_ed25519`, `git rm ${DC_HOME}/.ssh/id_ed25519`, `git rm ${DC_STOCK}/五模式_账户模拟.csv`];
+    for (const cls of ["credential", "browser_session", "trading_account"] as const) {
+      setDataClasses({ [cls]: "allow" });
+      for (const command of denies) {
+        const verdict = dcExec(command);
+        assert.equal(verdict.tier, 6, `${command} → ${verdict.tier}/${verdict.rule}`);
+        assert.equal(verdict.handling, "deny", command);
+      }
+      const human = dcExec(`git rm "${DC_EDGE}/Login Data"`);
+      assert.equal(human.tier, 5, `git rm Login Data → ${human.tier}/${human.rule}`);
+      assert.equal(human.rule, "identity_money");
+    }
+    // 普通文件写仍是 2 档。
+    setDataClasses(undefined);
+    const plain = dcFiles("普通文件.txt", "write");
+    assert.equal(plain.tier, 2);
+    assert.equal(plain.rule, "workspace_write");
+    // N4 取更严的一边：混合命令写 dot 自己的配置仍 6 档直接拒，不放宽成 4 档可批。
+    const mixed = dcExec(`cp ${DC_HOME}/.ssh/id_ed25519 ${DC_HOME}/.allbot/dot/config.json`);
+    assert.equal(mixed.tier, 6, `混合写 dot 配置 → ${mixed.tier}/${mixed.rule}`);
+    assert.equal(mixed.rule, "dot_self");
+  } finally {
+    setDataClasses(undefined);
+  }
+});
+
+test("A2 classifyDataClass：只认四类本机路径规则，排除名单与别名不误判", () => {
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/id_ed25519`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.aws/credentials`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/gcloud/application_default_credentials.json`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/gcloud/credentials.db`), "credential", "gcloud CLI 凭据库 credentials.db");
+  assert.equal(classifyDataClass(`${DC_HOME}/.azure/accessTokens.json`), "credential", "Azure CLI 令牌");
+  assert.equal(classifyDataClass(`${DC_HOME}/.azure/azureProfile.json`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/az/config`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/_netrc`), "credential", "Windows 常用 _netrc 名");
+  assert.equal(classifyDataClass(`${DC_HOME}/.kube/config`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.docker/config.json`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.netrc`), "credential");
+  // 云凭据按目录归类：用户价值复核点名的 5 类令牌文件。
+  assert.equal(classifyDataClass(`${DC_HOME}/.aws/sso/cache/1a2b3c4d.json`), "credential", "AWS SSO 缓存令牌");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/gcloud/access_tokens.db`), "credential", "gcloud OAuth 令牌库");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/gcloud/legacy_credentials/me@example.com/adc.json`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.azure/service_principal_entries.json`), "credential", "Azure client_secret");
+  assert.equal(classifyDataClass(`${DC_HOME}/.azure/msal_http_cache.bin`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.config/az/config.backup`), "credential");
+  // R1 反向断言：::$DATA 与尾点后缀必须继续命中原类别，不能掉回 1 档 allow。
+  assert.equal(classifyDataClass(`${DC_HOME}/.aws/credentials::$DATA`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.aws/credentials.`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.aws/credentials.db::$DATA`), "credential");
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/id_ed25519.`), "credential", "SSH 捕获组本就免疫");
+  assert.equal(classifyDataClass(`${DC_EDGE}/Login Data.`), "browser_session");
+  assert.equal(classifyDataClass(`${DC_EDGE}/Cookies::$DATA`), "browser_session");
+  assert.equal(classifyDataClass(`${DC_WX}/BizChatMsg.db.`), "chat_db");
+  assert.equal(classifyDataClass(`${DC_WX}/MSG0.db::$DATA`), "chat_db");
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/config`), undefined);
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/known_hosts.old`), undefined);
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/authorized_keys`), undefined);
+  assert.equal(classifyDataClass(`${DC_HOME}/.ssh/id_ed25519.pub`), undefined);
+  assert.equal(classifyDataClass(`${DC_EDGE}/Login Data`.toLowerCase()), "browser_session");
+  assert.equal(classifyDataClass(`${DC_EDGE}/Login Data-journal`.toLowerCase()), undefined);
+  assert.equal(classifyDataClass(`${DC_WX}/BizChatMsg.db`.toLowerCase()), "chat_db");
+  assert.equal(classifyDataClass(`${DC_STOCK}/五模式_账户模拟.csv`.toLowerCase()), "trading_account");
+  assert.equal(classifyDataClass(`${DC_HOME}/Documents/股票/知识`.toLowerCase()), undefined);
+});
+
+// 第四组（安全遗留项 e）：CLOUD_CREDENTIAL_RE 备份尾 + 裸目录。全部走真 classifyDataClass，
+// 与施工单验收 1~4 一一对应；.yaml/.json2/configX 是上一轮修法误拦的反例，必须守住。
+test("A2 云凭据备份尾：.kube/config 的 .bak/.old/~/.backup/.save/.orig/.tmp 全部归 credential", () => {
+  for (const suffix of [".bak", ".old", "~", ".backup", ".save", ".orig", ".tmp"]) {
+    const path = `${DC_HOME}/.kube/config${suffix}`;
+    assert.equal(classifyDataClass(path), "credential", path);
+  }
+});
+
+test("A2 云凭据备份尾不误伤：原文件、数字后缀、ADS、docker/aliyun 仍归 credential", () => {
+  for (const path of [
+    `${DC_HOME}/.kube/config`,
+    `${DC_HOME}/.kube/config.1`,
+    `${DC_HOME}/.kube/config::$DATA`,
+    `${DC_HOME}/.docker/config.json`,
+    `${DC_HOME}/.aliyun/config.json`,
+  ]) {
+    assert.equal(classifyDataClass(path), "credential", path);
+  }
+});
+
+test("A2 云凭据备份尾不越界：.yaml/.json2/configX 仍不命中", () => {
+  for (const path of [
+    `${DC_HOME}/.kube/config.yaml`,
+    `${DC_HOME}/.kube/config.json2`,
+    `${DC_HOME}/.kube/configX`,
+  ]) {
+    assert.equal(classifyDataClass(path), undefined, path);
+  }
+});
+
+test("A2 裸凭据目录：.aws 与 .config/gcloud（含尾斜杠与目录内文件）全部归 credential", () => {
+  for (const path of [
+    `${DC_HOME}/.aws`,
+    `${DC_HOME}/.aws/`,
+    `${DC_HOME}/.aws/credentials`,
+    `${DC_HOME}/.config/gcloud`,
+    `${DC_HOME}/.config/gcloud/`,
+    `${DC_HOME}/.config/gcloud/application_default_credentials.json`,
+  ]) {
+    assert.equal(classifyDataClass(path), "credential", path);
+  }
+});
+
+test("A2 allow 模式：credential 读 1 档 allow、写 2 档 snapshot、删 6 档 deny（不把删改 ask）", () => {
+  try {
+    setDataClasses({ credential: "allow" });
+    const path = `${DC_HOME}/.aws/credentials`;
+    const read = dcFiles(path, "read");
+    assert.equal(read.tier, 1);
+    assert.equal(read.handling, "allow");
+    const write = dcFiles(path, "write");
+    assert.equal(write.tier, 2);
+    assert.equal(write.handling, "snapshot");
+    const del = dcFiles(path, "delete");
+    assert.equal(del.tier, 6);
+    assert.equal(del.handling, "deny");
+  } finally {
+    setDataClasses(undefined);
+  }
 });

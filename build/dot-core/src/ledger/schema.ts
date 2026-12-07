@@ -11,6 +11,7 @@
  * 历史查询走 events/steps 两张表本身。
  */
 
+import { appendEvent } from "./events.ts";
 import type { LedgerDb } from "./db.ts";
 import { inTransaction } from "./db.ts";
 
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   state_reason TEXT, blocked_on_json TEXT, milestone_id TEXT, plan_version INTEGER NOT NULL DEFAULT 1,
   profile TEXT NOT NULL DEFAULT 'balanced', budget_tokens INTEGER, spent_tokens INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL, source_ref TEXT, run_epoch INTEGER NOT NULL DEFAULT 0,
+  task_kind TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS milestones (
@@ -67,7 +69,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   title TEXT NOT NULL, detail_json TEXT NOT NULL, subject_key TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','expired','executing','executed','failed','revoked')),
   decided_by TEXT CHECK (decided_by IN ('dsbot','feishu','cli','system')), decision_note TEXT,
-  pending_until TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, executed_at TEXT);
+  pending_until TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, executed_at TEXT,
+  executing_at TEXT);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uniq_open_approval ON approvals(subject_key)
   WHERE status IN ('pending','approved','executing');
@@ -101,6 +104,178 @@ CREATE TABLE IF NOT EXISTS spend_ledger (
   input_tokens INTEGER, output_tokens INTEGER, created_at TEXT NOT NULL);
 `;
 
+/**
+ * 主动值班两张业务表（收尾修复方案 2.1）。追加在十二张表之外，不动原 DDL。
+ * 每次 migrate 都跑（含 user_version 已是 1 的旧账本），用 IF NOT EXISTS 幂等。
+ */
+export const AGENDA_TABLES_DDL = `
+CREATE TABLE IF NOT EXISTS agenda_extraction_budget (
+  day TEXT NOT NULL, source_id TEXT NOT NULL, reserved INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, source_id));
+
+CREATE TABLE IF NOT EXISTS agenda_extraction_retry (
+  source_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT, last_error TEXT, updated_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS agenda_cleanup_state (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS agenda_sources (
+  id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL, source_key TEXT NOT NULL,
+  content_hash TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+  task_id TEXT, body_hash TEXT NOT NULL, full_body_hash TEXT,
+  extraction_status TEXT NOT NULL DEFAULT 'pending',
+  extraction_hash TEXT, last_error TEXT, dispatched_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(trigger_id, source_key, content_hash));
+
+CREATE TABLE IF NOT EXISTS agenda_proposals (
+  id TEXT PRIMARY KEY, source_id TEXT NOT NULL, task_id TEXT,
+  matter_key TEXT NOT NULL, status TEXT NOT NULL, artifact_hash TEXT NOT NULL,
+  calendar_id TEXT, event_id TEXT, start_minute TEXT,
+  approval_id TEXT, execution_state TEXT NOT NULL DEFAULT 'none',
+  last_error TEXT, version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(source_id, matter_key));
+`;
+
+/**
+ * 旧库补列。阶段 A 的表没有阶段 B 的提取/执行字段，migrate 必须每次都跑这段，
+ * 且只能 ADD COLUMN：不删表、不重写历史、不要求 user_version 升版。
+ */
+const AGENDA_SOURCE_COLUMNS: Array<[string, string]> = [
+  ["extraction_status", "TEXT NOT NULL DEFAULT 'pending'"],
+  ["extraction_hash", "TEXT"],
+  ["last_error", "TEXT"],
+  ["dispatched_at", "TEXT"],
+];
+const AGENDA_PROPOSAL_COLUMNS: Array<[string, string]> = [
+  ["approval_id", "TEXT"],
+  ["execution_state", "TEXT NOT NULL DEFAULT 'none'"],
+  ["last_error", "TEXT"],
+  ["version", "INTEGER NOT NULL DEFAULT 1"],
+];
+
+export function ensureAgendaTables(db: LedgerDb): void {
+  db.exec(AGENDA_TABLES_DDL);
+  for (const [column, ddl] of AGENDA_SOURCE_COLUMNS) {
+    if (!hasColumn(db, "agenda_sources", column)) {
+      db.exec(`ALTER TABLE agenda_sources ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+  for (const [column, ddl] of AGENDA_PROPOSAL_COLUMNS) {
+    if (!hasColumn(db, "agenda_proposals", column)) {
+      db.exec(`ALTER TABLE agenda_proposals ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+  migrateAgendaProposalUnique(db);
+}
+
+function hasColumn(db: LedgerDb, table: string, column: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  return rows.some((row) => row.name === column);
+}
+
+/**
+ * 旧库三列唯一键合并规则：同 (source_id, matter_key) 的重复行，
+ * 先比 version（有 version 列时；旧库无该列时全部视为 1），
+ * 再比 updated_at（保留更晚更新的行），
+ * 只有前两项都相同时才用 terminal 状态（scheduled/dismissed）打破平局。
+ */
+function migrateAgendaProposalUnique(db: LedgerDb): void {
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agenda_proposals'")
+    .get() as { sql?: string } | undefined;
+  if (typeof sql?.sql !== "string" || !/UNIQUE\s*\(\s*source_id\s*,\s*matter_key\s*,\s*start_minute\s*\)/i.test(sql.sql)) {
+    return;
+  }
+  const proposalColumns = db.prepare("PRAGMA table_info(agenda_proposals)").all() as Array<{ name: string }>;
+  const hasVersion = proposalColumns.some((c) => c.name === "version");
+  const hasExecution = proposalColumns.some((c) => c.name === "execution_state");
+  const columns = proposalColumns.map((c) => c.name);
+  const quoted = columns.map((c) => `"${c}"`).join(", ");
+  const rows = db.prepare(`SELECT ${quoted} FROM agenda_proposals`).all() as Array<Record<string, unknown>>;
+  const keep = new Map<string, Record<string, unknown>>();
+  const dropped: Array<{ row: Record<string, unknown>; kept: Record<string, unknown> }> = [];
+
+  const rank = (row: Record<string, unknown>): [number, number, number] => {
+    // 旧库没有 version 列时统一视为 1，不把缺列误判成 0。
+    const version = hasVersion ? Number(row["version"] ?? 1) : 1;
+    const updatedAt = Date.parse(String(row["updated_at"] ?? "")) || 0;
+    const status = typeof row["status"] === "string" ? row["status"] : "";
+    const terminal = status === "scheduled" || status === "dismissed" ? 1 : 0;
+    return [version, updatedAt, terminal];
+  };
+  const newer = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+    const ra = rank(a);
+    const rb = rank(b);
+    for (let i = 0; i < ra.length; i++) {
+      if (ra[i]! > rb[i]!) return true;
+      if (ra[i]! < rb[i]!) return false;
+    }
+    return false;
+  };
+
+  for (const row of rows) {
+    const key = `${String(row["source_id"] ?? "")}\u0000${String(row["matter_key"] ?? "")}`;
+    const current = keep.get(key);
+    if (current === undefined) {
+      keep.set(key, row);
+    } else if (newer(row, current)) {
+      dropped.push({ row: current, kept: row });
+      keep.set(key, row);
+    } else {
+      dropped.push({ row, kept: current });
+    }
+  }
+
+  db.exec("ALTER TABLE agenda_proposals RENAME TO agenda_proposals_legacy");
+  db.exec(`
+    CREATE TABLE agenda_proposals (
+      id TEXT PRIMARY KEY, source_id TEXT NOT NULL, task_id TEXT,
+      matter_key TEXT NOT NULL, status TEXT NOT NULL, artifact_hash TEXT NOT NULL,
+      calendar_id TEXT, event_id TEXT, start_minute TEXT,
+      approval_id TEXT, execution_state TEXT NOT NULL DEFAULT 'none',
+      last_error TEXT, version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      UNIQUE(source_id, matter_key));
+  `);
+  const insert = db.prepare(`
+    INSERT INTO agenda_proposals
+      (id, source_id, task_id, matter_key, status, artifact_hash, calendar_id, event_id,
+       approval_id, execution_state, last_error, version, start_minute, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const row of keep.values()) {
+    insert.run(
+      String(row["id"] ?? ""), String(row["source_id"] ?? ""),
+      typeof row["task_id"] === "string" ? row["task_id"] : null,
+      String(row["matter_key"] ?? ""), String(row["status"] ?? ""),
+      String(row["artifact_hash"] ?? ""),
+      typeof row["calendar_id"] === "string" ? row["calendar_id"] : null,
+      typeof row["event_id"] === "string" ? row["event_id"] : null,
+      typeof row["approval_id"] === "string" ? row["approval_id"] : null,
+      hasExecution && typeof row["execution_state"] === "string" ? row["execution_state"] : "none",
+      typeof row["last_error"] === "string" ? row["last_error"] : null,
+      hasVersion ? Number(row["version"] ?? 1) : 1,
+      typeof row["start_minute"] === "string" ? row["start_minute"] : "",
+      String(row["created_at"] ?? ""), String(row["updated_at"] ?? ""),
+    );
+  }
+  db.exec("DROP TABLE agenda_proposals_legacy");
+
+  // 重复行不能静默丢：每条被合并的行都留一条可检索的迁移审计事件（带哈希链）。
+  for (const { row, kept } of dropped) {
+    appendEvent(db, {
+      task_id: typeof row["task_id"] === "string" ? row["task_id"] : null,
+      type: "agenda_proposal_migrated",
+      payload: {
+        proposal_id: row["id"], source_id: row["source_id"], matter_key: row["matter_key"],
+        kept_id: kept["id"], reason: "legacy_unique_start_minute_merge",
+      },
+    });
+  }
+}
+
 export interface MigrationResult {
   from: number;
   to: number;
@@ -121,12 +296,14 @@ export function migrate(db: LedgerDb): MigrationResult {
   const from = getUserVersion(db);
   if (from >= SCHEMA_VERSION) {
     ensureRuntimeColumns(db);
+    ensureAgendaTables(db);
     return { from, to: from, applied: [] };
   }
 
   inTransaction(db, () => {
     db.exec(LEDGER_DDL);
     ensureRuntimeColumns(db);
+    ensureAgendaTables(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });
 
@@ -135,9 +312,17 @@ export function migrate(db: LedgerDb): MigrationResult {
 
 /** 兼容已经 user_version=1 的现有账本：只加可空列，不重写历史。 */
 export function ensureRuntimeColumns(db: LedgerDb): void {
-  const columns = db.prepare("PRAGMA table_info(steps)").all() as Array<{ name?: string }>;
-  if (!columns.some((column) => column.name === "parent_id")) {
+  if (!hasColumn(db, "steps", "parent_id")) {
     db.exec("ALTER TABLE steps ADD COLUMN parent_id TEXT");
+  }
+  // executing_at：进程在批准之后、落终态之前崩溃时，靠它判断孤儿单是否过期。
+  // 旧库没有这一列时按 COALESCE(decided_at, created_at) 兜底（见 closeOrphanedExecutingApprovals）。
+  if (!hasColumn(db, "approvals", "executing_at")) {
+    db.exec("ALTER TABLE approvals ADD COLUMN executing_at TEXT");
+  }
+  // task_kind：任务分类（flash 第一波 B8）。可空，历史行 NULL。
+  if (!hasColumn(db, "tasks", "task_kind")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN task_kind TEXT");
   }
 }
 

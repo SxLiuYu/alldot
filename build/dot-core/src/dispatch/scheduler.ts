@@ -30,7 +30,9 @@
 
 import {
   claimTask,
+  closeOrphanedExecutingApprovals,
   expireDueApprovals,
+  getLock,
   getTask,
   listTasks,
   parseBlockedOn,
@@ -48,14 +50,36 @@ import {
   type TaskState,
 } from "../ledger/index.ts";
 import { resumeAfterDecision } from "./resume.ts";
+import { budgetDay, isRetryDue, reservedOfSource, retryStateOf } from "../agenda/budget.ts";
+import { AGENT_EXTRACTION_RETRY_MARKER, AGENT_PROPOSAL_RETRY_MARKER } from "../agenda/coordinator.ts";
 import type { DotCoreConfig } from "../config.ts";
 import type { PluginRuntimeLike, SubagentRuntimeLike, SubagentWaitResultLike } from "../plugin-api.ts";
 import { buildWorkerPrompt } from "./prompt.ts";
-import { TIMEOUT_REASON, settleTask, type SettleOutcome } from "./settle.ts";
+import {
+  TIMEOUT_REASON,
+  NEEDS_INPUT_PREFIX,
+  NEEDS_WORKSPACE_PREFIX,
+  settleTask,
+  type SettleOutcome,
+} from "./settle.ts";
 
 /** 工人在「人在用电脑」时给错误打的标记；调度器见到它把任务判成暂停，而不是失败。 */
 export const USER_CONTROL_PREFIX = "[user_control]";
-import type { DispatchLogger, TickReport, WorkerRunReport } from "./types.ts";
+import {
+  isAgendaUncertainError,
+  type AgendaHandlerContext,
+  type AgendaHandlerResult,
+  type AgendaTaskState,
+  type DispatchLogger,
+  type TickReport,
+  type TickStatus,
+  type WorkerRunReport,
+} from "./types.ts";
+
+/** 非 Error 的 throw（字符串/null）也要归一化成可读消息，不能让收尾半途抛错。 */
+function errorMessageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 /** 一次 waitForRun 最多等多久；到点没结果就续锁再等，总时长由 session_timeout_ms 卡。 */
 const DEFAULT_WAIT_SLICE_MS = 30_000;
@@ -69,6 +93,10 @@ const MAX_DISPATCH_ATTEMPTS = 3;
 const DISPATCH_FAILURE_PREFIX = "派发通道没就绪";
 /** 超时补救的重排理由前缀；同样只数这一类。 */
 const TIMEOUT_REQUEUE_PREFIX = "超时后重新排队";
+/** A4 无副作用失败最多自动重排几次（用完留在 paused 等真人）。 */
+const MAX_PROPOSAL_REQUEUES = 2;
+/** A4 无副作用失败重排理由前缀，只数这一类。 */
+const PROPOSAL_REQUEUE_PREFIX = "无副作用失败后重新排队";
 
 export interface DispatchVerifyResult {
   ok: boolean;
@@ -109,8 +137,20 @@ export interface DispatcherDeps {
   /**
    * 主动值班任务处理器。返回 null 表示这个任务不属于 agenda，走通用工人。
    * 只处理 declared.kind === "agenda" 的任务；handler 自己负责提案与飞书审批。
+   * 调度器负责最终的任务状态、锁和 worker 行，handler 只返回 taskState 请求。
    */
-  agendaHandler?: (task: TaskRow) => Promise<WorkerRunReport | null>;
+  agendaHandler?: (context: AgendaHandlerContext) => Promise<AgendaHandlerResult | null>;
+  /**
+   * 启动/定时恢复扫描：扫 needs_review/waiting_approval/approved 的提案，
+   * 命中补记 scheduled、未命中转人工。由 index.ts 注入 src/agenda/recovery.ts 的实现；
+   * 不给就不扫。返回类型与 AgendaHandlerContext 上的同名字段一致。
+   */
+  recoverAgendaSideEffects?: () => Promise<{
+    recovered: string[];
+    needsReview: string[];
+    notFound: string[];
+    failed: string[];
+  }>;
 }
 
 /**
@@ -159,6 +199,7 @@ export class Dispatcher {
   private readonly afterSettle: ((input: { taskId: string; outcome: SettleOutcome }) => Promise<unknown>) | null;
   private readonly lockKey: string | null;
   private readonly agendaHandler: DispatcherDeps["agendaHandler"];
+  private readonly recoverAgendaSideEffects: DispatcherDeps["recoverAgendaSideEffects"];
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
@@ -179,6 +220,7 @@ export class Dispatcher {
     this.afterSettle = deps.afterSettle ?? null;
     this.lockKey = deps.lockKey ?? null;
     this.agendaHandler = deps.agendaHandler;
+    this.recoverAgendaSideEffects = deps.recoverAgendaSideEffects;
   }
 
   get enabled(): boolean {
@@ -218,6 +260,13 @@ export class Dispatcher {
   /** 只跑一轮，返回这一轮的结论。测试直接用；生产由 start() 的定时器调用。 */
   async tickOnce(): Promise<TickReport> {
     const cfg = this.config.dispatch;
+    if (cfg.enabled) {
+      try {
+        await this.recoverAgendaSideEffects?.();
+      } catch (err) {
+        this.log("warn", `agenda 副作用恢复扫描失败（下一轮再试）：${errorMessageOf(err)}`);
+      }
+    }
     if (!cfg.enabled) {
       return { status: "disabled", detail: "dispatch.enabled=false：不认领", claimed: [], results: [] };
     }
@@ -236,16 +285,28 @@ export class Dispatcher {
 
     this.ticking = true;
     try {
-      // 先把账本里「该有人管」的任务捞出来：到期的审批单、已批准但没重排的、超时后停在 paused、还没补救过的。
+      // 先把账本里「该有人管」的任务捞出来：孤儿 executing 单、到期的审批单、
+      // 已批准但没重排的、超时后停在 paused、还没补救过的。顺序有意：孤儿先关再收口。
+      this.sweepOrphanedExecuting();
       this.sweepExpiredApprovals();
       this.sweepResolvedApprovals();
       const revived = this.reviveTimeoutPaused();
-      const queued = listTasks(this.db, { state: "queued", newestFirst: false, limit: QUEUE_SCAN_LIMIT });
+      const agendaRevived = this.reviveAgendaRetryPaused();
+      const proposalRevived = this.reviveProposalRetryPaused();
+      const queued = listTasks(this.db, {
+        state: "queued",
+        newestFirst: false,
+        limit: QUEUE_SCAN_LIMIT,
+        excludeSources: ["delegate"],
+      });
       if (queued.length === 0) {
+        const totalRevived = [...revived, ...agendaRevived, ...proposalRevived];
         return {
           status: "idle",
-          detail: revived.length === 0 ? "没有 queued 任务" : `重排了 ${revived.length} 个超时任务，等下一轮`,
-          claimed: revived,
+          detail: totalRevived.length === 0
+            ? "没有 queued 任务"
+            : `重排了 ${revived.length} 个超时任务、${agendaRevived.length} 个提取重试任务、${proposalRevived.length} 个无副作用失败任务，等下一轮`,
+          claimed: totalRevived,
           results: [],
         };
       }
@@ -422,6 +483,36 @@ export class Dispatcher {
   }
 
   /**
+   * 孤儿 executing 单扫描：进程在批准之后、落终态之前崩溃时，审批永远停在 executing，
+   * TTL 扫描只管 pending、已决扫描不含 executing，uniq_open_approval 又把它当活动卡，
+   * 同一动作再也无法重放。每轮先关单（failed + orphaned_execution 标记），再逐张
+   * resumeAfterDecision 把任务转人工。单张异常吞掉留日志，下一轮重试。
+   *
+   * 不把 failed 加进 sweepResolvedApprovals：那会每轮重复 setTaskState paused 刷事件。
+   */
+  private sweepOrphanedExecuting(): string[] {
+    const at = new Date(this.now());
+    let closed: string[] = [];
+    try {
+      closed = closeOrphanedExecutingApprovals(this.db, at);
+    } catch (err) {
+      this.log("warn", `孤儿 executing 扫描失败（下一轮再试）：${errorMessageOf(err)}`);
+      return [];
+    }
+    const resumed: string[] = [];
+    for (const id of closed) {
+      try {
+        const result = resumeAfterDecision(this.db, id);
+        resumed.push(`${id}→${result.action}`);
+        this.log("info", `孤儿审批 ${id} 已关闭，任务收口：${result.detail}`);
+      } catch (err) {
+        this.log("warn", `孤儿审批 ${id} 收口失败（下一轮再试）：${errorMessageOf(err)}`);
+      }
+    }
+    return resumed;
+  }
+
+  /**
    * 到期的审批单在派发这一轮收口（2026-11-27 加）。
    *
    * 为什么必须有人扫：审批只在「有人点」的时候才发现过期（bridge/approvals.ts）。
@@ -513,10 +604,18 @@ export class Dispatcher {
    * 用完就留在 paused 等真人；只认「会话超时」这一个原因，别的 paused 不碰。
    */
   private reviveTimeoutPaused(): string[] {
-    const paused = listTasks(this.db, { state: "paused", newestFirst: false, limit: QUEUE_SCAN_LIMIT });
+    const paused = listTasks(this.db, {
+      state: "paused",
+      newestFirst: false,
+      limit: QUEUE_SCAN_LIMIT,
+      excludeSources: ["delegate"],
+    });
     const revived: string[] = [];
     for (const task of paused) {
       const blocked = parseBlockedOn(task.blocked_on_json);
+      // 契约 7：需要人补文件夹的 paused 不是超时，绝不自动 requeue（会被工人反复
+      // 判 needs-input，形成死循环）。只有用户补了文件夹、走桥的 /resume 才继续。
+      if ((blocked?.reason ?? "").startsWith(NEEDS_WORKSPACE_PREFIX)) continue;
       const reason = `${task.state_reason ?? ""} ${blocked?.reason ?? ""}`;
       if (!reason.includes(TIMEOUT_REASON)) continue;
       // 同样按理由前缀数：只数「超时后重新排队」，别把里程碑推进或派发失败算进来。
@@ -529,6 +628,90 @@ export class Dispatcher {
       if (after !== null) {
         revived.push(task.id);
         this.log("info", `任务 ${task.id} 超时后重新排队（run_epoch=${after.run_epoch}）`);
+      }
+    }
+    return revived;
+  }
+
+  /**
+   * B6：提取失败暂停的任务（state_reason 带 agenda_extraction_retry 标记）在退避到期、
+   * 当天来源预算有余时重排，让 coordinator 再跑一次提取；预算预留仍保持惰性，
+   * 这里只重排、不预留。
+   */
+  private reviveAgendaRetryPaused(): string[] {
+    if (this.agendaHandler === undefined) return [];
+    const paused = listTasks(this.db, {
+      state: "paused",
+      newestFirst: false,
+      limit: QUEUE_SCAN_LIMIT,
+      excludeSources: ["delegate"],
+    });
+    const now = this.now;
+    const day = budgetDay(now);
+    const revived: string[] = [];
+    for (const task of paused) {
+      const blocked = parseBlockedOn(task.blocked_on_json);
+      const reason = `${task.state_reason ?? ""} ${blocked?.reason ?? ""}`;
+      if (!reason.includes(AGENT_EXTRACTION_RETRY_MARKER)) continue;
+      let declared: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(task.declared_json || "{}") as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          declared = parsed as Record<string, unknown>;
+        }
+      } catch { /* 坏 declared 当普通任务 */ }
+      if (declared["kind"] !== "agenda") continue;
+      const sourceId = declared["source_event_id"];
+      if (typeof sourceId !== "string" || sourceId === "") continue;
+      if (!isRetryDue(retryStateOf(this.db, sourceId), now)) continue;
+      if (reservedOfSource(this.db, sourceId, day) >= this.config.proactive.agenda.maxExtractionsPerSource) continue;
+      const after = requeueTask(this.db, task.id, {
+        reason: `${AGENT_EXTRACTION_RETRY_MARKER}：退避到期，重排重新提取`,
+        expect: ["paused"],
+      });
+      if (after !== null) {
+        revived.push(task.id);
+        this.log("info", `任务 ${task.id} 提取重试后重新排队（run_epoch=${after.run_epoch}）`);
+      }
+    }
+    return revived;
+  }
+
+  /**
+   * A4：无副作用失败把提案降回 draft 后，任务停在 paused（state_reason 带标记）。
+   * 这些失败没有产生副作用、提案已回 draft，重排能让 coordinator 下一轮真正重试；
+   * 副作用未知的失败不带此标记，继续停在 paused 等人工确认。次数有上限。
+   */
+  private reviveProposalRetryPaused(): string[] {
+    if (this.agendaHandler === undefined) return [];
+    const paused = listTasks(this.db, {
+      state: "paused",
+      newestFirst: false,
+      limit: QUEUE_SCAN_LIMIT,
+      excludeSources: ["delegate"],
+    });
+    const revived: string[] = [];
+    for (const task of paused) {
+      const blocked = parseBlockedOn(task.blocked_on_json);
+      const reason = `${task.state_reason ?? ""} ${blocked?.reason ?? ""}`;
+      if (!reason.includes(AGENT_PROPOSAL_RETRY_MARKER)) continue;
+      let declared: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(task.declared_json || "{}") as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          declared = parsed as Record<string, unknown>;
+        }
+      } catch { /* 坏 declared 当普通任务 */ }
+      if (declared["kind"] !== "agenda") continue;
+      const attempts = requeueAttempts(this.db, task.id, PROPOSAL_REQUEUE_PREFIX);
+      if (attempts >= MAX_PROPOSAL_REQUEUES) continue;
+      const after = requeueTask(this.db, task.id, {
+        reason: `${PROPOSAL_REQUEUE_PREFIX}（第 ${attempts + 1} 次）`,
+        expect: ["paused"],
+      });
+      if (after !== null) {
+        revived.push(task.id);
+        this.log("info", `任务 ${task.id} 无副作用失败后重新排队（run_epoch=${after.run_epoch}）`);
       }
     }
     return revived;
@@ -558,8 +741,19 @@ export class Dispatcher {
         }
       } catch { /* 坏 declared 当普通任务 */ }
       if (declared["kind"] === "agenda") {
-        const handled = await this.agendaHandler(task);
-        if (handled !== null) return handled;
+        const context: AgendaHandlerContext = {
+          task,
+          taskId: task.id,
+          workerId,
+          runEpoch: Number(task.run_epoch),
+          sessionKey: `task:${task.id}`,
+        };
+        try {
+          const handled = await this.agendaHandler(context);
+          if (handled !== null) return await this.finalizeAgenda(context, handled);
+        } catch (err) {
+          return await this.finalizeAgendaError(context, err);
+        }
       }
     }
     const cfg = this.config.dispatch;
@@ -662,6 +856,27 @@ export class Dispatcher {
       );
     }
     if (last.status !== "ok") {
+      // 超时收口前先让旧 run 停下：runs 条目在 waitForRun 超时后刻意留着，
+      // 不取消的话 epoch+1 的重排会话会和它并行（网关路径没有 cancel，只剩 hand 的 fencing）。
+      try {
+        subagent.cancel?.({ runId });
+      } catch (err) {
+        this.log("warn", `取消旧会话 ${runId} 失败，不影响 paused 收口：${(err as Error).message}`);
+      }
+      // 把检查点标成 timeout，用户走 /tasks/<id>/resume 重排时才有东西可续。
+      // 必须是 checkTimeout 之外的路径：默认 2h 的检查点超时远大于会话 600s，
+      // 靠 isTimedOut 永远等不到。这里先写、再 cancel：旧工人退出时看到的已是 timeout，
+      // 它的收尾就不会把检查点改成 failed 或删掉。
+      try {
+        const { getLongTaskManager } = await import("../longtask/index.ts");
+        getLongTaskManager().checkpoint(task.id, {
+          status: "timeout",
+          timeoutMs: cfg.session_timeout_ms,
+          lastError: `${TIMEOUT_REASON}（>${cfg.session_timeout_ms}ms）`,
+        });
+      } catch (err) {
+        this.log("warn", `任务 ${task.id} 写超时检查点失败：${(err as Error).message}`);
+      }
       return this.finish(
         task.id,
         workerId,
@@ -673,6 +888,247 @@ export class Dispatcher {
     }
 
     return this.finish(task.id, workerId, sessionKey, runId, null, "");
+  }
+
+  /**
+   * 统一收尾：handler 正常返回时按 taskState 条件落账，用原 worker 放锁、更新 worker 行，
+   * stage A 口径只有真正终态（done/failed/cancelled）才跑 afterSettle。
+   * 最终状态从数据库回读，不直接相信 handler 的字段。
+   */
+  private async finalizeAgenda(
+    context: AgendaHandlerContext,
+    report: AgendaHandlerResult,
+  ): Promise<WorkerRunReport> {
+    const { taskId, workerId, sessionKey } = context;
+    // 锁属主不匹配说明这一轮已被新 worker 接管：旧 worker 什么都不许写，
+    // 既不能把新 worker 的任务改成 failed，也不能放别人的锁、更新自己的 worker 行、
+    // 跑 afterSettle。只记错误并返回失败报告；状态由接管方负责收口。
+    try {
+      this.assertAgendaLockOwner(context);
+    } catch (err) {
+      const reason = `任务 ${taskId} agenda 收尾失败：${errorMessageOf(err)}`;
+      this.log("error", reason);
+      return {
+        taskId,
+        workerId,
+        sessionKey,
+        runId: report.runId,
+        outcome: "failed",
+        state: null,
+        detail: reason,
+      };
+    }
+    const requested = report.taskState;
+    if (requested !== undefined) {
+      // 状态只接受落账用的非运行态；运行时拒绝 TS 类型挡不住的坏输入。
+      if ((requested.state as string) === "running" || (requested.state as string) === "queued") {
+        return await this.failAgendaFinalize(context, report, `非法任务状态 ${requested.state}`);
+      }
+      // report.state 是报告字段，taskState.state 是请求写入的状态，二者必须严格一致。
+      // awaiting_approval 也不能绕过：不一致就落账前拒绝，走统一失败收尾。
+      if (report.state !== requested.state) {
+        return await this.failAgendaFinalize(
+          context,
+          report,
+          `报告状态 ${String(report.state)} 与请求状态 ${requested.state} 不一致`,
+        );
+      }
+    }
+    let state: TaskState | null;
+    try {
+      state = this.applyAgendaTaskState(context, requested);
+    } catch (err) {
+      // 条件写状态失败（任务已被别人改掉/写库出错）：按失败收尾，绝不把锁当成功放掉。
+      return await this.failAgendaFinalize(context, report, `写任务状态失败：${errorMessageOf(err)}`);
+    }
+    const current = getTask(this.db, taskId);
+    const finalState = current?.state ?? state ?? report.state;
+    // 顺序是有意的：先条件落任务状态；放锁、更新 worker 行各自隔离，失败只记日志，
+    // 不能因为这两步失败重新进入 handler 异常路径、更不能把任务改回 running。
+    try {
+      this.releaseAgendaLock(context);
+    } catch (err) {
+      this.log("error", `任务 ${taskId} agenda 放锁失败：${errorMessageOf(err)}`);
+    }
+    try {
+      this.updateAgendaWorker(context, finalState);
+    } catch (err) {
+      this.log("error", `任务 ${taskId} agenda 更新 worker 行失败：${errorMessageOf(err)}`);
+    }
+    const outcome = this.agendaOutcomeOf(finalState);
+    await this.runAfterSettle(taskId, outcome);
+    return {
+      taskId,
+      workerId,
+      sessionKey,
+      runId: report.runId,
+      outcome,
+      state: finalState,
+      detail: report.detail,
+    };
+  }
+
+  /**
+   * 落状态之前发现 handler 报告非法：统一按 failed 写一次，然后走同样的锁/worker 收尾。
+   * 状态更新失败必须显式报错，不能把任务留在 running。
+   */
+  private async failAgendaFinalize(
+    context: AgendaHandlerContext,
+    report: AgendaHandlerResult,
+    reason: string,
+  ): Promise<WorkerRunReport> {
+    const { taskId, workerId, sessionKey } = context;
+    const message = `任务 ${taskId} agenda handler 报告无效：${reason}`;
+    this.log("error", message);
+    let state: TaskState | null;
+    try {
+      const after = setTaskState(this.db, taskId, "failed", { reason: message, blocked_on: null });
+      if (after === null || after.state !== "failed") {
+        throw new Error(`写 failed 未生效（当前状态 ${after?.state ?? getTask(this.db, taskId)?.state ?? "不存在"}）`);
+      }
+      state = after.state;
+    } catch (err) {
+      // 状态写不进去也要显式失败：先记错，再用最后一次条件写尝试把 running 收掉。
+      this.log("error", `任务 ${taskId} 失败收尾写状态失败：${errorMessageOf(err)}`);
+      let recovered: TaskRow | null = null;
+      try {
+        recovered = setTaskState(this.db, taskId, "failed", {
+          expect: ["running"],
+          reason: `失败收尾兜底：${errorMessageOf(err)}`,
+          blocked_on: null,
+        });
+      } catch (inner) {
+        this.log("error", `任务 ${taskId} 失败收尾兜底写也失败：${errorMessageOf(inner)}`);
+      }
+      state = recovered?.state ?? getTask(this.db, taskId)?.state ?? report.state;
+    }
+    // 和正常收尾同样的隔离顺序：原 worker 放锁、更新原 worker 行，各自 try/catch。
+    try {
+      this.releaseAgendaLock(context);
+    } catch (err) {
+      this.log("error", `任务 ${taskId} agenda 失败收尾放锁失败：${errorMessageOf(err)}`);
+    }
+    try {
+      this.updateAgendaWorker(context, state);
+    } catch (err) {
+      this.log("error", `任务 ${taskId} agenda 失败收尾更新 worker 行失败：${errorMessageOf(err)}`);
+    }
+    await this.runAfterSettle(taskId, state === "failed" ? "failed" : "left");
+    return {
+      taskId,
+      workerId,
+      sessionKey,
+      runId: report.runId,
+      outcome: "failed",
+      state,
+      detail: message,
+    };
+  }
+
+  /** handler 抛错也走统一收尾：默认 failed；副作用不确定转 paused + blocked_on=human。 */
+  private async finalizeAgendaError(context: AgendaHandlerContext, err: unknown): Promise<WorkerRunReport> {
+    const message = errorMessageOf(err);
+    this.log("error", `任务 ${context.taskId} agenda handler 抛错：${message}`);
+    const uncertain = isAgendaUncertainError(err);
+    const reason = uncertain
+      ? `飞书写副作用不确定，未确认是否创建日程，转人工：${message}`
+      : `agenda handler 抛错：${message}`;
+    return await this.finalizeAgenda(context, {
+      taskId: context.taskId,
+      workerId: context.workerId,
+      sessionKey: context.sessionKey,
+      runId: null,
+      outcome: uncertain ? "paused" : "failed",
+      state: uncertain ? "paused" : "failed",
+      detail: reason,
+      taskState: {
+        state: uncertain ? "paused" : "failed",
+        reason,
+        blockedOn: uncertain ? { type: "human", reason } : undefined,
+      },
+    });
+  }
+
+  private applyAgendaTaskState(
+    context: AgendaHandlerContext,
+    requested: AgendaTaskState | undefined,
+  ): TaskState | null {
+    if (requested === undefined) return null;
+    if ((requested.state as string) === "running" || (requested.state as string) === "queued") {
+      throw new Error(`非法任务状态 ${requested.state}`);
+    }
+    const before = getTask(this.db, context.taskId);
+    if (before === null) throw new Error(`任务 ${context.taskId} 收尾时不存在`);
+    if (before.state === "awaiting_approval" && requested.state === "awaiting_approval") {
+      // 飞书手已经改过状态：只对齐报告，不重复写事件。
+      return before.state;
+    }
+    if (before.state !== "running") {
+      // 手已经改过状态且和 handler 请求不一致：不覆盖，报告以数据库为准。
+      this.log(
+        "warn",
+        `任务 ${context.taskId} 已被改成 ${before.state}，不重复写 ${requested.state}`,
+      );
+      return before.state;
+    }
+    const after = setTaskState(this.db, context.taskId, requested.state, {
+      expect: ["running"],
+      reason: requested.reason,
+      ...(requested.blockedOn === undefined ? { blocked_on: null } : { blocked_on: requested.blockedOn }),
+    });
+    if (after === null) throw new Error(`任务 ${context.taskId} 已不是 running，收尾写 ${requested.state} 失败`);
+    return after.state;
+  }
+
+  private releaseAgendaLock(context: AgendaHandlerContext): void {
+    this.assertAgendaLockOwner(context);
+    const resource = `task:${context.taskId}`;
+    if (getLock(this.db, resource) !== null && !releaseLock(this.db, resource, { taskId: context.taskId, workerId: context.workerId })) {
+      throw new Error(`任务 ${context.taskId} 的原 worker ${context.workerId} 放锁失败`);
+    }
+  }
+
+  /** 只校验锁属主，不做任何写入；finalizeAgenda 在落状态前先调用它。 */
+  private assertAgendaLockOwner(context: AgendaHandlerContext): void {
+    const resource = `task:${context.taskId}`;
+    const lock = getLock(this.db, resource);
+    if (lock !== null && (lock.task_id !== context.taskId || lock.worker_id !== context.workerId)) {
+      throw new Error(
+        `任务 ${context.taskId} 的锁属主不匹配：期望 ${context.workerId}，实际 ${lock.worker_id}；不释放别人的锁`,
+      );
+    }
+  }
+
+  private updateAgendaWorker(context: AgendaHandlerContext, state: TaskState | null): void {
+    upsertWorker(this.db, {
+      id: context.workerId,
+      task_id: context.taskId,
+      role: "worker",
+      session_key: context.sessionKey,
+      status: state ?? "unknown",
+      run_epoch: Number(getTask(this.db, context.taskId)?.run_epoch ?? context.runEpoch),
+    });
+  }
+
+  private agendaOutcomeOf(finalState: TaskState | null): WorkerRunReport["outcome"] {
+    // 阶段 A：only done/failed/cancelled 是真正终态；paused（副作用不确定/超时等人）
+    // 和 awaiting_approval（等审批）都不是终态，不触发 afterSettle。
+    if (finalState === "done") return "done";
+    if (finalState === "failed" || finalState === "cancelled") return "failed";
+    return "left";
+  }
+
+  private async runAfterSettle(
+    taskId: string,
+    outcome: WorkerRunReport["outcome"],
+    dbOpen = this.isDbOpen(),
+  ): Promise<void> {
+    if (this.afterSettle === null || outcome === "left" || !dbOpen) return;
+    try {
+      await this.afterSettle({ taskId, outcome });
+    } catch (err) {
+      this.log("warn", `任务 ${taskId} 结算之后收尾失败：${(err as Error).message}`);
+    }
   }
 
   /**
@@ -746,10 +1202,14 @@ export class Dispatcher {
       this.log("warn", `任务 ${taskId} 收尾时账本已关闭：状态留在原值，交给下次启动的恢复协议`);
       return { taskId, workerId, sessionKey, runId, outcome, state, detail: "账本已关闭，未收尾" };
     }
+    const dbOpen = true;
 
     try {
-      const report =
-        forced === "failed"
+      const report = detail.startsWith(NEEDS_INPUT_PREFIX)
+        // 工人需要人补文件夹：借 error 通道上来，但走 settle 的 needs-input 分支
+        // 落 paused + blocked_on，不判 failed、也不当超时重排（契约 4/7）。
+        ? settleTask(this.db, taskId, { errorReason: detail })
+        : forced === "failed"
           ? settleTask(this.db, taskId, { errorReason: detail })
           : forced === "paused"
             ? settleTask(this.db, taskId, { timeoutReason: detail })
@@ -801,13 +1261,7 @@ export class Dispatcher {
 
     // 结算之后：里程碑快照 → 阶段小结 → 推进里程碑 → 记重排点（src/dispatch/after-settle.ts）。
     // 状态已经定完、锁已经放开才开始跑，所以这里再慢也不会把任务卡在 running。
-    if (this.afterSettle !== null && outcome !== "left" && this.isDbOpen()) {
-      try {
-        await this.afterSettle({ taskId, outcome });
-      } catch (err) {
-        this.log("warn", `任务 ${taskId} 结算之后收尾失败：${(err as Error).message}`);
-      }
-    }
+    await this.runAfterSettle(taskId, outcome, dbOpen);
 
     return { taskId, workerId, sessionKey, runId, outcome, state, detail: reason ?? "" };
   }

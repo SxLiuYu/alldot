@@ -85,6 +85,7 @@ export const IRREVERSIBLE = wordSet(
 /** 1 档只读。 */
 export const READ = wordSet([
   "read", "list", "glob", "grep", "search", "view", "find", "status", "screenshot", "stat", "inspect",
+  "accounts",
 ]);
 
 /** 2 档工作区内写的动作词。 */

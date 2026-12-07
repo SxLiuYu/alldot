@@ -7,20 +7,22 @@
  *
  *   第一段 generatePatchForProposal（人点了「同意」这条建议之后跑）
  *     读目标文件 → 让模型写 unified diff → applyProposal 四道闸 + 副本上打补丁 + 跑全量测试/tsc
- *     → 全绿才把补丁留在 pending，并再出一张卡「要不要真的打上机」。
+ *     → 全绿后再用干净上下文独立审查一次草稿补丁（语义、测试盲区、投机实现）
+ *     → 审查 reject 就删 pending 补丁、不出卡；其余情况把补丁留在 pending，并再出一张卡「要不要真的打上机」。
  *   第二段 deployReadyPatch（人点了第二张卡之后跑）
  *     备份 → 打补丁 → 跑测试 → 不过就回滚 → 过了归档 + 写 reload-request 让看门狗重启。
  *
  * 两段都不碰源码以外的东西；第一段结束时源码一个字节没动。
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { appendEvent, createApproval, putArtifact, type LedgerDb } from "../ledger/index.ts";
 import { applyProposal, checkTarget, PENDING_DIR } from "./apply.ts";
 import { deployPendingPatch } from "./deploy.ts";
 import { buildPatchPrompt, extractPatch } from "./patchgen.ts";
+import { reviewPatch, type PatchReview } from "./review.ts";
 import type { CheckOutcome, Proposal, ProposalComplete, SelfImproveConfigSlice } from "./types.ts";
 
 export interface PipelineOptions {
@@ -101,6 +103,45 @@ export async function generatePatchForProposal(
     return { ok: false, reason: applied.reason, patchPath: null, approvalId: null };
   }
 
+  // 出卡之前再问一次模型：干净上下文，只看文件/diff/检查，不看提案理由与生成推理。
+  // 同一个 complete 也行，但必须是独立一次调用；审查失败不拦死流程，只是让人看见疑虑。
+  const reviewRun = await reviewPatch({
+    complete: opts.complete,
+    target: checked.target,
+    fileText,
+    patch,
+    checks: applied.checks ?? "",
+  });
+  const review: PatchReview | null = reviewRun.review;
+  if (review?.verdict === "reject") {
+    try {
+      if (applied.patchPath !== null && existsSync(applied.patchPath)) unlinkSync(applied.patchPath);
+    } catch (err) {
+      log("error", `提案 ${proposal.id} 的审查拒绝后删补丁失败：${(err as Error).message}`);
+    }
+    const summary = review.summary === "" ? "独立审查判定不该上机" : review.summary;
+    appendEvent(opts.db, {
+      type: "self_review_rejected",
+      payload: {
+        proposal_id: proposal.id,
+        target: checked.target,
+        summary,
+        findings: review.findings.slice(0, 5),
+      },
+    });
+    log("warn", `提案 ${proposal.id} 独立审查不通过：${summary}（pending 补丁已删，不出卡）`);
+    return { ok: false, reason: `独立审查不通过：${summary}`, patchPath: null, approvalId: null };
+  }
+
+  // 疑虑（含审查没跑成）照常出卡，但让人一眼看到「审查有疑虑」。
+  const hasConcern = review === null || review.verdict === "concerns";
+  const reviewDetail = {
+    verdict: review?.verdict ?? null,
+    summary: review?.summary ?? "",
+    findings: review?.findings ?? [],
+    error: reviewRun.error,
+  };
+
   // 补丁与 diff 一起进 artifacts：卡里给人看 diff，账本里留全量。
   const diffArtifact = putArtifact(
     opts.db,
@@ -110,7 +151,7 @@ export async function generatePatchForProposal(
     task_id: null,
     kind: "question",
     tier: 3,
-    title: `自我优化补丁：${checked.target}`.slice(0, 80),
+    title: `自我优化补丁：${checked.target}${hasConcern ? "（审查有疑虑）" : ""}`.slice(0, 80),
     detail: {
       patch_id: proposal.id,
       proposal_id: proposal.id,
@@ -118,10 +159,28 @@ export async function generatePatchForProposal(
       checks: applied.checks,
       artifact: diffArtifact,
       diff: patch.length > 6000 ? `${patch.slice(0, 6000)}\n…（已截断，全量见 artifacts）` : patch,
-      ask: "打上机吗？打之前会先备份，跑完测试不过会自动回滚。",
+      ask: hasConcern
+        ? "注意：独立审查有疑虑（或审查没跑成），请先看 detail.review 再决定。打上机吗？打之前会先备份，跑完测试不过会自动回滚。"
+        : "打上机吗？打之前会先备份，跑完测试不过会自动回滚。",
+      review: reviewDetail,
     },
     subject_key: `self_patch:${proposal.id}`,
   });
+
+  if (hasConcern) {
+    appendEvent(opts.db, {
+      type: "self_review_concerns",
+      payload: {
+        proposal_id: proposal.id,
+        target: checked.target,
+        summary: review?.summary ?? reviewRun.error,
+        findings: review?.findings.slice(0, 5) ?? [],
+        error: reviewRun.error,
+        approval_id: approval.id,
+      },
+    });
+    log("warn", `提案 ${proposal.id} 独立审查有疑虑${reviewRun.error === "" ? "" : `（${reviewRun.error}）`}；照常出卡，请人工确认`);
+  }
 
   appendEvent(opts.db, {
     type: "self_patch_ready",

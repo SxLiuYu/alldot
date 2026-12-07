@@ -307,6 +307,43 @@ test("recover：第 4 步释放过期锁，保留未过期的", () => {
   }
 });
 
+test("recover：后台 delegate 子任务一律 failed；dsbot 的 running 任务照旧重排", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { id: "parent_1", state: "running" });
+    const childQueued = createTask(t.db, { id: "child_q", state: "queued", source: "delegate" });
+    const childRunning = createTask(t.db, { id: "child_r", state: "running", source: "delegate" });
+    const normal = createTask(t.db, { id: "normal_r", state: "running", source: "dsbot" });
+    for (const id of [childQueued, childRunning, normal]) {
+      t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, id);
+    }
+
+    const report = recover(t.db);
+
+    assert.equal(getTaskState(childQueued), "failed");
+    assert.equal(getTaskState(childRunning), "failed");
+    assert.equal(report.delegateChildrenFailed, 2);
+    const requeued = report.tasksRequeued.map((r) => r.taskId);
+    assert.ok(!requeued.includes(childQueued));
+    assert.ok(!requeued.includes(childRunning));
+    // 对照：bridge 建的、带 parent_id 的普通任务仍按没有 open step 重排。
+    assert.equal(getTaskState(normal), "queued");
+    assert.ok(requeued.includes(normal));
+    assert.ok(report.tasksRequeued.some((r) => r.taskId === normal && r.reason === "recovered_no_open_step"));
+    const saved = latestRecoveryReport(t.db) as { delegate_children_failed?: number; headline?: string } | null;
+    assert.equal(saved?.delegate_children_failed, 2);
+    assert.match(String(saved?.headline), /2 个后台子任务随进程重启判失败/);
+    assert.equal(verifyChain(t.db).ok, true);
+
+    function getTaskState(id: string): string {
+      return (t.db.prepare("SELECT state FROM tasks WHERE id = ?").get(id) as { state: string }).state;
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("recover：外键坏了的库拒绝恢复", () => {
   const t = makeTempDb();
   try {

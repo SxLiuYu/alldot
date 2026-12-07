@@ -16,6 +16,7 @@ import type { LedgerDb } from "../ledger/index.ts";
 import { recall, type RecallResult } from "./recall.ts";
 import type { AgentToolLike, ToolResultLike } from "../plugin-api.ts";
 import { taskIdFromSessionKey, type IdentityTable } from "../hands/identity.ts";
+import { wrapUntrusted } from "../security/untrusted.ts";
 
 export const RECALL_TOOL_NAME = "dot_recall";
 
@@ -145,7 +146,7 @@ export function createRecallPluginTool(db: LedgerDb, identity?: IdentityTable): 
       }
       const result = executeRecallTool(db, { taskId, args });
       return {
-        content: [{ type: "text", text: result.text }],
+        content: [{ type: "text", text: wrapUntrusted(RECALL_TOOL_NAME, result.text) }],
         isError: !result.ok,
         details: {
           code: result.ok ? "ok" : "recall_miss",

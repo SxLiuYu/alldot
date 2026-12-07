@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseRelativeTime, hasTimeClue } from "./date-parser.ts";
+import { parseRelativeTime, hasTimeClue, validateIsoStrict } from "./date-parser.ts";
 
 // 北京时区 2026-12-01 16:00（周二）
 const NOW = Date.parse("2026-12-01T08:00:00.000Z");
@@ -40,4 +40,21 @@ test("date-parser：信息不足或非法日期不猜", () => {
   }
   assert.equal(hasTimeClue("明天下午两点"), true);
   assert.equal(hasTimeClue("尽快处理"), false);
+});
+
+test("validateIsoStrict：只认带 Z/偏移的 ISO，拒绝自动滚动与裸时间", () => {
+  const ok = validateIsoStrict("2026-12-03T06:00:00+08:00");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.ok && ok.start, "2026-12-02T22:00:00.000Z");
+  assert.equal(validateIsoStrict("2026-12-03T06:00:00.000Z").ok, true);
+  const cases = [
+    "2026-12-03 06:00",       // 无时区
+    "2026-12-03T06:00:00",    // 无时区
+    "2026-02-30T10:00:00Z",   // 非法日期自动滚动
+    "2026-12-03",             // 纯日期
+    "2026-13-01T10:00:00Z",   // 非法月份
+  ];
+  for (const value of cases) {
+    assert.equal(validateIsoStrict(value).ok, false, value);
+  }
 });

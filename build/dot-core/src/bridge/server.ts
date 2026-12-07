@@ -24,6 +24,7 @@ import {
   parseRequestUrl,
   readBody,
   readJsonBody,
+  MAX_BODY_BYTES,
   sendChatHtml,
   sendEmpty,
   sendHtml,
@@ -78,6 +79,13 @@ export const BRIDGE_NAME = "dot-bridge";
 export const BRIDGE_VERSION = "0.1.0";
 export const DEFAULT_PORT = 8799;
 export const DEFAULT_MIN_FREE_MB = 800;
+/**
+ * /bridge/* 转发给网关的超时：网关不回包时不能让手机一直挂着。
+ * 300s 而不是 60s：长模型推理和长工具调用（跑脚本、抓网页、多轮 agent）
+ * 在 60s 内回包是常态，60s 会把正常任务误判成 gateway_timeout。
+ * 手机侧还要继续等，所以兜底放宽到 5 分钟；注入项 forwardTimeoutMs 仍可调。
+ */
+export const DEFAULT_FORWARD_TIMEOUT_MS = 300_000;
 
 export type BrainMode = "online" | "offline" | "route_missing" | "token_rejected" | "unknown";
 
@@ -104,6 +112,8 @@ export interface BridgeServiceOptions {
   gatewayToken?: string | null;
   upstreamBaseUrl?: string;
   upstreamTimeoutMs?: number;
+  /** /bridge/* 转发超时（毫秒）；默认 300s。 */
+  forwardTimeoutMs?: number;
   probeTimeoutMs?: number;
   minFreeMb?: number;
   version?: string;
@@ -312,12 +322,26 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       });
       return;
     }
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    const body = Buffer.concat(chunks);
+    let body: Buffer;
     try {
-      const upstream = await fetch(`${gateway}/dot/bridge/v1${targetPath}`, {
+      // 走 readBody 而不是裸 for await：和其余路由同一个 1MB 上限，超了直接 413。
+      body = await readBody(req);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 413) {
+        sendJson(res, 413, {
+          ok: false,
+          error: "body_too_large",
+          message: `请求体超过 ${MAX_BODY_BYTES} 字节`,
+        });
+        return;
+      }
+      throw err;
+    }
+    try {
+      const fetchImpl = opts.fetchImpl ?? fetch;
+      const upstream = await fetchImpl(`${gateway}/dot/bridge/v1${targetPath}`, {
         method: req.method ?? "GET",
+        signal: AbortSignal.timeout(opts.forwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS),
         headers: {
           "content-type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
           authorization: `Bearer ${gatewayToken}`,
@@ -337,6 +361,14 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       res.writeHead(upstream.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(text);
     } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        sendJson(res, 504, {
+          ok: false,
+          error: "gateway_timeout",
+          message: `大脑（网关 18789）转发超时（${opts.forwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS}ms）`,
+        });
+        return;
+      }
       sendJson(res, 503, {
         ok: false,
         error: "gateway_unreachable",
@@ -417,15 +449,31 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     });
   }
 
-  function handleHealth(res: ServerResponse, tokenState: TokenState, admission: AdmissionDecision): void {
+  /**
+   * GET /health。没带有效 token 时只回粗状态：token/账本/配置的绝对路径、错误与
+   * admission 明细都要鉴权后才给（lan/tunnel/relay 下未鉴权可读会泄漏部署信息）。
+   * token 没配时仍回 503：keeper 只认「HTTP 成功」，200 + ok:false 会被它当绿（B.7）。
+   */
+  function handleHealth(
+    res: ServerResponse,
+    tokenState: TokenState,
+    admission: AdmissionDecision,
+    authenticated: boolean,
+  ): void {
     const tokenConfigured = tokenState.token !== null;
-    // token 没配时回 503：keeper 只认「HTTP 成功」，200 + ok:false 会被它当绿（B.7 巡检表）。
-    sendJson(res, tokenConfigured ? 200 : 503, {
+    const coarse = {
       ok: tokenConfigured,
       name: BRIDGE_NAME,
       version,
       time: now().toISOString(),
       uptime_s: Math.max(0, Math.round((now().getTime() - state.startedAt.getTime()) / 1000)),
+    };
+    if (!authenticated) {
+      sendJson(res, tokenConfigured ? 200 : 503, coarse);
+      return;
+    }
+    sendJson(res, tokenConfigured ? 200 : 503, {
+      ...coarse,
       token: { configured: tokenConfigured, path: tokenState.path, error: tokenState.error },
       brain: {
         online: state.brainOnline,
@@ -944,10 +992,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     const path = url.pathname;
     const method = req.method ?? "GET";
     const tokenState = currentToken();
+    const presented = tokenFromRequest(req, url);
+    const healthAuthenticated = tokenState.token !== null && tokensEqual(presented, tokenState.token);
 
     if (path === "/health") {
+      // 健康检查保持免鉴权可用（relay/手机探活），但明细只在 token 有效时给。
       const keep = readKeepState(paths.keepPath);
-      handleHealth(res, tokenState, diskAdmission(keep, minFreeMb));
+      handleHealth(res, tokenState, diskAdmission(keep, minFreeMb), healthAuthenticated);
       return;
     }
     if (path === "/favicon.ico") {
@@ -960,7 +1011,6 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
-    const presented = tokenFromRequest(req, url);
     if (!tokensEqual(presented, tokenState.token)) {
       sendJson(
         res,

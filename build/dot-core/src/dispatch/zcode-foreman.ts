@@ -57,6 +57,18 @@ export interface ZCodeForemanDeps {
   realHome?: string;
   capability?: ZCodeCapability;
   detect?: () => ZCodeCapability;
+  /** 前置探测开关；**默认关**，必须显式开（施工单第一组验收 5：真 ZCode 探针必须 opt-in）。
+   *  理由：探针依赖本机装了 ZCode 0.18.3 且模型可用，不是确定性检查；默认开会让每次委派
+   *  多起一次真 ZCode（最长 probeTimeoutMs），也会在模型临时不可用时把本来能跑的委派判成
+   *  unavailable。上两轮改成默认开是为了「忘设 env 时钩子失效仍静默」——本轮已把
+   *  eventCount<1/超时/异常改成 fail-closed（价值 blocking 2），探测开了就真的会拦住，
+   *  默认关不再等于静默放行：显式开的人拿到的是强校验，不开的人走的是原来的 noNewSteps 降级。
+   *  开关：deps.probeEnabled 显式传 true，或环境变量 ALLDOT_ZCODE_PROBE=1。 */
+  probeEnabled?: boolean;
+  /** 负向测试用：写盘前篡改钩子配置形状。 */
+  corruptConfig?: (config: unknown) => void;
+  /** 验收命令等批准的最长毫秒数；不传按 90000。线上取 config.approvals.inline_wait_ms。 */
+  approvalWaitMs?: number;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -118,6 +130,7 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
           runtimeDir,
           realHome: deps.realHome,
           hookScript: hook,
+          approvalWaitMs: deps.approvalWaitMs,
           logger: (line) => log("info", line),
         });
         log("info", `ZCode 工头就绪（${cap.runtime ?? "unknown"}，${cap.version ?? "版本未知"}）`);
@@ -161,7 +174,12 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
         const result = await ready.delegate(contract, {
           prefer: "zcode",
           delegationId: request.delegationId,
+          probe: deps.probeEnabled ?? process.env.ALLDOT_ZCODE_PROBE === "1",
+          corruptConfig: deps.corruptConfig,
         });
+        if (result.hookNotEffective) {
+          return { status: "unavailable", reason: result.error ?? "hook_not_effective" };
+        }
         return { status: result.ok ? "done" : "failed", result };
       } catch (err) {
         // 契约没通过校验（路径越界、done_when 空等）是调用方的问题，不降级重跑。

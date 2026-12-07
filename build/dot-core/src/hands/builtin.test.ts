@@ -84,6 +84,23 @@ test("工人会话：files 交给手自己（不重复拦），dot_recall 落 1 
   }
 });
 
+test("工人会话：exec 交给自己的手（不重复判档/记步），名单里不能有漏", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "跑一下测试" });
+    const gov = createBuiltinGovernor(f.deps);
+    const decision = await gov.beforeToolCall(
+      { toolName: "exec", params: { action: "run", cmd: "echo ok" }, toolCallId: "c-exec" },
+      { toolName: "exec", ...workerCtx(taskId), toolCallId: "c-exec" },
+    );
+    assert.equal(decision, undefined, "exec 漏出名单会被钩子再判一次档、多记一步");
+    assert.equal(listSteps(f.deps.db, taskId).length, 0);
+    assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("工人会话：practice 交给手自己；message/process 直接拒；未知工具按 4 档出单", async () => {
   const f = makeFixture();
   try {
@@ -130,7 +147,8 @@ test("paused 的任务：工人会话一律拒（超时之后旧会话不许再�
       .run(taskId);
     const gov = createBuiltinGovernor(f.deps);
 
-    for (const tool of ["read", "exec"]) {
+    // exec 有自己的手，钩子会跳过；这里用宿主侧仍会过闸的 mcp 工具验暂停拦截。
+    for (const tool of ["read", "mcp__demo__ping"]) {
       const d = await gov.beforeToolCall(
         { toolName: tool, params: { command: "git status" }, toolCallId: `c-${tool}` },
         { toolName: tool, ...workerCtx(taskId), toolCallId: `c-${tool}` },
@@ -152,8 +170,8 @@ test("6 档直接拦：block + 原因，不记账、不出单", async () => {
     const taskId = createTask(f.deps.db, { intent: "想删东西" });
     const gov = createBuiltinGovernor(f.deps);
     const d = await gov.beforeToolCall(
-      { toolName: "exec", params: { command: "del C:/a.txt" }, toolCallId: "c-del" },
-      { toolName: "exec", ...workerCtx(taskId), toolCallId: "c-del" },
+      { toolName: "bash", params: { command: "del C:/a.txt" }, toolCallId: "c-del" },
+      { toolName: "bash", ...workerCtx(taskId), toolCallId: "c-del" },
     );
     assert.equal(d?.block, true);
     assert.match(d?.blockReason ?? "", /拒绝/);
@@ -219,7 +237,7 @@ test("失败的结果记 failed 并带 error", async () => {
   }
 });
 
-test("4 档（exec 不在白名单）：出单 + 任务转等待 + 通知 + 拦下；批准后同一动作放行并消耗审批", async () => {
+test("4 档（名单外工具）：出单 + 任务转等待 + 通知 + 拦下；批准后同一动作放行并消耗审批", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "跑一条命令" });
@@ -233,8 +251,8 @@ test("4 档（exec 不在白名单）：出单 + 任务转等待 + 通知 + 拦�
     });
 
     const first = await gov.beforeToolCall(
-      { toolName: "exec", params: { command: "dir" }, toolCallId: "c-exec" },
-      { toolName: "exec", ...workerCtx(taskId), toolCallId: "c-exec" },
+      { toolName: "mcp__demo__run", params: { command: "dir" }, toolCallId: "c-run" },
+      { toolName: "mcp__demo__run", ...workerCtx(taskId), toolCallId: "c-run" },
     );
     assert.equal(first?.block, true);
     assert.match(first?.blockReason ?? "", /等批准 #/);
@@ -248,8 +266,8 @@ test("4 档（exec 不在白名单）：出单 + 任务转等待 + 通知 + 拦�
     assert.equal(decideApproval(f.deps.db, approval.id, { decision: "approved", decidedBy: "cli" }), true);
 
     const second = await gov.beforeToolCall(
-      { toolName: "exec", params: { command: "dir" }, toolCallId: "c-exec-2" },
-      { toolName: "exec", ...workerCtx(taskId), toolCallId: "c-exec-2" },
+      { toolName: "mcp__demo__run", params: { command: "dir" }, toolCallId: "c-run-2" },
+      { toolName: "mcp__demo__run", ...workerCtx(taskId), toolCallId: "c-run-2" },
     );
     assert.equal(second, undefined, "批准后同一动作应放行");
 
@@ -259,8 +277,8 @@ test("4 档（exec 不在白名单）：出单 + 任务转等待 + 通知 + 拦�
     assert.equal(getTask(f.deps.db, taskId)?.state, "running");
 
     await gov.afterToolCall(
-      { toolName: "exec", params: { command: "dir" }, toolCallId: "c-exec-2", result: { stdout: "..." } },
-      { toolName: "exec", ...workerCtx(taskId), toolCallId: "c-exec-2" },
+      { toolName: "mcp__demo__run", params: { command: "dir" }, toolCallId: "c-run-2", result: { stdout: "..." } },
+      { toolName: "mcp__demo__run", ...workerCtx(taskId), toolCallId: "c-run-2" },
     );
     assert.equal(getApproval(f.deps.db, approval.id)?.status, "executed");
     assert.equal(listSteps(f.deps.db, taskId)[0]?.status, "succeeded");

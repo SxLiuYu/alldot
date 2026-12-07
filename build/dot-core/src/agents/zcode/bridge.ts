@@ -8,6 +8,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import {
+  getMilestone,
   getTask,
   listApprovals,
   listMilestones,
@@ -39,6 +40,8 @@ interface RunContext {
   sessionParents: Map<string, string | null>;
   authorizations: Map<string, Authorization>;
   eventCount: number;
+  /** finishRun 置位后再从 runs 注销；保留在 finishedRunIds 里只为诊断。 */
+  finished: boolean;
 }
 
 export interface RegisteredRun {
@@ -206,6 +209,7 @@ export class ZCodeBridge {
   private readonly options: ZCodeBridgeOptions;
   private server: Server | null = null;
   private readonly runs = new Map<string, RunContext>();
+  private readonly finishedRunIds = new Set<string>();
   private readonly logger: (line: string) => void;
   private readonly approvalWaitMs: number;
   private readonly queryAdapter: LedgerQueryAdapter;
@@ -263,6 +267,7 @@ export class ZCodeBridge {
       sessionParents: new Map(),
       authorizations: new Map(),
       eventCount: 0,
+      finished: false,
     });
     return {
       token,
@@ -271,6 +276,31 @@ export class ZCodeBridge {
       mcpUrl: `${this.url}/mcp`,
       headers: { authorization: `Bearer ${token}` },
     };
+  }
+
+  /**
+   * 委派结束（成功或失败）时注销 run：晚到的钩子/MCP 调用拿不到 run，
+   * 会走 handle() 里既有的 401 unauthorized 分支，不能再用旧 token 写入。
+   * 重复调用幂等；token 不在这里记，避免长期持有凭据。
+   */
+  finishRun(runId: string): void {
+    for (const [token, run] of [...this.runs]) {
+      if (run.runId !== runId) continue;
+      run.finished = true;
+      this.runs.delete(token);
+      run.authorizations.clear();
+      this.finishedRunIds.add(runId);
+    }
+  }
+
+  isRunFinished(runId: string): boolean {
+    return this.finishedRunIds.has(runId);
+  }
+
+  /** 委派前预检用：这个 run 的钩子处理次数；0 表示钩子没生效。 */
+  eventCountOf(runId: string): number {
+    for (const run of this.runs.values()) if (run.runId === runId) return run.eventCount;
+    return 0;
   }
 
   private runFor(req: IncomingMessage): RunContext | null {
@@ -374,6 +404,15 @@ export class ZCodeBridge {
     if (task === null) return { decision: "block", reason: "任务不存在，拒绝执行" };
     if (task.milestone_id !== null && task.milestone_id !== run.contract.milestoneId) {
       return { decision: "block", reason: "当前里程碑已变化，旧 ZCode 运行不得继续写入" };
+    }
+    // 纵深防御：指针没动但里程碑已被 finish（或重排跳过）时，旧 run 也不得再写。
+    // 指针守卫只看 tasks.milestone_id，finish 会先把 milestone 标 done 再挪指针，
+    // 中间窗口和大意漏挪指针的情况都靠这里兜住。
+    const milestone = run.contract.milestoneId
+      ? getMilestone(this.options.db, run.contract.milestoneId)
+      : null;
+    if (milestone !== null && (milestone.state === "done" || milestone.state === "skipped")) {
+      return { decision: "block", reason: "里程碑已结束，旧 ZCode 运行不得继续写入" };
     }
     if (this.validateSession(run, hook) === null && hook.sessionId !== null) {
       return { decision: "block", reason: `无法把会话 ${hook.sessionId} 归到任务 ${run.contract.taskId}，拒绝执行` };

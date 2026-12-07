@@ -1,5 +1,5 @@
 /**
- * src/hands/wechat.ts —— 微信手：把 wechat-mcp 的 9 个工具映射成一只手的动作。
+ * src/hands/wechat.ts —— 微信手：把 wechat-mcp 的工具映射成一只手的动作（含历史库只读）。
  *
  * 为什么是「一只新手」而不是让工人直接调 MCP：工人的工具表只有手（七步壳：身份 →
  * 任务 → 闸门 → 审批 → 执行 → 快照 → 记账）。发消息属于不可逆的人级动作，必须过闸门
@@ -16,7 +16,7 @@
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandSpec } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
 
 export const WECHAT_TOOL_NAME = "wechat";
@@ -24,8 +24,10 @@ export const WECHAT_TOOL_NAME = "wechat";
 export const WECHAT_ACTIONS = [
   "status",
   "list",
+  "chats",
   "messages",
   "read",
+  "history",
   "open",
   "send",
   "commit",
@@ -38,8 +40,10 @@ export type WechatAction = (typeof WECHAT_ACTIONS)[number];
 export const WECHAT_READONLY_ACTIONS: readonly WechatAction[] = Object.freeze([
   "status",
   "list",
+  "chats",
   "messages",
   "read",
+  "history",
   "screenshot",
 ]);
 
@@ -47,8 +51,10 @@ export const WECHAT_READONLY_ACTIONS: readonly WechatAction[] = Object.freeze([
 export const WECHAT_TOOL_MAP: Readonly<Record<WechatAction, string>> = Object.freeze({
   status: "wx_status",
   list: "wx_sessions",
+  chats: "wx_chats",
   messages: "wx_messages",
   read: "wx_read_conversation",
+  history: "wx_history",
   open: "wx_open",
   send: "wx_send",
   commit: "wx_commit",
@@ -56,8 +62,10 @@ export const WECHAT_TOOL_MAP: Readonly<Record<WechatAction, string>> = Object.fr
 });
 
 export const WECHAT_ACTION_HELP =
-  "微信只认这些动作：list（会话列表，最常用）/ messages（当前会话正文）/ " +
-  "read（按名字读某个会话）/ open（按名字打开会话）/ send（发文字，要 text；可选 to）/ " +
+  "微信只认这些动作：list（当前可见会话列表）/ chats（历史库里的全部会话，第一步就用它）/ " +
+  "messages（当前会话正文）/ read（按名字读某个会话）/" +
+  " history（按名字读历史记录，先跑 chats 拿名字；可选 since/until/limit）/ " +
+  "open（按名字打开会话）/ send（发文字，要 text；可选 to）/ " +
   "commit（把输入框里现成的草稿发出去）/ screenshot（截微信窗口）/ " +
   "status（微信在哪、窗口多大，排错才用；实测 150 秒，别当第一步）";
 
@@ -80,11 +88,19 @@ export function normalizeWechatAction(action: unknown): WechatAction | null {
     list: "list",
     sessions: "list",
     session_list: "list",
+    chats: "chats",
+    chat_list: "chats",
+    conversations: "chats",
+    "会话列表": "chats",
     messages: "messages",
     msg: "messages",
     read: "read",
     read_conversation: "read",
     conversation: "read",
+    history: "history",
+    history_messages: "history",
+    "历史": "history",
+    "聊天记录": "history",
     open: "open",
     switch: "open",
     send: "send",
@@ -123,6 +139,8 @@ export function filterWechatParams(
 ): Record<string, unknown> {
   const p = raw ?? {};
   switch (action) {
+    case "chats":
+      return {};
     case "list":
     case "messages":
       return { limit: intOf(p["limit"], 15) };
@@ -130,6 +148,16 @@ export function filterWechatParams(
       const out: Record<string, unknown> = { limit: intOf(p["limit"], 12) };
       const name = textOf(p["name"]) ?? textOf(p["to"]) ?? textOf(p["conversation"]);
       if (name !== undefined) out["name"] = name;
+      return out;
+    }
+    case "history": {
+      const out: Record<string, unknown> = { limit: Math.min(1000, intOf(p["limit"], 200)) };
+      const name = textOf(p["name"]) ?? textOf(p["to"]) ?? textOf(p["conversation"]);
+      if (name !== undefined) out["name"] = name;
+      const since = textOf(p["since"]);
+      if (since !== undefined) out["since"] = since;
+      const until = textOf(p["until"]);
+      if (until !== undefined) out["until"] = until;
       return out;
     }
     case "open": {
@@ -160,6 +188,9 @@ export function validateWechatRequest(
   }
   if (action === "read" && typeof params["name"] !== "string") {
     return { code: "missing_name", text: "read 要 name（会话名，例如「文件传输助手」）" };
+  }
+  if (action === "history" && typeof params["name"] !== "string") {
+    return { code: "missing_name", text: "history 要 name（会话名，先跑 chats 拿名字）" };
   }
   if (action === "open" && typeof params["name"] !== "string") {
     return { code: "missing_name", text: "open 要 name（会话名）" };
@@ -192,7 +223,7 @@ export interface WechatHandOptions {
 }
 
 export interface WechatHand {
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
   readonly mcpUrl: string;
   readonly client: McpHttpClient;
 }
@@ -311,6 +342,6 @@ export function createWechatHand(deps: HandDeps, opts: WechatHandOptions = {}): 
   return {
     mcpUrl: url,
     client,
-    run: (req: HandRequest) => runHandShell(deps, req, spec),
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
   };
 }

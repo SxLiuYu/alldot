@@ -59,6 +59,16 @@ export const DEFAULT_LONGTASK_CONFIG: LongTaskConfig = {
   checkpointIntervalMs: 5 * 60 * 1000, // 5 分钟
 };
 
+/**
+ * timeout/paused 的清理阈值：7 天。
+ *
+ * 这两类是可恢复检查点，不能按 running 的 timeoutMs*(maxResumes+1) 清——
+ * 那对 2 小时默认超时只有 8 小时，用户隔天回来还可能要续跑。但无期限保留
+ * 会让目录无限增长，所以用一个远长于恢复窗口的固定期限：7 天没人续跑的
+ * 检查点基本不会再被用，仍在窗口内的可恢复点原样保留。
+ */
+export const RESUMABLE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
 // ── 管理器 ────────────────────────────────────────────────────────────────────
 
 export class LongTaskManager {
@@ -70,6 +80,9 @@ export class LongTaskManager {
     this.baseDir = baseDir ?? join(homedir(), ".allbot", "dot", "checkpoints");
     this.config = { ...DEFAULT_LONGTASK_CONFIG, ...config };
     this.loadAll();
+    // 进程被杀后磁盘上残留的 running 检查点没人收口；构造时清掉明显过期的，
+    // 免得 resume 入口被一堆陈旧文件淹没。阈值按该检查点自己的 timeoutMs 算。
+    this.prune();
   }
 
   private taskPath(taskId: string): string {
@@ -134,6 +147,34 @@ export class LongTaskManager {
     return this.list().filter(
       (cp) => cp.status === "timeout" || cp.status === "paused",
     );
+  }
+
+  /** 清理过期残留。running 超 timeoutMs*(maxResumes+1) 才算陈旧；done/failed 同理；timeout/paused 用 7 天窗口。 */
+  prune(): number {
+    const now = Date.now();
+    let removed = 0;
+    for (const [id, cp] of [...this.checkpoints]) {
+      const staleAfter = cp.timeoutMs * (this.config.maxResumes + 1);
+      // running 的活跃度看最近一次检查点：活任务每步都会刷新 checkpointAt，
+      // 只看 startedAt 会把跑了 8 小时但仍在推进的任务误删。
+      const activeAt = cp.status === "running"
+        ? Math.max(new Date(cp.startedAt).getTime(), new Date(cp.checkpointAt).getTime())
+        : new Date(cp.startedAt).getTime();
+      const elapsed = now - activeAt;
+      // running/done/failed 用 short 窗口；timeout/paused 是可恢复检查点，
+      // 用更长的 RESUMABLE_STALE_AFTER_MS，仍在窗口内的不动。未知状态不清理。
+      let keep = true;
+      if (cp.status === "running" || cp.status === "done" || cp.status === "failed") {
+        keep = elapsed <= staleAfter;
+      } else if (cp.status === "timeout" || cp.status === "paused") {
+        keep = elapsed <= RESUMABLE_STALE_AFTER_MS;
+      }
+      if (keep) continue;
+      try { rmSync(this.taskPath(id), { force: true }); } catch { /* 尽力删 */ }
+      this.checkpoints.delete(id);
+      removed += 1;
+    }
+    return removed;
   }
 
   /** 标记完成并删除检查点。 */
@@ -224,4 +265,9 @@ let globalManager: LongTaskManager | null = null;
 export function getLongTaskManager(baseDir?: string, config?: Partial<LongTaskConfig>): LongTaskManager {
   if (globalManager === null) globalManager = new LongTaskManager(baseDir, config);
   return globalManager;
+}
+
+/** 仅供测试：让下一个 getLongTaskManager 用新的 baseDir/config 重建单例。 */
+export function resetLongTaskManager(): void {
+  globalManager = null;
 }

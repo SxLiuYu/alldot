@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 
 import type { LedgerDb } from "../ledger/db.ts";
 import { appendEvent } from "../ledger/index.ts";
+import { collectMetrics } from "../selfeval/index.ts";
 import {
   applyUnifiedDiff,
   checkPatchPaths,
@@ -32,6 +33,7 @@ import {
   blacklistHit,
 } from "./apply.ts";
 import type { CheckOutcome, SelfImproveConfigSlice } from "./types.ts";
+import { recordDeployHealth } from "./health.ts";
 
 /** 部署前的备份放这里（相对仓库根）。 */
 export const BACKUP_DIR = "build/自我优化/backup";
@@ -50,6 +52,8 @@ export interface DeployOptions {
   reloadRequestPath?: string;
   /** 注入检查器（测试用）；默认在真实仓库上跑全量测试 + 类型检查。 */
   runChecks?: (root: string) => CheckOutcome;
+  /** 注入「读目标文件」的实现（测试用，默认 readFileSync utf8）；拿来验证外层兜底。 */
+  readFileText?: (abs: string) => string;
   /** 覆盖「现在」，测试用。 */
   now?: Date;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
@@ -69,6 +73,15 @@ export interface DeployResult {
   checks: CheckOutcome | null;
   /** 有没有写重启请求。 */
   reloadRequested: boolean;
+  /** 回滚结论（没回滚为 null）。 */
+  rollback: { ok: boolean; restored: string[]; failed: Array<{ path: string; error: string }> } | null;
+}
+
+/** 回滚结论：每个文件单独 try，永不 throw；失败继续写剩下的。 */
+interface RollbackOutcome {
+  ok: boolean;
+  restored: string[];
+  failed: Array<{ path: string; error: string }>;
 }
 
 /** 把一段 unified diff 拆成「一个文件一段」。没有 diff 头的宽松写法也能吃。 */
@@ -119,8 +132,34 @@ function event(db: LedgerDb, type: string, payload: Record<string, unknown>): vo
 /**
  * 真正部署一个 pending 补丁。
  * 顺序不可交换：备份必须先于写盘；测试必须先于「算成功」。
+ *
+ * 外层兜底：内部任何未预料的异常都不会穿透到调用方（否则会被桥的兜底 catch
+ * 吞成通用 500，连审计事件都记不上）。记一条 self_deploy_crashed 再回 fail("internal")。
  */
 export function deployPendingPatch(opts: DeployOptions): DeployResult {
+  try {
+    return deployInternal(opts);
+  } catch (err) {
+    const log = opts.logger ?? (() => {});
+    const reason = `部署过程内部错误：${(err as Error).message}`;
+    const stack = ((err as Error).stack ?? "").slice(0, 2000);
+    event(opts.db, "self_deploy_crashed", { patch_id: opts.patchId, rule: "internal", reason, stack });
+    log("error", reason);
+    return {
+      ok: false,
+      reason,
+      rule: "internal",
+      patchId: opts.patchId,
+      backupDir: null,
+      files: [],
+      checks: null,
+      reloadRequested: false,
+      rollback: null,
+    };
+  }
+}
+
+function deployInternal(opts: DeployOptions): DeployResult {
   const log = opts.logger ?? (() => {});
   const at = opts.now ?? new Date();
   const fail = (rule: string, reason: string, extra: Partial<DeployResult> = {}): DeployResult => ({
@@ -132,6 +171,7 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
     files: [],
     checks: null,
     reloadRequested: false,
+    rollback: null,
     ...extra,
   });
 
@@ -169,7 +209,15 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
       return fail("not_whitelisted", reason);
     }
     const abs = join(opts.root, ...section.path.split("/"));
-    if (!existsSync(abs) || !statSync(abs).isFile()) {
+    let isFile = false;
+    try {
+      isFile = existsSync(abs) && statSync(abs).isFile();
+    } catch (err) {
+      const reason = `读不了目标文件信息：${section.path}：${(err as Error).message}`;
+      event(opts.db, "self_deploy_rejected", { patch_id: opts.patchId, rule: "target_unreadable", reason });
+      return fail("target_unreadable", reason);
+    }
+    if (!isFile) {
       const reason = `目标文件不存在或不是文件：${section.path}`;
       event(opts.db, "self_deploy_rejected", { patch_id: opts.patchId, rule: "target_missing", reason });
       return fail("target_missing", reason);
@@ -183,7 +231,19 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
   // ── 1) 先算出新内容（打不上就整单放弃，一个字节都不写）──
   for (const section of sections) {
     const abs = join(opts.root, ...section.path.split("/"));
-    const original = readFileSync(abs, "utf8");
+    let original: string;
+    if (opts.readFileText !== undefined) {
+      // 注入的读取器（测试用）：故意不兜，用来验证外层壳能接住未预料的异常。
+      original = opts.readFileText(abs);
+    } else {
+      try {
+        original = readFileSync(abs, "utf8");
+      } catch (err) {
+        const reason = `读目标文件失败：${section.path}：${(err as Error).message}`;
+        event(opts.db, "self_deploy_rejected", { patch_id: opts.patchId, rule: "read_failed", reason });
+        return fail("read_failed", reason, { backupDir });
+      }
+    }
     const patched = applyUnifiedDiff(original, section.text);
     if (patched === null) {
       const reason = `补丁打不上（上下文对不上）：${section.path}`;
@@ -214,10 +274,19 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
       writeFileSync(join(opts.root, ...rel.split("/")), content, "utf8");
     }
   } catch (err) {
-    const reason = `写盘失败，已回滚：${(err as Error).message}`;
-    restore(originals, opts.root);
-    event(opts.db, "self_deploy_rollback", { patch_id: opts.patchId, rule: "write_failed", reason, files });
-    return fail("write_failed", reason, { backupDir, files });
+    const rb = restore(originals, opts.root);
+    const reason = `写盘失败（${(err as Error).message}）；${rollbackSummary(rb, backupDir)}`;
+    event(opts.db, "self_deploy_rollback", {
+      patch_id: opts.patchId,
+      rule: "write_failed",
+      reason,
+      files,
+      backup_dir: backupDir,
+      rollback_ok: rb.ok,
+      rollback_failed: rb.failed,
+    });
+    log(rb.ok ? "warn" : "error", reason);
+    return fail("write_failed", reason, { backupDir, files, rollback: rb });
   }
 
   // ── 4) 在真实仓库上跑全量测试（不过就回滚）──
@@ -229,11 +298,19 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
     checks = { ok: false, detail: `检查器抛了：${(err as Error).message}` };
   }
   if (!checks.ok) {
-    restore(originals, opts.root);
-    const reason = `部署后测试没过，已回滚源码：${checks.detail}`;
-    event(opts.db, "self_deploy_rollback", { patch_id: opts.patchId, rule: "checks_failed", reason, files, backup_dir: backupDir });
-    log("warn", reason);
-    return fail("checks_failed", reason, { backupDir, files, checks });
+    const rb = restore(originals, opts.root);
+    const reason = `部署后测试没过：${checks.detail}；${rollbackSummary(rb, backupDir)}`;
+    event(opts.db, "self_deploy_rollback", {
+      patch_id: opts.patchId,
+      rule: "checks_failed",
+      reason,
+      files,
+      backup_dir: backupDir,
+      rollback_ok: rb.ok,
+      rollback_failed: rb.failed,
+    });
+    log(rb.ok ? "warn" : "error", reason);
+    return fail("checks_failed", reason, { backupDir, files, checks, rollback: rb });
   }
 
   // ── 5) 成功：归档补丁 + 记事件 + 请求重启 ──
@@ -274,15 +351,48 @@ export function deployPendingPatch(opts: DeployOptions): DeployResult {
 
   const reason = `部署成功：改了 ${files.length} 个文件，全量测试与类型检查都过了${reloadRequested ? "；已请求重启网关" : ""}`;
   event(opts.db, "self_deploy_ok", { patch_id: opts.patchId, files, backup_dir: backupDir, reload_requested: reloadRequested });
+  // 部署成功后立刻记健康基线：隔一天回看指标，退步只出请示卡、不自动回滚。
+  // 失败/回滚路径都在上面 return 了，绝不会走到这里。
+  // 健康基线取不到（比如账本锁住/表不全）不能把已经成功的部署结果吞掉；
+  // recordDeployHealth 自己也不抛，这里只需兜住 collectMetrics。
+  try {
+    const health = collectMetrics(opts.db);
+    recordDeployHealth(opts.db, {
+      patchId: opts.patchId,
+      at,
+      doneRate: health.doneRate,
+      avgSteps: health.avgSteps,
+    }, log);
+  } catch (err) {
+    log("warn", `健康基线没记上（不影响部署成功）：${(err as Error).message}`);
+  }
   log("info", reason);
-  return { ok: true, reason, rule: null, patchId: opts.patchId, backupDir, files, checks, reloadRequested };
+  return { ok: true, reason, rule: null, patchId: opts.patchId, backupDir, files, checks, reloadRequested, rollback: null };
 }
 
-/** 把备份原样写回去。回滚失败就把错误抛给调用方——那属于人必须知道的事故。 */
-function restore(originals: Map<string, string>, root: string): void {
+/** 回滚结论拼成一句人话：成功说还原了几个，失败说哪几个写不回去、备份在哪儿。 */
+function rollbackSummary(rb: RollbackOutcome, backupDir: string): string {
+  if (rb.ok) return `回滚已完成：${rb.restored.length} 个文件已还原`;
+  const paths = rb.failed.map((f) => f.path).join("、");
+  return `回滚未完成：${rb.failed.length} 个文件写不回去（${paths}），备份目录 ${backupDir} 可手工恢复`;
+}
+
+/**
+ * 把备份原样写回去。每个文件单独 try，失败继续写剩下的，**永不 throw**：
+ * 回滚失败本身是要记进审计、报给调用方的事故，不能让它把整个部署流程打断。
+ */
+function restore(originals: Map<string, string>, root: string): RollbackOutcome {
+  const restored: string[] = [];
+  const failed: Array<{ path: string; error: string }> = [];
   for (const [rel, content] of originals) {
-    writeFileSync(join(root, ...rel.split("/")), content, "utf8");
+    try {
+      writeFileSync(join(root, ...rel.split("/")), content, "utf8");
+      restored.push(rel);
+    } catch (err) {
+      failed.push({ path: rel, error: (err as Error).message });
+    }
   }
+  return { ok: failed.length === 0, restored, failed };
 }
 
 /** 有没有待部署的补丁（给界面用）：只列文件名，不读正文。 */

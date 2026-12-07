@@ -381,6 +381,19 @@ $SnapshotsDir = Join-Path $env:USERPROFILE '.allbot\dot\snapshots'
 # 部署请求：dot-core 打完自我优化的补丁会写这个文件，要求重启网关才生效。
 # 我们**不在网关进程里自己重启自己**（后面的事件就写不完了），交给这里做。
 $ReloadRequestPath = Join-Path $StateDir 'reload-request.json'
+# R2：日报探针用的路径。计划任务实际跑的是 daily-brief.mjs（总报），
+# 手动补跑必须用同一个脚本、同一套参数（--days 1 --complete-days --save --wechat）。
+# daily-report.mjs 不认 --wechat（实测 exit 2），不要用在补跑提示里。
+$DailyReportTaskName = 'dot-daily-report'
+$DailyReportScript = Join-Path $ToolsDir 'daily-brief.mjs'
+$InstallScript = Join-Path $ToolsDir 'keeper-install.ps1'
+# R11：周报任务 dot-weekly-brief 与 weekly-latest.md（由 daily-brief --period week --save --wechat 落盘）。
+$WeeklyReportTaskName = 'dot-weekly-brief'
+$WeeklyReportScript = Join-Path $ToolsDir 'daily-brief.mjs'
+# 计划任务仍在跑时 Get-ScheduledTaskInfo.LastTaskResult = 267009（0x41301，Task is currently running）。
+# 日报/周报一轮要 40~90 秒，keeper 每 5 分钟巡检：09:00 那一轮会把「正在跑」误判成上次失败。
+# 只认这个值（不依赖 Get-ScheduledTask.State，不同权限下回读可能拿不到），判为中性并跳过文件新鲜度判定。
+$TaskRunningResult = 267009
 
 $doIt = ($Execute -and (-not $DryRun))
 
@@ -631,6 +644,8 @@ function Get-RealPlan {
     } catch {
         $taskExists = $false
     }
+    $dailyReport = Get-DailyReportProbe -At (Parse-IsoSafe ([string](Get-Prop -Obj $plan -Name 'now' '')))
+    $weeklyReport = Get-WeeklyReportProbe -At (Parse-IsoSafe ([string](Get-Prop -Obj $plan -Name 'now' '')))
 
     $pwCmdResolved = $playwrightCmd
     if ([string]::IsNullOrEmpty($pwCmdResolved)) {
@@ -676,8 +691,122 @@ function Get-RealPlan {
             verifyPath    = $GateVerifyScript
         }
         keeperTask = @{ exists = $taskExists; enabled = $taskEnabled }
+        dailyReport = $dailyReport
+        weeklyReport = $weeklyReport
         reloadRequest = $reloadInfo
     }
+}
+
+# R2 日报探针：计划任务状态 + 昨天日报文件。只读，不改任务、不补跑日报。
+# 没有 ScheduledTasks 权限时把「查不到 / 查不动」如实记下来，绝不假装成功。
+function Get-DailyReportProbe {
+    # [datetime] 无法接 $null（Parse-IsoSafe 在 plan 没给/给坏 now 时返回 $null），
+    # 用可空类型，函数内统一兜到本机当前时间。
+    param([Nullable[datetime]]$At = $null)
+    if ($null -eq $At -or $At -eq [datetime]::MinValue) { $At = Get-Date }
+    $localAt = $At.ToLocalTime()
+    # 计划任务每天 09:00 跑 daily-brief --days 1 --complete-days：
+    # 锚点是「今天-1」。09:00 前跑出来的还是前天那份，09:00 后才轮到昨天那份。
+    # 固定查「昨天」会让 00:00–09:00 每天误报红（2026-12-03 08:00 实测要 12-02.md，
+    # 稳态只有 12-01.md）。两个候选都带出来，判定由 Get-KeeperVerdict 按当前时段挑。
+    $yesterday = $localAt.AddDays(-1).ToString('yyyy-MM-dd')
+    $dayBeforeYesterday = $localAt.AddDays(-2).ToString('yyyy-MM-dd')
+    $reportsDir = Join-Path $env:USERPROFILE '.allbot\dot\reports'
+    $reportPath = Join-Path $reportsDir ($yesterday + '.md')
+    $earlierReportPath = Join-Path $reportsDir ($dayBeforeYesterday + '.md')
+    $result = [ordered]@{
+        taskExists          = $false
+        taskEnabled         = $false
+        lastTaskResult      = $null
+        lastRunTime         = ''
+        lastRunHours        = $null
+        reportPath          = $reportPath
+        reportExists        = $false
+        reportNonEmpty      = $false
+        beforeNineReportPath  = $earlierReportPath
+        beforeNineReportExists = $false
+        beforeNineReportNonEmpty = $false
+        hour                = $localAt.Hour
+        error               = ''
+    }
+
+    try {
+        $task = Get-ScheduledTask -TaskName $DailyReportTaskName -ErrorAction Stop
+        $result.taskExists = $true
+        $result.taskEnabled = ([string]$task.State -ne 'Disabled')
+        $info = Get-ScheduledTaskInfo -TaskName $DailyReportTaskName -ErrorAction Stop
+        $result.lastTaskResult = [int]$info.LastTaskResult
+        $last = [datetime]$info.LastRunTime
+        $result.lastRunTime = $last.ToString('o')
+        $result.lastRunHours = [math]::Round(((Get-Date) - $last).TotalHours, 1)
+    } catch {
+        # 任务不存在也是一种「查不到」；分不清就报出来，让人去查，不猜。
+        $result.error = [string]$_.Exception.Message
+    }
+
+    foreach ($candidate in @(
+        @{ path = $reportPath; existsKey = 'reportExists'; nonEmptyKey = 'reportNonEmpty' },
+        @{ path = $earlierReportPath; existsKey = 'beforeNineReportExists'; nonEmptyKey = 'beforeNineReportNonEmpty' }
+    )) {
+        if (Test-Path -LiteralPath $candidate.path) {
+            $result[$candidate.existsKey] = $true
+            try {
+                $item = Get-Item -LiteralPath $candidate.path -ErrorAction Stop
+                $result[$candidate.nonEmptyKey] = ($item.Length -gt 0)
+            } catch {
+                $result.error = ([string]$result.error + ' 读日报文件失败：' + [string]$_.Exception.Message).Trim()
+            }
+        }
+    }
+    return $result
+}
+
+# R11 周报探针：计划任务状态 + weekly-latest.md（8 天内、非空）。只读，不改任务、不补跑周报。
+# 没有 ScheduledTasks 权限时把「查不到 / 查不动」如实记下来，绝不假装成功。
+function Get-WeeklyReportProbe {
+    # [datetime] 无法接 $null（Parse-IsoSafe 在 plan 没给/给坏 now 时返回 $null），
+    # 用可空类型，函数内统一兜到本机当前时间。
+    param([Nullable[datetime]]$At = $null)
+    if ($null -eq $At -or $At -eq [datetime]::MinValue) { $At = Get-Date }
+    $reportPath = Join-Path (Join-Path $env:USERPROFILE '.allbot\dot\reports') 'weekly-latest.md'
+    $result = [ordered]@{
+        taskExists      = $false
+        taskEnabled     = $false
+        lastTaskResult  = $null
+        lastRunTime     = ''
+        lastRunDays     = $null
+        reportPath      = $reportPath
+        reportExists    = $false
+        reportNonEmpty  = $false
+        reportFreshDays = $null
+        error           = ''
+    }
+
+    try {
+        $task = Get-ScheduledTask -TaskName $WeeklyReportTaskName -ErrorAction Stop
+        $result.taskExists = $true
+        $result.taskEnabled = ([string]$task.State -ne 'Disabled')
+        $info = Get-ScheduledTaskInfo -TaskName $WeeklyReportTaskName -ErrorAction Stop
+        $result.lastTaskResult = [int]$info.LastTaskResult
+        $last = [datetime]$info.LastRunTime
+        $result.lastRunTime = $last.ToString('o')
+        $result.lastRunDays = [math]::Round(((Get-Date) - $last).TotalDays, 1)
+    } catch {
+        # 任务不存在也是一种「查不到」；分不清就报出来，让人去查，不猜。
+        $result.error = [string]$_.Exception.Message
+    }
+
+    if (Test-Path -LiteralPath $reportPath) {
+        $result.reportExists = $true
+        try {
+            $item = Get-Item -LiteralPath $reportPath -ErrorAction Stop
+            $result.reportNonEmpty = ($item.Length -gt 0)
+            $result.reportFreshDays = [math]::Round(((Get-Date) - $item.LastWriteTime).TotalDays, 1)
+        } catch {
+            $result.error = ([string]$result.error + ' 读周报文件失败：' + [string]$_.Exception.Message).Trim()
+        }
+    }
+    return $result
 }
 
 # ---------------------------------------------------------------------------
@@ -795,7 +924,7 @@ function Get-KeeperVerdict {
     if ($winOk) {
         [void]$rows.Add((New-Row 'windowsMcp' '8000 Windows-MCP' 'green' $winDetail ''))
     } elseif ([string]::IsNullOrEmpty($winCmd)) {
-        [void]$rows.Add((New-Row 'windowsMcp' '8000 Windows-MCP' 'red' ($winDetail + '；没配 keepalive.windows_mcp_cmd') '配好启动命令（改 config.toml 前先备份）'))
+        [void]$rows.Add((New-Row 'windowsMcp' '8000 Windows-MCP' 'red' ($winDetail + '；没配 keeper-start.json 的 windows_mcp_cmd') '在 ~/.allbot/dot/keeper-start.json 里配 windows_mcp_cmd'))
     } else {
         [void]$rows.Add((New-Row 'windowsMcp' '8000 Windows-MCP' 'red' $winDetail '按已配参数拉起 Windows-MCP'))
         Add-StackAction $actions 'Windows-MCP 没起'
@@ -1008,6 +1137,123 @@ function Get-KeeperVerdict {
         [void]$rows.Add((New-Row 'keeperTask' 'dot-keeper 计划任务' 'red' '任务不在了：看门狗自己被删了' '重装：keeper-install.ps1 -Execute'))
     }
 
+    # 13) R2：日报任务 dot-daily-report 与昨天的日报文件。
+    # 四项都查：任务在且没禁、LastTaskResult=0、LastRunTime 在 26 小时内、昨天文件非空。
+    # 异常给可执行的修复提示；没有权限查不清时如实说「查不到」，不假装成功。
+    $daily = Get-Prop -Obj $Plan -Name 'dailyReport' $null
+    if ($null -ne $daily) {
+        $drExists = To-Bool (Get-Prop -Obj $daily -Name 'taskExists' $false)
+        $drEnabled = To-Bool (Get-Prop -Obj $daily -Name 'taskEnabled' $false)
+        $drResult = Get-Prop -Obj $daily -Name 'lastTaskResult' $null
+        $drHours = Get-Prop -Obj $daily -Name 'lastRunHours' $null
+        $drPath = [string](Get-Prop -Obj $daily -Name 'reportPath' '')
+        $drFileExists = To-Bool (Get-Prop -Obj $daily -Name 'reportExists' $false)
+        $drNonEmpty = To-Bool (Get-Prop -Obj $daily -Name 'reportNonEmpty' $false)
+        $drHourRaw = Get-Prop -Obj $daily -Name 'hour' $null
+        # 09:00 前，09:00 那轮还没跑，期望文件是探针里的「前天」那份（今天是 12-03 08:00 → 12-01.md）。
+        # 09:00 后期望「昨天」那份。老 plan 没 hour 字段就按 09:00 后处理，保持兼容。
+        $beforeNine = ($null -ne $drHourRaw -and [int]$drHourRaw -lt 9)
+        if ($beforeNine) {
+            $drPath = [string](Get-Prop -Obj $daily -Name 'beforeNineReportPath' $drPath)
+            $drFileExists = To-Bool (Get-Prop -Obj $daily -Name 'beforeNineReportExists' $false)
+            $drNonEmpty = To-Bool (Get-Prop -Obj $daily -Name 'beforeNineReportNonEmpty' $false)
+        }
+        $drLabel = if ($beforeNine) { '前天' } else { '昨天' }
+        $drError = [string](Get-Prop -Obj $daily -Name 'error' '')
+        # 手动补跑参数必须和计划任务的 Action 一致（keeper-install.ps1 $DailyReportFutureArgs）。
+        $drFix = ('重装/修任务：powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -DailyReport -Execute；手动补跑：node "' + $DailyReportScript + '" --days 1 --complete-days --save --wechat')
+        $drRunning = ($null -ne $drResult -and [int]$drResult -eq $TaskRunningResult)
+
+        if (-not $drExists) {
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' ('任务不存在或查不到：' + $drError + '；' + $drLabel + '日报路径 ' + $drPath) $drFix $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -DailyReport -Execute') 'dot-daily-report 任务不存在/查不到'))
+        } elseif (-not $drEnabled) {
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' '任务被禁用了：09:00 日报不会自己跑' ('重新启用：schtasks /Change /TN "dot-daily-report" /ENABLE；' + $drFix) $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('schtasks /Change /TN "dot-daily-report" /ENABLE') 'dot-daily-report 被禁用'))
+        } elseif ($drRunning) {
+            # 267009 = 任务正在跑（可能还没写完文件）：中性状态，不判失败、不修复、跳过 26 小时/文件判定。
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'yellow' ('正在运行（LastTaskResult=267009），本轮不判失败') ''))
+        } elseif ($null -eq $drResult -or ($drResult -is [string] -and [string]$drResult -eq '')) {
+            # 查不到就是查不到，别写成「上次运行失败」（Get-ScheduledTaskInfo 失败时 LastTaskResult=null）。
+            $drDetail = '上次运行结果查不到：LastTaskResult=空（Get-ScheduledTaskInfo 可能失败）'
+            if ($drError -ne '') { $drDetail += '（' + $drError + '）' }
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' $drDetail $drFix $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -DailyReport -Execute') 'dot-daily-report 上次运行结果查不到'))
+        } elseif ($null -eq $drResult -or [int]$drResult -ne 0) {
+            $drDetail = '上次运行失败：LastTaskResult=' + [string]$drResult
+            if ($drError -ne '') { $drDetail += '（' + $drError + '）' }
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' $drDetail $drFix $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -DailyReport -Execute') 'dot-daily-report 上次运行失败'))
+        } elseif ($null -eq $drHours -or [double]$drHours -gt 26) {
+            $lastText = [string](Get-Prop -Obj $daily -Name 'lastRunTime' '')
+            $drDetail = '超过 26 小时没跑（LastRunTime=' + $lastText + '，约 ' + [string]$drHours + ' 小时前）：可能任务没按时触发或机器睡眠错过'
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' $drDetail $drFix $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -DailyReport -Execute') 'dot-daily-report 超过 26 小时没跑'))
+        } elseif (-not $drFileExists -or -not $drNonEmpty) {
+            $why = $drLabel + '日报文件不存在'
+            if ($drFileExists) { $why = $drLabel + '日报文件是空的' }
+            # 09:00 前期望前天那份；手动补跑应补的就是那一天，参数 --days 1 --complete-days 在当天 09:00 前会产出前天报告（锚点=今天-1）。
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'red' ($why + '：' + $drPath) $drFix $true))
+            [void]$actions.Add((New-Action 'fix_daily_report' 'run_script' ('node "' + $DailyReportScript + '" --days 1 --complete-days --save --wechat') ($drLabel + '的日报文件没生成')))
+        } else {
+            [void]$rows.Add((New-Row 'dailyReport' '日报任务 dot-daily-report' 'green' ('任务正常，LastTaskResult=0，' + $drLabel + '的日报已落盘：' + $drPath) ''))
+        }
+    }
+
+    # 14) R11：周报任务 dot-weekly-brief 与 weekly-latest.md。
+    # 任务在且没禁、LastTaskResult=0、LastRunTime 8 天内、周报文件非空且 8 天内更新。
+    $weekly = Get-Prop -Obj $Plan -Name 'weeklyReport' $null
+    if ($null -ne $weekly) {
+        $wrExists = To-Bool (Get-Prop -Obj $weekly -Name 'taskExists' $false)
+        $wrEnabled = To-Bool (Get-Prop -Obj $weekly -Name 'taskEnabled' $false)
+        $wrResult = Get-Prop -Obj $weekly -Name 'lastTaskResult' $null
+        $wrDays = Get-Prop -Obj $weekly -Name 'lastRunDays' $null
+        $wrPath = [string](Get-Prop -Obj $weekly -Name 'reportPath' '')
+        $wrFileExists = To-Bool (Get-Prop -Obj $weekly -Name 'reportExists' $false)
+        $wrNonEmpty = To-Bool (Get-Prop -Obj $weekly -Name 'reportNonEmpty' $false)
+        $wrFreshDays = Get-Prop -Obj $weekly -Name 'reportFreshDays' $null
+        $wrError = [string](Get-Prop -Obj $weekly -Name 'error' '')
+        # 手动补跑参数必须和计划任务的 Action 一致（keeper-install.ps1 $WeeklyReportArgs）。
+        $wrFix = ('重装/修任务：powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -WeeklyReport -Execute；手动补跑：node "' + $WeeklyReportScript + '" --period week --save --wechat')
+        $wrRunning = ($null -ne $wrResult -and [int]$wrResult -eq $TaskRunningResult)
+
+        if (-not $wrExists) {
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' ('任务不存在或查不到：' + $wrError + '；周报路径 ' + $wrPath) $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -WeeklyReport -Execute') 'dot-weekly-brief 任务不存在/查不到'))
+        } elseif (-not $wrEnabled) {
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' '任务被禁用了：周一 09:00 周报不会自己跑' ('重新启用：schtasks /Change /TN "dot-weekly-brief" /ENABLE；' + $wrFix) $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('schtasks /Change /TN "dot-weekly-brief" /ENABLE') 'dot-weekly-brief 被禁用'))
+        } elseif ($wrRunning) {
+            # 267009 = 任务正在跑（周报文件可能还没写完）：中性状态，不判失败、不修复、跳过 8 天/文件新鲜度判定。
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'yellow' ('正在运行（LastTaskResult=267009），本轮不判失败') ''))
+        } elseif ($null -eq $wrResult -or ($wrResult -is [string] -and [string]$wrResult -eq '')) {
+            $wrDetail = '上次运行结果查不到：LastTaskResult=空（Get-ScheduledTaskInfo 可能失败）'
+            if ($wrError -ne '') { $wrDetail += '（' + $wrError + '）' }
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' $wrDetail $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -WeeklyReport -Execute') 'dot-weekly-brief 上次运行结果查不到'))
+        } elseif ([int]$wrResult -ne 0) {
+            $wrDetail = '上次运行失败：LastTaskResult=' + [string]$wrResult
+            if ($wrError -ne '') { $wrDetail += '（' + $wrError + '）' }
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' $wrDetail $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -WeeklyReport -Execute') 'dot-weekly-brief 上次运行失败'))
+        } elseif ($null -eq $wrDays -or [double]$wrDays -gt 8) {
+            $lastText = [string](Get-Prop -Obj $weekly -Name 'lastRunTime' '')
+            $wrDetail = '超过 8 天没跑（LastRunTime=' + $lastText + '，约 ' + [string]$wrDays + ' 天前）：可能任务没按时触发或机器睡眠错过'
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' $wrDetail $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $InstallScript + '" -WeeklyReport -Execute') 'dot-weekly-brief 超过 8 天没跑'))
+        } elseif (-not $wrFileExists -or -not $wrNonEmpty) {
+            $why = '周报文件不存在'
+            if ($wrFileExists) { $why = '周报文件是空的' }
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' ($why + '：' + $wrPath) $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('node "' + $WeeklyReportScript + '" --period week --save --wechat') '周报文件没生成'))
+        } elseif ($null -eq $wrFreshDays -or [double]$wrFreshDays -gt 8) {
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'red' ('周报文件超过 8 天没更新（约 ' + [string]$wrFreshDays + ' 天前）：' + $wrPath) $wrFix $true))
+            [void]$actions.Add((New-Action 'fix_weekly_report' 'run_script' ('node "' + $WeeklyReportScript + '" --period week --save --wechat') '周报文件过期'))
+        } else {
+            [void]$rows.Add((New-Row 'weeklyReport' '周报任务 dot-weekly-brief' 'green' ('任务正常，周一 09:00，最近周报已落盘：' + $wrPath) ''))
+        }
+    }
+
     $overall = 'green'
     foreach ($r in $rows) {
         if ($r.state -eq 'red') { $overall = 'red'; break }
@@ -1040,6 +1286,52 @@ function Get-KeeperVerdict {
         gatewayStops   = @($recentStops | ForEach-Object { Format-Iso $_ })
         gateVerifyDue  = $verifyDue
     }
+}
+
+# 同步执行一条 cmd.exe /c 命令，最多等 120 秒，收集尾部输出；超时则杀进程不算成功。
+# 给日报修复动作（可能跑 node / powershell / schtasks）用，避免 keeper 被挂住。
+function Invoke-CommandWithTimeout {
+    param([string]$CommandLine, [int]$TimeoutMs = 120000)
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = '/c ' + $CommandLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $null = $proc.Start()
+    # 先起异步读：若子进程卡住且不关 stdout，同步 ReadToEnd 会永久阻塞，WaitForExit 的
+    # 超时永远轮不到。异步 Task 不会挡住 WaitForExit(TimeoutMs)。
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit($TimeoutMs)
+    $out = ''
+    $err = ''
+    if ($exited) {
+        try { $out = $outTask.Result; $err = $errTask.Result } catch { }
+        try { $proc.WaitForExit() } catch { }   # 让异步读彻底收尾
+    } else {
+        # 只 Kill cmd.exe 不够：cmd /c powershell Start-Sleep 的子进程仍活着、继承 stdout
+        # 管道，Task.Result 会一直等到它退出（测试里就是 5 秒而不是 200ms）。必须杀整棵树。
+        try { $null = & taskkill.exe /PID $proc.Id /T /F 2>&1 } catch { }
+        try { $proc.Kill() } catch { }
+        try { $null = $proc.WaitForExit(200) } catch { }
+        # 拿输出严格限时：Wait(200) 完成才取 Result，否则用已知字符串，绝不无条件阻塞。
+        $out = ''
+        $err = ''
+        try { if ($outTask.Wait(200)) { $out = $outTask.Result } else { $out = '[超时，输出未读完]' } } catch { $out = '[超时，输出读取失败]' }
+        try { if ($errTask.Wait(200)) { $err = $errTask.Result } else { $err = '[超时，错误输出未读完]' } } catch { $err = '[超时，错误输出读取失败]' }
+        $tail = (($out + "`n" + $err).Trim())
+        if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+        return @{ ok = $false; code = -1; detail = ('超时 ' + [string]$TimeoutMs + 'ms，已终止进程树：' + $tail) }
+    }
+    $code = $proc.ExitCode
+    $text = (($out + "`n" + $err).Trim())
+    if ($text.Length -gt 800) { $text = $text.Substring($text.Length - 800) }
+    return @{ ok = ($code -eq 0); code = $code; detail = ('exit=' + [string]$code + ' ' + $text) }
 }
 
 # ---------------------------------------------------------------------------
@@ -1173,6 +1465,16 @@ function Invoke-KeeperActions {
                     $out = & node --no-warnings $HelperPath backup --db $LedgerDbPath --out $target 2>&1
                     $rec.ok = ($LASTEXITCODE -eq 0)
                     $rec.detail = (($out | Out-String).Trim())
+                }
+                'fix_daily_report' {
+                    $run = Invoke-CommandWithTimeout -CommandLine $a.cmd -TimeoutMs 120000
+                    $rec.ok = $run.ok
+                    $rec.detail = ('日报修复动作：' + $run.detail)
+                }
+                'fix_weekly_report' {
+                    $run = Invoke-CommandWithTimeout -CommandLine $a.cmd -TimeoutMs 120000
+                    $rec.ok = $run.ok
+                    $rec.detail = ('周报修复动作：' + $run.detail)
                 }
                 default {
                     $rec.detail = '未知动作，不执行'

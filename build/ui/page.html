@@ -111,13 +111,31 @@ footer{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(180d
 .send[disabled]{opacity:.35;cursor:default}
 .hint{max-width:760px;margin:8px auto 0;color:var(--faint);font-size:11.5px;text-align:center}
 
-/* 设置抽屉（工作区/档位），默认收起 */
+/* 设置抽屉（工作区/档位/数据开关/记忆列表），默认收起 */
 .opts{max-width:760px;margin:0 auto 8px;display:none;gap:8px;align-items:center;
-  background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:9px 12px;font-size:13px}
+  background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:9px 12px;font-size:13px;
+  flex-wrap:wrap}
 .opts.on{display:flex}
 .opts input{flex:1;background:none;border:none;outline:none;color:var(--text);font:inherit;min-width:80px}
 .opts select{background:var(--bg);color:var(--text);border:1px solid var(--line2);border-radius:8px;padding:4px 6px;font:inherit}
 .opts label{color:var(--faint);white-space:nowrap}
+.opts .dcGroup{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.opts .dcGroup label{color:var(--dim)}
+.opts .dcGroup select{margin-right:4px}
+.opts .optsDivider{width:100%;height:0;border-top:1px solid var(--line);margin:4px 0}
+.opts .memSection{width:100%}
+.opts .memSection h6{margin:6px 0 4px;color:var(--faint);font-size:11.5px;font-weight:600;letter-spacing:.5px;text-transform:uppercase}
+.opts .memList{max-height:180px;overflow-y:auto;border:1px solid var(--line2);border-radius:8px;background:var(--bg);padding:4px}
+.opts .memRow{display:flex;gap:6px;padding:3px 4px;border-bottom:1px solid #171a1e;font-size:12px;align-items:flex-start}
+.opts .memRow:last-child{border-bottom:none}
+.opts .memRow .memKind{color:var(--accent);flex:0 0 auto}
+.opts .memRow .memScope{color:var(--dim);flex:0 0 auto}
+.opts .memRow .memContent{flex:1;color:var(--text);word-break:break-word;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.opts .memRow .memDel{background:none;border:none;color:var(--faint);cursor:pointer;padding:0 4px;font-size:12px;flex:0 0 auto}
+.opts .memRow .memDel:hover{color:var(--bad)}
+.opts .memRow.superseded{opacity:.45}
+.opts .memEmpty{color:var(--faint);font-size:12px;padding:8px 4px}
+.opts .savedHint{width:100%;color:var(--faint);font-size:11.5px;padding-top:2px}
 
 /* 抽屉面板 */
 .sheet{position:absolute;top:52px;right:0;bottom:0;width:min(520px,100%);background:var(--bg);
@@ -212,7 +230,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
 <footer>
   <div class="opts" id="opts">
     <label>工作区</label>
-    <input id="workspace" placeholder="允许它动手的文件夹，不填就只做不用落盘的事" value="">
+    <input id="workspace" placeholder="允许它动手的文件夹（绝对路径）；留空＝纯问答，不读写文件" value="">
     <button class="iconbtn" id="useDesktop">用桌面</button>
     <label>认真度</label>
     <select id="profile">
@@ -228,6 +246,40 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
       <option value="3">3 档及以下</option>
       <option value="4">4 档及以下</option>
     </select>
+    <div class="optsDivider"></div>
+    <div class="dcGroup" id="dcGroup">
+      <label>数据</label>
+      <label for="dataClass-credential" title=".ssh 私钥文件">凭据</label>
+      <select id="dataClass-credential" class="dcSel">
+        <option value="ask">每次问我</option>
+        <option value="off">不许碰</option>
+        <option value="allow">不用问我</option>
+      </select>
+      <label for="dataClass-browser_session" title="浏览器登录态">登录态</label>
+      <select id="dataClass-browser_session" class="dcSel">
+        <option value="ask">每次问我</option>
+        <option value="off">不许碰</option>
+        <option value="allow">不用问我</option>
+      </select>
+      <label for="dataClass-chat_db" title="微信聊天库">聊天库</label>
+      <select id="dataClass-chat_db" class="dcSel">
+        <option value="ask">每次问我</option>
+        <option value="off">不许碰</option>
+        <option value="allow">不用问我</option>
+      </select>
+      <label for="dataClass-trading_account" title="交易账户与持仓">交易</label>
+      <select id="dataClass-trading_account" class="dcSel">
+        <option value="ask">每次问我</option>
+        <option value="off">不许碰</option>
+        <option value="allow">不用问我</option>
+      </select>
+    </div>
+    <div class="optsDivider"></div>
+    <div class="memSection" id="memSection">
+      <h6>记忆（可删）</h6>
+      <div class="memList" id="memList"><div class="memEmpty">载入中…</div></div>
+    </div>
+    <div class="savedHint" id="dcSavedHint"></div>
   </div>
   <div class="composer">
     <textarea id="say" rows="1" placeholder="要它做什么？Enter 发出，Shift+Enter 换行"></textarea>
@@ -298,6 +350,43 @@ function toast(msg, bad) {
   t.classList.add("on");
   clearTimeout(t._h);
   t._h = setTimeout(function () { t.classList.remove("on"); }, 3000);
+}
+
+/* ══ 意图解析（方案 B 契约 6）：从原话里认工作区，认出来必须给人确认，绝不静默采用 ══
+   规则：
+   1) 绝对路径且存在 → 直接用；
+   2) 只含「桌面/下载/文档/图片」之一，且该子目录存在 → 解析到该子目录；
+   3) 两个地点、路径不存在、说不清 → needs-input（不猜，不默认到用户目录）；
+   4) 纯问答 → 不带 workspace。
+   返回 {kind:"none"|"use"|"needs-input", workspace:"", reason:""}。 */
+var WORKSPACE_DIRS = { "桌面": "Desktop", "下载": "Downloads", "文档": "Documents", "图片": "Pictures" };
+function resolveWorkspaceIntent(intent) {
+  var text = String(intent || "");
+  var home = (window.__ALLDOT_HOME__ || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  // 绝对路径：Windows 盘符或 UNC；只匹配到空白/引号/中文标点为止。
+  var abs = text.match(/[A-Za-z]:\/[^\s"'，。；、）)】]+|\/\/[^\s"'，。；、）)】]+/g) || [];
+  if (abs.length > 1) return { kind: "needs-input", workspace: "", reason: "说了多个文件夹" };
+  if (abs.length === 1) {
+    var p = abs[0];
+    if (workspaceExists(p)) return { kind: "use", workspace: p, reason: "原话里的文件夹" };
+    return { kind: "needs-input", workspace: "", reason: "文件夹不存在：" + p };
+  }
+  var names = [];
+  for (var key in WORKSPACE_DIRS) {
+    if (Object.prototype.hasOwnProperty.call(WORKSPACE_DIRS, key) && text.indexOf(key) >= 0) names.push(key);
+  }
+  if (names.length > 1) return { kind: "needs-input", workspace: "", reason: "说了多个地点" };
+  if (names.length === 1) {
+    if (!home) return { kind: "needs-input", workspace: "", reason: "拿不到用户目录" };
+    var dir = home + "/" + WORKSPACE_DIRS[names[0]];
+    if (workspaceExists(dir)) return { kind: "use", workspace: dir, reason: "原话里的" + names[0] };
+    return { kind: "needs-input", workspace: "", reason: names[0] + "目录不存在" };
+  }
+  return { kind: "none", workspace: "", reason: "" };
+}
+function workspaceExists(path) {
+  if (!window.__ALLDOT_FS__) return false; // 浏览器模式没有文件系统探针：不猜，交给用户填
+  try { return window.__ALLDOT_FS__.exists(path) === true; } catch (e) { return false; }
 }
 
 /* ══ 状态 ══ */
@@ -449,21 +538,73 @@ function feedbackHtml(t) {
 
 function doneText(t) {
   var d = S.detail[t.id];
-  // 详情还没取过就先取一次（以前只在展开「过程」时才取，所以这里永远只有一句「做完了。」）
-  if (!d && t.id) fetchDetail(t.id);
-  if (!d || !d.steps || !d.steps.length) return "做完了。";
+  // 详情还没取过就先取一次（以前只在展开「过程」时才取，所以这里永远只有一句「做完了。」）。
+  // 但首屏 100 条一起取会把请求打爆，只自动取最近 20 条；更早的点开「过程」或展开时再取。
+  if (!d && t.id && S.tasks.indexOf(t) < 20) fetchDetail(t.id);
+  if (!d) return "做完了。";
+  var h = "做完了。";
+  // 1) 工人自己的收尾结论（local-worker 落的 worker_conclusion 事件）。
+  //    这才是「它说做成了什么」；工具步骤的 artifact 是给恢复/审计用的，不是回答。
+  var c = typeof d.conclusion === "string" ? d.conclusion.trim() : "";
+  if (c === "" && d.events) {
+    for (var i = 0; i < d.events.length; i++) {
+      var ev = d.events[i];
+      if (ev && ev.type === "worker_conclusion" && ev.payload && typeof ev.payload.text === "string") {
+        c = ev.payload.text.trim();
+        if (c !== "") break;
+      }
+    }
+  }
+  // 结论太长时头尾都留：工人常在最后一句说「哪一步没做成」，只截头会把关键结论切掉。
+  var shown = c.length > 600 ? c.slice(0, 300) + "…" + c.slice(-300) : c;
+  if (c !== "") h += "<br>" + esc(shown);
+  // 2) 推进审查的最近一次结论（做事审查每 5 步审一次，没推进就停）。
+  //    独立于收尾结论显示：有 worker_conclusion 的 done 任务也要看得到这一行。
+  //    读 B13 新加的 d.progressCheck 独立字段——events 只有最近 60 条，长任务的 progress_check
+  //    会被后续事件挤掉（账本实测 29% 的任务超 60 条事件）。空了才回落扫 events。
+  var pc = d.progressCheck;
+  if (!pc && d.events) {
+    for (var ei = 0; ei < d.events.length; ei++) {
+      var evc = d.events[ei];
+      if (evc && evc.type === "progress_check" && evc.payload) { pc = evc.payload; break; }
+    }
+  }
+  if (pc) {
+    var pcText = "";
+    if (typeof pc === "string") pcText = pc.trim();
+    // server.mjs / AlldotUi.cs 返回的形状是 { ts, payload }，why 在 payload 里；兼容裸 payload。
+    else if (pc.payload && typeof pc.payload.why === "string") pcText = pc.payload.why.trim();
+    else if (typeof pc.why === "string") pcText = pc.why.trim();
+    else if (typeof pc.reason === "string") pcText = pc.reason.trim();
+    if (pcText !== "") {
+      h += '<br><span style="opacity:.65">推进审查：</span>' + esc(pcText.slice(0, 300));
+    }
+  }
+  if (!d.steps || !d.steps.length) return h;
   var last = null, err = null;
-  for (var i = d.steps.length - 1; i >= 0; i--) {
-    var s = d.steps[i];
+  for (var j = d.steps.length - 1; j >= 0; j--) {
+    var s = d.steps[j];
     if (!err && s.error) err = s.error;
     if (!last && s.result) last = s;
   }
-  var h = "做完了。";
   if (err) h += "（有一处报了错：" + esc(String(err).slice(0, 80)) + "）";
   if (last) {
-    var r = String(last.result);
+    var r = String(last.result), say = "";
+    // 步骤结果是手写进 artifact 的结构化 JSON（files 的正文、exec 的 stdout 都在里面）。
+    // 界面只显示给人看的那句 summary，不能把源码原样倒出来。
+    // 注意 AlldotUi.cs 只取 400 字，长 JSON 截断了 parse 会失败；那种情况同样不能显示原文
+    // ——真实账本里 wechat 的 wx_sessions 结果含联系人/群名，feishu 的结果含日历 ID。
+    if (/^\s*\{/.test(r)) {
+      try {
+        var o = JSON.parse(r);
+        if (o && typeof o.summary === "string" && o.summary.trim() !== "") say = o.summary;
+      } catch (e) { /* 截断或坏 JSON：按下面的兜底处理 */ }
+      if (say === "") say = "（结果已记账）";
+    } else {
+      say = r; // 不是 JSON 的普通文本结果照常显示
+    }
     h += "<br><span style=\"opacity:.75\">第 " + last.seq + " 步的结果：</span><br>" +
-      '<span class="mono">' + esc(r.length > 300 ? r.slice(0, 300) + "…" : r) + "</span>";
+      '<span class="mono">' + esc(say.length > 300 ? say.slice(0, 300) + "…" : say) + "</span>";
   }
   return h;
 }
@@ -484,7 +625,14 @@ function stepsHtml(id) {
 function loadTasks() {
   return api("/api/tasks").then(function (r) {
     if (!r.body || !r.body.ok) { setLive(false, "读不到账本"); return; }
+    var prev = {};
+    (S.tasks || []).forEach(function (t) { prev[t.id] = t.state; });
     S.tasks = r.body.tasks || [];
+    // 状态变了就丢掉旧详情：以前 S.detail 只增不清，展开看过「过程」的任务收工后
+    // 还在显示旧快照（工人结论、最后的结果都进不来）。
+    S.tasks.forEach(function (t) {
+      if (prev[t.id] && prev[t.id] !== t.state) delete S.detail[t.id];
+    });
     setLive(true, "正常");
     render();
     if (atBottom()) scrollBottom();
@@ -500,10 +648,30 @@ function loadOverview() {
   }).catch(function () {});
 }
 
+/* 详情请求排成一条队，最多 4 个同时发。
+   以前首屏 100 条任务各发一个 /api/tasks/<id>，浏览器同源连接会被打光
+   （ERR_INSUFFICIENT_RESOURCES），连 /api/tasks 自己都失败，整页显示「界面服务断了」；
+   exe 里则是宿主那边的请求排队到 25 秒超时，表现一样。 */
+var detailQueue = [];
+var detailActive = 0;
+var DETAIL_MAX_PARALLEL = 4;
+
 function fetchDetail(id) {
-  return api("/api/tasks/" + encodeURIComponent(id)).then(function (r) {
-    if (r.body && r.body.ok) { S.detail[id] = r.body; render(); }
-  }).catch(function () {});
+  if (!id || S.detail[id] || detailQueue.indexOf(id) >= 0) return;
+  detailQueue.push(id);
+  pumpDetail();
+}
+
+function pumpDetail() {
+  while (detailActive < DETAIL_MAX_PARALLEL && detailQueue.length > 0) {
+    (function (id) {
+      detailActive++;
+      api("/api/tasks/" + encodeURIComponent(id)).then(function (r) {
+        if (r.body && r.body.ok) { S.detail[id] = r.body; render(); }
+      }).catch(function () { /* 单条详情失败不影响整页状态 */ })
+        .then(function () { detailActive--; pumpDetail(); });
+    })(detailQueue.shift());
+  }
 }
 
 function loadApprovals() {
@@ -645,11 +813,28 @@ function send() {
   var el = $("say");
   var intent = el.value.trim();
   if (!intent || S.sending) return;
+  var ws = $("workspace").value.trim();
+  // 工作区留空时按意图解析四规则猜一次。猜出来必须人点头，不静默采用。
+  if (ws === "") {
+    var parsed = resolveWorkspaceIntent(intent);
+    if (parsed.kind === "needs-input") {
+      toast("需要你补充文件夹：" + parsed.reason, true);
+      $("opts").classList.add("on");
+      $("workspace").focus();
+      return;
+    }
+    if (parsed.kind === "use") {
+      var yes = window.confirm(
+        "从这句话里认出文件夹：\n" + parsed.workspace + "\n\n用这个文件夹吗？\n取消＝按纯问答发出，不读写文件。"
+      );
+      if (yes) { ws = parsed.workspace; $("workspace").value = ws; }
+    }
+  }
   S.sending = true;
   $("send").disabled = true;
   api("/api/tasks", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ intent: intent, workspace: $("workspace").value.trim(), profile: $("profile").value })
+    body: JSON.stringify({ intent: intent, workspace: ws, profile: $("profile").value })
   }).then(function (r) {
     S.sending = false;
     $("send").disabled = false;
@@ -752,6 +937,110 @@ $("autoApprove").onchange = function () {
     })
     .catch(function () { toast("没改成（宿主没回话）", true); });
 };
+
+/* ══ 4 个数据开关：GET/POST /api/dataclasses（B13 hy4flash-free 实现路由） ══
+   生效语义（B13 写死）：网关进程 POST 后立即生效；独立派发器进程靠 live-config 20 秒重读。
+   界面如实提示「已保存，20 秒内对新任务生效」，不许说全面生效。 */
+var DATA_CLASS_KEYS = ["credential", "browser_session", "chat_db", "trading_account"];
+var DATA_CLASS_LABELS = {
+  credential: "凭据", browser_session: "登录态", chat_db: "聊天库", trading_account: "交易"
+};
+function loadDataClasses() {
+  api("/api/dataclasses").then(function (r) {
+    var d = r.body || {};
+    if (!d.ok) return;
+    var vals = d.data_classes || d; // {credential:"ask", browser_session:"ask", ...}
+    for (var i = 0; i < DATA_CLASS_KEYS.length; i++) {
+      var k = DATA_CLASS_KEYS[i];
+      var el = $("dataClass-" + k);
+      if (el && vals[k]) el.value = vals[k];
+    }
+  }).catch(function () { /* 宿主没回话就保持默认 */ });
+}
+function saveDataClasses() {
+  var next = {};
+  for (var i = 0; i < DATA_CLASS_KEYS.length; i++) {
+    var k = DATA_CLASS_KEYS[i];
+    var el = $("dataClass-" + k);
+    next[k] = el ? el.value : "ask";
+  }
+  return api("/api/dataclasses", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ data_classes: next })
+  }).then(function (r) {
+    var hint = $("dcSavedHint");
+    if (!hint) return r;
+    if (r.status === 200 && r.body && r.body.ok) {
+      hint.textContent = "已保存，20 秒内对新任务生效";
+      hint.style.color = "var(--faint)";
+      clearTimeout(hint._h);
+      hint._h = setTimeout(function () { hint.textContent = ""; }, 3500);
+    } else {
+      hint.textContent = ((r.body && r.body.message) || "没保存成") + "（20 秒内对新任务生效）";
+      hint.style.color = "var(--bad)";
+    }
+    return r;
+  }).catch(function (e) {
+    var hint = $("dcSavedHint");
+    if (hint) {
+      hint.textContent = "保存失败：" + e.message + "（20 秒内对新任务生效）";
+      hint.style.color = "var(--bad)";
+    }
+  });
+}
+var dcSels = document.querySelectorAll("[id^='dataClass-']");
+for (var ds = 0; ds < dcSels.length; ds++) {
+  dcSels[ds].onchange = saveDataClasses;
+}
+
+/* ══ 记忆列表：GET /api/memory 与 DELETE /api/memory/:id（B13 hy4flash-free 实现路由） ══
+   路由路径约定：GET /api/memory 返回 {ok:true, memories:[{id, kind, content, scope, source, confidence, status}]}；
+   DELETE /api/memory/:id 返回 {ok:true}。memory/index.ts 的 remove(id) 由第一波 B2 加好。 */
+function loadMemories() {
+  var box = $("memList");
+  if (!box) return;
+  api("/api/memory").then(function (r) {
+    var d = r.body || {};
+    if (!d.ok) { box.innerHTML = '<div class="memEmpty">读不到记忆：' + esc((d.message || "")) + "</div>"; return; }
+    var list = d.memories || [];
+    if (!list.length) { box.innerHTML = '<div class="memEmpty">还没有记忆</div>'; return; }
+    // 按创建时间倒序（界面先看新的），superseded 放后面
+    list.sort(function (a, b) {
+      if ((a.status || "") === "superseded" && (b.status || "") !== "superseded") return 1;
+      if ((b.status || "") === "superseded" && (a.status || "") !== "superseded") return -1;
+      var ta = new Date(a.created_at || a.createdAt || 0).getTime();
+      var tb = new Date(b.created_at || b.createdAt || 0).getTime();
+      return tb - ta;
+    });
+    var html = list.slice(0, 80).map(function (m) {
+      var cls = (m.status === "superseded") ? ' class="superseded"' : "";
+      var scopeTxt = Array.isArray(m.scope) ? m.scope.join(", ") : (m.scope || "");
+      var kindTxt = m.kind || "user";
+      return '<div class="memRow"' + cls + '>' +
+        '<span class="memKind">' + esc(kindTxt) + '</span>' +
+        (scopeTxt ? '<span class="memScope">[' + esc(scopeTxt) + ']</span>' : '') +
+        '<span class="memContent" title="' + esc(String(m.content || "").slice(0, 400)) + '">' + esc(String(m.content || "")) + '</span>' +
+        '<button class="memDel" data-memdel="' + esc(m.id || "") + '" title="删除这条">删</button>' +
+        '</div>';
+    }).join("");
+    box.innerHTML = html;
+    var dels = box.querySelectorAll("[data-memdel]");
+    for (var di = 0; di < dels.length; di++) {
+      dels[di].onclick = function () {
+        var id = this.getAttribute("data-memdel");
+        if (!id) return;
+        var ok = window.confirm("删除这条记忆？");
+        if (!ok) return;
+        api("/api/memory/" + encodeURIComponent(id), { method: "DELETE" }).then(function (r2) {
+          if (r2.body && r2.body.ok) { toast("已删除"); loadMemories(); }
+          else toast((r2.body && r2.body.message) || "没删掉", true);
+        }).catch(function () { toast("删不掉：宿主没回话", true); });
+      };
+    }
+  }).catch(function () {
+    box.innerHTML = '<div class="memEmpty">读不到记忆（宿主没回话）</div>';
+  });
+}
 $("btnApprovals").onclick = function () {
   $("sheetApprovals").classList.add("on"); loadApprovals(); loadAuto();
 };
@@ -787,6 +1076,8 @@ document.addEventListener("keydown", function (e) {
 
 /* 首屏 */
 loadAutoApprove();
+loadDataClasses();
+loadMemories();
 loadTasks().then(scrollBottom);
 loadOverview();
 loadApprovals().then(loadAuto);

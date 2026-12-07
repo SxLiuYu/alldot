@@ -17,6 +17,7 @@ import {
   appendEvent,
   decideApproval,
   getApproval,
+  inTransaction,
   listOpenApprovals,
   openLedger,
   recordDecision,
@@ -162,16 +163,23 @@ export function answerApproval(
 
       if (isExpired(row, now, ttlMs)) {
         // 过期即拒绝：status 记 rejected（和真拒绝同一条流水），理由单独写「超时」。
-        const changed = decideApproval(db, id, { decision: "rejected", decidedBy: "system", note: "超时" });
+        // decideApproval 独立事务会先 COMMIT，appendEvent 失败时外层只能回 503，
+        // 决定已落库而事件没有，重试变成 409。把两者并进同一次事务一起回滚。
+        // recordDecisionFor 放事务外：追溯行写失败有 try/catch，不能拖累主决定。
+        const changed = inTransaction(db, () => {
+          const didChange = decideApproval(db, id, { decision: "rejected", decidedBy: "system", note: "超时" });
+          if (!didChange) return false;
+          appendEvent(db, {
+            task_id: row.task_id,
+            type: "approval_expired",
+            payload: { approval_id: id, reason: "超时", ttl_source: "pending_until" },
+          });
+          return true;
+        });
         if (!changed) {
           return { ok: true, decision: "expired" } as const;
         }
         recordDecisionFor(db, row, "reject", "system", "超时");
-        appendEvent(db, {
-          task_id: row.task_id,
-          type: "approval_expired",
-          payload: { approval_id: id, reason: "超时", ttl_source: "pending_until" },
-        });
         return { ok: true, decision: "expired" } as const;
       }
 

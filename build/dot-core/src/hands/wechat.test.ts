@@ -82,6 +82,14 @@ test("动作归一：常见叫法都认，不认识的返回 null", () => {
   assert.equal(normalizeWechatAction("sessions"), "list");
   assert.equal(normalizeWechatAction("read_conversation"), "read");
   assert.equal(normalizeWechatAction("SEND"), "send");
+  assert.equal(normalizeWechatAction("chats"), "chats");
+  assert.equal(normalizeWechatAction("chat_list"), "chats");
+  assert.equal(normalizeWechatAction("conversations"), "chats");
+  assert.equal(normalizeWechatAction("会话列表"), "chats");
+  assert.equal(normalizeWechatAction("history"), "history");
+  assert.equal(normalizeWechatAction("history_messages"), "history");
+  assert.equal(normalizeWechatAction("历史"), "history");
+  assert.equal(normalizeWechatAction("聊天记录"), "history");
   assert.equal(normalizeWechatAction("截屏"), null);
   assert.equal(normalizeWechatAction(""), null);
 });
@@ -97,16 +105,38 @@ test("参数裁剪：多余键不往下递，limit 有默认", () => {
   });
 });
 
-test("缺参数在动手前拒：send 没 text、read/open 没名字", () => {
+test("参数裁剪：chats 不透多余键；history 只留 name/since/until/limit，limit 夹在 1..1000", () => {
+  assert.deepEqual(filterWechatParams("chats", { limit: 5, evil: 1 }), {});
+  assert.deepEqual(filterWechatParams("history", {}), { limit: 200 });
+  assert.deepEqual(
+    filterWechatParams("history", {
+      to: "文件传输助手", since: "2026-12-01T00:00:00+08:00",
+      until: "2026-12-02 00:00", limit: 50, evil: 1,
+    }),
+    {
+      name: "文件传输助手", limit: 50,
+      since: "2026-12-01T00:00:00+08:00", until: "2026-12-02 00:00",
+    },
+  );
+  assert.deepEqual(filterWechatParams("history", { name: "某人", limit: 5000 }), { name: "某人", limit: 1000 });
+  assert.deepEqual(filterWechatParams("history", { name: "某人", limit: -3 }), { name: "某人", limit: 200 });
+});
+
+test("缺参数在动手前拒：send 没 text、read/history/open 没名字", () => {
   assert.equal(validateWechatRequest("send", {})?.code, "missing_text");
   assert.equal(validateWechatRequest("read", { limit: 3 })?.code, "missing_name");
+  assert.equal(validateWechatRequest("history", { limit: 3 })?.code, "missing_name");
+  assert.match(validateWechatRequest("history", {})?.text ?? "", /chats/);
+  assert.equal(validateWechatRequest("history", { name: "文件传输助手" }), null);
   assert.equal(validateWechatRequest("open", {})?.code, "missing_name");
   assert.equal(validateWechatRequest("send", { text: "在" }), null);
 });
 
-test("副作用分类：只读 safe，send/open 不算只读", () => {
+test("副作用分类：只读 safe（含 chats/history），send/open 不算只读", () => {
   assert.equal(isWechatReadOnly("status"), true);
   assert.equal(isWechatReadOnly("screenshot"), true);
+  assert.equal(isWechatReadOnly("chats"), true);
+  assert.equal(isWechatReadOnly("history"), true);
   assert.equal(isWechatReadOnly("send"), false);
   assert.equal(isWechatReadOnly("open"), false);
 });
@@ -133,6 +163,64 @@ test("端到端：只读动作走完七步壳，落一步 succeeded，正文回�
     const steps = listSteps(f.deps.db, taskId);
     assert.equal(steps.length, 1);
     assert.equal(steps[0]?.tool, "wechat");
+    assert.equal(steps[0]?.status, "succeeded");
+    assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("端到端：history 调 wx_history，参数带 name/since/until/limit，落 succeeded，不走审批", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读最近一周的微信历史" });
+    const { transport, calls } = fakeTransport({ text: "7 条历史" });
+    const hand = createWechatHand(f.deps, { transport });
+
+    const out = await hand.run({
+      taskId,
+      action: "history",
+      params: {
+        name: "文件传输助手", since: "2026-12-01T00:00:00+08:00",
+        until: "2026-12-02 00:00", limit: 50, evil: 1,
+      },
+    });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /7 条历史/);
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.name, "wx_history");
+    assert.deepEqual(calls[0]?.args, {
+      name: "文件传输助手", since: "2026-12-01T00:00:00+08:00", until: "2026-12-02 00:00", limit: 50,
+    });
+
+    const steps = listSteps(f.deps.db, taskId);
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0]?.tool, "wechat");
+    assert.equal(steps[0]?.status, "succeeded");
+    assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("端到端：chats 调 wx_chats（不传参数），落 succeeded，不走审批", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看看历史库里有哪些会话" });
+    const { transport, calls } = fakeTransport({ text: "42 个会话" });
+    const hand = createWechatHand(f.deps, { transport });
+
+    const out = await hand.run({ taskId, action: "chats", params: { limit: 5 } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /42 个会话/);
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.name, "wx_chats");
+    assert.deepEqual(calls[0]?.args, {});
+
+    const steps = listSteps(f.deps.db, taskId);
+    assert.equal(steps.length, 1);
     assert.equal(steps[0]?.status, "succeeded");
     assert.equal(listApprovals(f.deps.db).length, 0);
   } finally {

@@ -27,6 +27,7 @@ import {
   startupChecks,
 } from "./config.ts";
 import { DOT_CORE_CONFIG_SCHEMA } from "./config-schema.ts";
+import { getDataClasses, setDataClasses } from "./gate/types.ts";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const ROOT = join(HERE, "..");
@@ -80,6 +81,32 @@ test("allbot.plugin.json 的 configSchema 与 config-schema.ts 同步", () => {
   };
 
   assert.deepEqual(strip(manifest.configSchema), strip(DOT_CORE_CONFIG_SCHEMA));
+  assert.ok(
+    Object.keys(DOT_CORE_CONFIG_SCHEMA.properties).includes("data_classes"),
+    "config-schema.ts 必须声明 data_classes（manifest 与 schema 都漏就查不出来）",
+  );
+});
+
+test("keepalive.balance_probe 能被两份校验同时接受（keeper 与 dot-core 共用 config.json）", () => {
+  // schema/manifest 层：additionalProperties:false，漏了这个字段会判非法。
+  const probeSchema = (DOT_CORE_CONFIG_SCHEMA.properties.keepalive as {
+    properties: Record<string, unknown>;
+  }).properties["balance_probe"];
+  assert.ok(probeSchema, "config-schema.ts 必须声明 balance_probe");
+  const manifest = JSON.parse(readFileSync(join(ROOT, "allbot.plugin.json"), "utf8")) as {
+    configSchema: { properties: { keepalive: { properties: Record<string, unknown> } } };
+  };
+  assert.deepEqual(
+    manifest.configSchema.properties.keepalive.properties["balance_probe"],
+    probeSchema,
+    "allbot.plugin.json 与 config-schema.ts 的 balance_probe 要逐字一致",
+  );
+
+  // 运行层：config.ts 放行但不消费这段（keeper 直接读原始 config.json），
+  // 这里钉住「不抛 ConfigError」；不改运行时行为，也不断言它被复制进 out。
+  assert.doesNotThrow(() =>
+    parseConfig({ keepalive: { balance_probe: { enabled: true, models: ["cheap", "strong"] } } }),
+  );
 });
 
 test("配置文件不存在时返回缺省值（首次安装的正常情况）", () => {
@@ -241,4 +268,55 @@ test("context 段能解析：microcompact_threshold_tokens 覆盖默认，0 保�
 
   // 写错键名当场炸
   assert.throws(() => parseConfig({ context: { microcompact_threshhold_tokens: 1 } }), /未知|unexpected|unknown/i);
+});
+
+test("data_classes：缺省全 ask，合法值解析并进 gate，非法值报 ConfigError", () => {
+  const ALL_ASK = {
+    credential: "ask",
+    browser_session: "ask",
+    chat_db: "ask",
+    trading_account: "ask",
+  };
+  try {
+    // 缺省：defaultConfig 全 ask，parseConfig(undefined) 早退也要把模块态设成全 ask
+    setDataClasses({ credential: "allow" });
+    assert.deepEqual(defaultConfig().data_classes, ALL_ASK);
+    assert.deepEqual(parseConfig(undefined).data_classes, ALL_ASK);
+    assert.deepEqual(getDataClasses(), ALL_ASK, "parseConfig(undefined) 必须复位模块级单例");
+
+    // 合法值：四键逐一解析，并送进 gate 单例
+    const cfg = parseConfig({
+      data_classes: {
+        credential: "off",
+        browser_session: "allow",
+        chat_db: "ask",
+        trading_account: "off",
+      },
+    });
+    assert.deepEqual(cfg.data_classes, {
+      credential: "off",
+      browser_session: "allow",
+      chat_db: "ask",
+      trading_account: "off",
+    });
+    assert.deepEqual(getDataClasses(), cfg.data_classes, "解析完要调 setDataClasses");
+
+    // 缺省键回落 ask（只给两键）
+    assert.deepEqual(parseConfig({ data_classes: { chat_db: "off" } }).data_classes, {
+      ...ALL_ASK,
+      chat_db: "off",
+    });
+
+    // 非法值：取值错、键名错都当场炸
+    assert.throws(
+      () => parseConfig({ data_classes: { credential: "yes" } }),
+      (err: unknown) => err instanceof ConfigError && /data_classes/.test((err as Error).message),
+    );
+    assert.throws(
+      () => parseConfig({ data_classes: { credentail: "ask" } }),
+      (err: unknown) => err instanceof ConfigError && /未知字段/.test((err as Error).message),
+    );
+  } finally {
+    setDataClasses(undefined); // 复位，别污染同文件后续用例
+  }
 });

@@ -20,6 +20,9 @@
  *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
  *   GET  /dot/bridge/v1/health
  *   GET|POST /dot/bridge/v1/settings（自动同意档位；5/6 档永远要人点）
+ *   GET|POST /dot/bridge/v1/data-classes（四类敏感数据开关；写回后同进程立即生效）
+ *   GET  /dot/bridge/v1/memory（记忆列表，可看）
+ *   POST|DELETE /dot/bridge/v1/memory/<id>（删一条记忆）
  *   GET  /dot/bridge/v1/patches（待部署的自我优化补丁）
  *   POST /dot/bridge/v1/deploy（备份→打补丁→全量测试→回滚或写 reload-request）
  *   POST /dot/bridge/v1/feedback（用户好评/差评，写 user_feedback 事件）
@@ -41,28 +44,41 @@ import { diskAdmission, readKeepState } from "./keep.ts";
 import { BridgeNotifyClient } from "./notify.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
+import { setDataClasses, type DataClassMode } from "../gate/types.ts";
+import { MemoryStore } from "../memory/index.ts";
 import { TokenCache, tokenFromRequest, tokensEqual, type TokenState } from "./token.ts";
 import {
   appendEvent,
   cancelTask,
   requeueTask,
+  createApproval,
   createTask,
   decideApproval,
   getApproval,
   getTask,
   latestRecoveryReport,
+  listApprovals,
   listOpenApprovals,
   listTasks,
   readTaskView,
   renderProgressCard,
+  setTaskState,
+  type LedgerDb,
+  type TaskRow,
   LedgerError,
   OPEN_TASK_STATES,
   type ApprovalRow,
   type DecidedBy,
-  type LedgerDb,
-  type TaskRow,
 } from "../ledger/index.ts";
 import { resumeAfterDecision } from "../dispatch/resume.ts";
+import {
+  loadProposalById,
+  proposalRowForTask,
+  recoverCreateSideEffect,
+} from "../agenda/coordinator.ts";
+import { pickedCalendarOf } from "../agenda/picker.ts";
+import { AgendaStore } from "../agenda/store.ts";
+import type { FeishuHandLike } from "../agenda/feishu-calendar.ts";
 import { replan } from "../plan/index.ts";
 import {
   replyErrorMessage,
@@ -104,6 +120,8 @@ export interface BridgeRouteDeps {
    * index.ts 才注入。注入后作用于 /status 的 card 字段。
    */
   say?: SayRewrite;
+  /** 阶段 C 桥人工继续：agenda 任务恢复查重用同一只假/真飞书手；不传则一律转人工。 */
+  feishu?: FeishuHandLike;
   /**
    * 仓库根与自我优化配置：部署补丁要用（src/selfimprove/deploy.ts）。
    * repoRoot 默认按本文件位置推（build/dot-core/src/bridge → 仓库根），
@@ -113,8 +131,12 @@ export interface BridgeRouteDeps {
   selfImproveConfig?: SelfImproveConfigSlice;
   /** 重启请求文件路径；默认 <dot>/state/reload-request.json。 */
   reloadRequestPath?: string;
-  /** dot 自己的 config.json 路径；/settings 读写它。默认 <dot>/config.json。 */
+  /** 仅测试用：替换真正的部署实现，用来验证崩溃路径的 HTTP 边界。 */
+  deployFn?: typeof deployPendingPatch;
+  /** dot 自己的 config.json 路径；/settings 与 /data-classes 读写它。默认 <dot>/config.json。 */
   configPath?: string;
+  /** 记忆文件路径；/memory 读写它。默认 ~/.allbot/dot/memory.jsonl（测试要换临时文件）。 */
+  memoryPath?: string;
   /**
    * 审批有结论之后的通知（自我优化用）：点「同意」一条提案，要接着去生成补丁；
    * 点「同意」一张补丁卡，要接着去打上机。回调是异步的，不阻塞审批响应，抛错也只记日志。
@@ -251,6 +273,8 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const settingsConfigPath = deps.configPath ?? join(resolveDotPaths().dotDir, "config.json");
   const say = deps.say;
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
+  // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。
+  const memoryStore = new MemoryStore(deps.memoryPath);
 
   async function handleStatus(req: IncomingMessage, res: ServerResponse, url: URL, db: LedgerDb): Promise<void> {
     let body: Record<string, unknown> = {};
@@ -308,6 +332,16 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       });
       return;
     }
+    // intent 超长会挤爆账本索引、拖住后续读模型的 JSON 序列化；reply 侧已经有
+    // REPLY_MAX_INTENT_CHARS（2000），这里同步一条。
+    if (intent.length > REPLY_MAX_INTENT_CHARS) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "bad_intent",
+        message: `intent 太长（${intent.length} 字），上限 ${REPLY_MAX_INTENT_CHARS}`,
+      });
+      return;
+    }
     const profileRaw = optionalString(body.profile);
     if (profileRaw !== undefined && !["cheap", "balanced", "strong"].includes(profileRaw)) {
       sendJson(res, 400, { ok: false, error: "bad_profile", message: "profile 只能是 cheap / balanced / strong" });
@@ -323,11 +357,18 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       budgetTokens = Math.floor(budgetRaw);
     }
     const declared = body.declared ?? {};
+    const source = optionalString(body.source) ?? "dsbot";
+    // delegate 是后台子任务的内部 source，只由 runDelegate 建；外部建了会被 claimTask
+    // 的兜底闸挡住、永远领不到。在这里直接拒绝，避免静默饿死。
+    if (source === "delegate") {
+      sendJson(res, 400, { ok: false, error: "bad_source" });
+      return;
+    }
     const row = createTask(db, {
       intent,
       restated: optionalString(body.restated) ?? null,
       declared,
-      source: optionalString(body.source) ?? "dsbot",
+      source,
       source_ref: body.source_ref ?? { via: "dot-bridge" },
       profile: profileRaw ?? "balanced",
       budget_tokens: budgetTokens,
@@ -386,6 +427,27 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         ? (decidedByRaw as DecidedBy)
         : "dsbot";
     const note = optionalString(body.note) ?? optionalString(body.answer) ?? null;
+  try {
+    let isAgendaCreate = false;
+    let picked: ReturnType<typeof pickedCalendarOf> = null;
+    try {
+      const rawArgs = existing.step_id === null ? null : db.prepare("SELECT args_ref FROM steps WHERE id = ?").get(existing.step_id) as { args_ref?: string } | undefined;
+      const rawDetail = typeof existing.detail_json === "string" ? JSON.parse(existing.detail_json) as unknown : existing.detail_json;
+      const stepArgs = rawArgs?.args_ref === undefined ? null : db.prepare("SELECT content FROM artifacts WHERE hash = ?").get(rawArgs.args_ref) as { content?: string } | undefined;
+      const decodedArgs = typeof stepArgs?.content === "string" ? JSON.parse(stepArgs.content) as unknown : null;
+      const bag = decodedArgs !== null && typeof decodedArgs === "object" ? decodedArgs as Record<string, unknown> : {};
+      const detailBag = rawDetail !== null && typeof rawDetail === "object" ? rawDetail as Record<string, unknown> : {};
+      isAgendaCreate = bag["tool"] === "feishu" || bag["action"] === "create" || detailBag["action"] === "feishu.create";
+      if (isAgendaCreate) picked = pickedCalendarOf(existing);
+    } catch { /* 非 agenda 或旧形状审批不限制日历 */ }
+    if (isAgendaCreate && picked === null) {
+      sendJson(res, 409, {
+        ok: false,
+        error: "calendar_unspecified",
+        message: `审批 ${approvalId} 没写明目标 calendar_id，不能猜日历（禁止回退 primary）`,
+      });
+      return;
+    }
     const changed = decideApproval(db, approvalId, { decision, decidedBy, note });
     const after = getApproval(db, approvalId);
     // 审批有结论后必须把任务放回队列：派发出来的工人会话是一次性的，
@@ -414,7 +476,11 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           : `已记下：拒绝（批单 ${approvalId}）${resume === null ? "" : `；${resume.detail}`}`
         : `批单 ${approvalId} 已经不是待决状态（${after?.status ?? existing.status}），按幂等处理，没有重复记账`,
     });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: "approval_decide_failed", message: errorText(err) });
+    return;
   }
+}
 
   async function handleNotify(
     req: IncomingMessage,
@@ -555,11 +621,132 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     });
   }
 
+  /**
+   * GET|POST /data-classes：四类敏感数据开关。读 config.json 的 data_classes 段；
+   * 写前校验四个键名与 ask/off/allow 取值，写回成功后**同进程立即 setDataClasses**，
+   * 否则网关里的 judgeTier 会继续按旧值判档，把 allow 收紧回 off 也会被旧值放行。
+   */
+  const DATA_CLASS_KEYS = ["credential", "browser_session", "chat_db", "trading_account"] as const;
+  const DATA_CLASS_MODES = ["ask", "off", "allow"] as const;
+
+  function readDataClassesFile(): Record<string, DataClassMode> {
+    const out: Record<string, DataClassMode> = {};
+    for (const key of DATA_CLASS_KEYS) out[key] = "ask";
+    try {
+      const parsed = JSON.parse(readFileSync(settingsConfigPath, "utf8")) as {
+        data_classes?: Record<string, unknown>;
+      };
+      const raw = parsed?.data_classes;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const key of DATA_CLASS_KEYS) {
+          const value = (raw as Record<string, unknown>)[key];
+          if (value === "ask" || value === "off" || value === "allow") out[key] = value;
+        }
+      }
+    } catch {
+      // 文件不在/坏了：按代码默认全 ask，不放宽
+    }
+    return out;
+  }
+
+  async function handleDataClasses(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method === "GET") {
+      sendJson(res, 200, {
+        ok: true,
+        data_classes: readDataClassesFile(),
+        config_path: settingsConfigPath,
+        note: "四类敏感数据：ask=每次问我（默认），off=直接拒，allow=不用问。网关进程改完立即生效；独立派发器进程最多 20 秒。",
+      });
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "GET, POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+
+    const body = bodyRecord(await readJsonBody(req));
+    const raw = body["data_classes"];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      sendJson(res, 400, { ok: false, error: "bad_data_classes", message: "data_classes 要是对象，含 credential / browser_session / chat_db / trading_account 四个键" });
+      return;
+    }
+    const input = raw as Record<string, unknown>;
+    for (const key of Object.keys(input)) {
+      if (!DATA_CLASS_KEYS.includes(key as (typeof DATA_CLASS_KEYS)[number])) {
+        sendJson(res, 400, { ok: false, error: "bad_data_classes", message: `未知的 data_classes 键：${key}` });
+        return;
+      }
+    }
+    const next = readDataClassesFile();
+    for (const key of DATA_CLASS_KEYS) {
+      const value = input[key];
+      if (value === undefined) continue;
+      if (value !== "ask" && value !== "off" && value !== "allow") {
+        sendJson(res, 400, { ok: false, error: "bad_data_classes", message: `${key} 只能是 ask / off / allow` });
+        return;
+      }
+      next[key] = value;
+    }
+
+    let doc: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(readFileSync(settingsConfigPath, "utf8")) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) doc = parsed as Record<string, unknown>;
+    } catch {
+      doc = {};
+    }
+    doc["data_classes"] = next;
+    try {
+      writeFileSync(settingsConfigPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${settingsConfigPath}：${(err as Error).message}` });
+      return;
+    }
+    // 同进程立即生效：网关里的 judgeTier 读的是模块级单例，光写文件不够。
+    setDataClasses(next);
+    sendJson(res, 200, {
+      ok: true,
+      data_classes: next,
+      config_path: settingsConfigPath,
+      message: "已保存，20 秒内对新任务生效",
+    });
+  }
+
+  /** GET /memory：界面「可看可删」的读侧；读的是 memory.jsonl，不在账本里。
+   *  每次都从磁盘重读：工人用 getMemoryStore() 另一只实例写，handler 的快照会过期。 */
+  function handleMemoryGet(res: ServerResponse): void {
+    memoryStore.reload();
+    sendJson(res, 200, { ok: true, memories: memoryStore.all() });
+  }
+
+  /** POST|DELETE /memory/:id：删一条。remove 是 B2 锁定的接口，删不到回 404。
+   *  删除前先重读磁盘：否则用启动快照整文件覆写会把工人后来写的记忆整份丢掉。 */
+  function handleMemoryDelete(req: IncomingMessage, res: ServerResponse, id: string): void {
+    if (req.method !== "POST" && req.method !== "DELETE") {
+      res.writeHead(405, { Allow: "POST, DELETE", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    memoryStore.reload();
+    if (!memoryStore.remove(id)) {
+      sendJson(res, 404, { ok: false, error: "memory_not_found", message: `没有记忆 ${id}` });
+      return;
+    }
+    sendJson(res, 200, { ok: true, id });
+  }
+
   async function handleDeploy(
     req: IncomingMessage,
     res: ServerResponse,
     db: LedgerDb,
-    deployDeps: { repoRoot: string; config?: SelfImproveConfigSlice; reloadRequestPath: string },
+    deployDeps: {
+      repoRoot: string;
+      config?: SelfImproveConfigSlice;
+      reloadRequestPath: string;
+      /** 仅测试用：替换真正的部署实现，验证崩溃路径。 */
+      deployFn?: typeof deployPendingPatch;
+    },
   ): Promise<void> {
     const body = bodyRecord(await readJsonBody(req));
     const patchId = optionalString(body.patch_id) ?? "";
@@ -567,14 +754,25 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       sendJson(res, 400, { ok: false, error: "bad_patch_id", message: "要给 patch_id（pending 里的文件名，不带 .patch）" });
       return;
     }
-    const result = deployPendingPatch({
-      db,
-      root: deployDeps.repoRoot,
-      patchId,
-      ...(deployDeps.config === undefined ? {} : { config: deployDeps.config }),
-      reloadRequestPath: deployDeps.reloadRequestPath,
-    });
-    sendJson(res, result.ok ? 200 : 409, { ...result });
+    const deployFn = deployDeps.deployFn ?? deployPendingPatch;
+    let result;
+    try {
+      result = deployFn({
+        db,
+        root: deployDeps.repoRoot,
+        patchId,
+        ...(deployDeps.config === undefined ? {} : { config: deployDeps.config }),
+        reloadRequestPath: deployDeps.reloadRequestPath,
+      });
+    } catch (err) {
+      // 兜底：部署实现自己已经有外层保护，这里再挡一层，保证崩溃时也是结构化响应。
+      sendJson(res, 500, { ok: false, error: "deploy_crashed", patch_id: patchId, message: errorText(err) });
+      return;
+    }
+    // rule==="internal" 表示部署内部崩了（不是补丁本身的问题），回 500 而不是 409。
+    const status = result.ok ? 200 : result.rule === "internal" ? 500 : 409;
+    const payload = result.rule === "internal" ? { ...result, error: "deploy_crashed" } : { ...result };
+    sendJson(res, status, payload);
   }
 
   /**
@@ -621,6 +819,11 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
    * 「接着做」的入口。只接暂停中的任务：人在用电脑、或者会话超时停下的那种。
    * 重排一次（run_epoch+1），派发器会重新领走它；已经做过的步骤不重做。
    */
+  /**
+   * 阶段 C 人工继续：agenda 执行中/结果未知时先查飞书双标记。
+   * 查到已建：补记成功后允许继续；未查到：409 让人明确决定是否重新创建，
+   * 绝不静默 requeue；用户明确 retry_create 才生成新版本提案和新审批。
+   */
   async function handleResume(
     req: IncomingMessage,
     res: ServerResponse,
@@ -628,9 +831,12 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     taskId: string,
   ): Promise<void> {
     let why = "user_resume";
+    let retryCreate = false;
     if (req.method === "POST") {
       const body = bodyRecord(await readJsonBody(req));
       why = optionalString(body.reason) ?? why;
+      retryCreate = body.retry_create === true
+        || ["recreate", "retry_create", "重新创建", "明确重新创建"].includes(optionalString(body.choice) ?? "");
     }
     const existing = getTask(db, taskId);
     if (existing === null) {
@@ -645,6 +851,176 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       });
       return;
     }
+
+    let declared: Record<string, unknown> = {};
+    try {
+      declared = JSON.parse(existing.declared_json || "{}") as Record<string, unknown>;
+    } catch {
+      declared = {};
+    }
+    if (declared["kind"] === "agenda") {
+      const row = proposalRowForTask(db, taskId);
+      // 明确 retry_create：agenda 暂停任务一律允许重试建版（execution_state=none/uncertain
+      // 都可能还没真正建），只有 scheduled/dismissed 等不适用状态才拒绝。
+      const retryable = row !== null
+        && row.status !== "scheduled"
+        && row.status !== "dismissed";
+      const uncertain = row !== null
+        && (row.executionState === "executing" || row.executionState === "uncertain");
+      if (uncertain && !retryCreate) {
+        const proposal = row?.id === undefined ? null : loadProposalById(db, row.id);
+        if (proposal === null || deps.feishu === undefined) {
+          sendJson(res, 409, {
+            ok: false,
+            error: "feishu_check_unavailable",
+            message: "飞书查重手不可用或提案正文已回收，不能确认是否已建；请人工核对后再决定",
+          });
+          return;
+        }
+        let checked;
+        try {
+          checked = await recoverCreateSideEffect(proposal, {
+            db,
+            feishu: deps.feishu,
+            taskId,
+            toolCallId: `agenda-resume:${taskId}:${row!.id}`,
+          });
+        } catch (err) {
+          sendJson(res, 409, {
+            ok: false,
+            error: "feishu_check_failed",
+            message: `恢复查重失败，不能继续：${errorText(err)}`,
+          });
+          return;
+        }
+        if (checked.status === "hit" || checked.status === "already_done") {
+          const requeuedAfterHit = requeueTask(db, taskId, {
+            reason: `飞书查重命中 ${checked.eventId}，补记后继续${why}`,
+            expect: ["paused"],
+          });
+          if (requeuedAfterHit === null) {
+            sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 状态已变，没重排成` });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            task: await taskSummary(db, requeuedAfterHit, say),
+            task_id: requeuedAfterHit.id,
+            recovered_event_id: checked.eventId,
+            message: `已确认日程 ${checked.eventId} 存在，补记后继续`,
+          });
+          return;
+        }
+        // 未命中/查重失败：不静默 requeue，让人明确承担重新创建的风险。
+        sendJson(res, 409, {
+          ok: false,
+          error: "feishu_event_unconfirmed",
+          message: "恢复查重未确认飞书没有已建日程，不能自动继续。请人工核对；确需重发，再用 retry_create=true（旧记录保留，生成新版本提案和新审批）",
+        });
+        return;
+      }
+      if (retryCreate && row !== null) {
+        if (!retryable) {
+          sendJson(res, 409, {
+            ok: false,
+            error: "retry_not_applicable",
+            message: `提案 ${row.id} 是 ${row.status}，不能重试建版`,
+          });
+          return;
+        }
+        const oldProposal = loadProposalById(db, row.id);
+        if (oldProposal === null) {
+          sendJson(res, 409, {
+            ok: false,
+            error: "old_proposal_unavailable",
+            message: "旧提案正文已回收，不能凭空重建",
+          });
+          return;
+        }
+        const store = new AgendaStore(db);
+        const version = row.version + 1;
+        const newId = `${row.id}:retry:v${version}`;
+        const { createDescription } = await import("../agenda/dedupe.ts");
+        const retry = {
+          ...oldProposal,
+          id: newId,
+          description: createDescription(oldProposal.description, oldProposal.sourceEventId, newId),
+        };
+        const { putArtifact } = await import("../ledger/index.ts");
+        const artifactHash = putArtifact(db, JSON.stringify(retry)).hash;
+        const newRow = store.putProposal({
+          id: newId,
+          sourceId: row.sourceId,
+          matterKey: `${row.matterKey}:retry:v${version}`,
+          status: "draft",
+          artifactHash,
+          taskId,
+          calendarId: retry.calendarId,
+          executionState: "none",
+          lastError: "",
+          startMinute: String(retry.start ?? "").slice(0, 16),
+        });
+        db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({
+          kind: "agenda",
+          source_event_id: oldProposal.sourceEventId,
+          proposal_id: newRow.id,
+          previous_proposal_id: row.id,
+          retry_version: version,
+        }), taskId);
+        const calendarId = typeof retry.calendarId === "string" && retry.calendarId !== ""
+          ? retry.calendarId
+          : row.calendarId ?? "";
+        const approval = createApproval(db, {
+          task_id: taskId,
+          tier: 4,
+          title: "明确重新创建飞书日程（新版本）",
+          subject_key: `agenda:retry:${taskId}:${newRow.id}`,
+          detail: {
+            action: "feishu.create",
+            tool: "feishu",
+            reason: `用户明确选择重新创建；旧提案 ${row.id} 及失败审批保留，新提案 ${newRow.id} 必须重新批准`,
+            previous_proposal_id: row.id,
+            new_proposal_id: newRow.id,
+            params: { calendar_id: calendarId },
+          },
+          // 审批决定路由只认 approval.args.params.calendar_id；缺值必须 409，不能猜 primary。
+          args: { action: "create", params: { calendar_id: calendarId } },
+        });
+        store.setProposalExecution(newRow.id, newRow.status, { approvalId: approval.approval.id });
+        appendEvent(db, {
+          task_id: taskId,
+          type: "agenda_retry_create_requested",
+          payload: {
+            proposal_id: newRow.id,
+            previous_proposal_id: row.id,
+            approval_id: approval.approval.id,
+            new_version: version,
+            reason: why,
+          },
+        });
+        const recreated = requeueTask(db, taskId, {
+          reason: `用户明确选择重新创建：${why}（新提案 ${newRow.id} 待审批）`,
+          expect: ["paused"],
+        });
+        if (recreated === null) {
+          sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 状态已变，没重排成` });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          task: await taskSummary(db, recreated, say),
+          task_id: recreated.id,
+          retry_create: true,
+          previous_proposal_id: row.id,
+          new_proposal_id: newRow.id,
+          approval_id: approval.approval.id,
+          new_version: version,
+          message: "旧记录已保留，已生成新版本提案和新的飞书 create 审批；批准前不会创建日程",
+        });
+        return;
+      }
+    }
+
     const row = requeueTask(db, taskId, { reason: `用户说继续：${why}`, expect: ["paused"] });
     if (row === null) {
       sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 刚刚被别人改过，没重排成` });
@@ -668,6 +1044,15 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     if (req.method === "POST") {
       const body = bodyRecord(await readJsonBody(req));
       reason = optionalString(body.reason) ?? reason;
+      // 中文没按 UTF-8 发过来时只会看到 U+FFFD；取消原因要原样进账本，乱码照建任务那条拒。
+      if (reason.includes("\uFFFD")) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "bad_encoding",
+          message: "取消原因里有乱码（U+FFFD）：请用 UTF-8 重发一次",
+        });
+        return;
+      }
     }
     const existing = getTask(db, taskId);
     if (existing === null) {
@@ -916,6 +1301,32 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         await handleSettings(req, res);
         return true;
       }
+      if (rest === "/data-classes") {
+        await handleDataClasses(req, res);
+        return true;
+      }
+      // 记忆列表：读全部（可看），删一条（可删）；不在账本里，读写 memory.jsonl。
+      if (rest === "/memory") {
+        if (method !== "GET") {
+          res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        handleMemoryGet(res);
+        return true;
+      }
+      const memoryItem = /^\/memory\/([^/]+)$/.exec(rest);
+      if (memoryItem !== null) {
+        let id: string;
+        try {
+          id = decodeURIComponent(memoryItem[1] ?? "");
+        } catch {
+          sendJson(res, 400, { ok: false, error: "bad_id", message: "记忆 id 解码失败" });
+          return true;
+        }
+        handleMemoryDelete(req, res, id);
+        return true;
+      }
       // 只读：自我优化状态（开关/上限/今日处置/最近提案）。之前被 cancel 的任务
       // 就是补这个接口；状态函数早就有，这里只把它接出来，不写任何东西。
       if (rest === "/self-improve") {
@@ -946,6 +1357,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           repoRoot,
           reloadRequestPath,
           ...(deps.selfImproveConfig === undefined ? {} : { config: deps.selfImproveConfig }),
+          ...(deps.deployFn === undefined ? {} : { deployFn: deps.deployFn }),
         });
         return true;
       }

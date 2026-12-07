@@ -11,10 +11,11 @@ import {
   appendEvent,
   getArtifact,
   putArtifact,
-  queryEvents,
+  scanEventsDesc,
   type LedgerDb,
 } from "../ledger/index.ts";
 import type { SourceEventInput } from "./index.ts";
+import { fullBodySegmentHashes, loadFullBody, storeFullBody, truncateForExtraction } from "../agenda/long-text.ts";
 
 export const SOURCE_EVENT_TYPE = "source_event_recorded";
 
@@ -29,8 +30,16 @@ export interface SourceEventRow {
   from?: string;
   url?: string;
   bodyHash: string;
-  /** 完整原始正文的 artifact hash；网页变化时有，取回用 getFullBody。 */
+  /** 提取用正文的原始字节数；截断标记本身写进 artifact 正文。 */
+  rawBodyBytes?: number;
+  /** 提取用正文是否带截断标记。 */
+  rawBodyTruncated?: boolean;
+  /** 完整原始正文的 artifact hash；分段时是索引 artifact，按序可取回。 */
   fullBodyHash?: string;
+  /** 完整正文的原始字节数；超长被上限截断时也要写明。 */
+  fullBodyBytes?: number;
+  /** 完整正文按段存时的段数；1 表示单 artifact。 */
+  fullBodySegments?: number;
   previousBodyHash?: string;
   diffHash?: string;
   eventSeq: number;
@@ -66,24 +75,33 @@ export class SourceEventStore {
     const body = compact(input.body, 200_000);
     const contentHash = hashOfText(JSON.stringify([input.kind, sourceKey, body, input.diff ?? ""]));
 
-    const existing = queryEvents(this.db, { type: SOURCE_EVENT_TYPE, limit: 10_000 })
-      .map((e) => {
+    const existing = scanEventsDesc(this.db, {
+      type: SOURCE_EVENT_TYPE,
+      pageSize: 500,
+      maxEvents: 100_000,
+      match: (event) => {
         try {
-          return JSON.parse(e.payload_json) as Record<string, unknown>;
+          const payload = JSON.parse(event.payload_json) as Record<string, unknown>;
+          return payload["triggerId"] === triggerId
+            && payload["sourceKey"] === sourceKey
+            && payload["contentHash"] === contentHash
+            ? payload
+            : null;
         } catch {
           return null;
         }
-      })
-      .find((p) => p !== null && p["triggerId"] === triggerId && p["sourceKey"] === sourceKey && p["contentHash"] === contentHash);
+      },
+    });
 
-    if (existing !== null && existing !== undefined) {
+    if (existing !== null) {
       return { isNew: false, event: this.decode(existing) };
     }
 
-    const bodyHash = putArtifact(this.db, body).hash;
-    // 完整正文单独按 hash 存，不截断；提取仍用上面的 body，互不干扰。
-    const fullBody = input.fullBody === undefined ? undefined : compact(input.fullBody, 5_000_000);
-    const fullBodyHash = fullBody === undefined ? undefined : putArtifact(this.db, fullBody).hash;
+    const rawBody = truncateForExtraction(body);
+    const bodyHash = putArtifact(this.db, rawBody.text).hash;
+    // 完整正文单独按 hash 存；超限时分段存 artifact，getFullBody 按索引拼回，互不干扰。
+    const fullBody = input.fullBody === undefined ? undefined : storeFullBody(this.db, input.fullBody);
+    const fullBodyHash = fullBody?.hash;
     const previousBodyHash = input.previousBody === undefined
       ? undefined
       : putArtifact(this.db, compact(input.previousBody, 200_000)).hash;
@@ -101,6 +119,10 @@ export class SourceEventStore {
       url: input.url === undefined ? undefined : compact(input.url, 2000),
       bodyHash,
       fullBodyHash,
+      rawBodyBytes: rawBody.originalBytes,
+      rawBodyTruncated: rawBody.truncated,
+      fullBodyBytes: fullBody?.originalBytes ?? null,
+      fullBodySegments: fullBody?.segments ?? null,
       previousBodyHash,
       diffHash,
     };
@@ -122,27 +144,38 @@ export class SourceEventStore {
     return found.found ? found.content : null;
   }
 
-  /** 取回网页完整原始正文；没存或已回收返回 null。 */
+  /** 取回网页完整原始正文；没存或任一段已回收返回 null，不拼残缺文本。 */
   getFullBody(id: string): string | null {
     const event = this.findById(id);
     if (event === null || event.fullBodyHash === undefined) return null;
-    return this.getBody(event.fullBodyHash);
+    const stored = loadFullBody(this.db, event.fullBodyHash);
+    return stored === null ? null : stored;
+  }
+
+  /** 完整正文的分段 artifact hash（含索引），供保留清理整体回收。 */
+  fullBodyHashesOf(id: string): string[] {
+    const event = this.findById(id);
+    return event?.fullBodyHash === undefined ? [] : fullBodySegmentHashes(this.db, event.fullBodyHash);
   }
 
   /** 按来源事件 ID 找记录，供审批与查重复用。 */
   findById(id: string): SourceEventRow | null {
-    const hit = queryEvents(this.db, { type: SOURCE_EVENT_TYPE, limit: 10_000 })
-      .map((e) => {
+    const hit = scanEventsDesc(this.db, {
+      type: SOURCE_EVENT_TYPE,
+      pageSize: 500,
+      maxEvents: 100_000,
+      match: (event) => {
         try {
-          return { seq: e.seq, payload: JSON.parse(e.payload_json) as Record<string, unknown> };
+          const payload = JSON.parse(event.payload_json) as Record<string, unknown>;
+          return payload["id"] === id
+            ? this.decode({ ...payload, eventSeq: event.seq })
+            : null;
         } catch {
           return null;
         }
-      })
-      .find((item) => item !== null && item.payload["id"] === id);
-    return hit === null || hit === undefined
-      ? null
-      : this.decode({ ...hit.payload, eventSeq: hit.seq });
+      },
+    });
+    return hit;
   }
 
   private decode(payload: Record<string, unknown>): SourceEventRow {
@@ -158,6 +191,10 @@ export class SourceEventStore {
       url: typeof payload["url"] === "string" ? payload["url"] : undefined,
       bodyHash: String(payload["bodyHash"] ?? ""),
       fullBodyHash: typeof payload["fullBodyHash"] === "string" ? payload["fullBodyHash"] : undefined,
+      rawBodyBytes: typeof payload["rawBodyBytes"] === "number" ? payload["rawBodyBytes"] : undefined,
+      rawBodyTruncated: typeof payload["rawBodyTruncated"] === "boolean" ? payload["rawBodyTruncated"] : undefined,
+      fullBodyBytes: typeof payload["fullBodyBytes"] === "number" ? payload["fullBodyBytes"] : undefined,
+      fullBodySegments: typeof payload["fullBodySegments"] === "number" ? payload["fullBodySegments"] : undefined,
       previousBodyHash: typeof payload["previousBodyHash"] === "string" ? payload["previousBodyHash"] : undefined,
       diffHash: typeof payload["diffHash"] === "string" ? payload["diffHash"] : undefined,
       eventSeq: Number(payload["eventSeq"] ?? 0),

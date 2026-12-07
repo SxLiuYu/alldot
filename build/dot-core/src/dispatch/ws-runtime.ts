@@ -357,7 +357,9 @@ class WsGatewayLink {
 
 /**
  * 造一个和 `PluginRuntimeLike["subagent"]` 同形的通道。
- * 派发器只用到 run 与 waitForRun 两个方法。
+ * 派发器只用到 run 与 waitForRun 两个方法；网关侧没有已证实的中止方法
+ * （allbot 源码不在本仓），所以不实现可选的 cancel。超时重排在网关路径上
+ * 只剩 hand 侧按认领 epoch 的 fencing 兜底，旧会话可能并行到下一次记账为止。
  */
 export function createWsSubagentRuntime(opts: WsRuntimeOptions = {}): {
   run(params: SubagentRunParams): Promise<{ runId: string }>;

@@ -185,6 +185,7 @@ export function buildExploreSystemPrompt(extraSystemPrompt: string): string {
     "- 执行任何会改变系统状态的命令",
     "",
     "你的职责只有检索与分析已有内容。工具表里没有任何写工具，尝试写会直接被拒。",
+    "列目录/读文件优先用 files 的 list / read；exec 只给 ls / cat / rg / wc / sed 这类只读命令放行，python -c、node -e 这类动态执行会被直接拒绝（被拒不是失败，换只读方式继续查即可）。",
     "尽快给出结论：把检索发现整理成一份清晰的报告，直接作为普通消息回话，不要试图写成文件。",
     "你可以多个检索并行做，先广后深。",
     extraSystemPrompt === "" ? "" : `\n${extraSystemPrompt}`,

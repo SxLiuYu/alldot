@@ -15,9 +15,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { getTask, migrate, openLedger, type LedgerDb } from "../ledger/index.ts";
-import { createApproval, createTask } from "../ledger/test-helpers.ts";
+import { findOpenApprovalBySubjectKey, getApproval, getTask, migrate, openLedger, queryEvents, type LedgerDb } from "../ledger/index.ts";
+import { createApproval, createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler } from "../bridge/index.ts";
+import { resumeAfterDecision } from "./resume.ts";
 
 interface Harness {
   db: LedgerDb;
@@ -118,22 +119,96 @@ test("桥：批单已经不是待决状态时按幂等处理，不重复重排",
   }
 });
 
-test("还有一张已批未用的单：不挡重排（以前会死锁）", async () => {
+test("还有一张已批未用的单：拒绝/过期不连坐取消，任务留在 awaiting_approval（A 仍可执行）", async () => {
+  for (const status of ["rejected", "expired"] as const) {
+    const h = await startHarness();
+    try {
+      // 同一任务上再挂一张「已批准」的单（模拟：create 批了还没执行，另一张被拒/过期）
+      const approvedId = createApproval(h.db, { taskId: h.taskId, status: "approved", subjectKey: "subj-approved-sibling" });
+      // 直接改状态：decideApproval 只收 pending→rejected；expired 也由扫过期单写。
+      h.db.prepare("UPDATE approvals SET status = ? WHERE id = ?").run(status, h.approvalId);
+      const res = resumeAfterDecision(h.db, h.approvalId);
+      assert.equal(res.action, "left", `status=${status}，实际 ${JSON.stringify(res)}`);
+      assert.equal(getTask(h.db, h.taskId)?.state, "awaiting_approval", `status=${status} 不能取消任务`);
+      assert.equal(getApproval(h.db, approvedId)?.status, "approved", "已批未执行的兄弟单保持可用");
+      assert.equal(findOpenApprovalBySubjectKey(h.db, "subj-approved-sibling")?.id, approvedId, "A 仍可被下一轮执行认领");
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test("还有一张已批未用的单：agenda 任务被拒也不 dismissAndAdvance，不连坐", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "agenda", state: "awaiting_approval", source: "proactive" });
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({ kind: "agenda", source_event_id: "sev_1", proposal_id: "spp_1" }),
+      taskId,
+    );
+    const rejected = createApproval(t.db, { taskId, subjectKey: "agenda:rejected" });
+    const approvedId = createApproval(t.db, { taskId, status: "approved", subjectKey: "agenda:approved" });
+    t.db.prepare("UPDATE approvals SET status = 'rejected' WHERE id = ?").run(rejected);
+
+    const res = resumeAfterDecision(t.db, rejected);
+    assert.equal(res.action, "left");
+    assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
+    assert.equal(queryEvents(t.db, { type: "agenda_dismissed" }).length, 0, "不该把当前提案 dismissed");
+    assert.equal(getApproval(t.db, approvedId)?.status, "approved", "已批的兄弟单仍可执行");
+    assert.equal(findOpenApprovalBySubjectKey(t.db, "agenda:approved")?.id, approvedId);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("没有别的单时：拒绝仍取消任务（行为不变）", async () => {
   const h = await startHarness();
   try {
-    // 同一任务上再挂一张「已批准」的单（模拟：create 批了还没执行，另一张被拒）
-    const approvedId = createApproval(h.db, { taskId: h.taskId, status: "approved", subjectKey: "subj-approved-sibling" });
-    const res = await fetch(`${h.baseUrl}/approvals/${h.approvalId}/decide`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "rejected", decided_by: "cli", note: "自检" }),
-    });
-    const json = (await res.json()) as Record<string, any>;
-    assert.equal(res.status, 200);
-    assert.equal(json.resume?.action, "cancelled", `实际 ${JSON.stringify(json.resume)}`);
+    const body = await decide(h.baseUrl, h.approvalId, "拒绝");
+    assert.equal(body["changed"], true);
+    assert.equal((body["resume"] as { action?: string } | undefined)?.action, "cancelled");
     assert.equal(getTask(h.db, h.taskId)?.state, "cancelled");
-    assert.notEqual(approvedId, "");
   } finally {
     await h.close();
+  }
+});
+
+test("resume：非 agenda 的 executing / failed 也转 paused + blocked_on human", () => {
+  for (const status of ["executing", "failed"] as const) {
+    const t = makeTempDb();
+    try {
+      migrate(t.db);
+      const taskId = createTask(t.db, { intent: "普通任务", state: "awaiting_approval" });
+      const approvalId = createApproval(t.db, { taskId, status, subjectKey: `s:${status}` });
+      const result = resumeAfterDecision(t.db, approvalId);
+      assert.equal(result.action, "paused");
+      const task = getTask(t.db, taskId);
+      assert.equal(task?.state, "paused");
+      const blocked = JSON.parse(task?.blocked_on_json ?? "{}") as { type?: string; reason?: string };
+      assert.equal(blocked.type, "human");
+      assert.match(blocked.reason ?? "", /审批执行状态不确定/);
+      // agenda 专属事件不该写到普通任务
+      assert.equal(queryEvents(t.db, { type: "agenda_needs_review" }).length, 0);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+test("resume：还有 pending 单时 executing / failed 先不动", () => {
+  for (const status of ["executing", "failed"] as const) {
+    const t = makeTempDb();
+    try {
+      migrate(t.db);
+      const taskId = createTask(t.db, { intent: "等齐再动", state: "awaiting_approval" });
+      const approvalId = createApproval(t.db, { taskId, status, subjectKey: `s2:${status}` });
+      createApproval(t.db, { taskId, status: "pending", subjectKey: `s2:pending:${status}` });
+      const result = resumeAfterDecision(t.db, approvalId);
+      assert.equal(result.action, "left");
+      assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
+    } finally {
+      t.cleanup();
+    }
   }
 });

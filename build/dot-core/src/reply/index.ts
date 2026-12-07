@@ -213,35 +213,52 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
     const usageMissing = turn.usage === undefined;
 
     // 只写 spend_ledger + events；task_id 恒为 NULL（recordSpend 对 null 不碰 tasks）。
-    const spend = recordSpend(deps.db, {
-      task_id: null,
-      worker_id: "bridge-reply",
-      model,
-      input_tokens: usage.input_tokens,
-      output_tokens: usage.output_tokens,
-    });
-    const event = appendEvent(deps.db, {
-      type: "reply_answered",
-      task_id: null,
-      payload: {
-        reply_id: spend.id,
+    // 账本写入各自 try/catch：DB 异常不能打破「永不抛」契约（桥回 500）。
+    // 模型本身的失败语义在上面已经折成 ReplyOutcome，这里只兜账本。
+    let spendId: string | null = null;
+    try {
+      const spend = recordSpend(deps.db, {
+        task_id: null,
+        worker_id: "bridge-reply",
         model,
-        chars: cleaned.text.length,
-        elapsed_ms: elapsed,
-        truncated: cleaned.truncated,
-        via: input.via,
-        intent_sha256: sha256(input.intent),
-        usage_missing: usageMissing,
-      },
-    });
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+      });
+      spendId = spend.id;
+    } catch (err) {
+      log("error", `只回答通道：记 spend 失败（${elapsed}ms）：${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    let eventSeq: number | null = null;
+    if (spendId !== null) {
+      try {
+        const event = appendEvent(deps.db, {
+          type: "reply_answered",
+          task_id: null,
+          payload: {
+            reply_id: spendId,
+            model,
+            chars: cleaned.text.length,
+            elapsed_ms: elapsed,
+            truncated: cleaned.truncated,
+            via: input.via,
+            intent_sha256: sha256(input.intent),
+            usage_missing: usageMissing,
+          },
+        });
+        eventSeq = event.seq;
+      } catch (err) {
+        log("error", `只回答通道：记 reply_answered 事件失败（${elapsed}ms）：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
 
     return {
       ok: true,
       reply: cleaned.text,
       model,
       usage,
-      spend_id: spend.id,
-      event_seq: event.seq,
+      spend_id: spendId ?? "spend_unrecorded",
+      event_seq: eventSeq,
       elapsed_ms: elapsed,
       truncated: cleaned.truncated,
     };

@@ -6,11 +6,12 @@
  *
  * 两个纪律：
  * - 启动那一刻只「登记」不发，否则一上线就把历史待批和旧任务全推一遍。
- * - 发送失败不记已推，下一轮重试；发送成功才落 push-seen.jsonl。
+ * - 发送失败不记已推；同一个 key 按 15s/30s/60s/120s/300s 退避重试，超过
+ *   maxAttempts 写一条死信、加入 seen、彻底停掉，避免 10 秒一轮的重试风暴。
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
 import { openLedger } from "../ledger/db.ts";
@@ -43,7 +44,14 @@ export function pickPushEvents(ledgerPath: string, now: Date, windowMs = 15 * 60
   let db: ReturnType<typeof openLedger> | null = null;
   try {
     db = openLedger(ledgerPath, { readOnly: true, createDir: false });
-    tasks = listTasks(db, { state: ["done", "failed", "cancelled"], newestFirst: true, limit: 20 }) as unknown as typeof tasks;
+    // 窗口内终态任务全要：按 updated_at 在 SQL 层过滤并排序。
+    // 旧写法按 created_at 取前 20 条，昨天建今天完成的老任务/晚完成的父任务会被挤掉，result 永久丢失。
+    tasks = listTasks(db, {
+      state: ["done", "failed", "cancelled"],
+      orderBy: "updated_at",
+      updatedAfter: new Date(since).toISOString(),
+      limit: 1000,
+    }) as unknown as typeof tasks;
   } catch {
     tasks = [];
   } finally {
@@ -165,6 +173,15 @@ function appendSeen(path: string, key: string): void {
   }
 }
 
+/** 失败次数 -> 下次重试要等多久；第 5 次失败后不再重试。 */
+const RETRY_DELAYS_SEC = [15, 30, 60, 120, 300] as const;
+/** 一个 key 的失败次数与下次允许重试的时间（epoch ms）。 */
+interface RetryState {
+  attempts: number;
+  nextAt: number;
+}
+
+/** 每个 key 独立退避，互不影响。 */
 export interface PushLoopOptions {
   ledgerPath: string;
   sender: PushSend;
@@ -173,18 +190,64 @@ export interface PushLoopOptions {
   pollSec: number;
   log?: (line: string) => void;
   now?: () => Date;
+  /** 最多尝试几次，默认 5；用完写死信并停推。 */
+  maxAttempts?: number;
+  /** 死信记录，默认与 seenPath 同目录的 push-dead-letter.jsonl。 */
+  deadLetterPath?: string;
+  /** 退避序列（秒），默认 [15, 30, 60, 120, 300]。 */
+  retryDelaysSec?: readonly number[];
+  /** 覆盖事件挑选（测试用）；默认 pickPushEvents。 */
+  pickEvents?: (ledgerPath: string, now: Date) => PushEvent[];
+  /** 覆盖轮询周期（毫秒，测试用）；默认 pollSec * 1000。 */
+  tickMs?: number;
+}
+
+function appendDeadLetter(path: string, e: PushEvent, attempts: number, now: Date): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(
+      path,
+      JSON.stringify({ key: e.key, kind: e.kind, text: e.text, attempts, at: now.toISOString() }) + "\n",
+      "utf8",
+    );
+  } catch {
+    /* 死信写不下也不能让巡环挂掉，seen 仍会落盘，保证不重推 */
+  }
 }
 
 /** 起一轮轮询；返回 stop()。启动时只登记不发。 */
 export function startPushLoop(o: PushLoopOptions): () => void {
   const now = o.now ?? (() => new Date());
+  const maxAttempts = Math.max(1, Math.floor(o.maxAttempts ?? 5));
+  const delays = o.retryDelaysSec ?? RETRY_DELAYS_SEC;
+  const deadLetterPath = o.deadLetterPath ?? join(dirname(o.seenPath), "push-dead-letter.jsonl");
   const seen = new Set<string>(readSeen(o.seenPath));
+  const retries = new Map<string, RetryState>();
   let stopped = false;
+  // sender 比 pollSec 慢时，多个 tick 会并发挑到同一事件。一次只跑一个 tick，
+  // 正在跑的直接跳过；用 finally 清标志，sender/ensure 抛错也不会把巡环卡死。
+  let inFlight = false;
+
+  const giveUp = (key: string): void => {
+    retries.delete(key);
+    seen.add(key);
+    appendSeen(o.seenPath, key);
+  };
 
   const tick = async (announce: boolean): Promise<void> => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      await tickInner(announce);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const tickInner = async (announce: boolean): Promise<void> => {
     let events: PushEvent[] = [];
     try {
-      events = pickPushEvents(o.ledgerPath, now());
+      events = (o.pickEvents ?? pickPushEvents)(o.ledgerPath, now());
     } catch (err) {
       o.log?.(`挑选失败：${(err as Error).message}`);
       return;
@@ -196,13 +259,24 @@ export function startPushLoop(o: PushLoopOptions): () => void {
         seen.add(e.key);
         continue;
       }
+      const state = retries.get(e.key);
+      if (state !== undefined && now().getTime() < state.nextAt) continue;
+      const attempt = (state?.attempts ?? 0) + 1;
       const r = await o.sender(e.text);
       if (r.ok) {
+        retries.delete(e.key);
         seen.add(e.key);
         appendSeen(o.seenPath, e.key);
         o.log?.(`推送成功 ${e.key}`);
-      } else {
+      } else if (attempt >= maxAttempts) {
         o.log?.(`推送失败 ${e.key}：${r.detail}`);
+        appendDeadLetter(deadLetterPath, e, attempt, now());
+        giveUp(e.key);
+        o.log?.(`放弃推送 ${e.key}：已试 ${attempt} 次，写入死信`);
+      } else {
+        const delaySec = delays[Math.min(attempt - 1, delays.length - 1)] ?? 300;
+        retries.set(e.key, { attempts: attempt, nextAt: now().getTime() + delaySec * 1000 });
+        o.log?.(`推送失败 ${e.key}：${r.detail}，${delaySec}s 后重试`);
       }
     }
   };
@@ -210,7 +284,7 @@ export function startPushLoop(o: PushLoopOptions): () => void {
   void tick(false);
   const timer = setInterval(() => {
     if (!stopped) void tick(true);
-  }, Math.max(5, Math.floor(o.pollSec)) * 1000);
+  }, o.tickMs ?? Math.max(5, Math.floor(o.pollSec)) * 1000);
   if (typeof timer.unref === "function") timer.unref();
 
   return () => {

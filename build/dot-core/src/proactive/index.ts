@@ -73,6 +73,18 @@ export interface MonitorConfig {
   maxConcurrent: number;
 }
 
+interface CheckResult {
+  fired: boolean;
+  newEmails: EmailSeen[];
+  sourceEvents: SourceEventInput[];
+  /** email 场景：与 sourceEvents 一一对应的 uid；其他场景空数组。 */
+  uids: string[];
+  /** 处理失败的事件索引（正文读取失败）；这些不推进游标，下轮重试。 */
+  initialFailedIndices: number[];
+  /** 事件保存并建任务成功后才调用，推进游标；参数是本轮失败事件的索引。 */
+  commit: (failedIndices: number[]) => void;
+}
+
 // ── 监控器 ────────────────────────────────────────────────────────────────────
 
 export interface ProactiveMonitorOptions {
@@ -119,6 +131,10 @@ export interface SourceEventInput {
   url?: string;
   /** 提取用的正文（可截断、可归一化）。 */
   body: string;
+  /** 正文原始字节数（截断前）；标记+字节数一起落审计事件，绝不声称完整却截断。 */
+  rawBodyBytes?: number;
+  /** 传给提取器的正文是否带截断标记。 */
+  rawBodyTruncated?: boolean;
   /** 网页完整原始正文，按 hash 存 artifacts 供事后取回；不传则等同 body。 */
   fullBody?: string;
   previousBody?: string;
@@ -252,65 +268,82 @@ export class ProactiveMonitor {
         if (elapsed < trigger.cooldownSec) continue;
       }
 
-      // 检查触发条件；邮件列表只属于本轮，不能留在实例字段里。
-      let fired = false;
-      let newEmails: EmailSeen[] = [];
-      let sourceEvents: SourceEventInput[] = [];
+      let checked: CheckResult | null = null;
       try {
-        const checked = await this.checkCondition(trigger);
-        fired = checked.fired;
-        newEmails = checked.newEmails;
-        sourceEvents = checked.sourceEvents;
+        checked = await this.checkCondition(trigger);
       } catch { /* 检查失败，跳过 */ }
+      if (checked === null || !checked.fired) continue;
 
-      if (fired) {
-        trigger.lastFired = new Date().toISOString();
-        this.save();
-        try {
-          if (this.onSourceEvent !== undefined) {
-            for (const event of sourceEvents) await this.onSourceEvent(event);
-          }
-          if (trigger.type === "email" && newEmails.length > 0) {
-            for (const mail of newEmails) {
-              const taskTemplate = interpolateTemplate(trigger.taskTemplate, {
-                uid: String(mail.uid),
-                subject: String(mail.subject ?? ""),
-                from: String(mail.from ?? ""),
-                date: String(mail.date ?? ""),
-              });
-              await this.onTrigger({ ...trigger, taskTemplate }, sourceEvents.filter((e) => e.kind === "email"));
+      // 先记 lastFired 只是冷却期，不代表事件已处理；游标推进由 checked.commit 决定。
+      trigger.lastFired = new Date().toISOString();
+      this.save();
+      const failed = new Set<number>(checked.initialFailedIndices);
+      const isAgenda = this.onSourceEvent !== undefined && (trigger.agenda?.enabled === true);
+      try {
+        if (checked.sourceEvents.length === 0) {
+          // 文件/定时触发没有结构化事件：照旧整触发器跑一次。
+          await this.onTrigger(trigger, []);
+        } else {
+          // 有结构化事件：逐条处理，某条失败只影响那一条，同轮其他事件继续。
+          for (let i = 0; i < checked.sourceEvents.length; i++) {
+            const event = checked.sourceEvents[i];
+            if (event === undefined || failed.has(i)) continue;
+            try {
+              if (this.onSourceEvent !== undefined) await this.onSourceEvent(event);
+              // agenda 事件 ingest 成功即任务已建：onTrigger 不再参与成功判定，
+              // 也不得因为模板路径报错把已提交的 UID/网页游标回滚。
+              if (isAgenda) continue;
+              if (trigger.type === "email" && checked.newEmails.length > 0) {
+                const mail = checked.newEmails[i];
+                if (mail === undefined) continue;
+                const taskTemplate = interpolateTemplate(trigger.taskTemplate, {
+                  uid: String(mail.uid),
+                  subject: String(mail.subject ?? ""),
+                  from: String(mail.from ?? ""),
+                  date: String(mail.date ?? ""),
+                });
+                await this.onTrigger({ ...trigger, taskTemplate }, [event]);
+              } else {
+                await this.onTrigger(trigger, [event]);
+              }
+            } catch (e) {
+              failed.add(i);
+              console.error(`主动监控事件处理失败（${event.sourceKey}）:`, e);
             }
-          } else {
-            await this.onTrigger(trigger, sourceEvents);
           }
-        } catch (e) {
-          console.error(`主动监控触发器 ${trigger.name} 执行失败:`, e);
         }
+      } finally {
+        // 处理成功（或明确失败）后才推进游标。失败的 UID/hash 留在原地，下轮重试。
+        checked.commit([...failed]);
       }
     }
   }
-  private async checkCondition(
-    trigger: Trigger,
-  ): Promise<{ fired: boolean; newEmails: EmailSeen[]; sourceEvents: SourceEventInput[] }> {
-    const noTrigger = { fired: false, newEmails: [] as EmailSeen[], sourceEvents: [] as SourceEventInput[] };
+  private async checkCondition(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    // 无结构化事件的触发（文件/定时）：lastFired 由 tickEnabledTriggers 推进，这里只报 fired。
+    const fired = (): CheckResult => ({
+      fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    });
     switch (trigger.type) {
       case "file_change": {
         const path = trigger.condition.path;
         if (!path || !existsSync(path)) return noTrigger;
         // 简单检查：文件修改时间是否在上次触发之后
         const stat = statSync(path);
-        if (!trigger.lastFired) return { fired: true, newEmails: [], sourceEvents: [] };
-        return stat.mtimeMs > new Date(trigger.lastFired).getTime()
-          ? { fired: true, newEmails: [], sourceEvents: [] }
-          : noTrigger;
+        if (!trigger.lastFired) return fired();
+        return stat.mtimeMs > new Date(trigger.lastFired).getTime() ? fired() : noTrigger;
       }
 
       case "schedule": {
         const mins = trigger.condition.everyMinutes;
         if (!mins || mins <= 0) return noTrigger;
-        if (!trigger.lastFired) return { fired: true, newEmails: [], sourceEvents: [] };
+        if (!trigger.lastFired) return fired();
         const elapsed = (Date.now() - new Date(trigger.lastFired).getTime()) / 60000;
-        return elapsed >= mins ? { fired: true, newEmails: [], sourceEvents: [] } : noTrigger;
+        return elapsed >= mins ? fired() : noTrigger;
       }
 
       case "web_change": {
@@ -327,15 +360,13 @@ export class ProactiveMonitor {
         const previousBody = trigger.lastBody;
         if (trigger.lastHash === undefined) {
           // 首次抓取只记基线不触发：刚加的触发器不该立刻派一个任务。
+          // 基线也要等本轮检查成功才算数，这里没有事件要落盘，直接提交。
           trigger.lastHash = hash;
           trigger.lastBody = body;
           this.save();
           return noTrigger;
         }
         if (trigger.lastHash === hash) return noTrigger;
-        trigger.lastHash = hash;
-        trigger.lastBody = body;
-        this.save();
         const event: SourceEventInput = {
           kind: "web",
           triggerId: trigger.id,
@@ -345,10 +376,25 @@ export class ProactiveMonitor {
           body,
           // 完整原始正文单独带过去，提取用归一化的 body，原文按 hash 存档可取回。
           fullBody: rawBody,
+          rawBodyBytes: Buffer.byteLength(rawBody, "utf8"),
+          rawBodyTruncated: false,
           previousBody,
           diff: previousBody === undefined ? body : diffWeb(previousBody, body),
         };
-        return { fired: true, newEmails: [], sourceEvents: [event] };
+        // 基线只在来源事件保存成功后推进：保存失败下轮仍以 old hash 比对，重新触发。
+        return {
+          fired: true,
+          newEmails: [],
+          sourceEvents: [event],
+          uids: [],
+          initialFailedIndices: [],
+          commit: (failed) => {
+            if (failed.includes(0)) return;
+            trigger.lastHash = hash;
+            trigger.lastBody = body;
+            this.save();
+          },
+        };
       }
 
       case "email": {
@@ -373,17 +419,16 @@ export class ProactiveMonitor {
         // 只把本轮真正要派发的这几封记为已见；其余 UID 不记，下一轮继续派。
         // 之前把全部 fresh 都写进 seenUids 再 slice(0,5)，第 6 封起永久丢失。
         const newEmails = fresh.slice(0, EMAIL_TRIGGER_MAX_PER_TICK);
-        for (const m of newEmails) seen.add(String(m.uid));
-        trigger.condition.seenUids = [...seen];
-        this.save();
         const sourceEvents: SourceEventInput[] = [];
+        const initialFailedIndices: number[] = [];
         for (const m of newEmails) {
           let body = [m.subject, m.from, m.date].filter(Boolean).join("\n");
           if (this.fetchEmailBody !== undefined) {
             try {
               body = await this.fetchEmailBody(m.uid);
             } catch {
-              // 取正文失败不丢事件，退回标题/发件人，保证任务仍能建。
+              // 取正文失败：这封不建任务、不推进 UID，下轮重试，避免漏掉正文里的会议时间。
+              initialFailedIndices.push(sourceEvents.length);
             }
           }
           sourceEvents.push({
@@ -394,9 +439,25 @@ export class ProactiveMonitor {
             subject: m.subject,
             from: m.from,
             body,
+            rawBodyBytes: Buffer.byteLength(body, "utf8"),
+            rawBodyTruncated: false,
           });
         }
-        return { fired: true, newEmails, sourceEvents };
+        // UID 只在对应来源事件保存并建任务成功后推进；失败的那几封留在 seen 之外，下轮重试。
+        return {
+          fired: true,
+          newEmails,
+          sourceEvents,
+          uids: newEmails.map((m) => String(m.uid)),
+          initialFailedIndices,
+          commit: (failed) => {
+            newEmails.forEach((m, i) => {
+              if (!failed.includes(i)) seen.add(String(m.uid));
+            });
+            trigger.condition.seenUids = [...seen];
+            this.save();
+          },
+        };
       }
 
       default:

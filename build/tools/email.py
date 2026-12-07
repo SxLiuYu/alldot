@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
 """alldot email helper — IMAP 读取 + SMTP 发送，只用 Python 标准库。
 
-凭据从 ~/.allbot/dot/email.json 读，读取和发送分开配置：
+凭据从 ~/.allbot/dot/email.json 读。支持多个邮箱账号，读取和发送分开配置：
 
     {
-      "imap": {"host": "imap.example.com", "port": 993, "ssl": true,
-               "user": "me@example.com", "password": "...", "folder": "INBOX"},
-      "smtp": {"host": "smtp.example.com", "port": 465, "ssl": true,
-               "user": "me@example.com", "password": "...", "from": "me@example.com"}
+      "default": "me@example.com",
+      "accounts": {
+        "me@example.com": {
+          "provider": "example",
+          "label": "工作邮箱",
+          "imap": {"host": "imap.example.com", "port": 993, "ssl": true,
+                   "user": "me@example.com", "password": "...", "folder": "INBOX"},
+          "smtp": {"host": "smtp.example.com", "port": 465, "ssl": true,
+                   "user": "me@example.com", "password": "...", "from": "me@example.com"}
+        }
+      }
     }
 
-所有命令只往 stdout 写一行 JSON；失败也是 JSON（ok=false, error=...），
-退出码 0。密码不会出现在 JSON、stderr 或异常里。IMAP 只标记已读（read），
-不删除、不移动邮件。list 支持 unread_only/folder/limit，read 按 uid 取正文，
-send 只发纯文本，收件人白名单来自配置的 allow_recipients（可选）。
+旧版单账号配置（顶层直接写 imap/smtp）仍然可用，会被当成名为 default 的账号。
+--account 可用账号键、provider 或 label；不写就用 default，账号简称有歧义时
+会报错并列出可选账号。所有命令只往 stdout 写一行 JSON；失败也是 JSON
+（ok=false, error=...），退出码 0。密码不会出现在 JSON、stderr 或异常里。
+IMAP 只标记已读（read），不删除、不移动邮件。list 只取头和 BODYSTRUCTURE
+（不下载完整正文；BODYSTRUCTURE 解析不出时单封回退），支持 unread_only/folder/
+limit、since/before（YYYY-MM-DD，转成 IMAP SINCE/BEFORE）；read 按 uid 取完整
+正文并返回附件清单（文件名/大小/类型，不下载附件内容），send 只发纯文本，收件人
+白名单来自各账号 smtp.allow_recipients。
+SMTP 支持 465 SSL，也支持 25/587 明文端口加 "starttls": true；自签证书的
+内网服务器可再加 "tls_insecure": true，弱密钥老服务器可加 "tls_seclevel": 0
+（两个都默认关，默认仍校验证书和正常安全级别）。
 """
 
 import argparse
+import datetime
 import email
 import email.header
 import email.policy
@@ -28,6 +44,7 @@ import os
 import re
 import smtplib
 import socket
+import ssl
 import stat
 import sys
 
@@ -78,6 +95,123 @@ def _section(cfg, key):
     if not host or not user or not isinstance(password, str) or password == "":
         _err("not_configured", "邮箱的 %s 配置缺 host/user/password" % key)
     return value, host, user, password
+
+
+def _accounts(cfg):
+    """返回 {账号名: 账号配置}；旧版顶层 imap/smtp 当成 default 账号。"""
+    raw = cfg.get("accounts")
+    if raw is not None:
+        if not isinstance(raw, dict):
+            _err("bad_config", "email.json 的 accounts 必须是对象")
+        if raw:
+            out = {}
+            for name, value in raw.items():
+                key = str(name).strip()
+                if not key or not isinstance(value, dict):
+                    _err("bad_config", "email.json 的 accounts 里有无效账号")
+                out[key] = value
+            return out
+    if isinstance(cfg.get("imap"), dict) or isinstance(cfg.get("smtp"), dict):
+        return {
+            "default": {
+                "label": "默认邮箱",
+                "imap": cfg.get("imap"),
+                "smtp": cfg.get("smtp"),
+            }
+        }
+    _err("not_configured", "邮箱没配置：email.json 里没有 accounts，也没有 imap/smtp")
+
+
+def _account_aliases(name, account):
+    """账号键以外，provider/label/地址也用来匹配用户口语里的简称。"""
+    aliases = {name}
+    for key in ("provider", "label", "address"):
+        value = account.get(key)
+        if isinstance(value, str) and value.strip():
+            aliases.add(value.strip())
+    for key in ("imap", "smtp"):
+        section = account.get(key)
+        if not isinstance(section, dict):
+            continue
+        for field in ("user", "from", "address"):
+            value = section.get(field)
+            if isinstance(value, str) and value.strip():
+                aliases.add(value.strip())
+    return aliases
+
+
+def _match_accounts(accounts, requested):
+    wanted = str(requested).strip()
+    if not wanted:
+        return []
+    folded = wanted.casefold()
+    exact = [name for name in accounts if name.casefold() == folded]
+    if exact:
+        return exact
+    return [
+        name
+        for name, account in accounts.items()
+        if any(alias.casefold() == folded for alias in _account_aliases(name, account))
+    ]
+
+
+def _select_account(cfg, requested):
+    """返回 (账号名, 账号配置, 默认账号名)。不指定时按 default，再退到第一个账号。"""
+    accounts = _accounts(cfg)
+    default_raw = cfg.get("default")
+    default_name = None
+    if default_raw is not None:
+        if not isinstance(default_raw, str) or not default_raw.strip():
+            _err("bad_config", "email.json 的 default 必须是非空字符串")
+        matched = _match_accounts(accounts, default_raw)
+        if len(matched) != 1:
+            _err("bad_config", "email.json 的 default 指向不存在或有歧义的账号：%s" % default_raw)
+        default_name = matched[0]
+
+    if requested is not None and str(requested).strip() != "":
+        matched = _match_accounts(accounts, requested)
+        if len(matched) != 1:
+            choices = "、".join(sorted(accounts)) or "（无）"
+            if len(matched) > 1:
+                _err(
+                    "unknown_account",
+                    "邮箱账号 %s 有歧义（匹配到 %s）；请用完整账号：%s"
+                    % (requested, "、".join(sorted(matched)), choices),
+                )
+            _err(
+                "unknown_account",
+                "没有这个邮箱账号：%s；可选账号：%s" % (requested, choices),
+            )
+        return matched[0], accounts[matched[0]], default_name or matched[0]
+
+    if default_name is not None:
+        return default_name, accounts[default_name], default_name
+    name = next(iter(accounts))
+    return name, accounts[name], name
+
+
+def _account_public(name, account, default_name):
+    imap = account.get("imap") if isinstance(account.get("imap"), dict) else {}
+    smtp = account.get("smtp") if isinstance(account.get("smtp"), dict) else {}
+    address = str(
+        account.get("address")
+        or smtp.get("from")
+        or smtp.get("user")
+        or imap.get("user")
+        or ""
+    ).strip()
+    label = str(account.get("label") or account.get("provider") or address or name).strip()
+    return {
+        "id": name,
+        "label": label,
+        "address": address,
+        "default": name == default_name,
+    }
+
+
+def _account_fields(name, account, default_name):
+    info = _account_public(name, account, default_name)
+    return {"account": name, "account_label": info["label"], "account_address": info["address"]}
 
 
 def _int(value, default):
@@ -158,8 +292,75 @@ def _uid_valid(uid):
     return isinstance(uid, str) and re.fullmatch(r"\d{1,12}", uid.strip()) is not None
 
 
+# IMAP 日期只能用固定英文缩写月份；用 strptime 严格校验 YYYY-MM-DD，
+# 再把月份换成缩写，直接拼进 SEARCH 条件（不需要引号，也不会有注入空间）。
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _imap_search_date(value, flag):
+    """把 YYYY-MM-DD 转成 IMAP 日期字面量（如 01-Dec-2026）；非法日期抛结构化错误。"""
+    text = str(value or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) is None:
+        _err("bad_date", "%s 要 YYYY-MM-DD（比如 2026-12-01），收到的是：%s" % (flag, text))
+    try:
+        parsed = datetime.datetime.strptime(text, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        _err("bad_date", "%s 要 YYYY-MM-DD（比如 2026-12-01），收到的是：%s" % (flag, text))
+    return "%02d-%s-%04d" % (parsed.day, _IMAP_MONTHS[parsed.month - 1], parsed.year)
+
+
+def _has_attachments(msg):
+    """list 专用：只看头判断有没有附件，绝不解码 payload（大附件别白占内存）。"""
+    try:
+        parts = list(msg.walk())
+    except Exception:
+        parts = [msg]
+    for part in parts:
+        if not isinstance(part, email.message.Message) or part.is_multipart():
+            continue
+        disposition = str(part.get("Content-Disposition", "")).lower()
+        if disposition.startswith("attachment") or part.get_filename():
+            return True
+    return False
+
+
+def _attachments(msg):
+    """只从已取回的邮件里读附件元数据，不额外发 FETCH、不下载附件内容。"""
+    rows = []
+    try:
+        parts = list(msg.walk())
+    except Exception:
+        parts = [msg]
+    for part in parts:
+        if not isinstance(part, email.message.Message) or part.is_multipart():
+            continue
+        disposition = str(part.get("Content-Disposition", "")).lower()
+        filename = _decode_header(part.get_filename())
+        if not disposition.startswith("attachment") and not filename:
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+            size = len(payload)
+        except Exception:
+            size = 0
+        rows.append({
+            "filename": filename or "attachment",
+            "size": size,
+            "content_type": part.get_content_type(),
+        })
+    return rows
+
+
 _FLAGS_RE = re.compile(rb"FLAGS\s+\(([^)]*)\)", re.IGNORECASE)
 _SEEN_RE = re.compile(rb"(?:^|\s)\\Seen(?:\s|$)", re.IGNORECASE)
+
+# list 只取头和 BODYSTRUCTURE，不再为每封邮件下载完整正文。
+# 头字段覆盖 _summary 用到的全部字段；Content-Type/References 给附件判断和
+# 会话线索留余量，不取 BODY[]。
+_LIST_FETCH = (
+    "(BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)] "
+    "BODYSTRUCTURE)"
+)
 
 
 def _flags_seen(envelope):
@@ -168,6 +369,109 @@ def _flags_seen(envelope):
         return False
     match = _FLAGS_RE.search(envelope)
     return bool(match) and _SEEN_RE.search(match.group(1)) is not None
+
+
+def _bodystructure_text(data):
+    """从 FETCH 响应里找出 BODYSTRUCTURE 的字面量；找不到返回 None。"""
+    if not data:
+        return None
+    for item in data:
+        chunk = item[0] if isinstance(item, tuple) and item else item
+        if isinstance(chunk, bytes) and re.search(rb"BODYSTRUCTURE\b", chunk, re.IGNORECASE):
+            return chunk
+    return None
+
+
+def _parse_bodystructure(raw):
+    """把 BODYSTRUCTURE 文本切成嵌套 list；解析失败返回 None。"""
+    text = raw.decode("ascii", "ignore") if isinstance(raw, bytes) else str(raw or "")
+    match = re.search(r"BODYSTRUCTURE\b", text, re.IGNORECASE)
+    if not match:
+        return None
+    text = text[match.end():].strip()
+    tokens = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch in "()":
+            tokens.append(ch)
+            i += 1
+        elif ch == '"':
+            j = i + 1
+            buf = []
+            while j < len(text):
+                if text[j] == "\\" and j + 1 < len(text):
+                    buf.append(text[j + 1])
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(text[j])
+                    j += 1
+            tokens.append("".join(buf))
+            i = j
+        else:
+            j = i
+            while j < len(text) and not text[j].isspace() and text[j] not in '()"':
+                j += 1
+            if j == i:
+                return None
+            tokens.append(text[i:j])
+            i = j
+    pos = 0
+
+    def parse_node():
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        if tokens[pos] != "(":
+            value = tokens[pos]
+            pos += 1
+            return value
+        pos += 1
+        node = []
+        while pos < len(tokens) and tokens[pos] != ")":
+            child = parse_node()
+            if child is None:
+                return None
+            node.append(child)
+        if pos >= len(tokens):
+            return None
+        pos += 1  # 跳过 ')'
+        return node
+
+    result = parse_node()
+    return result if isinstance(result, list) else None
+
+
+def _structure_has_attachment(node):
+    """递归找 BODYSTRUCTURE 里的附件标记；纯文本/普通 multipart 不误判。"""
+    if not isinstance(node, list):
+        return False
+    for item in node:
+        if not isinstance(item, list):
+            continue
+        # Content-Disposition: attachment; 或 filename/name 参数都算有附件。
+        head = str(item[0]).strip().lower() if item else ""
+        if head in ("attachment", "filename", "name"):
+            return True
+        if _structure_has_attachment(item):
+            return True
+    return False
+
+
+def _bodystructure_has_attachments(data):
+    """有 BODYSTRUCTURE 且能解析出附件标记时返回 True/False；否则 None（需回退）。"""
+    raw = _bodystructure_text(data)
+    if raw is None:
+        return None
+    structure = _parse_bodystructure(raw)
+    if structure is None:
+        return None
+    return _structure_has_attachment(structure)
 
 
 def _connect_imap(section):
@@ -182,6 +486,12 @@ def _connect_imap(section):
         else:
             client = imaplib.IMAP4(host, port, timeout=timeout)
         client.login(user, password)
+        # 网易 163/126 要求登录后先发 IMAP ID，否则 SELECT INBOX 会失败。
+        if host.lower().endswith((".163.com", ".126.com")):
+            client.xatom(
+                "ID",
+                '("name" "alldot" "version" "1.0" "vendor" "alldot")',
+            )
         return client
     except (imaplib.IMAP4.error, OSError, socket.timeout) as exc:
         # 只回类型名，不回原始异常文本：某些服务器会把用户名/密码回显在错误里。
@@ -216,7 +526,14 @@ def _fetch_flags(client, uid):
     return False
 
 
-def _summary(msg, uid, folder, seen):
+def _header_text(value):
+    """头字段统一取字符串并去掉首尾空白；缺失返回空字符串（不是 None）。"""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _summary(msg, uid, folder, seen, has_attachments=None):
     return {
         "uid": uid,
         "folder": folder,
@@ -225,14 +542,27 @@ def _summary(msg, uid, folder, seen):
         "to": _addresses(msg.get("To")),
         "date": str(msg.get("Date") or ""),
         "seen": seen,
+        # list 用 BODYSTRUCTURE 算好的值；read 不传，仍从完整 msg 算。
+        "has_attachments": _has_attachments(msg) if has_attachments is None else bool(has_attachments),
+        # Message-ID / In-Reply-To 是原始头（含尖括号），直接 strip，不做地址解码。
+        "message_id": _header_text(msg.get("Message-ID")),
+        "in_reply_to": _header_text(msg.get("In-Reply-To")),
     }
 
 
-def cmd_list(args, cfg):
-    section, _host, _user, _password = _section(cfg, "imap")
+def cmd_list(args, account_name, account, default_name):
+    section, _host, _user, _password = _section(account, "imap")
     folder = args.folder or str(section.get("folder") or "INBOX")
     limit = min(max(1, args.limit), MAX_LIST)
-    criterion = "UNSEEN" if args.unread_only else "ALL"
+    # 时间条件在连接邮箱前就校验，非法输入返回结构化错误，不碰 IMAP。
+    criteria = []
+    if getattr(args, "since", None):
+        criteria.append("SINCE " + _imap_search_date(args.since, "--since"))
+    if getattr(args, "before", None):
+        criteria.append("BEFORE " + _imap_search_date(args.before, "--before"))
+    if args.unread_only:
+        criteria.append("UNSEEN")
+    criterion = " ".join(criteria) if criteria else "ALL"
     client = None
     try:
         client = _connect_imap(section)
@@ -246,46 +576,78 @@ def cmd_list(args, cfg):
             if len(shown) >= limit:
                 break
             try:
-                # 信封和 FLAGS 分开 FETCH：BODY.PEEK[] 不标记已读，
-                # FLAGS 返回服务器上的真实状态。
-                typ, data = client.fetch(uid, "(BODY.PEEK[])")
+                # 只读头 + BODYSTRUCTURE，不下载完整正文；BODY.PEEK 不标已读。
+                # FLAGS 单独 FETCH，seen 只认服务器真实状态。
+                typ, data = client.fetch(uid, _LIST_FETCH)
                 if typ != "OK" or not data:
                     continue
-                body_item = next(
+                header_item = next(
                     (item for item in data if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
                     None,
                 )
-                if body_item is None:
+                if header_item is None:
                     continue
+                attachments = _bodystructure_has_attachments(data)
+                if attachments is None:
+                    # 服务器没回 BODYSTRUCTURE 或解析不出：只在这封上回退到完整正文，
+                    # 用 _has_attachments 兜底，保证 has_attachments 不退化。
+                    typ, full = client.fetch(uid, "(BODY.PEEK[])")
+                    if typ != "OK" or not full:
+                        continue
+                    full_item = next(
+                        (item for item in full if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
+                        None,
+                    )
+                    if full_item is None:
+                        continue
+                    msg = email.message_from_bytes(full_item[1], policy=email.policy.default)
+                    attachments = _has_attachments(msg)
+                else:
+                    msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
                 seen = _fetch_flags(client, uid)
                 uid_text = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
-                msg = email.message_from_bytes(body_item[1], policy=email.policy.default)
-                shown.append(_summary(msg, uid_text, folder, seen))
+                shown.append(_summary(msg, uid_text, folder, seen, has_attachments=attachments))
             except (EmailError, OSError, imaplib.IMAP4.error):
                 continue
-        return {"ok": True, "action": "list", "folder": folder, "count": len(shown), "messages": shown}
+        return {
+            "ok": True,
+            "action": "list",
+            **_account_fields(account_name, account, default_name),
+            "folder": folder,
+            "count": len(shown),
+            "messages": shown,
+        }
     finally:
         _close_imap(client)
 
 
-def cmd_read(args, cfg):
-    section, _host, _user, _password = _section(cfg, "imap")
+def cmd_read(args, account_name, account, default_name):
+    section, _host, _user, _password = _section(account, "imap")
     if not _uid_valid(args.uid):
         _err("bad_uid", "uid 必须是数字（先 list 拿到 uid）")
     folder = args.folder or str(section.get("folder") or "INBOX")
+    # peek=True（监控取正文专用）用 BODY.PEEK[] 且以只读方式打开文件夹，不落 \Seen。
+    # 普通 read 保持原语义：用户主动读邮件会标已读。
+    peek = bool(getattr(args, "peek", False))
     client = None
     try:
         client = _connect_imap(section)
-        typ, _data = client.select(folder, readonly=False)
+        typ, _data = client.select(folder, readonly=peek)
         if typ != "OK":
             _err("imap_folder_failed", "打不开邮箱文件夹 %s" % folder)
-        msg = _fetch_message(client, args.uid.strip(), mark_read=True)
+        msg = _fetch_message(client, args.uid.strip(), mark_read=not peek)
         out = _summary(msg, args.uid.strip(), folder, _fetch_flags(client, args.uid.strip()))
         # _body_of 只算一次：正文可能很长，别为了 truncated 重复走一遍。
         body = _body_of(msg)
         out["body"] = body[:MAX_BODY_CHARS]
         out["truncated"] = len(body) > MAX_BODY_CHARS
-        return {"ok": True, "action": "read", **out}
+        out["attachments"] = _attachments(msg)
+        return {
+            "ok": True,
+            "action": "read",
+            **_account_fields(account_name, account, default_name),
+            **out,
+        }
     finally:
         _close_imap(client)
 
@@ -303,8 +665,38 @@ def _close_imap(client):
         pass
 
 
-def cmd_send(args, cfg):
-    section, _host, _user, _password = _section(cfg, "smtp")
+def cmd_accounts(cfg):
+    """只列账号的公开信息，不连邮箱、不回凭据。"""
+    accounts = _accounts(cfg)
+    _name, _account, default_name = _select_account(cfg, None)
+    rows = [_account_public(name, account, default_name) for name, account in accounts.items()]
+    return {"ok": True, "action": "accounts", "count": len(rows), "accounts": rows}
+
+
+def _open_smtp(section, host, port, timeout):
+    if section.get("ssl", True):
+        return smtplib.SMTP_SSL(host, port, timeout=timeout)
+    server = smtplib.SMTP(host, port, timeout=timeout)
+    # 企业邮箱常见 25/587 明文端口 + STARTTLS；失败时照常抛给上层收口。
+    if section.get("starttls") is True or str(section.get("ssl", "")).lower() == "starttls":
+        context = None
+        if section.get("tls_insecure") is True or section.get("tls_seclevel") is not None:
+            # 只给自签/弱证书的内网邮件服务器用；配置里显式打开，默认仍然校验证书。
+            context = ssl.create_default_context()
+            if section.get("tls_insecure") is True:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            level = section.get("tls_seclevel")
+            if isinstance(level, int) and 0 <= level <= 5:
+                context.set_ciphers("DEFAULT@SECLEVEL=%d" % level)
+        server.ehlo()
+        server.starttls(context=context)
+        server.ehlo()
+    return server
+
+
+def cmd_send(args, account_name, account, default_name):
+    section, _host, _user, _password = _section(account, "smtp")
     to = str(args.to or "").strip()
     if not to or "@" not in to:
         _err("bad_recipient", "send 要 to（一个收件人地址；不静默群发）")
@@ -317,7 +709,7 @@ def cmd_send(args, cfg):
     allowed = section.get("allow_recipients")
     if isinstance(allowed, list) and allowed:
         if to.lower() not in [str(x).strip().lower() for x in allowed]:
-            _err("recipient_not_allowed", "收件人不在 email.json 的 smtp.allow_recipients 白名单里")
+            _err("recipient_not_allowed", "收件人不在这个账号的 smtp.allow_recipients 白名单里")
     host = str(section.get("host") or "").strip()
     port = _int(section.get("port"), 465 if section.get("ssl", True) else 25)
     user = str(section.get("user") or "").strip()
@@ -330,10 +722,7 @@ def cmd_send(args, cfg):
     msg["Subject"] = subject
     msg.set_content(body)
     try:
-        if section.get("ssl", True):
-            server = smtplib.SMTP_SSL(host, port, timeout=timeout)
-        else:
-            server = smtplib.SMTP(host, port, timeout=timeout)
+        server = _open_smtp(section, host, port, timeout)
         try:
             server.login(user, password)
             server.send_message(msg, from_addr=sender, to_addrs=[to])
@@ -342,7 +731,14 @@ def cmd_send(args, cfg):
                 server.quit()
             except Exception:
                 pass
-        return {"ok": True, "action": "send", "to": to, "subject": subject, "sent": True}
+        return {
+            "ok": True,
+            "action": "send",
+            **_account_fields(account_name, account, default_name),
+            "to": to,
+            "subject": subject,
+            "sent": True,
+        }
     except (smtplib.SMTPException, OSError, socket.timeout) as exc:
         _err("smtp_failed", "发信失败（%s）" % type(exc).__name__)
 
@@ -350,14 +746,19 @@ def cmd_send(args, cfg):
 def main():
     parser = argparse.ArgumentParser(description="alldot email helper")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="email.json 路径（默认 ~/.allbot/dot/email.json）")
+    parser.add_argument("--account", default=None, help="账号键/provider/label；不写用 default 账号")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("accounts", help="列出已配置的邮箱账号（不连接邮箱）")
     p_list = sub.add_parser("list")
     p_list.add_argument("--folder", default=None)
     p_list.add_argument("--limit", type=int, default=20)
     p_list.add_argument("--unread-only", action="store_true")
+    p_list.add_argument("--since", default=None, help="起始日期 YYYY-MM-DD（IMAP SINCE）")
+    p_list.add_argument("--before", default=None, help="截止日期（不含）YYYY-MM-DD（IMAP BEFORE）")
     p_read = sub.add_parser("read")
     p_read.add_argument("--uid", required=True)
     p_read.add_argument("--folder", default=None)
+    p_read.add_argument("--peek", action="store_true", help="只读正文，不标已读（监控取正文用）")
     p_send = sub.add_parser("send")
     p_send.add_argument("--to", required=True)
     p_send.add_argument("--subject", required=True)
@@ -366,17 +767,21 @@ def main():
 
     try:
         cfg = _load_config(args.config)
-        if args.command == "list":
-            out = cmd_list(args, cfg)
-        elif args.command == "read":
-            out = cmd_read(args, cfg)
+        if args.command == "accounts":
+            out = cmd_accounts(cfg)
         else:
-            out = cmd_send(args, cfg)
+            account_name, account, default_name = _select_account(cfg, args.account)
+            if args.command == "list":
+                out = cmd_list(args, account_name, account, default_name)
+            elif args.command == "read":
+                out = cmd_read(args, account_name, account, default_name)
+            else:
+                out = cmd_send(args, account_name, account, default_name)
     except EmailError as exc:
         out = {"ok": False, "error": exc.code, "message": str(exc)}
     except Exception as exc:
         out = {"ok": False, "error": "unexpected", "message": "邮箱操作失败（%s）" % type(exc).__name__}
-    print(json.dumps(out, ensure_ascii=False))
+    print(json.dumps(out, ensure_ascii=True))
 
 
 if __name__ == "__main__":

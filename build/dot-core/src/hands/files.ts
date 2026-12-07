@@ -38,8 +38,9 @@ import {
   type MkdirResult,
   type WriteResult,
 } from "./practice.ts";
-import { HAND_TEXT_LIMIT, renderList, runHandShell, type HandDeps, type HandOutcome, type HandRequest, type HandSpec } from "./hand.ts";
+import { HAND_TEXT_LIMIT, renderList, runHandShell, type HandDeps, type HandOutcome, type HandRequest, type HandRunOverrides, type HandSpec } from "./hand.ts";
 import type { GateInput } from "../gate/types.ts";
+import { getDataClasses } from "../gate/types.ts";
 
 export const FILES_TOOL_NAME = "files";
 
@@ -78,6 +79,9 @@ export function normalizeFilesAction(action: unknown): FilesAction | null {
 
 export const FILES_ACTION_HELP = "action 只支持 list / mkdir / write / read";
 
+/** declared 里认作工作区的键（declaredWorkspaceOf 与闸的 declaredWorkspaceOfValue 共用，别维护两份）。 */
+const DECLARED_WORKSPACE_KEYS = ["workspace", "root", "workdir", "dir"] as const;
+
 /** 从任务的 declared_json 里读工作区（与 src/context/anchor.ts 认同一批键）。 */
 export function declaredWorkspaceOf(task: TaskRow): string | null {
   const raw = task.declared_json;
@@ -90,7 +94,7 @@ export function declaredWorkspaceOf(task: TaskRow): string | null {
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
-  for (const key of ["workspace", "root", "workdir", "dir"]) {
+  for (const key of DECLARED_WORKSPACE_KEYS) {
     const value = obj[key];
     if (typeof value === "string" && value.trim() !== "") return value.trim();
   }
@@ -173,12 +177,131 @@ export function workspaceFromIntent(intent: string): { root: string; label: stri
   return null;
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// 建任务层的 workspace 闸（2026-12-07）
+//
+// 只对「一看就要动 exec/files 手」的任务生效，不对所有 createTask 一刀切：
+// 账本 147 条 done 里有 22 条没写 workspace，其中练习手（走 config.practice.root）、
+// 浏览器手、飞书/微信调用都成功收工——它们不需要 declared.workspace。
+// 真正硬依赖工作区的只有 exec（exec.ts 的 declaredWorkspaceOf）和 files 手。
+// 判「往哪儿做」必须复用 workspaceFromIntent（靠 isDir() 兜底，URL 里的 `s:` 不会
+// 被当成盘符），不要在调用方用朴素正则重写一遍。
+// ────────────────────────────────────────────────────────────────────────────
+
+/** 走别的手、不需要 declared.workspace 的任务（练习手固定根、浏览器/飞书/微信/只读调研）。 */
+const OTHER_HAND_INTENT_RE = /练习|practice|浏览器|网页|网址|飞书|微信|日程|日历|邮件|只读|调研|delegate/i;
+
+/** 无歧义：出现这些动词就是要动 exec/files 手（删除/安装/编译/执行这类没有别的日常含义）。 */
+const EXEC_FILES_INTENT_RE = /删除|删掉|执行|运行|安装|卸载|编译|命令|终端|脚本|解压|压缩|打包/;
+
+/**
+ * 兼类词：移到/复制/整理/统计这些词在日程、笔记、开销等任务里也天天出现。
+ * 只有连同明确的文件类宾语一起出现才算 exec/files 意图，否则「判不清一律放行」。
+ * 2026-12-08 复核 B1 + 第 2 轮 B5：改前「把明天的会议移到后天」「把这个想法复制到
+ * 笔记里」「帮我统计一下这周的开销」被误拒；第 2 轮加的路径段分支又把「A/B 测试」
+ * 「男/女 比例」「和/或」当路径。这里只留三类硬证据：文件类词、盘符、文件扩展名。
+ * `把 notes/a.md 移到 archive/` 靠扩展名照样拦；斜杠短语不再算路径线索。
+ */
+const AMBIGUOUS_FILE_VERB_RE = /移到|移动|改名|重命名|整理|复制|拷贝|统计|盘点|列出|列一下/;
+const FILE_OBJECT_RE = new RegExp(
+  [
+    "文件", "文件夹", "目录", "路径", "磁盘", "硬盘",
+    "[A-Za-z]:[\\\\/]",
+    "\\.(?:mjs|cjs|js|jsx|ts|tsx|json|jsonl|md|txt|py|log|csv|xlsx?|docx?|pdf|png|jpe?g|gif|zip|gz|tgz|ya?ml|sh|bat|ps1|html?|css|rb|go|rs|java|cpp|h|db|sqlite|bak)\\b",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * 匹配文件宾语前先剥掉 URL 和日期（第 2 轮 nonBlocking）：
+ * `https://example.com` 里的 `s:/` 会被当盘符，`2026/12/09` 会被当路径段，
+ * 两句都是日常说法。剥掉后再走 FILE_OBJECT_RE，真文件路径不受影响。
+ */
+function fileObjectEvidence(text: string): string {
+  return text
+    .replace(/https?:\/\/[^\s，。；、,;:'"<>|]+/gi, " ")
+    .replace(/\b\d{4}\/\d{1,2}(?:\/\d{1,2})?\b/g, " ");
+}
+
+/** 从 declared 对象（非 TaskRow）里读工作区，键与 declaredWorkspaceOf 认的一致。 */
+function declaredWorkspaceOfValue(declared: unknown): string | null {
+  if (declared === null || typeof declared !== "object" || Array.isArray(declared)) return null;
+  const obj = declared as Record<string, unknown>;
+  for (const key of DECLARED_WORKSPACE_KEYS) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  const paths = obj["paths"];
+  if (Array.isArray(paths)) {
+    const first = paths.find((p) => typeof p === "string" && p.trim() !== "");
+    if (typeof first === "string") return first.trim();
+  }
+  return null;
+}
+
+/**
+ * 建任务前的 workspace 闸：返回拒绝话术（说清要补什么），放行返回 null。
+ * 放行条件（任一）：declared 里有工作区；原话里能认出地点（workspaceFromIntent）；
+ * 活走的是别的手；原话里没有 exec/files 的动作动词（判不清一律放行）。
+ * 兼类词（移到/复制/统计…）必须同时带文件类宾语/路径线索才算文件活。
+ */
+export function workspaceGateRefusal(intent: string, declared: unknown): string | null {
+  if (declaredWorkspaceOfValue(declared) !== null) return null;
+  const text = typeof intent === "string" ? intent : "";
+  if (workspaceFromIntent(text) !== null) return null;
+  if (OTHER_HAND_INTENT_RE.test(text)) return null;
+  const evidence = fileObjectEvidence(text);
+  if (!EXEC_FILES_INTENT_RE.test(text) && !(AMBIGUOUS_FILE_VERB_RE.test(text) && FILE_OBJECT_RE.test(evidence))) return null;
+  return (
+    "这个任务要做文件/命令类的活，但没说往哪个文件夹做：任务声明里没有 workspace / root / workdir / dir，" +
+    "原话里也没点名桌面 / 文档 / 下载 / 图片或一个现成的路径。" +
+    "补一个具体目录再派（declared.workspace，或把路径写进原话），否则工人到手上只会报 workspace_missing。"
+  );
+}
+
 /**
  * 根目录白名单：files 手只许在这些目录下干活。
  * 防止任务声明 C:\Windows\System32 这种危险路径当工作区。
  * 允许：桌面 / 文档 / 下载 / 图片 / 练习夹 / D 盘项目目录 / tmp。
  */
-function checkRootAllowed(root: string): string | null {
+/**
+ * 明文凭据/dot 自己子树：手层最后一道防线（闸门 judge.ts 已有同一条规则）。
+ *
+ * 契约 8 要求自动解析出的 workspace 下仍拦凭据：declared workspace 指向
+ * C:/Users/user/.allbot/dot 时，checkRootAllowed 的 c:\users 前缀会放行整棵树，
+ * 闸门若只看到相对 target 也可能漏掉。这里在根和解析后的目标上都查一遍。
+ */
+const HAND_CREDENTIAL_RE = /\.allbot\/(?:dot\/(?:bridge-token|gateway-token|email\.json)|allbot\.json)(?=$|[\s/"'._~-]|\d)/i;
+const DOT_TREE_RE = /(?:^|[\\/])\.allbot(?:[\\/]|$)/i;
+// 取更严的一边：普通工作区里 list .allbot/dot 目录本身（或它下面任意层）也拒，
+// 不只拦令牌文件名——列目录会泄露 bridge-token 这类凭据文件的存在（A4）。
+const DOT_CREDENTIAL_DIR_RE = /(?:^|[\\/])\.allbot[\\/]dot(?:[\\/]|$)/i;
+
+function credentialRefusal(action: FilesAction, root: string, rawPath: string | undefined): string | null {
+  const normRoot = root.toLowerCase().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (DOT_TREE_RE.test(normRoot)) {
+    return `不许通过 files 读改 dot 自己的凭据/配置目录（工作区 ${root}）。请换一个普通文件夹，或让用户在对话里补文件。`;
+  }
+  // list 也查目标路径：列到 dot 凭据子目录时照样拦。列工作区根时 rawPath 可能为空，
+  // resolvePracticePath(root, ".") 解析到根，不会命中令牌文件名，行为不变。
+  let target: string;
+  try {
+    target = resolvePracticePath(root, rawPath ?? ".", { allowRoot: true }).abs;
+  } catch {
+    return null; // 越界路径交给路径围栏原样拒，不在这里改错误码
+  }
+  const normTarget = target.toLowerCase().replace(/\\/g, "/");
+  if (HAND_CREDENTIAL_RE.test(normTarget)) {
+    return `明文凭据/令牌文件不许通过 files 读写：${rawPath ?? ""}。请让用户在对话里提供内容，别读这个文件。`;
+  }
+  if (DOT_CREDENTIAL_DIR_RE.test(normTarget)) {
+    return `不许通过 files 读改或列出 dot 凭据目录：${rawPath ?? ""}。请换一个普通文件夹，或让用户在对话里提供内容。`;
+  }
+  return null;
+}
+
+/** 导出给 local-worker：explore 兜底工作区注入前也要过同一道白名单（与 files 手同口径）。 */
+export function checkRootAllowed(root: string): string | null {
   const resolvedRoot = resolve(root);
   const tmpRoot = resolve(tmpdir());
   const fromTmp = relative(tmpRoot, resolvedRoot);
@@ -218,6 +341,7 @@ function gateInputFor(action: FilesAction, req: HandRequest, root: string): Gate
     target: typeof req.path === "string" && req.path !== "" ? req.path : ".",
     workspace: root,
     inWorkspace: true, // 路径围栏已经把范围锁死了，走到这里的都在根内
+    dataClasses: getDataClasses(),
   };
 }
 
@@ -261,6 +385,9 @@ const filesSpec: HandSpec<FilesContext> = {
   },
 
   validate(action, req, ctx) {
+    // 手层最后一道：凭据/dot 自己子树在动手之前就拒，闸门漏了也读不走（契约 8）。
+    const credential = credentialRefusal(action as FilesAction, ctx.root, req.path);
+    if (credential !== null) return { code: "bad_action" as const, text: credential };
     if (action === "list") return null;
     const p = relPath(ctx.root, req.path);
     if (typeof p !== "string" || p.trim() === "" || p === ".") {
@@ -399,8 +526,12 @@ const filesSpec: HandSpec<FilesContext> = {
 };
 
 /** 跑一次工作区文件动作。taskId 必须显式给或由会话身份给出（与练习手一致）。 */
-export async function runFilesHand(deps: HandDeps, req: HandRequest): Promise<HandOutcome> {
-  return runHandShell(deps, req, filesSpec);
+export async function runFilesHand(
+  deps: HandDeps,
+  req: HandRequest,
+  overrides?: HandRunOverrides,
+): Promise<HandOutcome> {
+  return runHandShell(deps, req, filesSpec, overrides);
 }
 
 export type { ListResult, MkdirResult, WriteResult };

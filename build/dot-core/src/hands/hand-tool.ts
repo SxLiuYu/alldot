@@ -14,7 +14,7 @@
  */
 
 import type { AgentToolLike, ToolResultLike } from "../plugin-api.ts";
-import type { HandOutcome, HandRequest } from "./hand.ts";
+import type { HandOutcome, HandRequest, HandRunOverrides } from "./hand.ts";
 import { DESKTOP_ACTIONS } from "./desktop.ts";
 import { BROWSER_ACTIONS } from "./browser.ts";
 
@@ -46,28 +46,33 @@ export const FEISHU_TOOL_NAME = "feishu";
 export const FEISHU_TOOL_DESCRIPTION = [
   "飞书日历：calendars 看我有哪几个日历；events 看某个日历某段时间的日程（默认未来 7 天）；",
   "create 建一条日程（要 summary、start、end，可选 calendar_id、description）；cancel 取消一条（要 event_id，从 events 里拿）。",
-  "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。看日历直接做；建日程会先出请示卡。",
+  "飞书消息（只读）：chats 列机器人能看到的群/会话（不用参数）；messages 按时间读某个群的聊天记录",
+  "（必填 chat_id——先跑 chats 拿 chat_id；可选 time_min/time_max、page_size、page_token、limit；默认最近 24 小时）。",
+  "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。只读动作直接做；建/取消日程会先出请示卡。",
 ].join("");
 
 export const EMAIL_TOOL_NAME = "email";
 
 export const EMAIL_TOOL_DESCRIPTION = [
-  "邮箱：list 列邮件（可选 folder、limit、unread_only）；read 按 uid 读正文（会标已读）；",
-  "send 发纯文本邮件（要 to、subject、body，只发一个收件人）。",
+  "邮箱：accounts 列出已配置的多个邮箱账号（不连接邮箱）；list 列邮件（可选 account、folder、limit、unread_only、since、before；since/before 用 YYYY-MM-DD）；",
+  "read 按 uid 读正文并返回附件文件名/大小/类型（默认标已读，peek=true 不标）；send 发纯文本邮件（要 to、subject、body，只发一个收件人）。",
+  "每个动作都能带 account（账号键/provider/label），不写用默认账号。",
   "读直接做；发邮件先出请示卡等人同意。凭据读 ~/.allbot/dot/email.json，读写分开设；没配就说未配置。",
 ].join("");
 
 export const EMAIL_TOOL_PARAMETERS = parametersFor(
-  ["list", "read", "send"],
-  "list/read 只读；send 发邮件（要人点）",
+  ["accounts", "list", "read", "send"],
+  "accounts/list/read 只读；send 发邮件（要人点）",
 );
 
 export const WECHAT_TOOL_DESCRIPTION = [
-  "操作这台电脑上的微信（真实微信窗口，靠界面自动化）：list 列会话（第一步就用它）；",
-  "messages 读当前会话正文；read 按名字读某个会话；open 按名字打开会话；",
-  "send 发一条文字（要 text，可选 to）；commit 把输入框里现成的草稿发出去；screenshot 截微信窗口；",
+  "操作这台电脑上的微信（真实微信窗口，靠界面自动化）：list 列当前可见会话；",
+  "chats 列历史库里的全部会话（只读，不用参数，第一步就用它）；",
+  "messages 读当前会话正文；read 按名字读某个会话；",
+  "history 按名字读历史记录（先跑 chats 拿名字；必填 name，可选 since/until——ISO 时间或秒级时间戳，limit 默认 200）；",
+  "open 按名字打开会话；send 发一条文字（要 text，可选 to）；commit 把输入框里现成的草稿发出去；screenshot 截微信窗口；",
   "status 是排错用的（要翻遍每个桌面找微信，实测 150 秒），不要拿它当第一步。",
-  "读的动作直接做；发消息会先出请示卡等人点同意。微信没开或窗口切不过来时会如实说干不了。",
+  "chats/history 走解密历史库，需要已解锁的密钥，没解锁会如实报错误；读的动作直接做；发消息会先出请示卡等人点同意。",
 ].join("");
 
 /** 三只手共用的参数表骨架；动作枚举各自不同。 */
@@ -131,12 +136,12 @@ export const DESKTOP_TOOL_PARAMETERS = parametersFor(
   "status/snapshot/screenshot 只读；app/click/type/key/scroll/move/wait/waitfor 是动作",
 );
 export const WECHAT_TOOL_PARAMETERS = parametersFor(
-  ["status", "list", "messages", "read", "open", "send", "commit", "screenshot"],
-  "status/list/messages/read/screenshot 只读；open 打开会话；send/commit 会发消息（要人点）",
+  ["status", "list", "chats", "messages", "read", "history", "open", "send", "commit", "screenshot"],
+  "status/list/chats/messages/read/history/screenshot 只读；chats 不用参数，history 必填 name（可选 since/until/limit）；open 打开会话；send/commit 会发消息（要人点）",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
-  ["calendars", "events", "create", "cancel"],
-  "calendars/events 只读；create 建日程、cancel 取消日程（都要人点）",
+  ["calendars", "events", "chats", "messages", "create", "cancel"],
+  "calendars/events/chats/messages 只读；messages 必填 chat_id；create 建日程、cancel 取消日程（都要人点）",
 );
 export const BROWSER_TOOL_PARAMETERS = parametersFor(
   BROWSER_ACTIONS,
@@ -148,7 +153,7 @@ export interface HandToolSpec {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
 }
 
 function asParams(value: unknown): Record<string, unknown> {

@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { listSteps, migrate } from "../ledger/index.ts";
+import { getArtifact, listApprovals, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { runExecHand, splitCommand } from "./exec.ts";
@@ -86,6 +86,32 @@ test("命令手：会执行代码的命令（node -e / node --test）要人批�
       assert.equal(out.ok, false, cmd);
       assert.equal(out.code, "awaiting_approval", `${cmd} 应该出请示卡`);
     }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("命令手：四类凭据自动同意开到 4 档仍出卡、卡留 pending（exec 端到端，N4）", async () => {
+  const f = fixture();
+  try {
+    f.config.approvals.auto_approve_max_tier = 4; // 故意开到上限
+    // 临时工作区里造 .aws/credentials 路径（A2 只认路径文本，不要求文件真存在），
+    // 不依赖真实用户目录，换机器/换用户也能跑。
+    const taskId = taskWithWorkspace(f, f.workspace);
+    const credPath = join(f.workspace, ".aws", "credentials").replaceAll("\\", "/");
+    mkdirSync(join(f.workspace, ".aws"), { recursive: true });
+    writeFileSync(credPath, "SECRET-DUMMY-CONTENT\n", "utf8");
+    // 靠 A2 的 dataClass 压住 autoMax；走完整手壳而非只调 judgeTier。
+    const out = await runExecHand(
+      { db: f.db.db, config: f.config },
+      { taskId, action: "run", params: { cmd: `cat "${credPath}"` } },
+    );
+    assert.equal(out.ok, false, out.text);
+    assert.equal(out.code, "awaiting_approval", `auto=4 时凭据读取仍要出卡：${out.text}`);
+    assert.equal(out.tier, 4);
+    assert.ok(out.approvalId !== null);
+    const card = listApprovals(f.db.db).find((a) => a.id === out.approvalId);
+    assert.ok(card && card.status === "pending", "auto=4 不能把凭据卡自动批掉");
   } finally {
     f.cleanup();
   }
@@ -606,6 +632,56 @@ test("命令手：管道接 sed -n 'A,Bp' 读取形态（第十二轮 rg | sed �
     assert.match(out.text, /2:2 乙/);
     assert.match(out.text, /3:3 丙/);
     assert.doesNotMatch(out.text, /4:4 丁/, "只留 2-3 行");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("命令手：第 2 档 exec 的步骤 args 里 snapshot=unavailable_exec，且 null 快照目标有 warn（2026-12-02）", async () => {
+  const f = fixture();
+  const workspace = f.workspace;
+  try {
+    // exec 手的 gateInput 不传 workspace，judge 自然判不到第 2 档（会落 workspace_unknown）；
+    // 这里注入一个返回第 2 档（handling="snapshot"）的 judge，验证 stepArgs 的账本口径：
+    // exec 改动面事前不可知，snapshot 必须写 unavailable_exec 而不是共享默认的 planned。
+    const taskId = taskWithWorkspace(f, workspace);
+    writeFileSync(join(workspace, "build.js"), "// 无副作用\n", "utf8");
+    const logs: Array<["info" | "warn" | "error", string]> = [];
+    const snapshotJudge = () => ({
+      tier: 2 as const,
+      reason: "测试放行（工作区内写）",
+      rule: "exec_workspace_write",
+      handling: "snapshot" as const,
+      sideEffect: "replayable" as const,
+      judgeNeeded: false,
+    });
+    const out = await runExecHand(
+      {
+        db: f.db.db,
+        config: f.config,
+        snapshotsRoot: join(workspace, ".snap"),
+        judge: snapshotJudge,
+        logger: (level, message) => logs.push([level, message]),
+      },
+      { taskId, action: "run", params: { cmd: "node build.js" } },
+    );
+    assert.equal(out.ok, true, out.text);
+    assert.equal(out.tier, 2, `注入 judge 应判第 2 档：${out.tier}/${out.rule}`);
+
+    const steps = listSteps(f.db.db, taskId);
+    assert.equal(steps.length, 1);
+    const argsRef = steps[0]?.args_ref;
+    assert.ok(argsRef, "第 2 档 exec 步骤必须有 args_ref");
+    const artifact = getArtifact(f.db.db, argsRef!);
+    assert.equal(artifact.found, true, "args artifact 应存在");
+    const parsed = JSON.parse(String(artifact.content)) as { snapshot?: string };
+    assert.equal(parsed.snapshot, "unavailable_exec", `args artifact snapshot=${parsed.snapshot}（应 unavailable_exec，不是 planned）`);
+
+    // 可观测性：snapshotTarget() 返回 null 时 hand.ts 必须打 warn，不能静默当拍过。
+    assert.ok(
+      logs.some(([level, message]) => level === "warn" && message.includes("快照目标为 null")),
+      `日志里没有 null 快照目标的 warn：${JSON.stringify(logs)}`,
+    );
   } finally {
     f.cleanup();
   }

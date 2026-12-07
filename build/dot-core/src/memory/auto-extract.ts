@@ -16,12 +16,49 @@ import type { MemoryStore, MemoryKind } from "./index.ts";
 // ── 偏好模式 ──────────────────────────────────────────────────────────────────
 
 const PREFERENCE_PATTERNS = [
-  { regex: /(?:以后|之后|今后|今后|总是|一直|每次|都要)\s*(.{4,60})/, kind: "user" as MemoryKind, label: "习惯" },
-  { regex: /(?:记得|记住|别忘了?)\s*(.{4,60})/, kind: "user" as MemoryKind, label: "提醒" },
-  { regex: /(?:不要|别|禁止|不允许|不许)\s*(.{4,60})/, kind: "user" as MemoryKind, label: "禁止" },
-  { regex: /(?:喜欢|偏好|习惯|希望)\s*(.{4,60})/, kind: "user" as MemoryKind, label: "偏好" },
-  { regex: /(?:下次|以后|今后)\s*(?:请|要|帮?)\s*(.{4,60})/, kind: "user" as MemoryKind, label: "请求" },
+  { regex: /(?:以后|之后|今后|今后|总是|一直|每次|都要)\s*(.{4,60})/, label: "习惯" },
+  { regex: /(?:记得|记住|别忘了?)\s*(.{4,60})/, label: "提醒" },
+  { regex: /(?:不要|别|禁止|不允许|不许)\s*(.{4,60})/, label: "禁止" },
+  { regex: /(?:喜欢|偏好|习惯|希望)\s*(.{4,60})/, label: "偏好" },
+  { regex: /(?:下次|以后|今后)\s*(?:请|要|帮?)\s*(.{4,60})/, label: "请求" },
 ];
+
+/**
+ * 强承诺词：说了「以后」「记住」「每次」这种话，就当长期偏好，不看它出现在几个任务里。
+ * 只列承诺意味的，不列「不要/别」——那些常常只是当前任务的临时约束。
+ */
+const EXPLICIT_USER_SPEECH = /(?:以后|之后|今后|总是|一直|每次|都要|记得|记住|别忘了?)/;
+
+/**
+ * B3/B4 的偏好入库口径（用户 2026-12-07 拍板）：
+ * - 用户明确说了（「以后」「记住」「每次」这类承诺词）立刻落 `user`，不管来自哪个任务。
+ * - 用户当面直接说的（非 `task:*` 来源）落 `user`。
+ * - 来源 `task:*` 且只是一句临时约束（如「不要改现有代码」）先落 `task`，
+ *   同一条偏好在 ≥2 个不同任务里重复出现才晋升 `user`。
+ */
+function preferenceKind(
+  store: MemoryStore,
+  content: string,
+  msg: string,
+  source: string,
+): MemoryKind {
+  if (EXPLICIT_USER_SPEECH.test(msg)) return "user";
+  if (!source.startsWith("task:")) return "user";
+  const key = normalizePreference(content);
+  const otherTasks = new Set(
+    store.all()
+      .filter((e) => (e.status ?? "active") === "active")
+      .filter((e) => e.source.startsWith("task:") && e.source !== source)
+      .filter((e) => normalizePreference(e.content) === key)
+      .map((e) => e.source),
+  );
+  return otherTasks.size >= 1 ? "user" : "task"; // 自己 + ≥1 个别的任务 = 跨 ≥2 个任务
+}
+
+/** 去掉 [标签] 前缀与空白/标点，用来判「同一条偏好跨任务重复」。 */
+function normalizePreference(content: string): string {
+  return content.replace(/^\[[^\]]+\]\s*/, "").replace(/[\s,.;:!?，。；：！？、]+/g, "").toLowerCase();
+}
 
 const TASK_KEYWORDS = /\b(?:python|node|js|ts|git|docker|npm|pip|api|sql|csv|json|pdf|excel|word|ppt|文件|数据库|部署|安装|配置|测试|脚本|爬虫|自动化|整理|归档|备份|监控|报警|推送|机器人)\b/gi;
 
@@ -57,10 +94,13 @@ export function autoExtract(store: MemoryStore, ctx: ExtractContext): number {
         const content = match[1].trim();
         if (content.length >= 4) {
           const scope = extractKeywords(msg);
-          store.add(pattern.kind, `[${pattern.label}] ${content}`, {
+          // B3/B4：说了「以后/记住/每次」的直接进 user；任务里的临时约束要先跨 ≥2 个任务重复。
+          const source = ctx.taskId ? `task:${ctx.taskId}` : "auto-extract";
+          const kind = preferenceKind(store, `[${pattern.label}] ${content}`, msg, source);
+          store.add(kind, `[${pattern.label}] ${content}`, {
             scope,
             confidence: 0.7,
-            source: ctx.taskId ? `task:${ctx.taskId}` : "auto-extract",
+            source,
           });
           count++;
         }

@@ -10,6 +10,7 @@ import {
   beginStep,
   endStep,
   getStep,
+  LEDGER_DDL,
   LEDGER_TABLES,
   migrate,
   missingTables,
@@ -525,6 +526,104 @@ test("events 查询：按 type/taskId 过滤并按 seq 升序，getEvent 取单�
     assert.equal(getEvent(t.db, b.seq)?.type, "matter_extracted");
     assert.equal(getEvent(t.db, 99999), null);
     assert.equal(verifyChain(t.db).ok, true, "查询不能破坏哈希链");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("events 查询：limit 可超过默认 200，不受固定 10000 上限截断", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    for (let i = 0; i < 201; i += 1) {
+      appendEvent(t.db, { type: "bulk", payload: { n: i } });
+    }
+    const rows = queryEvents(t.db, { type: "bulk", limit: 500 });
+    assert.equal(rows.length, 201);
+    assert.equal(rows[0]?.seq, 1);
+    assert.equal(rows[200]?.seq, 201);
+    assert.equal(verifyChain(t.db).ok, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ─── B8：task_kind 列 + ensureRuntimeColumns 幂等 ──
+
+test("migrate：SCHEMA_VERSION 保持 1，task_kind 列自动加上", () => {
+  const t = makeTempDb();
+  try {
+    const first = migrate(t.db);
+    assert.equal(first.to, 1, "SCHEMA_VERSION 保持 1");
+    // user_version 仍是 1
+    const uvRow = t.db.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
+    const uv = typeof uvRow?.user_version === "number" ? uvRow.user_version : 0;
+    assert.equal(uv, 1);
+
+    const cols = t.db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: string }>;
+    const hasTaskKind = cols.some((c) => c.name === "task_kind");
+    assert.ok(hasTaskKind, "tasks 表应有 task_kind 列");
+
+    // 新建任务 task_kind 应为 NULL（可空列，不是 NOT NULL）
+    const row = t.db
+      .prepare("SELECT task_kind FROM tasks LIMIT 1")
+      .get() as { task_kind: unknown } | undefined;
+    if (row) assert.strictEqual(row.task_kind, null);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("migrate：task_kind 加列重复跑不报错（ensureRuntimeColumns 幂等）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 再跑两次：都返回空 applied，不抛
+    const second = migrate(t.db);
+    assert.deepEqual(second.applied, []);
+    const third = migrate(t.db);
+    assert.deepEqual(third.applied, []);
+    assert.deepEqual(missingTables(t.db), []);
+
+    // 列仍在
+    const cols = t.db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: string }>;
+    assert.ok(cols.some((c) => c.name === "task_kind"));
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("ensureRuntimeColumns：user_version 已是 1 的旧库，启动时自动补 task_kind 列", () => {
+  const t = makeTempDb();
+  try {
+    // 手动建完整十二张表（user_version 故意设成 1），再删 task_kind 列模拟旧账本
+    t.db.exec(LEDGER_DDL);
+    t.db.exec("PRAGMA user_version = 1");
+
+    // 删 task_kind 列（SQLite 不支持 DROP COLUMN，重建 tasks 表即可）
+    t.db.exec(`
+      CREATE TABLE tasks_legacy AS SELECT * FROM tasks;
+      DROP TABLE tasks;
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, parent_id TEXT REFERENCES tasks(id),
+        intent TEXT NOT NULL, restated TEXT, declared_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('queued','running','awaiting_approval','paused','done','failed','cancelled')),
+        state_reason TEXT, blocked_on_json TEXT, milestone_id TEXT, plan_version INTEGER NOT NULL DEFAULT 1,
+        profile TEXT NOT NULL DEFAULT 'balanced', budget_tokens INTEGER, spent_tokens INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL, source_ref TEXT, run_epoch INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO tasks SELECT id, parent_id, intent, restated, declared_json, state, state_reason,
+        blocked_on_json, milestone_id, plan_version, profile, budget_tokens, spent_tokens, source,
+        source_ref, run_epoch, created_at, updated_at FROM tasks_legacy;
+      DROP TABLE tasks_legacy;
+    `);
+    assert.equal(getUserVersion(t.db), 1);
+    assert.ok(!(t.db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: string }>).some((c) => c.name === "task_kind"));
+
+    const res = migrate(t.db);
+    assert.deepEqual(res.applied, [], "旧库迁移 applied 应为空（走 from >= version 早退分支）");
+    const cols2 = t.db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: string }>;
+    assert.ok(cols2.some((c) => c.name === "task_kind"), "ensureRuntimeColumns 必须补上 task_kind 列");
   } finally {
     t.cleanup();
   }

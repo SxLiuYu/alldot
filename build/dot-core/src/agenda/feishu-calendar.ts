@@ -13,6 +13,8 @@ export interface FeishuRunResult {
   code?: string;
   text?: string;
   data?: unknown;
+  /** 飞书手壳返回的审批单 ID；请示卡阶段用来回填 agenda proposal。 */
+  approvalId?: string | null;
 }
 
 export interface FeishuHandLike {
@@ -21,6 +23,7 @@ export interface FeishuHandLike {
     action: string;
     params: Record<string, unknown>;
     toolCallId?: string;
+    forceManualApproval?: boolean;
     approval_detail?: {
       fields?: Array<{ label: string; value: string }>;
       question?: string;
@@ -84,6 +87,7 @@ export async function listBusy(
   for (let from = start; from < end; from += windowSec) {
     const to = Math.min(from + windowSec, end);
     let pageToken: string | undefined;
+    const seenTokens = new Set<string>();
     // 单页防护：飞书不会给无限页，加上限避免异常分页造成死循环。
     const maxPages = 100;
     for (let page = 0; page < maxPages; page++) {
@@ -122,8 +126,24 @@ export async function listBusy(
       const next = typeof data["page_token"] === "string" && data["page_token"] !== ""
         ? data["page_token"] as string
         : null;
-      if (data["has_more"] !== true || next === null || next === pageToken) break;
-      pageToken = next;
+      if (data["has_more"] === true && next === null) {
+        throw new Error("飞书忙闲查询失败：has_more=true 但没有 page_token");
+      }
+      const tokenAdvances = next !== null && next !== pageToken && !seenTokens.has(next);
+      if (next !== null) {
+        if (!tokenAdvances) throw new Error("飞书忙闲查询失败：分页 token 不前进");
+      } else if (data["has_more"] === true) {
+        throw new Error("飞书忙闲查询失败：分页结果被截断");
+      }
+      if (page === maxPages - 1 && (data["has_more"] === true || next !== null)) {
+        throw new Error(`飞书忙闲查询失败：分页超过 ${maxPages} 页上限`);
+      }
+      if (next !== null) {
+        seenTokens.add(next);
+        pageToken = next;
+      } else {
+        break;
+      }
     }
   }
   return out;

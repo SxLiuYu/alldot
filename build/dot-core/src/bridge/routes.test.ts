@@ -17,9 +17,11 @@ import {
   createTask,
   getApproval,
   getTask,
+  listApprovals,
   listMilestones,
   migrate,
   openLedger,
+  putArtifact,
   readTaskView,
   setTaskState,
   renderProgressCard,
@@ -29,6 +31,9 @@ import {
 import { planTask } from "../plan/index.ts";
 import { createReplyService, type ReplyFn } from "../reply/index.ts";
 import { ModelPoolError, type ModelComplete } from "../dispatch/local-worker.ts";
+import { judgeTier } from "../gate/judge.ts";
+import { getDataClasses, setDataClasses } from "../gate/types.ts";
+import { MemoryStore } from "../memory/index.ts";
 import {
   BRIDGE_ROUTE_BASE,
   createBridgeRouteHandler,
@@ -59,12 +64,16 @@ async function startHarness(
     notify?: (payload: { approval_id: string }) => Promise<{ status: number; body: unknown }>;
     /** /settings 读写的那份 config.json；不给就用 ~/.allbot/dot/config.json（测试别碰它）。 */
     configPath?: string;
+    /** /memory 读写的 memory.jsonl；不给就用 ~/.allbot/dot/memory.jsonl（测试别碰它）。 */
+    memoryPath?: string;
     /** 审批落定后的回调（自我优化流水线的入口）；测试里拿来核对有没有被叫、叫了几次。 */
     onApprovalDecided?: BridgeRouteDeps["onApprovalDecided"];
     /** 只回答通道的大脑实现；不给则 /reply 应回 503 reply_not_wired。 */
     reply?: BridgeRouteDeps["reply"];
     /** 拿到 harness 的 db 后现造的只回答实现（要真写账本的用例用它）。 */
     replyFactory?: (db: LedgerDb) => BridgeRouteDeps["reply"];
+    /** 仅测试用：替换部署实现，验证 /deploy 的崩溃边界。 */
+    deployFn?: BridgeRouteDeps["deployFn"];
   } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-bridge-routes-"));
@@ -101,9 +110,11 @@ async function startHarness(
     minFreeMb: 800,
     notify: opts.notify,
     ...(opts.configPath === undefined ? {} : { configPath: opts.configPath }),
+    ...(opts.memoryPath === undefined ? {} : { memoryPath: opts.memoryPath }),
     ...(opts.onApprovalDecided === undefined ? {} : { onApprovalDecided: opts.onApprovalDecided }),
     ...(opts.reply === undefined ? {} : { reply: opts.reply }),
     ...(opts.replyFactory === undefined ? {} : { reply: opts.replyFactory(db) }),
+    ...(opts.deployFn === undefined ? {} : { deployFn: opts.deployFn }),
   };
   const handler = createBridgeRouteHandler(deps);
   const server: Server = createServer((req, res) => {
@@ -157,6 +168,39 @@ async function call(
   });
   const text = await res.text();
   return { status: res.status, json: text === "" ? {} : (JSON.parse(text) as Record<string, any>) };
+}
+
+/** 阶段 C：造一张 agenda 暂停任务 + v1 提案；state 为 none 时也能显式 retry_create。 */
+function makeAgendaRetryTask(
+  h: Harness,
+  opts: { executionState?: "none" | "uncertain"; calendarId?: string; status?: "draft" | "needs_review" } = {},
+): { taskId: string; proposalId: string; artifactHash: string; matterKey: string } {
+  const executionState = opts.executionState ?? "none";
+  const calendarId = opts.calendarId ?? "cal_v1";
+  const task = createTask(h.db, {
+    intent: "处理周会邮件", source: "proactive", state: "paused",
+    declared: { kind: "agenda", source_event_id: "sev_retry" },
+  });
+  h.db.prepare("INSERT INTO agenda_sources (id, trigger_id, source_key, content_hash, kind, status, task_id, body_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    "sev_retry", "trg_retry", "email:INBOX:retry", "hash_retry", "email", "dispatched", task.id, "body_retry", "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z",
+  );
+  const proposalId = `spp_retry_${task.id}`;
+  const oldProposal = {
+    id: proposalId, sourceEventId: "sev_retry", matterId: "m_retry", action: "create",
+    summary: "项目周会", calendarId, start: "2026-12-03T06:00:00.000Z",
+    end: "2026-12-03T06:30:00.000Z", description: "alldot:source=sev_retry", reason: "时间合法且无冲突",
+  };
+  const artifactHash = putArtifact(h.db, JSON.stringify(oldProposal)).hash;
+  const matterKey = `m_retry_${task.id}`;
+  h.db.prepare(`INSERT INTO agenda_proposals (id, source_id, task_id, matter_key, status, artifact_hash, calendar_id, execution_state, last_error, version, start_minute, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    proposalId, "sev_retry", task.id, matterKey, opts.status ?? "draft", artifactHash, calendarId,
+    executionState, "", 1, "2026-12-03T06:00", "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z",
+  );
+  h.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({
+    kind: "agenda", source_event_id: "sev_retry", proposal_id: proposalId,
+  }), task.id);
+  return { taskId: task.id, proposalId, artifactHash, matterKey };
 }
 
 test("桥 token：没给 401；deps 里 token 为 null 时 503；非本路由 404", async () => {
@@ -323,6 +367,26 @@ test("健康检查与参数校验", async () => {
     assert.equal(mapAnswerToDecision("拒绝"), "rejected");
     assert.equal(mapAnswerToDecision("2"), "rejected");
     assert.equal(mapAnswerToDecision("再想想"), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST /tasks：source=delegate 直接 400 bad_source；不传 source 仍落 dsbot", async () => {
+  const h = await startHarness();
+  try {
+    const rejected = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks`, {
+      intent: "外部伪装成后台子任务",
+      source: "delegate",
+      parent_id: "some_parent",
+    });
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.json.error, "bad_source");
+
+    const created = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks`, { intent: "普通外部任务" });
+    assert.equal(created.status, 201);
+    const row = getTask(h.db, created.json.task_id as string);
+    assert.equal(row?.source, "dsbot");
   } finally {
     await h.cleanup();
   }
@@ -602,6 +666,40 @@ test("POST /tasks/<id>/resume：暂停中的任务能重新排队，别的状态
   }
 });
 
+test("POST /tasks/<id>/resume：execution_state=none 的 agenda 显式 retry_create 也建新版本审批，v2 审批可决定 200", async () => {
+  const h = await startHarness();
+  try {
+    const made = makeAgendaRetryTask(h, { executionState: "none" });
+    const resumed = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks/${made.taskId}/resume`, {
+      retry_create: true, reason: "确认还没建，明确重试",
+    });
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.json.retry_create, true);
+    assert.notEqual(resumed.json.new_proposal_id, made.proposalId);
+    assert.equal(getTask(h.db, made.taskId)?.state, "queued");
+
+    const approvalId = String(resumed.json.approval_id);
+    const approval = getApproval(h.db, approvalId);
+    assert.ok(approval !== null);
+    assert.equal(approval.status, "pending");
+    const detail = JSON.parse(approval.detail_json) as Record<string, unknown>;
+    assert.equal((detail["params"] as Record<string, unknown>)["calendar_id"], "cal_v1");
+    const picked = JSON.parse(approval.detail_json)["args"] as Record<string, unknown>;
+    assert.equal((picked["params"] as Record<string, unknown>)["calendar_id"], "cal_v1");
+
+    const decided = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/approvals/${approvalId}/decide`, {
+      decision: "approved", decided_by: "feishu",
+    });
+    assert.equal(decided.status, 200, `v2 审批必须能决定：${JSON.stringify(decided.json)}`);
+    assert.equal(decided.json.changed, true);
+    assert.equal(getApproval(h.db, approvalId)?.status, "approved");
+    const proposals = listApprovals(h.db, { task_id: made.taskId }).filter((a) => a.status === "pending");
+    assert.equal(proposals.length, 0, "v2 审批决定后不应再冒出 v3 待审批");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("审批落定会回调 onApprovalDecided（自我优化靠它接着生成补丁），幂等的第二次不叫", async () => {
   const seen: Array<{ approvalId: string; decision: string }> = [];
   const h = await startHarness({
@@ -718,6 +816,254 @@ test("POST /reply：缺 intent → 400 bad_intent；未注入 → 503 reply_not_
     assert.equal(timeout.json.status, 504);
     assert.ok((timeout.json.message as string).includes("55 秒"));
   } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST /deploy 部署实现抛错：回 500 deploy_crashed（带 patch_id），不是 internal_error", async () => {
+  const h = await startHarness({
+    deployFn: () => {
+      throw new Error("注入：部署炸了");
+    },
+  });
+  try {
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/deploy`, { patch_id: "prop_crash_1" });
+    assert.equal(res.status, 500);
+    assert.equal(res.json.error, "deploy_crashed");
+    assert.equal(res.json.patch_id, "prop_crash_1");
+    assert.notEqual(res.json.error, "internal_error");
+    assert.ok((res.json.message as string).includes("部署炸了"));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST /deploy 回滚失败：回 409 且响应带 rollback 明细", async () => {
+  const h = await startHarness({
+    deployFn: () => ({
+      ok: false,
+      reason: "部署后测试没过：注入；回滚未完成：1 个文件写不回去（build/dot-core/src/x.ts），备份目录 /tmp/bk 可手工恢复",
+      rule: "checks_failed",
+      patchId: "prop_rb_fail",
+      backupDir: "/tmp/bk",
+      files: ["build/dot-core/src/x.ts"],
+      checks: { ok: false, detail: "注入：测试红" },
+      reloadRequested: false,
+      rollback: {
+        ok: false,
+        restored: [],
+        failed: [{ path: "build/dot-core/src/x.ts", error: "EISDIR" }],
+      },
+    }),
+  });
+  try {
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/deploy`, { patch_id: "prop_rb_fail" });
+    assert.equal(res.status, 409);
+    assert.equal(res.json.rule, "checks_failed");
+    assert.equal(res.json.rollback.ok, false);
+    assert.equal(res.json.rollback.failed[0].path, "build/dot-core/src/x.ts");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+// ── 第二波 B11-B13：取消乱码、审批 note、记忆列表、四个数据开关 ──────────────
+
+test("POST /tasks/<id>/cancel：reason 带 U+FFFD 乱码 → 400 bad_encoding（照建任务那条）", async () => {
+  const h = await startHarness();
+  try {
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks/${h.taskId}/cancel`, { reason: "不要删我\ufffd的照片" });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, "bad_encoding");
+    assert.ok((res.json.message as string).includes("UTF-8"));
+    // 任务没被取消
+    assert.equal(getTask(h.db, h.taskId)?.state, "awaiting_approval");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST /approvals/<id>/decide：note 透传写进 decision_note（B10 只加断言，不改代码）", async () => {
+  const h = await startHarness();
+  try {
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/approvals/${h.approvalId}/decide`, {
+      decision: "approved",
+      note: "界面同意",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.changed, true);
+    const row = getApproval(h.db, h.approvalId);
+    assert.equal(row?.decision_note, "界面同意");
+    const ev = h.db.prepare("select payload_json from events where type = 'approval_decided' and task_id = ? order by seq desc limit 1").get(h.taskId) as { payload_json: string } | undefined;
+    assert.ok(ev && JSON.parse(ev.payload_json).note === "界面同意");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /memory 与 DELETE /memory/<id>：列表可读、删一条后落盘生效（B12）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-memory-route-"));
+  const memPath = join(dir, "memory.jsonl");
+  // 用另一只 store 预置数据；handler 构造时读一次，之后读写都从磁盘重读。
+  const store = new MemoryStore(memPath);
+  const a = store.add("user", "测试记忆甲", { scope: ["甲"] });
+  const b = store.add("task", "测试记忆乙", { scope: ["乙"] });
+  const h = await startHarness({ memoryPath: memPath });
+  try {
+
+    const list = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/memory`);
+    assert.equal(list.status, 200);
+    assert.equal(list.json.ok, true);
+    const ids = (list.json.memories as Array<{ id: string }>).map((m) => m.id);
+    assert.deepEqual(ids.sort(), [a.id, b.id].sort());
+
+    const del = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/memory/${encodeURIComponent(b.id)}`);
+    assert.equal(del.status, 200);
+    assert.equal(del.json.ok, true);
+    // 重新读一份，确认落盘真的少一条
+    assert.equal(new MemoryStore(memPath).all().some((m) => m.id === b.id), false);
+    assert.equal(new MemoryStore(memPath).all().some((m) => m.id === a.id), true);
+
+    const miss = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/memory/mem_nope`);
+    assert.equal(miss.status, 404);
+    assert.equal(miss.json.error, "memory_not_found");
+    rmSync(dir, { recursive: true, force: true });
+  } finally {
+    setDataClasses(undefined);
+    await h.cleanup();
+  }
+});
+
+const LOGIN_DATA = "C:/Users/user/AppData/Local/Microsoft/Edge/User Data/Default/Login Data";
+
+// 回归：handler 构造后另一只 store（工人用的那种）写了新记忆，界面删旧条目时
+// 不能拿启动快照整文件覆写，把新写的那条丢掉；新写的那条也必须能删。
+test("GET/DELETE /memory：handler 构造后另一实例写的记忆不丢、也能删（并发写回归）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-memory-route-race-"));
+  const memPath = join(dir, "memory.jsonl");
+  const store = new MemoryStore(memPath);
+  const oldA = store.add("user", "旧的甲", { scope: ["甲"] });
+  const oldB = store.add("task", "旧的乙", { scope: ["乙"] });
+  const h = await startHarness({ memoryPath: memPath });
+  try {
+    // 工人那只在 handler 构造之后写一条。
+    const c = store.add("task", "启动后新写的丙", { scope: ["丙"] });
+
+    const list = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/memory`);
+    assert.equal(list.status, 200);
+    const ids = (list.json.memories as Array<{ id: string }>).map((m) => m.id);
+    assert.ok(ids.includes(c.id), "GET 必须看到构造后新写的条目");
+
+    // 删旧条目后，新写的丙必须还在。
+    const del = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/memory/${encodeURIComponent(oldA.id)}`);
+    assert.equal(del.status, 200);
+    const onDisk = new MemoryStore(memPath).all();
+    assert.equal(onDisk.some((m) => m.id === oldA.id), false);
+    assert.equal(onDisk.some((m) => m.id === oldB.id), true);
+    assert.equal(onDisk.some((m) => m.id === c.id), true, "删旧条目不能把启动后新写的记忆整份覆写掉");
+
+    // 新写的那条本身也要能删（旧快照会 404）。
+    const delNew = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/memory/${encodeURIComponent(c.id)}`);
+    assert.equal(delNew.status, 200);
+    assert.equal(new MemoryStore(memPath).all().some((m) => m.id === c.id), false);
+  } finally {
+    setDataClasses(undefined);
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 回归：工人持有的那只 store 内存里还有界面删掉的条目。工人下次 add 时必须先对齐
+// 磁盘当前内容，不能拿旧快照整文件覆写，把界面删掉的记忆写回复活（用户价值 B12）。
+test("界面删记忆后工人再写：被删条目不许复活", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-memory-revive-"));
+  const memPath = join(dir, "memory.jsonl");
+  try {
+    // 工人那只 store，先载入三条（含稍后界面要删的一条）。
+    const worker = new MemoryStore(memPath);
+    const toDelete = worker.add("user", "界面要删的", { scope: ["删"] });
+    const keep = worker.add("task", "保留的", { scope: ["留"] });
+    assert.equal(worker.count(), 2);
+
+    // 界面那只 store：删掉其中一条，落盘只剩 keep。
+    const ui = new MemoryStore(memPath);
+    assert.equal(ui.remove(toDelete.id), true);
+    assert.equal(new MemoryStore(memPath).all().some((m) => m.id === toDelete.id), false);
+
+    // 工人用自己过期的内存快照再 add 一条；写前必须对齐磁盘，不能把 toDelete 写回。
+    const next = worker.add("task", "下一个任务完成写的", { scope: ["新"] });
+    const onDisk = new MemoryStore(memPath).all();
+    const ids = onDisk.map((m) => m.id);
+    assert.equal(ids.includes(toDelete.id), false, "界面删掉的记忆不许被工人下次写复活");
+    assert.equal(ids.includes(keep.id), true);
+    assert.equal(ids.includes(next.id), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function loginDataVerdict(): ReturnType<typeof judgeTier> {
+  return judgeTier({
+    tool: "files", action: "read", args: { path: LOGIN_DATA }, target: LOGIN_DATA,
+    workspace: "C:/Users/user", inWorkspace: true,
+  });
+}
+
+test("GET|POST /data-classes：GET 回读四键、POST 写回校验 + 同进程 judgeTier 立即按新值判（B13）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-dataclasses-"));
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, JSON.stringify({ practice: { root: null } }), "utf8");
+  const h = await startHarness({ configPath });
+  try {
+    setDataClasses(undefined); // 复位模块态，测试之间不互相污染
+    const before = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/data-classes`);
+    assert.equal(before.status, 200);
+    assert.equal(before.json.ok, true);
+    assert.deepEqual(before.json.data_classes, {
+      credential: "ask", browser_session: "ask", chat_db: "ask", trading_account: "ask",
+    });
+
+    // 非法键 / 非法值都 400
+    const badKey = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/data-classes`, { data_classes: { credentail: "ask" } });
+    assert.equal(badKey.status, 400);
+    const badValue = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/data-classes`, { data_classes: { chat_db: "yes" } });
+    assert.equal(badValue.status, 400);
+
+    // 拨 browser_session 为 allow：写回文件 + 同进程立刻生效（不能只断 GET 回读）
+    const off = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/data-classes`, {
+      data_classes: { browser_session: "allow" },
+    });
+    assert.equal(off.status, 200, JSON.stringify(off.json));
+    assert.equal(off.json.data_classes.browser_session, "allow");
+    const after = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/data-classes`);
+    assert.equal(after.json.data_classes.browser_session, "allow");
+    const saved = JSON.parse(readFileSync(configPath, "utf8")) as { data_classes?: Record<string, string> };
+    assert.equal(saved.data_classes?.browser_session, "allow", "要真的写进 config.json");
+    assert.deepEqual(getDataClasses(), after.json.data_classes, "POST 成功后同进程模块态要跟着变");
+    const allowVerdict = loginDataVerdict();
+    assert.ok(allowVerdict.tier <= 2, `allow 后 Login Data 应显式放行，实际 ${allowVerdict.tier}/${allowVerdict.rule}`);
+
+    // 改严：allow → ask，PASS 后不重启、判档立即变 4 档
+    const ask = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/data-classes`, {
+      data_classes: { browser_session: "ask" },
+    });
+    assert.equal(ask.status, 200);
+    assert.equal(getDataClasses().browser_session, "ask");
+    const askVerdict = loginDataVerdict();
+    assert.equal(askVerdict.tier, 4, `改回 ask 后应弹卡，实际 ${askVerdict.tier}/${askVerdict.rule}`);
+    assert.equal(askVerdict.handling, "ask");
+
+    // 再改严到 off：6 档直接拒
+    const off2 = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/data-classes`, {
+      data_classes: { browser_session: "off" },
+    });
+    assert.equal(off2.status, 200);
+    const denyVerdict = loginDataVerdict();
+    assert.equal(denyVerdict.tier, 6);
+    assert.equal(denyVerdict.handling, "deny");
+  } finally {
+    setDataClasses(undefined);
+    rmSync(dir, { recursive: true, force: true });
     await h.cleanup();
   }
 });

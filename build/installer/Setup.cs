@@ -11,6 +11,7 @@
 //   5. 完成（可选启动）
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -18,6 +19,7 @@ using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace AlldotInstaller
@@ -307,7 +309,7 @@ namespace AlldotInstaller
                 "    }\n" +
                 "  }\n" +
                 "}";
-            File.WriteAllText(Path.Combine(allbotDir, "allbot.json"), allbotJson, Encoding.UTF8);
+            MergeAndWriteConfig(Path.Combine(allbotDir, "allbot.json"), allbotJson);
 
             // config.json — dot-core 配置
             // practice.root 才是最小那只手认的字段（顶层 workspace 是旧写法，
@@ -319,7 +321,148 @@ namespace AlldotInstaller
                 "  \"practice\": { \"root\": \"" + _workspace.Replace("\\", "\\\\") + "\" },\n" +
                 "  \"context\": { \"context_window\": 131072, \"autocompact_enabled\": true, \"microcompact_enabled\": true, \"microcompact_threshold_tokens\": 24000 }\n" +
                 "}";
-            File.WriteAllText(Path.Combine(dotDir, "config.json"), dotJson, Encoding.UTF8);
+            MergeAndWriteConfig(Path.Combine(dotDir, "config.json"), dotJson);
+        }
+
+        // 配置写入：已有文件先备份成 .bak-<时间戳>-<序号>，再深合并。
+        // 规则：对象逐层合并；已有文件的 gateway/channels/其它 provider 原样保留；
+        // 唯一例外是模板里 models.providers.local 的非空 baseUrl/apiKey/model，
+        // 那是用户刚在向导里填的，必须覆盖同名旧值（浅合并时会被旧文件整体盖掉）。
+        private static void MergeAndWriteConfig(string path, string templateJson)
+        {
+            var serializer = new JavaScriptSerializer();
+            // JavaScriptSerializer 的反序列化结果用不区分大小写的字典包装，
+            // 这里统一大小写，避免 "Models" 与 "models" 被当成两个键。
+            var template = serializer.DeserializeObject(templateJson) as Dictionary<string, object>;
+            if (template == null)
+            {
+                File.WriteAllText(path, templateJson, Encoding.UTF8);
+                return;
+            }
+
+            var merged = ToCaseless(template);
+
+            if (!File.Exists(path))
+            {
+                File.WriteAllText(path, templateJson, Encoding.UTF8);
+                return;
+            }
+
+            // 备份原文件：时间戳带毫秒，再加序号兜底，避免同一毫秒/同一秒重装撞名。
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+            var bakPath = path + ".bak-" + stamp;
+            for (var i = 1; File.Exists(bakPath); i++)
+                bakPath = path + ".bak-" + stamp + "-" + i;
+            File.Copy(path, bakPath, true);
+
+            // 已有文件覆盖模板同名键（递归），保留未知字段。
+            try
+            {
+                var existing = serializer.DeserializeObject(File.ReadAllText(path, Encoding.UTF8))
+                    as Dictionary<string, object>;
+                if (existing != null)
+                    DeepMergeInto(merged, ToCaseless(existing));
+            }
+            catch (Exception)
+            {
+                // 已有文件不是合法 JSON：备份已经留好，按模板写回
+                File.WriteAllText(path, serializer.Serialize(merged), Encoding.UTF8);
+                return;
+            }
+
+            // 最后把向导新填的 local 三字段写回（非空才覆盖），防止被旧文件压回去。
+            ApplyWizardLocal(merged, template);
+
+            File.WriteAllText(path, serializer.Serialize(merged), Encoding.UTF8);
+        }
+
+        // 把 JavaScriptSerializer 产出的字典（大小写敏感）转成不区分大小写的字典，
+        // 数组里的对象也要转，保证后续合并能命中同名键。
+        private static Dictionary<string, object> ToCaseless(Dictionary<string, object> src)
+        {
+            var dst = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in src)
+                dst[kv.Key] = ConvertNode(kv.Value);
+            return dst;
+        }
+
+        private static object ConvertNode(object value)
+        {
+            var dict = value as Dictionary<string, object>;
+            if (dict != null) return ToCaseless(dict);
+            var list = value as object[];
+            if (list != null)
+            {
+                var arr = new object[list.Length];
+                for (var i = 0; i < list.Length; i++) arr[i] = ConvertNode(list[i]);
+                return arr;
+            }
+            return value;
+        }
+
+        // dst 为底，把 src 的键递归写进去：两边都是对象时逐层合并，
+        // 否则 src 整体覆盖 dst。数组按标量整体替换（不做按索引拼接）。
+        private static void DeepMergeInto(Dictionary<string, object> dst, Dictionary<string, object> src)
+        {
+            foreach (var kv in src)
+            {
+                object existing;
+                var sub = kv.Value as Dictionary<string, object>;
+                if (sub != null && dst.TryGetValue(kv.Key, out existing) && existing is Dictionary<string, object>)
+                {
+                    DeepMergeInto((Dictionary<string, object>)existing, sub);
+                }
+                else
+                {
+                    dst[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        // 只取模板 models.providers.local 下的 baseUrl/apiKey/model，
+        // 非空才覆盖同名旧值；local 下的其它字段和别的 provider 不动。
+        private static void ApplyWizardLocal(Dictionary<string, object> merged, Dictionary<string, object> template)
+        {
+            Dictionary<string, object> models, providers, local;
+            if (!TryGetMap(template, "models", out models) ||
+                !TryGetMap(models, "providers", out providers) ||
+                !TryGetMap(providers, "local", out local))
+                return;
+
+            Dictionary<string, object> mergedModels, mergedProviders, mergedLocal;
+            object mergedLocalObj;
+            if (!TryGetMap(merged, "models", out mergedModels) ||
+                !TryGetMap(mergedModels, "providers", out mergedProviders))
+                return;
+            if (!mergedProviders.TryGetValue("local", out mergedLocalObj) ||
+                !(mergedLocalObj is Dictionary<string, object>))
+            {
+                mergedLocal = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                mergedProviders["local"] = mergedLocal;
+            }
+            else
+            {
+                mergedLocal = (Dictionary<string, object>)mergedLocalObj;
+            }
+
+            foreach (var key in new[] { "baseUrl", "apiKey", "model" })
+            {
+                object val;
+                if (local.TryGetValue(key, out val) && val is string && !string.IsNullOrEmpty((string)val))
+                    mergedLocal[key] = val;
+            }
+        }
+
+        private static bool TryGetMap(Dictionary<string, object> obj, string key, out Dictionary<string, object> map)
+        {
+            object val;
+            if (obj != null && obj.TryGetValue(key, out val) && val is Dictionary<string, object>)
+            {
+                map = (Dictionary<string, object>)val;
+                return true;
+            }
+            map = null;
+            return false;
         }
 
         private void CopyAppFiles()
@@ -368,12 +511,12 @@ namespace AlldotInstaller
                 Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "alldot");
             Directory.CreateDirectory(startMenu);
 
-            CreateShortcut(Path.Combine(desktop, "alldot.lnk"), uiExe, _installDir);
-            CreateShortcut(Path.Combine(startMenu, "alldot.lnk"), uiExe, _installDir);
-            CreateShortcut(Path.Combine(startMenu, "卸载 alldot.lnk"), Assembly.GetExecutingAssembly().Location, _installDir);
+            CreateShortcut(Path.Combine(desktop, "alldot.lnk"), uiExe, _installDir, "");
+            CreateShortcut(Path.Combine(startMenu, "alldot.lnk"), uiExe, _installDir, "");
+            CreateShortcut(Path.Combine(startMenu, "卸载 alldot.lnk"), Assembly.GetExecutingAssembly().Location, _installDir, "--uninstall");
         }
 
-        private static void CreateShortcut(string path, string target, string workDir)
+        private static void CreateShortcut(string path, string target, string workDir, string args)
         {
             // Use PowerShell to create shortcut (avoid COM dependency)
             var ps = string.Format(@"
@@ -381,7 +524,8 @@ $WshShell = New-Object -ComObject WScript.Shell
 $shortcut = $WshShell.CreateShortcut('{0}')
 $shortcut.TargetPath = '{1}'
 $shortcut.WorkingDirectory = '{2}'
-$shortcut.Save()", path, target, workDir);
+$shortcut.Arguments = '{3}'
+$shortcut.Save()", path, target, workDir, args);
             Process.Start(new ProcessStartInfo
             {
                 FileName = "powershell",

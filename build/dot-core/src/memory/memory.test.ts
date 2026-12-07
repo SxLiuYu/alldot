@@ -102,3 +102,109 @@ test("memory：confidence 影响排序", () => {
     f.cleanup();
   }
 });
+
+test("memory：profile kind 能存能列能重加载", () => {
+  const f = fixture();
+  try {
+    f.store.add("profile", "用户叫小明，在上海工作", { scope: ["小明", "上海"], source: "user-said" });
+    f.store.add("profile", "用 ThinkPad 做主力开发机", { scope: ["ThinkPad"], source: "user-said" });
+    f.store.add("task", "profile 之外的一条", { source: "t-1" });
+
+    assert.equal(f.store.listByKind("profile").length, 2);
+    assert.equal(f.store.listByKind("user").length, 0);
+    // 重新打开 store 仍能读到
+    const store2 = new MemoryStore((f.store as unknown as { "path": string })["path"]);
+    assert.equal(store2.listByKind("profile").length, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：remove 能删且自动落盘，删不到返回 false", () => {
+  const f = fixture();
+  try {
+    const path = (f.store as unknown as { "path": string })["path"];
+    const e1 = f.store.add("user", "偏好中文", { source: "user-said" });
+    f.store.add("user", "偏好暗色", { source: "user-said" });
+
+    assert.equal(f.store.remove("no-such-id"), false);
+    assert.equal(f.store.remove(e1.id), true);
+    assert.equal(f.store.count(), 1);
+
+    // 重新打开文件确认落盘
+    const store2 = new MemoryStore(path);
+    assert.equal(store2.count(), 1);
+    assert.equal(store2.all()[0]?.content, "偏好暗色");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：userPreferences 按置信度排序，[禁止]+task: 来源降权", () => {
+  const f = fixture();
+  try {
+    // 置信度 0.7 的普通用户偏好
+    f.store.add("user", "默认用中文回复", { confidence: 0.7, source: "user-said" });
+    // 置信度 0.9 的 [禁止] 且来源 task:* → 应被降权排在后面
+    f.store.add("user", "[禁止] 不要自动跑 shell 命令", { confidence: 0.9, source: "task:t-1" });
+    // 置信度 0.6 但显式说过的禁止来源 auto-extract → 不降权（task:* 门槛）
+    f.store.add("user", "[禁止] 别发邮件打扰我", { confidence: 0.6, source: "auto-extract" });
+
+    const prefs = f.store.userPreferences();
+    assert.equal(prefs.length, 3);
+    // 被降权的那条应排最后
+    assert.equal(prefs[2].content, "[禁止] 不要自动跑 shell 命令");
+    // 前两条谁排第一看置信度，"默认用中文回复" 置信度 0.7、"[禁止] 别发邮件" 置信度 0.6
+    assert.equal(prefs[0].content, "默认用中文回复");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：status=superseded 与 valid_until 缺省时按 active 算且不过滤", () => {
+  const f = fixture();
+  try {
+    // 新字段读不到缺省仍能算 active，不会被 userPreferences 过滤掉
+    f.store.add("user", "偏好中文", { confidence: 0.8, source: "s1" });
+    // valid_until 过期的那条应被过滤
+    f.store.add("user", "过期偏好", { confidence: 1.0, source: "s2", valid_until: "2000-01-01T00:00:00Z" });
+    // status 显式 superseded 的应被过滤
+    f.store.add("user", "被取代的偏好", { confidence: 1.0, source: "s3", status: "superseded" });
+
+    const prefs = f.store.userPreferences();
+    assert.equal(prefs.length, 1);
+    assert.equal(prefs[0].content, "偏好中文");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：界面删条目后工人整理 replaceAll 不复活已删记忆（R2/M1）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-replaceall-"));
+  try {
+    const memPath = join(dir, "memory.jsonl");
+    // 工人单例：先用旧快照载入两条（含稍后被界面删的那条）。
+    const worker = new MemoryStore(memPath);
+    const doomed = worker.add("user", "以后都用中文回复", { scope: ["回复"] });
+    const keep = worker.add("task", "保留的", { scope: ["留"] });
+
+    // 另一进程（界面）删掉 doomed，落盘只留 keep。
+    const ui = new MemoryStore(memPath);
+    assert.equal(ui.remove(doomed.id), true);
+
+    // dream 整理：调用点先 reload 对齐磁盘，再 consolidate 后整份写回（24h 分支的等价形态）。
+    worker.reload();
+    worker.replaceAll(worker.all());
+
+    const onDisk = new MemoryStore(memPath).all();
+    const ids = onDisk.map((e) => e.id);
+    assert.equal(ids.includes(doomed.id), false, "界面删掉的条目不许被整理写回复活");
+    assert.equal(ids.includes(keep.id), true, "别的条目不能丢");
+    // 注入前 reload 后，工人单例也不该再把删掉的偏好塞回工人提示词。
+    worker.reload();
+    const ctx = buildMemoryContext(worker, "回复用户");
+    assert.equal(ctx.includes("以后都用中文回复"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -6,7 +6,7 @@
 
 本轮不改模型，不改变本机运行架构，不接国外商户，不开启或测试任何飞书/股票推送，不把真凭据写进仓库。实现由 `hy4flash-free` 子助手完成；测试、类型检查和门禁由工作流按固定命令执行。
 
-基线：HEAD `e8e431f`（`git rev-parse --short HEAD` 实测一致）。干净基线独立复核（`git worktree add /tmp/dot-baseline e8e431f` 后跑 `node build/tools/run-tests.mjs`）为 846 项、845 通过、1 失败（approval-watch 测试中 age=未知），详见 `docs/外部依赖待补清单.md:3`，基线不是全绿；当前工作区同命令复跑为 947/947（含复审修复与真实 Python helper 的本地假 IMAP/SMTP 测试）。TypeScript 检查通过。「六项服务在跑」无法从仓库核验：`build/tools/stack.example.json` 只有 5 个健康端点，仓库内没有生效的 `stack.json`，标为未验证。全历史有效任务完成率 58.3%、近三天 78.4% 只在本方案出现，本轮未复算，标为未验证；两者是不同时间窗，不能直接当成同口径提升。
+基线：HEAD `e8e431f`（`git rev-parse --short HEAD` 实测一致）。干净基线独立复核（`git worktree add /tmp/dot-baseline e8e431f` 后跑 `node build/tools/run-tests.mjs`）为 846 项、845 通过、1 失败（approval-watch 测试中 age=未知），详见 `docs/外部依赖待补清单.md:3`，基线不是全绿；当前工作区同命令复跑为 960/960（含复审修复与真实 Python helper 的本地假 IMAP/SMTP 测试）。TypeScript 检查通过。「六项服务在跑」无法从仓库核验：`build/tools/stack.example.json` 只有 5 个健康端点，仓库内没有生效的 `stack.json`，标为未验证。全历史有效任务完成率 58.3%、近三天 78.4% 只在本方案出现，本轮未复算，标为未验证；两者是不同时间窗，不能直接当成同口径提升。
 
 ## 路径约定
 

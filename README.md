@@ -178,6 +178,36 @@ alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手
 
 真 ZCode 探测可用 `ZCODE_CJS`、`ZCODE_EXE`、`ZCODE_NODE` 指定；没有二进制时无需任何额外配置。进程与端口由 `stack-ctl.mjs` 统一管理，详见 `docs/运行拓扑与启动顺序.md`。
 
+### 接入 ZCode / 其他 MCP 客户端
+
+桥（8799）暴露了 `POST /mcp`（streamable-http），五个工具 `brain_task / brain_status / brain_answer / brain_cancel / brain_reply`。ZCode 0.18.3 原生支持 `mcp.servers.<name>` 下的 HTTP 服务器配置，不需要本地转接。
+
+**可直接复制的配置片段**——放到 `~/.zcode/cli/config.json` 或工作区 `.zcode/config.json` 的顶层 `mcp.servers` 下（**必须放 `mcp.servers`，不能放顶层 `mcpServers`**，写顶层会被 ZCode 静默丢弃——实测 `serverNames` 里没有 alldot；改成 `mcp.servers` 后 7 个变 8 个）：
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "alldot": {
+        "type": "http",
+        "url": "http://127.0.0.1:8799/mcp",
+        "headers": {
+          "Authorization": "Bearer <把 ~/.allbot/dot/bridge-token 的内容原样粘贴在这里>"
+        }
+      }
+    }
+  }
+}
+```
+
+**注意**：
+- `headers` 的两种写法 ZCode 都认：上面用对象 `{name: value}`（user config passthrough，`xio` schema 的 `passthrough` 放它过去）；也可以写成 `[{name, value}]` 数组（运行时 `Jhe` schema 严格形状）。上面那个对象形状**能通过 ZCode 0.18.3 的 schema 校验**（已用 `buildZCodeRunConfig` 的 `headers: Record<string,string>` 实测跑通）。
+- token 就是 `~/.allbot/dot/bridge-token` 的内容。**泄露这个文件等于交出桥的控制权**——桥是单用户工具，没有二次鉴权。
+- 接入后要能看到真账本数据（`brain_task` 派发、`brain_status` 查任务），ZCode 的模式必须是 **`yolo`** 或 **`auto`**；`plan` / `build` / `guarded` 模式会被 ZCode 自己的权限闸门拦下（本轮实测：plan 和 build 都被拒，yolo 正常返回真账本数据）。
+- 桥默认只监听 127.0.0.1；要跨机器接入时需 `--host 0.0.0.0` 启动，同时加防火墙规则，**只允许带正确 token 的请求**。
+
+详细的路径陷阱、schema 约束、排查步骤见 `docs/MCP-接入-ZCode.md`。
+
 ## 参与开发与安全
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) —— 开发环境、测试命令、提交流程

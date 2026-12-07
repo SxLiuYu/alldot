@@ -65,7 +65,8 @@
     "max_concurrent": 1,
     "lock_ttl_ms": 900000,
     "zcode_foreman": false,
-    "pushback_no_action": true
+    "pushback_no_action": true,
+    "default_workspace": null
   },
   "practice": {
     "root": null
@@ -98,7 +99,14 @@
       "ignoreCategories": ["promotion", "notification"],
       "diffIgnoreSelectors": ["nav", "footer", ".timestamp"],
       "minorOverlapPolicy": "keep_and_note",
-      "minorOverlapMinutes": 15
+      "minorOverlapMinutes": 15,
+      "maxExtractionsPerSource": 2,
+      "maxDailyExtractions": 50,
+      "extractionTimeoutMs": 180000,
+      "retryBaseDelayMs": 60000,
+      "rawBodyRetentionDays": 7,
+      "extractionRetentionDays": 30,
+      "keepRawBodyAfterSettle": false
     }
   },
   "mobile_access": {
@@ -118,5 +126,11 @@
     "autocompact_enabled": true,
     "microcompact_enabled": true,
     "microcompact_threshold_tokens": 24000
+  },
+  "data_classes": {
+    "credential": "ask",
+    "browser_session": "ask",
+    "chat_db": "ask",
+    "trading_account": "ask"
   }
 }

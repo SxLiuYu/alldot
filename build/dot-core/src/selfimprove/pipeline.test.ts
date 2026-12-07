@@ -5,7 +5,8 @@
  * 1. 模型给出可用 diff 且检查全绿 → pending 里真有补丁，并再出一张「要不要上机」的卡（tier 3）；
  * 2. 模型没给出 diff / 目标在红线里 / 开关关着 → 一张卡都不出，源码不动；
  * 3. 第二段（上机）只有补丁在、检查绿时才动源码，并写 reload-request；
- * 4. 所有路径都在临时目录里折腾，不碰真仓库。
+ * 4. 出卡前的独立语义审查：reject 删补丁不出卡；concerns / 审查失败照常出卡但带疑虑标记；
+ * 5. 所有路径都在临时目录里折腾，不碰真仓库。
  */
 
 import test from "node:test";
@@ -56,6 +57,12 @@ const GOOD_DIFF = [
 
 const config = { self_improve: { enabled: true, max_proposals_per_day: 2 } };
 
+/** 假的 complete：按提示词内容分流，不靠「第几次调用」——加了独立审查后调用次数会变。 */
+function fakeComplete(reviewReply = '```json\n{"verdict":"pass","summary":"独立审查没看出问题","findings":[]}\n```') {
+  return async (prompt: string): Promise<string> =>
+    prompt.includes("独立审查") ? reviewReply : `这是补丁：\n\`\`\`diff\n${GOOD_DIFF}\`\`\``;
+}
+
 test("第一段：模型给出可用 diff、检查全绿 → 留下 pending 补丁 + 出一张上机卡", async () => {
   const r = repo();
   const tmp = makeTempDb();
@@ -66,7 +73,7 @@ test("第一段：模型给出可用 diff、检查全绿 → 留下 pending 补�
         db: tmp.db,
         root: r.root,
         config,
-        complete: async () => `这是补丁：\n\`\`\`diff\n${GOOD_DIFF}\`\`\``,
+        complete: fakeComplete(),
         runChecks: () => ({ ok: true, detail: "测试：假检查通过" }),
       },
       proposal(),
@@ -128,7 +135,7 @@ test("第一段：目标命中红线（闸门目录）→ 拒，不出卡", asyn
     writeFileSync(join(r.root, blocked), "// gate\n", "utf8");
 
     const out = await generatePatchForProposal(
-      { db: tmp.db, root: r.root, config, complete: async () => GOOD_DIFF, runChecks: () => ({ ok: true, detail: "" }) },
+      { db: tmp.db, root: r.root, config, complete: fakeComplete(), runChecks: () => ({ ok: true, detail: "" }) },
       proposal(blocked),
     );
     assert.equal(out.ok, false);
@@ -150,7 +157,7 @@ test("第一段：开关关着 → 什么都不做", async () => {
         db: tmp.db,
         root: r.root,
         config: { self_improve: { enabled: false, max_proposals_per_day: 2 } },
-        complete: async () => GOOD_DIFF,
+        complete: fakeComplete(),
         runChecks: () => ({ ok: true, detail: "" }),
       },
       proposal(),
@@ -173,7 +180,7 @@ test("第二段：补丁在、检查绿 → 源码真改了，并写 reload-requ
         db: tmp.db,
         root: r.root,
         config,
-        complete: async () => GOOD_DIFF,
+        complete: fakeComplete(),
         runChecks: () => ({ ok: true, detail: "假检查通过" }),
       },
       proposal(),
@@ -215,6 +222,163 @@ test("第二段：补丁不在 → 拒，源码不动", () => {
     const out = deployReadyPatch({ db: tmp.db, root: r.root, config, runChecks: () => ({ ok: true, detail: "" }) }, "prop_missing");
     assert.equal(out.ok, false);
     assert.equal(readFileSync(join(r.root, TARGET), "utf8"), SOURCE);
+  } finally {
+    tmp.cleanup();
+    r.cleanup();
+  }
+});
+
+test("独立审查 reject：不创建审批、pending 补丁被删、记事件、返回 ok=false", async () => {
+  const r = repo();
+  const tmp = makeTempDb();
+  const logs: Array<[string, string]> = [];
+  try {
+    migrate(tmp.db);
+    const out = await generatePatchForProposal(
+      {
+        db: tmp.db,
+        root: r.root,
+        config,
+        complete: fakeComplete('```json\n{"verdict":"reject","summary":"悄悄把比较方式从 == 改成了 includes","findings":[{"severity":"block","point":"边界行为变了"}]}\n```'),
+        runChecks: () => ({ ok: true, detail: "假检查通过" }),
+        logger: (level, message) => logs.push([level, message]),
+      },
+      proposal(),
+    );
+
+    assert.equal(out.ok, false);
+    assert.match(out.reason, /独立审查不通过：悄悄把比较方式/);
+    assert.equal(out.patchPath, null);
+    assert.equal(out.approvalId, null);
+    assert.equal(existsSync(join(r.root, "build/自我优化/pending", "prop_pipe_1.patch")), false, "pending 补丁必须删掉");
+    assert.equal(listApprovals(tmp.db).length, 0, "reject 不出卡");
+    assert.equal(readFileSync(join(r.root, TARGET), "utf8"), SOURCE, "源码不动");
+
+    const rejected = tailEvents(tmp.db, 50).find((e) => e.type === "self_review_rejected");
+    assert.ok(rejected, "要落一条 self_review_rejected 事件");
+    const payload = JSON.parse(rejected!.payload_json) as Record<string, unknown>;
+    assert.equal(payload["proposal_id"], "prop_pipe_1");
+    assert.equal(payload["target"], TARGET);
+    assert.match(String(payload["summary"]), /比较方式/);
+    assert.equal(Array.isArray(payload["findings"]), true);
+    assert.equal((payload["findings"] as unknown[]).length, 1);
+    assert.ok(logs.some(([level, msg]) => level === "warn" && msg.includes("独立审查不通过")));
+  } finally {
+    tmp.cleanup();
+    r.cleanup();
+  }
+});
+
+test("独立审查 concerns：照常出卡，detail.review.verdict=concerns，记事件", async () => {
+  const r = repo();
+  const tmp = makeTempDb();
+  try {
+    migrate(tmp.db);
+    const out = await generatePatchForProposal(
+      {
+        db: tmp.db,
+        root: r.root,
+        config,
+        complete: fakeComplete('```json\n{"verdict":"concerns","summary":"测试可能没覆盖空输入","findings":[{"severity":"warn","point":"空字符串边界没测"}]}\n```'),
+        runChecks: () => ({ ok: true, detail: "假检查通过" }),
+      },
+      proposal(),
+    );
+
+    assert.equal(out.ok, true, out.reason);
+    assert.equal(existsSync(out.patchPath ?? ""), true, "疑虑不拦补丁");
+    const cards = listApprovals(tmp.db);
+    assert.equal(cards.length, 1, "疑虑照常出卡");
+    assert.match(cards[0]?.title ?? "", /审查有疑虑/);
+    const detail = JSON.parse(cards[0]?.detail_json ?? "{}") as Record<string, unknown>;
+    assert.equal((detail["review"] as Record<string, unknown> | undefined)?.["verdict"], "concerns");
+    assert.match(String((detail["review"] as Record<string, unknown>)["summary"]), /没覆盖空输入/);
+    assert.equal((detail["review"] as Record<string, unknown>)["error"], "");
+    assert.equal(typeof detail["checks"], "string");
+    assert.equal(typeof detail["artifact"], "string");
+    assert.match(String(detail["diff"]), /return "hello"/);
+    assert.match(String(detail["ask"]), /审查有疑虑/);
+
+    const event = tailEvents(tmp.db, 50).find((e) => e.type === "self_review_concerns");
+    assert.ok(event, "要落一条 self_review_concerns 事件");
+    const payload = JSON.parse(event!.payload_json) as Record<string, unknown>;
+    assert.equal(payload["proposal_id"], "prop_pipe_1");
+    assert.equal(payload["error"], "");
+  } finally {
+    tmp.cleanup();
+    r.cleanup();
+  }
+});
+
+test("独立审查调用抛错：按 concerns 处理，照常出卡且 detail.review.error 有值", async () => {
+  const r = repo();
+  const tmp = makeTempDb();
+  const logs: Array<[string, string]> = [];
+  try {
+    migrate(tmp.db);
+    const out = await generatePatchForProposal(
+      {
+        db: tmp.db,
+        root: r.root,
+        config,
+        complete: async (prompt: string) => {
+          if (prompt.includes("独立审查")) throw new Error("模型限流");
+          return `这是补丁：\n\`\`\`diff\n${GOOD_DIFF}\`\`\``;
+        },
+        runChecks: () => ({ ok: true, detail: "假检查通过" }),
+        logger: (level, message) => logs.push([level, message]),
+      },
+      proposal(),
+    );
+
+    assert.equal(out.ok, true, "审查失败不拦死流程");
+    const cards = listApprovals(tmp.db);
+    assert.equal(cards.length, 1);
+    assert.match(cards[0]?.title ?? "", /审查有疑虑/);
+    const detail = JSON.parse(cards[0]?.detail_json ?? "{}") as Record<string, unknown>;
+    const review = detail["review"] as Record<string, unknown>;
+    assert.equal(review["verdict"], null);
+    assert.match(String(review["error"]), /^审查没跑成：模型限流/);
+    assert.equal(typeof detail["checks"], "string", "review 不覆盖 checks");
+
+    const event = tailEvents(tmp.db, 50).find((e) => e.type === "self_review_concerns");
+    assert.ok(event, "有 error 也要记 concerns 事件");
+    const payload = JSON.parse(event!.payload_json) as Record<string, unknown>;
+    assert.match(String(payload["error"]), /模型限流/);
+    assert.ok(logs.some(([level, msg]) => level === "warn" && msg.includes("模型限流")));
+  } finally {
+    tmp.cleanup();
+    r.cleanup();
+  }
+});
+
+test("独立审查 pass：照常出卡，detail.review.verdict=pass，不额外记事件", async () => {
+  const r = repo();
+  const tmp = makeTempDb();
+  try {
+    migrate(tmp.db);
+    const out = await generatePatchForProposal(
+      {
+        db: tmp.db,
+        root: r.root,
+        config,
+        complete: fakeComplete(),
+        runChecks: () => ({ ok: true, detail: "假检查通过" }),
+      },
+      proposal(),
+    );
+
+    assert.equal(out.ok, true, out.reason);
+    assert.equal(listApprovals(tmp.db).length, 1);
+    const detail = JSON.parse(listApprovals(tmp.db)[0]?.detail_json ?? "{}") as Record<string, unknown>;
+    const review = detail["review"] as Record<string, unknown>;
+    assert.equal(review["verdict"], "pass");
+    assert.match(String(review["summary"]), /没看出问题/);
+    assert.equal(review["error"], "");
+    const types = tailEvents(tmp.db, 50).map((e) => e.type);
+    assert.equal(types.includes("self_review_concerns"), false);
+    assert.equal(types.includes("self_review_rejected"), false);
+    assert.ok(types.includes("self_patch_ready"));
   } finally {
     tmp.cleanup();
     r.cleanup();

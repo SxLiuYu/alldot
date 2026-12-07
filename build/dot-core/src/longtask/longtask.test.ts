@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LongTaskManager } from "./index.ts";
@@ -72,6 +72,106 @@ test("longtask：未超时", () => {
   try {
     f.mgr.checkpoint("task-4", { stage: "运行" });
     assert.equal(f.mgr.isTimedOut("task-4"), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("longtask：elapsed>timeoutMs 的 running 检查点可恢复", () => {
+  const f = fixture({ defaultTimeoutMs: 60_000 });
+  try {
+    f.mgr.checkpoint("stale-running", {
+      stage: "执行第 5 步",
+      startedAt: new Date(Date.now() - 120_000).toISOString(),
+    });
+    assert.equal(f.mgr.get("stale-running")?.status, "running");
+    assert.equal(f.mgr.checkTimeout("stale-running"), true);
+    assert.equal(f.mgr.get("stale-running")?.status, "timeout");
+    assert.equal(f.mgr.canResume("stale-running"), true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("longtask：后续 checkpoint 不把 timeout 覆盖回 running", () => {
+  const f = fixture();
+  try {
+    f.mgr.checkpoint("keep-timeout", { status: "timeout", lastError: "工人会话超时" });
+    const cp = f.mgr.checkpoint("keep-timeout", { stage: "执行第 6 步", completedSteps: [1, 2, 3, 4, 5] });
+    assert.equal(cp.status, "timeout");
+    assert.equal(f.mgr.get("keep-timeout")?.status, "timeout");
+    // 真机上旧工人在调度器标记之后还会再写一步；状态不能被它抹掉。
+    assert.equal(f.mgr.canResume("keep-timeout"), true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("longtask：prune 删过期 running，留新鲜；done/failed 过期也删", () => {
+  const f = fixture({ defaultTimeoutMs: 1000, maxResumes: 0 });
+  try {
+    const dir = (f.mgr as any).baseDir as string;
+    mkdirSync(dir, { recursive: true });
+    const old = new Date(Date.now() - 5000).toISOString();
+    const now = new Date().toISOString();
+    // checkpoint() 会把 checkpointAt 刷成现在，直接写文件模拟「进程被杀后的残留」。
+    const put = (id: string, patch: Record<string, unknown>) => {
+      writeFileSync(join(dir, `${id}.json`), JSON.stringify({
+        taskId: id, stage: "x", completedSteps: [], artifacts: {}, spentTokens: 0,
+        startedAt: old, checkpointAt: old, timeoutMs: 1000, status: "running",
+        resumeCount: 0, ...patch,
+      }));
+    };
+    put("stale", {});
+    put("fresh", { startedAt: now, checkpointAt: now });
+    put("live-long", { startedAt: old, checkpointAt: now }); // 跑得久但每步都在推进
+    put("old-done", { status: "done" });
+    put("old-failed", { status: "failed" });
+    put("old-timeout", { status: "timeout" }); // 可恢复的不能删
+
+    const m2 = new LongTaskManager(dir, { defaultTimeoutMs: 1000, maxResumes: 0 });
+    assert.equal(m2.get("stale"), undefined);
+    assert.equal(m2.get("old-done"), undefined);
+    assert.equal(m2.get("old-failed"), undefined);
+    assert.ok(m2.get("fresh"));
+    assert.ok(m2.get("live-long"));
+    assert.ok(m2.get("old-timeout"));
+    assert.equal(existsSync(join(dir, "stale.json")), false);
+
+    // 手动 prune 也幂等。
+    assert.equal(m2.prune(), 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("longtask：prune 清 7 天前的 timeout/paused，1 小时前的不动", () => {
+  const f = fixture({ defaultTimeoutMs: 1000, maxResumes: 0 });
+  try {
+    const dir = (f.mgr as any).baseDir as string;
+    mkdirSync(dir, { recursive: true });
+    const put = (id: string, status: string, agoMs: number) => {
+      const ts = new Date(Date.now() - agoMs).toISOString();
+      writeFileSync(join(dir, `${id}.json`), JSON.stringify({
+        taskId: id, stage: "x", completedSteps: [], artifacts: {}, spentTokens: 0,
+        startedAt: ts, checkpointAt: ts, timeoutMs: 1000, status,
+        resumeCount: 0,
+      }));
+    };
+    const day = 24 * 60 * 60 * 1000;
+    put("old-timeout", "timeout", 8 * day);
+    put("old-paused", "paused", 8 * day);
+    put("recent-timeout", "timeout", 60 * 60 * 1000);
+    put("recent-paused", "paused", 60 * 60 * 1000);
+
+    const m2 = new LongTaskManager(dir, { defaultTimeoutMs: 1000, maxResumes: 0 });
+    assert.equal(m2.get("old-timeout"), undefined);
+    assert.equal(m2.get("old-paused"), undefined);
+    assert.ok(m2.get("recent-timeout"));
+    assert.ok(m2.get("recent-paused"));
+    assert.equal(existsSync(join(dir, "old-timeout.json")), false);
+    assert.equal(existsSync(join(dir, "recent-timeout.json")), true);
+    assert.equal(m2.prune(), 0);
   } finally {
     f.cleanup();
   }

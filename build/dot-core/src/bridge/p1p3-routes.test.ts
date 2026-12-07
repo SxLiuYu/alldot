@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createApproval, getApproval, getTask, openLedger } from "../ledger/index.ts";
+import { createApproval, getApproval, getTask, listDecisions, openLedger, verifyChain } from "../ledger/index.ts";
 import { createBridgeService, type BridgeServiceOptions } from "./index.ts";
 import { makeFixture, type Fixture } from "./test-fixtures.ts";
 
@@ -502,6 +502,141 @@ test("POST /api/approvals/answer：过期按拒绝落账（理由「超时」）
   }
 });
 
+test("POST /api/approvals/answer：过期写事件失败时整笔回滚（决定不落库，可重试）", async () => {
+  const fx = makeFixture();
+  const db = openLedger(fx.seeded.ledgerPath);
+  let expiredId: string;
+  try {
+    const { approval } = createApproval(db, {
+      task_id: fx.seeded.taskId,
+      tier: 2,
+      title: "过期卡-注入失败",
+      detail: { question: "这张过期卡用来验证原子性" },
+      subject_key: "subj-expired-atomic-test",
+      ttlMs: -60_000,
+    });
+    expiredId = approval.id;
+  } finally {
+    db.close();
+  }
+
+  const service = startService(fx);
+  try {
+    const { url } = await service.start();
+    const body = JSON.stringify({ id: expiredId, answer: "agree" });
+    const headers = { "Content-Type": "application/json", ...auth(fx) };
+
+    // 在服务用的同一个账本文件上装触发器，让 approval_expired 事件写不进去。
+    const inject = openLedger(fx.seeded.ledgerPath);
+    inject.exec(`
+      CREATE TRIGGER t_fail BEFORE INSERT ON events
+      WHEN NEW.type = 'approval_expired'
+      BEGIN SELECT RAISE(ABORT, 'inject'); END;
+    `);
+    inject.close();
+
+    try {
+      const res = await fetch(`${url}/api/approvals/answer`, { method: "POST", headers, body });
+      assert.equal(res.status, 503, "写事件失败应回 503");
+      const json = (await res.json()) as Record<string, any>;
+      assert.equal(json.ok, false);
+      assert.equal(json.error, "ledger_unavailable");
+
+      const check = openLedger(fx.seeded.ledgerPath);
+      try {
+        const row = getApproval(check, expiredId);
+        assert.equal(row?.status, "pending", "决定不能单独落库，否则重试只会 409");
+        assert.equal(row?.decided_by, null);
+        const ev = check
+          .prepare("SELECT type, COUNT(*) AS n FROM events WHERE type IN ('approval_decided','approval_expired') GROUP BY type")
+          .all() as { type: string; n: number }[];
+        assert.deepEqual(ev, [], "approval_decided 与 approval_expired 都不该留下");
+        assert.equal(verifyChain(check).ok, true, "回滚后事件链仍完整");
+      } finally {
+        check.close();
+      }
+    } finally {
+      const cleanup = openLedger(fx.seeded.ledgerPath);
+      cleanup.exec("DROP TRIGGER t_fail");
+      cleanup.close();
+    }
+
+    const retry = await fetch(`${url}/api/approvals/answer`, { method: "POST", headers, body });
+    assert.equal(retry.status, 200, "触发器移除后同一张卡可以重试成功");
+    const retryJson = (await retry.json()) as Record<string, any>;
+    assert.deepEqual(retryJson, { ok: true, decision: "expired" });
+
+    const check = openLedger(fx.seeded.ledgerPath);
+    try {
+      const row = getApproval(check, expiredId);
+      assert.equal(row?.status, "rejected");
+      assert.equal(row?.decided_by, "system");
+      assert.equal(row?.decision_note, "超时");
+      const ev = check
+        .prepare("SELECT type, COUNT(*) AS n FROM events WHERE type IN ('approval_decided','approval_expired') GROUP BY type ORDER BY type")
+        .all() as { type: string; n: number }[];
+      assert.deepEqual(ev.map((row) => ({ type: row.type, n: Number(row.n) })), [
+        { type: "approval_decided", n: 1 },
+        { type: "approval_expired", n: 1 },
+      ]);
+      assert.equal(verifyChain(check).ok, true);
+    } finally {
+      check.close();
+    }
+  } finally {
+    await service.stop();
+    fx.cleanup();
+  }
+});
+
+test("POST /api/approvals/answer：decision_recorded 写失败时审批仍成功（追溯行 best-effort）", async () => {
+  const fx = makeFixture();
+  const service = startService(fx);
+  try {
+    const { url } = await service.start();
+    const headers = { "Content-Type": "application/json", ...auth(fx) };
+    const body = JSON.stringify({ id: fx.seeded.approvalId, answer: "reject" });
+
+    // 只挡 decision_recorded：approval_decided 正常写，追溯行的事件写不进去。
+    const inject = openLedger(fx.seeded.ledgerPath);
+    inject.exec(`
+      CREATE TRIGGER t_fail_decision BEFORE INSERT ON events
+      WHEN NEW.type = 'decision_recorded'
+      BEGIN SELECT RAISE(ABORT, 'inject-decision'); END;
+    `);
+    inject.close();
+
+    try {
+      const res = await fetch(`${url}/api/approvals/answer`, { method: "POST", headers, body });
+      assert.equal(res.status, 200, "追溯行写失败不能拖累审批本身");
+      const json = (await res.json()) as Record<string, any>;
+      assert.deepEqual(json, { ok: true, decision: "reject" });
+
+      const check = openLedger(fx.seeded.ledgerPath);
+      try {
+        const row = getApproval(check, fx.seeded.approvalId);
+        assert.equal(row?.status, "rejected", "审批决定照常落库");
+        assert.equal(row?.decided_by, "dsbot");
+        assert.equal(
+          listDecisions(check, fx.seeded.taskId).length,
+          0,
+          "decision_recorded 触发回滚后 decisions 行缺失（追溯行 best-effort）",
+        );
+        assert.equal(verifyChain(check).ok, true, "主决定事件链仍完整");
+      } finally {
+        check.close();
+      }
+    } finally {
+      const cleanup = openLedger(fx.seeded.ledgerPath);
+      cleanup.exec("DROP TRIGGER t_fail_decision");
+      cleanup.close();
+    }
+  } finally {
+    await service.stop();
+    fx.cleanup();
+  }
+});
+
 test("POST /api/approvals/answer：没有这张卡回 404 not_found", async () => {
   const fx = makeFixture();
   const service = startService(fx);
@@ -549,7 +684,7 @@ test("配置校验失败：ConfigError 被记住，/health 与 /api/doctor 都�
   const service = startService(fx);
   try {
     const { url } = await service.start();
-    const health = await fetch(`${url}/health`);
+    const health = await fetch(`${url}/health`, { headers: auth(fx) });
     assert.equal(health.status, 200);
     const healthJson = (await health.json()) as Record<string, any>;
     assert.equal(healthJson.config_error.path, "keepalive.tunnelPort");

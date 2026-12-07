@@ -1,12 +1,12 @@
 /**
- * src/hands/email.ts —— 邮箱手：list / read / send 三个动作。
+ * src/hands/email.ts —— 邮箱手：accounts / list / read / send 四个动作。
  *
  * 子进程调 build/tools/email.py（Python 只用标准库 imaplib / smtplib / email），
- * 凭据读 ~/.allbot/dot/email.json，读写分开配置；未配置时返回 not_configured，
- * 不假装成功。密码不进账本参数、日志、artifact：传 helper 的只有动作和参数，
- * 路径固定，日志只记动作名和错误码。
+ * 凭据读 ~/.allbot/dot/email.json；配置可含多个账号，工具按 account 选择，
+ * 不写用 default。未配置时返回 not_configured，不假装成功。密码不进账本参数、
+ * 日志、artifact：传 helper 的只有动作和参数，路径固定，日志只记动作名和错误码。
  *
- * 档位：list/read 是只读（第 1 档，直接做）；send 会往别人邮箱写东西，
+ * 档位：accounts/list/read 是只读（第 1 档，直接做）；send 会往别人邮箱写东西，
  * 按第 4 档出请示卡，走现有审批/工人身份链，helper 自己不会绕过审批发信。
  */
 
@@ -17,19 +17,22 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandSpec } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
 
 export const EMAIL_TOOL_NAME = "email";
 
-export const EMAIL_ACTIONS = ["list", "read", "send"] as const;
+export const EMAIL_ACTIONS = ["accounts", "list", "read", "send"] as const;
 export type EmailAction = (typeof EMAIL_ACTIONS)[number];
 
-export const EMAIL_READONLY_ACTIONS: readonly EmailAction[] = Object.freeze(["list", "read"]);
+export const EMAIL_READONLY_ACTIONS: readonly EmailAction[] = Object.freeze(["accounts", "list", "read"]);
 
 export const EMAIL_ACTION_HELP =
-  "邮箱只认这些动作：list（列邮件，可选 folder、limit、unread_only）、" +
-  "read（按 uid 读正文，会标已读）、send（发纯文本，要 to、subject、body）。" +
+  "邮箱只认这些动作：accounts（列出已配置的邮箱账号，不连接邮箱）、" +
+  "list（列邮件，可选 folder、limit、unread_only、since、before；since/before 用 YYYY-MM-DD）、" +
+  "read（按 uid 读正文；默认标已读，peek=true 不标）、" +
+  "send（发纯文本，要 to、subject、body）。" +
+  "每个动作都能带 account（账号键、provider 或 label）；不写用默认账号。" +
   "读直接做；发邮件会先出请示卡等人同意。没配 ~/.allbot/dot/email.json 时会说未配置。";
 
 /** build/dot-core/src/hands → build/tools */
@@ -39,10 +42,18 @@ const MAX_HELPER_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_LIST_LIMIT = 50;
 
 export interface EmailParams {
+  /** 账号键、provider 或 label；不写用配置里的 default。 */
+  account?: string;
   folder?: string;
   limit?: number;
   unreadOnly?: boolean;
+  /** 起始日期 YYYY-MM-DD（IMAP SINCE，含当天）。 */
+  since?: string;
+  /** 截止日期 YYYY-MM-DD（IMAP BEFORE，不含当天）。 */
+  before?: string;
   uid?: string;
+  /** 只读正文不标已读；监控取正文专用，普通 read 仍标已读。 */
+  peek?: boolean;
   to?: string;
   subject?: string;
   body?: string;
@@ -58,12 +69,16 @@ export interface EmailConfigLike {
 }
 
 export interface EmailHand {
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
 }
 
 export function normalizeEmailAction(action: unknown): EmailAction | null {
   const a = typeof action === "string" ? action.trim().toLowerCase() : "";
   const alias: Record<string, EmailAction> = {
+    accounts: "accounts",
+    account: "accounts",
+    "邮箱账号": "accounts",
+    "账号列表": "accounts",
     list: "list",
     ls: "list",
     "列邮件": "list",
@@ -88,19 +103,34 @@ function textOf(value: unknown): string | undefined {
 /** 参数白名单裁剪：不认识的键一律不往下递，limit 有硬上限防刷屏。 */
 export function filterEmailParams(action: EmailAction, raw: Record<string, unknown> | undefined): EmailParams {
   const p = raw ?? {};
+  const account = textOf(p["account"]) ?? undefined;
+  if (action === "accounts") {
+    return { account };
+  }
   if (action === "list") {
     const limitRaw = Number(p["limit"]);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), MAX_LIST_LIMIT) : 20;
+    const since = textOf(p["since"]);
+    const before = textOf(p["before"]);
     return {
+      account,
       folder: textOf(p["folder"]) ?? undefined,
       limit,
       unreadOnly: p["unread_only"] === true || p["unreadOnly"] === true,
+      ...(since !== undefined ? { since } : {}),
+      ...(before !== undefined ? { before } : {}),
     };
   }
   if (action === "read") {
-    return { uid: textOf(p["uid"]) ?? undefined, folder: textOf(p["folder"]) ?? undefined };
+    return {
+      account,
+      uid: textOf(p["uid"]) ?? undefined,
+      folder: textOf(p["folder"]) ?? undefined,
+      peek: p["peek"] === true || p["peek"] === "true",
+    };
   }
   return {
+    account,
     to: textOf(p["to"]) ?? undefined,
     subject: textOf(p["subject"]) ?? undefined,
     body: typeof p["body"] === "string" ? p["body"] : undefined,
@@ -233,15 +263,21 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
 
   const run = opts.runHelper ?? defaultRun;
   return async (action, params) => {
-    const args: string[] = [action];
+    // --account 是 argparse 的全局参数，必须放在子命令前面。
+    const args: string[] = [];
+    if (params.account !== undefined) args.push("--account", params.account);
+    args.push(action);
     if (action === "list") {
       args.push("--limit", String(params.limit ?? 20));
       if (params.folder !== undefined) args.push("--folder", params.folder);
       if (params.unreadOnly === true) args.push("--unread-only");
+      if (params.since !== undefined) args.push("--since", params.since);
+      if (params.before !== undefined) args.push("--before", params.before);
     } else if (action === "read") {
       args.push("--uid", String(params.uid ?? ""));
       if (params.folder !== undefined) args.push("--folder", params.folder);
-    } else {
+      if (params.peek === true) args.push("--peek");
+    } else if (action === "send") {
       args.push("--to", String(params.to ?? ""), "--subject", String(params.subject ?? ""), "--body", String(params.body ?? ""));
     }
     return run(args);
@@ -251,6 +287,21 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
 interface EmailContext {
   action: EmailAction;
   params: EmailParams;
+}
+
+function accountLabel(out: HelperOutcome): string {
+  const label = typeof out["account_label"] === "string" ? out["account_label"].trim() : "";
+  if (label !== "") return label;
+  const account = typeof out["account"] === "string" ? out["account"].trim() : "";
+  return account !== "" ? account : "默认账号";
+}
+
+function accountData(out: HelperOutcome): Record<string, unknown> {
+  return {
+    account: out["account"] ?? null,
+    account_label: out["account_label"] ?? null,
+    account_address: out["account_address"] ?? null,
+  };
 }
 
 export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): EmailHand {
@@ -264,6 +315,21 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
         typeof out.message === "string" && out.message !== "" ? out.message : "邮箱操作失败",
       );
     }
+    if (ctx.action === "accounts") {
+      const rows = Array.isArray(out["accounts"]) ? out["accounts"] : [];
+      const lines = rows.map((item) => {
+        const row = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
+        const address = String(row["address"] ?? "");
+        return `· ${String(row["id"] ?? "?")}｜${String(row["label"] ?? "?")}${address !== "" ? `｜${address}` : ""}${row["default"] === true ? "｜默认" : ""}`;
+      });
+      return {
+        summary:
+          rows.length === 0
+            ? "没有配置邮箱账号"
+            : `已配置 ${rows.length} 个邮箱账号：\n${lines.join("\n")}`,
+        data: { accounts: rows, count: rows.length },
+      };
+    }
     if (ctx.action === "list") {
       const messages = Array.isArray(out["messages"]) ? out["messages"] : [];
       const lines = messages.map((m) => {
@@ -274,32 +340,37 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
       return {
         summary:
           messages.length === 0
-            ? `邮箱文件夹里没有邮件（${String(out["folder"] ?? "INBOX")}）`
-            : `${String(out["folder"] ?? "INBOX")} 有 ${messages.length} 封：\n${lines.join("\n")}`,
-        data: { folder: out["folder"] ?? null, count: messages.length, messages },
+            ? `${accountLabel(out)} 的 ${String(out["folder"] ?? "INBOX")} 里没有邮件`
+            : `${accountLabel(out)} 的 ${String(out["folder"] ?? "INBOX")} 有 ${messages.length} 封：\n${lines.join("\n")}`,
+        data: { ...accountData(out), folder: out["folder"] ?? null, count: messages.length, messages },
       };
     }
     if (ctx.action === "read") {
       const body = typeof out["body"] === "string" ? out["body"] : "";
       return {
         summary:
-          `uid ${String(out["uid"] ?? "?")}｜${String(out["subject"] ?? "")}\n` +
+          `${accountLabel(out)}｜uid ${String(out["uid"] ?? "?")}｜${String(out["subject"] ?? "")}\n` +
           `发件人：${String((out["from"] as unknown[] | undefined)?.join("、") ?? "?")}\n` +
           `---\n${body || "(正文为空)"}\n---` +
-          (out["truncated"] === true ? "\n（正文太长，已截短）" : ""),
+          (out["truncated"] === true ? "\n（正文太长，已截短）" : "") +
+          (Array.isArray(out["attachments"]) && out["attachments"].length > 0
+            ? `\n附件 ${out["attachments"].length} 个：${(out["attachments"] as Record<string, unknown>[]).map((a) => String(a["filename"] ?? "?")).join("、")}`
+            : ""),
         data: {
+          ...accountData(out),
           uid: out["uid"] ?? null,
           subject: out["subject"] ?? null,
           from: out["from"] ?? null,
           date: out["date"] ?? null,
           body,
           truncated: out["truncated"] === true,
+          attachments: Array.isArray(out["attachments"]) ? out["attachments"] : [],
         },
       };
     }
     return {
-      summary: `邮件已发出：发给 ${String(out["to"] ?? "?")}，主题「${String(out["subject"] ?? "")}」`,
-      data: { to: out["to"] ?? null, subject: out["subject"] ?? null, sent: true },
+      summary: `邮件已发出（${accountLabel(out)}）：发给 ${String(out["to"] ?? "?")}，主题「${String(out["subject"] ?? "")}」`,
+      data: { ...accountData(out), to: out["to"] ?? null, subject: out["subject"] ?? null, sent: true },
     };
   }
 
@@ -325,6 +396,7 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
         args: {
           action: ctx.action,
           side_effect: isEmailReadOnly(action) ? "safe" : "unknown",
+          ...(ctx.params.account !== undefined ? { account: ctx.params.account } : {}),
           // 只放必要的键：to 可能出现的地址也不写正文进参数 artifact。
           ...(ctx.action === "read" ? { uid: ctx.params.uid ?? null } : {}),
         },
@@ -355,13 +427,16 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
     },
 
     subjectParams(action, _req, ctx) {
-      if (action === "read") return { action, uid: ctx.params.uid ?? null };
+      const account = ctx.params.account ?? null;
+      if (action === "accounts") return { action };
+      if (action === "read") return { action, account, uid: ctx.params.uid ?? null };
       if (action === "send") {
         // 正文必须进主题键：人只批准「这封」邮件，改一个字就是另一封，不能复用已批的单。
+        // 账号也进主题键：同一封正文从另一个邮箱发，是另一张单。
         // 用指纹而不是全文，避免把正文塞进 subject_key 的账本字段。
-        return { action, to: ctx.params.to ?? null, subject: ctx.params.subject ?? null, body_sha: bodyFingerprint(ctx.params.body) };
+        return { action, account, to: ctx.params.to ?? null, subject: ctx.params.subject ?? null, body_sha: bodyFingerprint(ctx.params.body) };
       }
-      return { action, folder: ctx.params.folder ?? null, limit: ctx.params.limit ?? 20 };
+      return { action, account, folder: ctx.params.folder ?? null, limit: ctx.params.limit ?? 20 };
     },
 
     snapshotTarget() {
@@ -380,14 +455,15 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
     approvalCard(action, _req, ctx, task, _verdict) {
       const body = ctx.params.body ?? "";
       const preview = bodyPreview(body);
+      const account = ctx.params.account ?? "默认账号";
       return {
         args: { action, params: ctx.params },
         title: `发邮件需要批准：${action}`,
         detail: {
-          question: `允许发出这封邮件吗：发给 ${ctx.params.to ?? "?"}，主题「${ctx.params.subject ?? "?"}」，正文「${preview}」？`,
+          question: `允许发出这封邮件吗：用 ${account} 发给 ${ctx.params.to ?? "?"}，主题「${ctx.params.subject ?? "?"}」，正文「${preview}」？`,
           options: ["同意", "拒绝"],
           detail:
-            `${task.intent}\n动作：email/send\n收件人：${ctx.params.to ?? "?"}\n主题：${ctx.params.subject ?? "?"}\n` +
+            `${task.intent}\n动作：email/send\n发信账号：${account}\n收件人：${ctx.params.to ?? "?"}\n主题：${ctx.params.subject ?? "?"}\n` +
             `正文预览：${preview}\n正文全文（${body.length} 字）：\n${body || "(空)"}`,
         },
       };
@@ -396,6 +472,7 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
     stepArgs(action, _req, ctx, extra) {
       // 故意不带 body：邮件正文不进账本参数 artifact。
       const args: Record<string, unknown> = { action, task_id: extra.taskId, approval_id: extra.approvalId };
+      if (ctx.params.account !== undefined) args.account = ctx.params.account;
       if (ctx.action === "read") args.uid = ctx.params.uid ?? null;
       if (ctx.action === "send") {
         args.to = ctx.params.to ?? null;
@@ -415,11 +492,19 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
       // send 的 summary 也带主题；壳会把 actResult.summary 合并进结果 artifact，
       // 所以这里返回自己的安全摘要，并让壳对这只手跳过 summary 合并。
       const safe =
-        ctx.action === "read"
-          ? { uid: data["uid"] ?? null, subject: data["subject"] ?? null, body_chars: String(data["body"] ?? "").length }
-          : ctx.action === "send"
-            ? { to: data["to"] ?? null, subject: data["subject"] ?? null, sent: true }
-            : { folder: data["folder"] ?? null, count: data["count"] ?? 0 };
+        ctx.action === "accounts"
+          ? { accounts: data["accounts"] ?? [], count: data["count"] ?? 0 }
+          : ctx.action === "read"
+            ? {
+                account: data["account"] ?? null,
+                uid: data["uid"] ?? null,
+                subject: data["subject"] ?? null,
+                body_chars: String(data["body"] ?? "").length,
+                attachments: data["attachments"] ?? [],
+              }
+            : ctx.action === "send"
+              ? { account: data["account"] ?? null, to: data["to"] ?? null, subject: data["subject"] ?? null, sent: true }
+              : { account: data["account"] ?? null, folder: data["folder"] ?? null, count: data["count"] ?? 0 };
       return { ok: true, tool: EMAIL_TOOL_NAME, action, data: safe, summary: `邮箱 ${ctx.action} 已完成（明细见上式字段）` };
     },
 
@@ -432,5 +517,7 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
     artifactIncludesSummary: false,
   };
 
-  return { run: (req: HandRequest) => runHandShell(deps, req, spec) };
+  return {
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
+  };
 }

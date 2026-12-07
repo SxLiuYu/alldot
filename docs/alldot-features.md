@@ -49,12 +49,13 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 
 - **brain_task**：外部通过 MCP 创建任务，自动排队、派发、执行
 - **自动拆里程碑**：任务没拆步骤时，用模型自动拆成 3-5 个里程碑
-- **断点续跑**：每步存检查点，超时后从上次位置继续（最多 3 次）
+- **断点续跑**：会话超时（默认 600000ms）后保留检查点，用户调 `/tasks/<id>/resume` 时注入续跑提示词（最多 3 次）。续跑只是提示词，不保证自动跳过已完成的步骤；检查点里的 artifacts 当前为空，不要当作中间产物可读
 - **超时控制**：默认 2 小时超时，可配置
 - **防打转**：同一动作重复 2 次换做法，4 次强制收尾
 - **硬失败处理**：权限不足等硬错直接停，不让模型硬试
 - **审批收口（2026-12-01）**：桥上点「拒绝/失效」也走与网关同一个 `resumeAfterDecision`，任务转 cancelled；有其他未决审批时继续等。调度器每轮把 rejected/revoked 纳入补偿，幂等不重复写事件
 - **停止完整进程树（2026-12-01）**：Windows 停止统一用 `taskkill /T /F`，健康超时、关停、组件循环都走 `killGroup`，不留占端口的子进程；非 Windows 用进程组信号
+- **后台只读调研并行（2026-12-02）**：`delegate` 的 `agent:"explore", background:true` 最多 3 个并行、8 个排队；排队项轮到时自动启动，`subagent_stop` 能取消排队项；父任务收工会把排队中的全部启动；子任务终态落账本并撤回后台无人可点的审批卡。explore 的判档覆盖所有手（tier ≥ 2 一律 deny），后台不会为写动作出审批卡。同一父任务里同一件调研跨 epoch 重写也认得出，已完成则直接回结论
 
 ### 2. 七只手（Hands）
 
@@ -64,9 +65,9 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 | **desktop** | 点击/输入/截图/窗口管理，原生 API 优先 |
 | **logged_browser** | 已登录浏览器：填表/点击/导航/截图，带登录态 |
 | **clean_browser** | 干净浏览器：无痕操作 |
-| **wechat** | 读会话/发消息/截图，4 档请示卡 |
-| **feishu** | 发消息/建日程/读文档/多维表格 |
-| **email** | list/read 读邮件（1 档），send 发纯文本（4 档请示卡）；凭据读 `~/.allbot/dot/email.json`，未配置时如实说未配置 |
+| **wechat** | list/messages/read 读当前会话，chats 列历史库全部会话，history 按会话名 + 时间范围读历史消息（带时间戳/发送者/是否本人），screenshot 截图；send/commit 发消息走请示卡 |
+| **feishu** | calendars/events/chats/messages 只读；create 建日程、cancel 取消日程走 4 档请示卡；chats 只列机器人能看到的群，messages 按时间读某个群的消息，文本提纯、图片/文件给中文占位 |
+| **email** | accounts 列账号、list 读邮件（支持 folder/limit/unread_only/since/before）、read 读正文和附件清单（默认标已读，`peek=true` 不标），send 发纯文本（4 档请示卡）；支持多账号，可用 `account` 指定账号键/provider/label，不写用默认账号；凭据读 `~/.allbot/dot/email.json`，未配置时如实说未配置 |
 
 ### 3. 闸门（Gate）六档安全体系
 
@@ -148,6 +149,8 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 - 每天 2 条提案，10 分钟执行窗口
 - 三路证据：用户反馈事件、好评/差评按钮、执行统计
 - `deploy.ts` 自动流程：备份 → 打补丁 → 全量测试 → 回滚或归档
+- **独立审查**：出上机卡之前用干净上下文再问一次模型，只查「悄悄改行为 / 测试没覆盖 / 投机实现」；reject 不出卡并删 pending 补丁，concerns 把意见附在卡上
+- **部署后健康回看**：部署成功记 doneRate/avgSteps 基线，24 小时后比一次，退步出「建议回滚」卡，不自动回滚
 - 改动经审批后生效
 
 ### 11. 账本（Ledger）
@@ -167,12 +170,22 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 - **开机自启**：schtasks 注册
 - **独立执行器默认拒绝未鉴权执行**：executor `/execute` 缺 token 直接 503（`/health` 探活免鉴权）；超时默认 120 秒、输出上限默认 2 MiB（实例配置是硬上限，请求只能调小，非法值回退默认值）
 
+### 13. 汇总与日报
+
+- **账本日报**：`build/tools/daily-report.mjs` 按完整自然日汇总任务/花费/失败原因/新能力事件，支持 `--json` 和 `--save`。
+- **邮件日报**：`build/tools/mail-digest.mjs` 多账号按自然日汇总，账号内按 Message-ID 去重；未读前 N 封用 `read --peek` 取摘要，不标已读；一个账号失败不影响其他账号。
+- **微信汇总**：`build/tools/wechat-digest.mjs` 读本地解密库，按时间窗口/指定会话汇总；只列每会话最近 5 条摘要，JSON 保留明细；超过 `--limit` 会标截断并注明「更早的未计入」；没点名会话时只留有消息的会话。
+- **总日报**：`build/tools/daily-brief.mjs` 把账本日报、邮件日报和可选微信段（`--wechat`）合成一份 `~/.allbot/dot/reports/<昨天>.md`；`dot-daily-report` 计划任务每天 09:00 跑它，keeper 检查文件存在且非空。
+- **周报**：同一条命令加 `--period week`，按 7 个完整自然日汇总，写 `week-<start>_<end>.md` 和 `weekly-latest.md`；`dot-weekly-brief` 每周一 09:00 跑，keeper 检查任务和文件。
+- **飞书消息**：`feishu` 手新增 `chats/messages` 两个只读动作；真机接口已通，但应用需要被拉进目标群才会有会话可读。
+- **表格摘要**：`build/tools/table-digest.mjs` 读 CSV/TSV/XLSX/XLSM，给列类型、空值、数字 min/max/avg/sum、文本 Top5 和前 5 行样例；默认截断 200 行 × 50 列。总日报可用可重复 `--table` 把表格接进日报。
+
 ## 数据文件
 
 | 路径 | 用途 |
 |---|---|
 | `~/.allbot/dot/memory.jsonl` | 跨会话记忆 |
-| `~/.allbot/dot/email.json` | 邮箱凭据（IMAP 读 / SMTP 发分开设，helper 读取时收紧权限，示例只有占位值，真凭据不进仓库） |
+| `~/.allbot/dot/email.json` | 多邮箱凭据（`accounts` 下每个账号 IMAP 读 / SMTP 发分开设，`default` 指默认账号；helper 读取时收紧权限，示例只有占位值，真凭据不进仓库） |
 | `~/.allbot/dot/triggers.json` | 主动监控触发器 |
 | `~/.allbot/dot/sentinel.json` | Sentinel 权限策略 |
 | `~/.allbot/dot/profile.json` | Agent 个性化配置 |
@@ -206,4 +219,4 @@ alldot 是一个跑在本机的个人 AI 助手。它能操作你的电脑（桌
 
 ## 测试
 
-全套测试 947/947 通过（当前工作区 `node build/tools/run-tests.mjs` 本轮实测：947 pass / 0 fail；含邮箱 helper 本地假 IMAP/SMTP 测试、主动监控生产接线等本轮工作区改动）。干净基线 e8e431f 独立复核（`git worktree add /tmp/dot-baseline e8e431f` 后跑同命令）为 846 项、845 通过、1 失败（approval-watch 测试中 age=未知），不是全绿；2026-11-26 为 615 条全过（历史记录，本轮未复跑）。S1–S27 离线门禁（排除真机项 S13/S23）与类型检查本轮均已复跑通过。
+全套测试 1227/1227 通过（当前工作区 `node build/tools/run-tests.mjs` 本轮实测：1227 pass / 0 fail；含邮箱 helper 本地假 IMAP/SMTP 测试、主动监控生产接线等本轮工作区改动）。干净基线 e8e431f 独立复核（`git worktree add /tmp/dot-baseline e8e431f` 后跑同命令）为 846 项、845 通过、1 失败（approval-watch 测试中 age=未知），不是全绿；2026-11-26 为 615 条全过（历史记录，本轮未复跑）。S1–S27 离线门禁（排除真机项 S13/S23）与类型检查本轮均已复跑通过。

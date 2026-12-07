@@ -110,11 +110,33 @@ test("失败归因：五个桶 + 其他；空文本与汇总行不算原因", ()
   assert.equal(classifyFailure("超出练习范围（越界路径）"), "超范围");
   assert.equal(classifyFailure("denied: human_only_apps"), "超范围");
   assert.equal(classifyFailure("这件事我干不了：没有权限"), "干不了");
-  assert.equal(classifyFailure("会话结束但一步都没做（no_steps）"), "干不了");
+  // 旧模板头（含 no_steps 旧模板）按汇总行处理，不算一条失败原因（B17 扩了三类）。
+  assert.equal(classifyFailure("有 3 步没成功（failed=2，interrupted=1，rolled_back=0）"), null);
+  assert.equal(classifyFailure("有 2 步致命失败（计数：failed=2，interrupted=0，rolled_back=0）"), null);
+  assert.equal(classifyFailure("一步都没成功（succeeded=0，skipped=1，failed=0）：没有产物，不算完成"), null);
+  assert.equal(classifyFailure("会话结束但一步都没做（no_steps）"), null);
+  assert.equal(classifyFailure("recovered: replayable, requeued"), null);
   assert.equal(classifyFailure("遥控器没电了"), "其他");
   assert.equal(classifyFailure(""), null);
   assert.equal(classifyFailure(null), null);
-  assert.equal(classifyFailure("有 3 步没成功（failed=2，interrupted=1，rolled_back=0）"), null);
+});
+
+test("失败归因：B17 之后结算器的新 reason 形态归到具体桶，不是「其他」也不是汇总行", () => {
+  // 新致命失败 reason：错误原文开头 + 计数在尾部
+  assert.equal(
+    classifyFailure("denied: 没有权限写那个目录（计数：failed=1，interrupted=0，rolled_back=0）"),
+    "超范围",
+  );
+  // 新 no_steps reason：任务意图开头，保留 no_steps / 一步都没做 的词根 → 干不了
+  assert.equal(
+    classifyFailure("帮我改桌面上的报告：一步都没做（no_steps，声明的 workspace D:/tmp/report-ws）"),
+    "干不了",
+  );
+  // 新「一步都没成功」reason：意图 + 第一条没做成的记录（含 denied）
+  assert.equal(
+    classifyFailure("把结论写进 result.txt：一步都没成功，没有产物，第一条没做成的记录是「denied: 被拒」（计数：succeeded=0，skipped=1，failed=0）"),
+    "超范围",
+  );
 });
 
 test("打转停下与模型报错按任务/步骤分别计数", () => {

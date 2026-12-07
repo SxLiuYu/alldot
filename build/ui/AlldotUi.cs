@@ -425,6 +425,32 @@ namespace Alldot
             }
             m["events"] = events;
 
+            // 工人收尾结论单独带出来：事件表只回最近 60 条，长任务结算后可能被后续事件挤掉。
+            var conclRow = db.One(
+                "select payload_json from events where task_id = ? and type = 'worker_conclusion' order by seq desc limit 1", id);
+            object conclusion = null;
+            if (conclRow != null)
+            {
+                var p = JsonOrNull(Str(conclRow, "payload_json")) as Dictionary<string, object>;
+                object txt;
+                if (p != null && p.TryGetValue("text", out txt) && txt != null) conclusion = txt.ToString();
+            }
+            m["conclusion"] = conclusion;
+
+            // 做事审查最近一次结论：和 worker_conclusion 同一条先例，事件表只回最近 60 条，
+            // progress_check 会被后续事件挤掉，所以单独查一条。
+            var pcRow = db.One(
+                "select ts, payload_json from events where task_id = ? and type = 'progress_check' order by seq desc limit 1", id);
+            object progressCheck = null;
+            if (pcRow != null)
+            {
+                var pc = Map();
+                pc["ts"] = Str(pcRow, "ts");
+                pc["payload"] = JsonOrNull(Str(pcRow, "payload_json"));
+                progressCheck = pc;
+            }
+            m["progressCheck"] = progressCheck;
+
             var approvals = new List<object>();
             foreach (var a in db.Query("select id, kind, tier, title, status, detail_json, created_at, decided_at from approvals where task_id = ? order by created_at desc", id))
             {
@@ -572,14 +598,24 @@ namespace Alldot
                 return new ApiResult(400, bad);
             }
             var payload = Map();
+            // 统一契约（方案 B）：入口字段 workspace 只做兼容，declared 才是真相。
+            // 有非空 workspace → local_capability=workspace + declared.workspace；
+            // 留空 → local_capability=none，且不带 declared.workspace。
+            // 桥 routes.ts 对同一形状做校验，两端必须一致。
+            string w = workspace == null ? "" : workspace.Trim();
             payload["intent"] = intent.Trim();
             payload["profile"] = prof;
-            if (!string.IsNullOrEmpty(workspace) && workspace.Trim() != "")
+            var declared = Map();
+            if (w != "")
             {
-                var declared = Map();
-                declared["workspace"] = workspace.Trim();
-                payload["declared"] = declared;
+                declared["local_capability"] = "workspace";
+                declared["workspace"] = w;
             }
+            else
+            {
+                declared["local_capability"] = "none";
+            }
+            payload["declared"] = declared;
             return await BridgeAsync("POST", "/tasks", payload);
         }
 
@@ -587,6 +623,8 @@ namespace Alldot
         {
             var payload = Map();
             payload["decision"] = decision == "rejected" ? "rejected" : "approved";
+            // B14：界面点同意/拒绝都留 decision_note（不发明的 decided_by，桥只认四个值）。
+            payload["note"] = decision == "rejected" ? "界面拒绝" : "界面同意";
             return await BridgeAsync("POST", "/approvals/" + Uri.EscapeDataString(id) + "/decide", payload);
         }
 
@@ -640,6 +678,42 @@ namespace Alldot
             var payload = Map();
             payload["auto_approve_max_tier"] = tier;
             return await BridgeAsync("POST", "/settings", payload);
+        }
+
+        /// <summary>
+        /// 四类数据开关：读桥的 /data-classes，写回桥的 /data-classes。
+        /// 桥侧 POST 成功后同进程 setDataClasses 立即生效；独立派发器进程靠 live-config 20 秒重读。
+        /// </summary>
+        public async Task<ApiResult> DataClassesGetAsync()
+        {
+            return await BridgeAsync("GET", "/data-classes", null);
+        }
+
+        public async Task<ApiResult> DataClassesSetAsync(Dictionary<string, object> body)
+        {
+            object raw;
+            if (body == null || !body.TryGetValue("data_classes", out raw) || raw == null)
+            {
+                var bad = Map();
+                bad["ok"] = false;
+                bad["error"] = "bad_data_classes";
+                bad["message"] = "缺 data_classes";
+                return new ApiResult(400, bad);
+            }
+            var payload = Map();
+            payload["data_classes"] = raw;
+            return await BridgeAsync("POST", "/data-classes", payload);
+        }
+
+        /// <summary>记忆列表：读桥的 /memory，删走 /memory/&lt;id&gt;。</summary>
+        public async Task<ApiResult> MemoryGetAsync()
+        {
+            return await BridgeAsync("GET", "/memory", null);
+        }
+
+        public async Task<ApiResult> MemoryDeleteAsync(string id)
+        {
+            return await BridgeAsync("DELETE", "/memory/" + Uri.EscapeDataString(id), null);
         }
 
         /// 用户反馈：对话里点「不对 / 对了」时写一条 user_feedback 进账本。
@@ -816,6 +890,20 @@ namespace Alldot
                 core.WebMessageReceived += OnWebMessage;
 
                 string html = ReadResource("page.html");
+                // 页面里的「用桌面」按钮读 window.__ALLDOT_HOME__；exe 用 NavigateToString
+                // 不经过 server.mjs，以前没人注入，按钮就拼出 "/Desktop"（相对当前盘根），
+                // files 手按白名单一查就是 workspace_missing（2026-12-03 真机）。
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrEmpty(home)) home = Environment.GetEnvironmentVariable("USERPROFILE") ?? "";
+                string homeJson = new JavaScriptSerializer().Serialize(home.Replace('\\', '/'));
+                // 意图解析要确认「路径是否存在」，只给只读目录探针；不注入任何写能力。
+                // 先按 / 拆再按 \ 拼，避开在 C# 字符串里写 JS 正则的双重转义。
+                string fsProbe = "<script>window.__ALLDOT_FS__={exists:function(p){try{" +
+                    "if(!p||typeof p!=='string')return false;" +
+                    "p=p.split('/').join(String.fromCharCode(92));" +
+                    "return System.IO.Directory.Exists(p)||System.IO.File.Exists(p);" +
+                    "}catch(e){return false;}}};</script>";
+                html = html.Replace("</head>", "<script>window.__ALLDOT_HOME__=" + homeJson + ";</script>" + fsProbe + "</head>");
                 core.NavigateToString(html);
                 Paths.Log("界面已加载（page.html " + html.Length + " 字节）");
             }
@@ -900,6 +988,11 @@ namespace Alldot
                 if (method == "POST" && path == "/api/feedback") return await api.FeedbackAsync(body);
                 if (method == "GET" && path == "/api/autoapprove") return await api.AutoApproveGetAsync();
                 if (method == "POST" && path == "/api/autoapprove") return await api.AutoApproveSetAsync(body);
+                if (method == "GET" && path == "/api/dataclasses") return await api.DataClassesGetAsync();
+                if (method == "POST" && path == "/api/dataclasses") return await api.DataClassesSetAsync(body);
+                if (method == "GET" && path == "/api/memory") return await api.MemoryGetAsync();
+                if (method == "DELETE" && path.StartsWith("/api/memory/"))
+                    return await api.MemoryDeleteAsync(Uri.UnescapeDataString(path.Substring("/api/memory/".Length)));
 
                 if (method == "GET" && path == "/api/patches") return await api.PatchesAsync();
 

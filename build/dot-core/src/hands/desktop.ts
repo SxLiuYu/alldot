@@ -32,6 +32,7 @@ import {
   type HandDeps,
   type HandOutcome,
   type HandRequest,
+  type HandRunOverrides,
   type HandSpec,
 } from "./hand.ts";
 
@@ -315,7 +316,7 @@ export interface DesktopHandOptions {
 }
 
 export interface DesktopHand {
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
   /** 这只手连的地址（测试断言配置是否生效用）。 */
   readonly mcpUrl: string;
   readonly client: McpHttpClient;
@@ -593,7 +594,7 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
   return {
     mcpUrl: url,
     client,
-    run: (req: HandRequest) => runHandShell(deps, req, spec),
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
   };
 }
 

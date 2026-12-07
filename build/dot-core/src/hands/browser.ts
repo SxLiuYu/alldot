@@ -35,6 +35,7 @@ import {
   type HandDeps,
   type HandOutcome,
   type HandRequest,
+  type HandRunOverrides,
   type HandSpec,
 } from "./hand.ts";
 
@@ -215,7 +216,7 @@ export interface BrowserHandOptions {
 }
 
 export interface BrowserHand {
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
   readonly kind: BrowserKind;
   readonly mcpUrl: string;
   readonly profile: string | null;
@@ -267,7 +268,7 @@ export function createBrowserHand(
       const row = getApproval(deps.db, id);
       if (row === null || row.kind !== "question") return "none";
       if (row.status === "pending" || row.status === "executing") return "none";
-      if (row.status === "rejected" || row.status === "expired" || row.status === "revoked") {
+      if (row.status === "rejected" || row.status === "expired" || row.status === "revoked" || row.status === "failed") {
         const reason = "验证码确认单里选了「停下」：手不再自动继续";
         setTaskState(deps.db, task.id, "paused", {
           reason,
@@ -513,6 +514,6 @@ export function createBrowserHand(
     mcpUrl: url,
     profile,
     client,
-    run: (req: HandRequest) => runHandShell(deps, req, spec),
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
   };
 }

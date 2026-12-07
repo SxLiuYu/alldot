@@ -326,28 +326,32 @@ export function advanceMilestone(
   db: LedgerDb,
   input: { taskId: string; milestoneId: string },
 ): AdvanceResult {
-  const task = requireTask(db, input.taskId);
-  const current = getMilestone(db, input.milestoneId);
-  if (current === null || current.task_id !== input.taskId) {
-    throw new LedgerError(
-      "milestone_not_found",
-      `advanceMilestone: 里程碑 ${input.milestoneId} 不属于任务 ${input.taskId}`,
-    );
-  }
-  if (task.milestone_id !== input.milestoneId) {
-    throw new LedgerError(
-      "not_current_milestone",
-      `advanceMilestone: ${input.milestoneId} 不是任务 ${input.taskId} 的当前里程碑（当前 ${String(task.milestone_id)}）`,
-    );
-  }
-  if (current.state === "done" || current.state === "skipped") {
-    throw new LedgerError(
-      "milestone_closed",
-      `advanceMilestone: 里程碑 ${input.milestoneId} 已经是 ${current.state}`,
-    );
-  }
-
+  // 校验必须在事务里：两个调用者同时推进同一个里程碑时，事务外的那次检查
+  // 对后到的调用看到的是旧指针，会在别人已经写完之后重复标 done/挪指针。
+  // BEGIN IMMEDIATE 串行化后，后到者在事务内重新读到新指针和 done 状态，抛错
+  // 触发 inTransaction 的 ROLLBACK，不会留下半条事件链。
   return inTransaction(db, () => {
+    const task = requireTask(db, input.taskId);
+    const current = getMilestone(db, input.milestoneId);
+    if (current === null || current.task_id !== input.taskId) {
+      throw new LedgerError(
+        "milestone_not_found",
+        `advanceMilestone: 里程碑 ${input.milestoneId} 不属于任务 ${input.taskId}`,
+      );
+    }
+    if (task.milestone_id !== input.milestoneId) {
+      throw new LedgerError(
+        "not_current_milestone",
+        `advanceMilestone: ${input.milestoneId} 不是任务 ${input.taskId} 的当前里程碑（当前 ${String(task.milestone_id)}）`,
+      );
+    }
+    if (current.state === "done" || current.state === "skipped") {
+      throw new LedgerError(
+        "milestone_closed",
+        `advanceMilestone: 里程碑 ${input.milestoneId} 已经是 ${current.state}`,
+      );
+    }
+
     updateMilestone(db, input.milestoneId, { state: "done", ended_at: nowIso() });
 
     const next =

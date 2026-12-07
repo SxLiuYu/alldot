@@ -204,6 +204,61 @@ test("超 max_chars → truncated=true 且不超上限；提示词含两句规�
   assert.equal((JSON.parse(events[0]!.payload_json) as { truncated: boolean }).truncated, true);
 });
 
+test("账本写入失败（删 events 表 / prepare 抛错）仍返回 outcome 不抛", async () => {
+  const cases: Array<{
+    name: string;
+    break: (db: LedgerDb) => void;
+    /** 注入故障后 spend_ledger 里期望的行数。 */
+    spendRows: number;
+  }> = [
+    {
+      name: "删 events 表：recordSpend 内 appendEvent 抛错，事务回滚",
+      break: (db) => db.exec("DROP TABLE events"),
+      spendRows: 0,
+    },
+    {
+      name: "prepare 抛错：recordSpend 起手就抛",
+      break: (db) => {
+        const original = db.prepare.bind(db);
+        let thrown = false;
+        db.prepare = ((...args: Parameters<typeof db.prepare>) => {
+          if (!thrown) {
+            thrown = true;
+            throw new Error("db closed");
+          }
+          return original(...args);
+        }) as typeof db.prepare;
+      },
+      spendRows: 0,
+    },
+  ];
+
+  for (const c of cases) {
+    const db = makeDb();
+    c.break(db);
+    const cap = fakeComplete(async () => ({
+      text: "这是回答正文。",
+      toolCalls: [],
+      usage: { input_tokens: 12, output_tokens: 34 },
+    }));
+    const logs: string[] = [];
+    const reply = createReplyService({
+      db,
+      complete: cap.complete,
+      logger: (level, msg) => logs.push(`${level}: ${msg}`),
+    });
+    const out = await reply({ intent: "今天几号", maxChars: 500, via: "mcp" });
+    assert.equal(out.ok, true, `${c.name}：仍应成功返回`);
+    if (!out.ok) throw new Error("unreachable");
+    assert.equal(out.reply, "这是回答正文。", `${c.name}：回答不受账本失败影响`);
+    assert.deepEqual(out.usage, { input_tokens: 12, output_tokens: 34 });
+    assert.equal(typeof out.spend_id, "string");
+    assert.equal(out.event_seq, null, `${c.name}：事件写不进去，seq 应为 null`);
+    assert.ok(logs.some((l) => l.startsWith("error:")), `${c.name}：应留 error 日志`);
+    assert.equal(count(db, "spend_ledger"), c.spendRows, `${c.name}：spend 事务应回滚`);
+  }
+});
+
 test("replyErrorMessage 的 route 校验码逐字（C 表）", () => {
   assert.equal(replyErrorMessage("bad_intent"), "回答不了：intent 必填，且要是 ≤2000 字的非空字符串。");
   assert.equal(replyErrorMessage("bad_context"), "回答不了：context 要是 ≤4000 字的字符串。");

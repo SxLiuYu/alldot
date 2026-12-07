@@ -186,7 +186,9 @@ test("GET /health 报接入与语音状态", async () => {
   const { service, dir } = setup({ access });
   const { url } = await service.start();
   try {
-    const res = await fetch(`${url}/health`);
+    const res = await fetch(`${url}/health`, {
+      headers: { "x-dot-bridge-token": "mobile-test-token" },
+    });
     const data = (await res.json()) as { access: { mode: string }; voice: { enabled: boolean } };
     assert.equal(data.access.mode, "lan");
     assert.equal(data.voice.enabled, false);

@@ -1,14 +1,16 @@
 /**
- * src/hands/feishu.ts —— 飞书手：日历三个动作（列日历 / 列日程 / 建日程）。
+ * src/hands/feishu.ts —— 飞书手：日历四个动作（列日历 / 列日程 / 建日程 / 取消日程）
+ * 加消息两个只读动作（列群会话 / 按时间读群消息）。
  *
  * 为什么走 OpenAPI 而不是再拉一个 MCP：这台机器上 allbot 已经有飞书应用凭据
  * （~/.allbot/allbot.json 的 channels.feishu，appId/appSecret），换 tenant_access_token 就能读
- * 自己的日历，实测 2026-11-25：拿到 1 个日历（charlie，owner，primary 可读）。多一个 MCP 进程
+ * 自己的日历和机器人能看到的群。实测 2026-11-25：拿到 1 个日历（charlie，owner，primary 可读）。多一个 MCP 进程
  * 就多一条会死的服务，不如在插件里直接调。
  *
- * 三档：
- *   calendars / events 只读 → 1 档直接做；
- *   create 建日程 → unknown 副作用 → 出请示卡（日程会出现在别人日历上、会发提醒，删不干净）。
+ * 四档：
+ *   calendars / events / chats / messages 只读 → 1 档直接做；
+ *   create 建日程 → unknown 副作用 → 出请示卡（日程会出现在别人日历上、会发提醒，删不干净）；
+ *   cancel 取消日程同样要人点同意。
  *
  * 凭据只在内存里换 token 并缓存 100 分钟（飞书给 2 小时），过期自动重取。
  */
@@ -16,19 +18,26 @@
 import { readFileSync } from "node:fs";
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandSpec } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
 
 export const FEISHU_TOOL_NAME = "feishu";
 
-export const FEISHU_ACTIONS = ["calendars", "events", "create", "cancel"] as const;
+export const FEISHU_ACTIONS = ["calendars", "events", "chats", "messages", "create", "cancel"] as const;
 export type FeishuAction = (typeof FEISHU_ACTIONS)[number];
 
 /** 只读动作：不往飞书写任何东西。 */
-export const FEISHU_READONLY_ACTIONS: readonly FeishuAction[] = Object.freeze(["calendars", "events"]);
+export const FEISHU_READONLY_ACTIONS: readonly FeishuAction[] = Object.freeze([
+  "calendars",
+  "events",
+  "chats",
+  "messages",
+]);
 
 export const FEISHU_ACTION_HELP =
-  "飞书日历只认这些动作：calendars（我有哪几个日历）/ events（某个日历某段时间的日程）/ " +
+  "飞书只认这些动作：calendars（我有哪几个日历）/ events（某个日历某段时间的日程）/ " +
+  "chats（列当前应用能看到的群和会话，不用参数）/ " +
+  "messages（按时间读某个群的聊天记录，必填 chat_id——先跑 chats 拿到 chat_id，可选 time_min/time_max、page_size、page_token、limit；默认最近 24 小时）/ " +
   "create（建一条日程：要 summary 和 start/end，可选 calendar_id、description）/ " +
   "cancel（取消一条日程：要 event_id，可选 calendar_id）。" +
   "注意：动作名字叫 cancel 不叫 delete —— 闸门对 delete/remove 这类词一律第 6 档直接拒" +
@@ -80,6 +89,16 @@ export function normalizeFeishuAction(action: unknown): FeishuAction | null {
     event: "events",
     list_events: "events",
     agenda: "events",
+    chats: "chats",
+    chat: "chats",
+    list_chats: "chats",
+    会话: "chats",
+    群: "chats",
+    messages: "messages",
+    message: "messages",
+    list_messages: "messages",
+    消息: "messages",
+    聊天记录: "messages",
     create: "create",
     create_event: "create",
     add: "create",
@@ -109,6 +128,36 @@ function textOf(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
 
+/** 消息正文：text 解析出纯文本；其它类型只给中文占位，绝不把原始 JSON 贴给模型。 */
+function messageText(msgType: string, content: unknown): string {
+  if (msgType === "text" && typeof content === "string") {
+    try {
+      const parsed = JSON.parse(content) as { text?: unknown };
+      if (typeof parsed.text === "string") return parsed.text;
+    } catch {
+      // 飞书偶尔回的不是 JSON，退回占位，不贴原始内容
+    }
+  }
+  const table: Record<string, string> = {
+    image: "[图片]",
+    file: "[文件]",
+    audio: "[语音]",
+    media: "[视频]",
+    video: "[视频]",
+    interactive: "[卡片]",
+  };
+  return table[msgType] ?? `[${msgType || "消息"}]`;
+}
+
+/** 毫秒字符串（飞书 create_time）翻成本地可读时间。 */
+function msTimeText(value: unknown): string {
+  const raw = typeof value === "number" || typeof value === "string" ? textOf(String(value)) : undefined;
+  if (raw !== undefined && /^\d+$/.test(raw)) {
+    return new Date(Number(raw)).toLocaleString("zh-CN", { hour12: false });
+  }
+  return "?";
+}
+
 /**
  * 时间：认 ISO 带时区（2026-11-26T15:00:00+08:00）、也认「2026-11-26 15:00」。
  * 返回 unix 秒；认不出来返回 null（调用方在动手前就拒，不要瞎猜一个时间）。
@@ -124,19 +173,20 @@ export function parseWhen(value: unknown): number | null {
 }
 
 /** 分页大小：飞书日历 events 默认 50、最大 100；非法回退 null。 */
-function parsePageSize(value: unknown): number | null {
+function parsePageSize(value: unknown, max = 100): number | null {
   const n = typeof value === "number"
     ? value
     : typeof value === "string" && /^\d+$/.test(value.trim())
       ? Number(value.trim())
       : NaN;
   if (!Number.isFinite(n)) return null;
-  return Math.max(1, Math.min(100, Math.floor(n)));
+  return Math.max(1, Math.min(max, Math.floor(n)));
 }
 
 export interface FeishuParams {
   calendar_id?: string;
   event_id?: string;
+  chat_id?: string;
   summary?: string;
   description?: string;
   start?: number;
@@ -156,6 +206,31 @@ export function filterFeishuParams(
 ): FeishuParams {
   const p = raw ?? {};
   if (action === "calendars") return {};
+  if (action === "chats") {
+    const out: FeishuParams = {};
+    const pageSize = parsePageSize(p["page_size"]);
+    if (pageSize !== null) out.page_size = pageSize;
+    const pageToken = textOf(p["page_token"]);
+    if (pageToken !== undefined) out.page_token = pageToken;
+    const limit = parsePageSize(p["limit"]);
+    if (limit !== null) out.limit = limit;
+    return out;
+  }
+  if (action === "messages") {
+    const chatId = textOf(p["chat_id"]) ?? textOf(p["chat"]);
+    const out: FeishuParams = {
+      time_min: parseWhen(p["time_min"]) ?? nowSec - 24 * 3600,
+      time_max: parseWhen(p["time_max"]) ?? nowSec,
+    };
+    if (chatId !== undefined) out.chat_id = chatId;
+    const pageSize = parsePageSize(p["page_size"], 50);
+    if (pageSize !== null) out.page_size = pageSize;
+    const pageToken = textOf(p["page_token"]);
+    if (pageToken !== undefined) out.page_token = pageToken;
+    const limit = parsePageSize(p["limit"]);
+    if (limit !== null) out.limit = limit;
+    return out;
+  }
   const calendarId = textOf(p["calendar_id"]) ?? textOf(p["calendar"]) ?? undefined;
   if (action === "events") {
     const out: FeishuParams = {
@@ -200,6 +275,15 @@ export function validateFeishuRequest(
       ? { code: "missing_event_id", text: "cancel 要 event_id（先 events 查出来，事件 id 长这样 fs_xxx）" }
       : null;
   }
+  if (action === "messages") {
+    return params.chat_id === undefined
+      ? {
+          code: "missing_chat_id",
+          text: "messages 要 chat_id（群/会话 id）：先跑一次 chats 列出机器人能看到的群，从结果里挑 chat_id 再查消息。",
+        }
+      : null;
+  }
+  if (action === "chats") return null;
   if (action !== "create") return null;
   if (params.summary === undefined) return { code: "missing_summary", text: "create 要 summary（日程标题）" };
   if (params.start === undefined) {
@@ -235,7 +319,7 @@ export interface FeishuHandOptions {
 }
 
 export interface FeishuHand {
-  run(req: HandRequest): Promise<HandOutcome>;
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
   readonly creds: FeishuCreds | null;
 }
 
@@ -286,9 +370,9 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           `飞书应用没开通这个操作要的权限：${j.msg ?? ""}。${scopeText}` +
             "怎么开（都要你本人做，代码绕不过去）：" +
             "① 打开飞书开放平台 open.feishu.cn → 开发者后台 → 找到这个应用（appId 见 ~/.allbot/allbot.json 的 channels.feishu）；" +
-            "② 权限管理 → 搜 calendar 或上面的权限名 → 申请开通对应权限；" +
+            "② 权限管理 → 搜上面列出的权限名（例如 im:chat:readonly）→ 申请开通对应权限；" +
             "③ 版本管理与发布 → 新建一个版本并发布，等管理员审核通过、应用更新生效；" +
-            "④ 回 alldot 重新派这条任务。没发布版本前，读日历能通、建/取消日程一律被拒。" ,
+            "④ 回 alldot 重新派这条任务。没发布版本前，相关接口一律会被拒。" ,
         );
       }
       throw new FeishuApiError("api_error", `飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
@@ -313,6 +397,87 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       return {
         summary: list.length === 0 ? "飞书上一个日历都没有" : `有 ${list.length} 个日历：\n${lines.join("\n")}`,
         data: { calendars: list },
+      };
+    }
+
+    if (ctx.action === "chats") {
+      const qs = new URLSearchParams({ page_size: String(ctx.params.page_size ?? 100) });
+      if (ctx.params.page_token !== undefined) qs.set("page_token", ctx.params.page_token);
+      const data = await api<{ items?: Array<Record<string, unknown>>; has_more?: boolean; page_token?: string }>(
+        `/im/v1/chats?${qs.toString()}`,
+      );
+      const items = data?.items ?? [];
+      const chats = items.map((c) => ({
+        chat_id: typeof c["chat_id"] === "string" ? c["chat_id"] : "",
+        name: typeof c["name"] === "string" ? c["name"] : "",
+        chat_mode: typeof c["chat_mode"] === "string" ? c["chat_mode"] : "",
+        chat_type: typeof c["chat_type"] === "string" ? c["chat_type"] : "",
+        description: typeof c["description"] === "string" ? c["description"] : "",
+        owner_id: typeof c["owner_id"] === "string" ? c["owner_id"] : "",
+      }));
+      const hasMore = data?.has_more === true;
+      const nextPageToken = typeof data?.page_token === "string" && data.page_token !== "" ? data.page_token : null;
+      const lines = chats.slice(0, 20).map((c) => `· ${c.name || "(无名)"}（${c.chat_id}）`);
+      return {
+        summary:
+          chats.length === 0
+            ? "飞书上没有机器人能看到的群/会话。"
+            : `机器人能看到 ${chats.length} 个群/会话：\n${lines.join("\n")}`,
+        data: { chats, count: chats.length, has_more: hasMore, page_token: nextPageToken },
+      };
+    }
+
+    if (ctx.action === "messages") {
+      const start = ctx.params.time_min ?? nowSec() - 24 * 3600;
+      const end = ctx.params.time_max ?? nowSec();
+      const qs = new URLSearchParams({
+        container_id_type: "chat",
+        container_id: String(ctx.params.chat_id),
+        start_time: String(start),
+        end_time: String(end),
+        page_size: String(ctx.params.page_size ?? 50),
+        sort_type: "ByCreateTimeDesc",
+      });
+      if (ctx.params.page_token !== undefined) qs.set("page_token", ctx.params.page_token);
+      const data = await api<{ items?: Array<Record<string, unknown>>; has_more?: boolean; page_token?: string }>(
+        `/im/v1/messages?${qs.toString()}`,
+      );
+      const items = data?.items ?? [];
+      const messages = items.map((m) => {
+        const msgType = typeof m["msg_type"] === "string" ? m["msg_type"] : "";
+        return {
+          message_id: typeof m["message_id"] === "string" ? m["message_id"] : "",
+          msg_type: msgType,
+          create_time: typeof m["create_time"] === "string" ? m["create_time"] : "",
+          chat_id: typeof m["chat_id"] === "string" ? m["chat_id"] : "",
+          sender: m["sender"] ?? {},
+          body: { content: messageText(msgType, asRecord(m["body"])["content"]) },
+          mentions: Array.isArray(m["mentions"]) ? m["mentions"] : [],
+        };
+      });
+      const hasMore = data?.has_more === true;
+      const nextPageToken = typeof data?.page_token === "string" && data.page_token !== "" ? data.page_token : null;
+      const fmt = (sec: number): string => new Date(sec * 1000).toLocaleString("zh-CN", { hour12: false });
+      const lines = messages.slice(0, 20).map((m) => {
+        const sender = asRecord(m.sender);
+        const who = typeof sender.name === "string" ? sender.name : JSON.stringify(sender);
+        const text = String(m.body.content).slice(0, 120);
+        return `· ${who} ${msTimeText(m.create_time)}：${text}`;
+      });
+      const summary =
+        messages.length === 0
+          ? `这个时间窗（${fmt(start)} → ${fmt(end)}）群里没有消息。`
+          : `群里 ${messages.length} 条消息（${fmt(start)} → ${fmt(end)}）：\n${lines.join("\n")}`;
+      return {
+        summary,
+        data: {
+          chat_id: ctx.params.chat_id,
+          messages,
+          count: messages.length,
+          has_more: hasMore,
+          page_token: nextPageToken,
+          window: { start, end },
+        },
       };
     }
 
@@ -362,7 +527,8 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           calendar_id: calendarId,
           count: items.length,
           items,
-          ...(hasMore ? { has_more: true, page_token: nextPageToken } : {}),
+          has_more: hasMore,
+          page_token: nextPageToken,
         },
       };
     }
@@ -442,14 +608,24 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       return verdict;
     },
 
+    // 通用飞书手保留既有自动同意语义；agenda 通过请求级 forceManualApproval 强制人工审批。
+
     subjectParams(_action, _req, ctx) {
       // 主题键必须稳定到「同一件事」，否则批过的那张用不上：
       // 恢复后模型会重新解析「明天上午 11 点」，时间戳差几秒就成了另一张单
       // （2026-11-25 真机：批了建日程，重排后同一个动作又去开新单）。
-      // create 只看标题 + 开始时间（取到分钟）；cancel 只看 event_id。
+      // create 看标题 + 开始/结束时间（都取到分钟）+ 日历 ID：
+      // 只带 start 会让「换结束时间 / 换日历」复用已批的那张单（写错对象）。
+      // cancel 只看 event_id。
       if (ctx.action === "create") {
-        const start = ctx.params.start === undefined ? null : Math.floor(ctx.params.start / 60) * 60;
-        return { summary: ctx.params.summary ?? null, start };
+        const minute = (v: number | undefined): number | null =>
+          v === undefined ? null : Math.floor(v / 60) * 60;
+        return {
+          summary: ctx.params.summary ?? null,
+          start: minute(ctx.params.start),
+          end: minute(ctx.params.end),
+          calendar_id: ctx.params.calendar_id ?? null,
+        };
       }
       if (ctx.action === "cancel") return { event_id: ctx.params.event_id ?? null };
       return ctx.params;
@@ -510,6 +686,6 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
 
   return {
     creds,
-    run: (req: HandRequest) => runHandShell(deps, req, spec),
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
   };
 }

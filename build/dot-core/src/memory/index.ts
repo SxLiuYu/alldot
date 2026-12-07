@@ -19,7 +19,9 @@ import { homedir } from "node:os";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
-export type MemoryKind = "user" | "task" | "context";
+export type MemoryKind = "user" | "task" | "context" | "profile";
+
+export type MemoryStatus = "active" | "superseded" | "deprecated";
 
 export interface MemoryEntry {
   /** 记忆 id（时间戳+随机）。 */
@@ -36,6 +38,12 @@ export interface MemoryEntry {
   source: string;
   /** 创建时间 ISO。 */
   created_at: string;
+  /** 状态（缺省 "active"）。 */
+  status?: MemoryStatus;
+  /** 这条记忆取代了哪条（id），取代链是单向的——被取代的条保持存在但状态变 superseded。 */
+  supersedes?: string;
+  /** 过期时间 ISO（永久 = undefined）。 */
+  valid_until?: string;
 }
 
 export interface MemorySearchResult {
@@ -51,6 +59,13 @@ export class MemoryStore {
 
   constructor(path?: string) {
     this.path = path ?? join(homedir(), ".allbot", "dot", "memory.jsonl");
+    this.load();
+  }
+
+  /** 重新从磁盘读整份文件（只保留本次读到的条目）。多实例共写一份 JSONL 时，
+   *  读写前先调用它，避免拿旧快照整文件覆写，把别的实例后来写的条目丢掉。 */
+  reload(): void {
+    this.entries = [];
     this.load();
   }
 
@@ -73,11 +88,20 @@ export class MemoryStore {
     writeFileSync(this.path, lines.join("\n") + "\n", "utf8");
   }
 
-  /** 添加一条记忆。 */
+  /** 添加一条记忆。写前先对齐磁盘当前内容：多实例共写一份 JSONL 时，
+   *  若直接用本实例的旧快照整文件覆写，会把别的实例（界面删除、另一工人）后来的
+   *  变更冲掉——典型就是「界面删掉的记忆被工人下次 add 写回复活」。 */
   add(
     kind: MemoryKind,
     content: string,
-    opts: { scope?: string[]; confidence?: number; source?: string } = {},
+    opts: {
+      scope?: string[];
+      confidence?: number;
+      source?: string;
+      status?: MemoryStatus;
+      supersedes?: string;
+      valid_until?: string;
+    } = {},
   ): MemoryEntry {
     const entry: MemoryEntry = {
       id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -87,10 +111,29 @@ export class MemoryStore {
       confidence: Math.max(0, Math.min(1, opts.confidence ?? 0.8)),
       source: opts.source ?? "session",
       created_at: new Date().toISOString(),
+      status: opts.status,
+      supersedes: opts.supersedes,
+      valid_until: opts.valid_until,
     };
+    this.reload(); // 写前对齐磁盘，避免拿旧快照整文件覆写别的实例后来的删除/新增
     this.entries.push(entry);
     this.save();
     return entry;
+  }
+
+  /** 按 id 删一条。删到返回 true、没有这条返回 false；删完自动 save。 */
+  remove(id: string): boolean {
+    this.reload();
+    const idx = this.entries.findIndex((e) => e.id === id);
+    if (idx === -1) return false;
+    this.entries.splice(idx, 1);
+    this.save();
+    return true;
+  }
+
+  /** 按类别列出。 */
+  listByKind(kind: MemoryKind): MemoryEntry[] {
+    return this.entries.filter((e) => e.kind === kind);
   }
 
   /** 检索记忆。query 是当前任务描述/上下文。 */
@@ -124,17 +167,34 @@ export class MemoryStore {
     return Math.min(score, 1);
   }
 
-  /** 整理后整体替换并落盘（src/memory/llm-extract.ts 的 consolidateMemories 用）。 */
+  /** 整理后整体替换并落盘（src/memory/llm-extract.ts 的 consolidateMemories 用）。
+   *  注意：传进来的 entries 就是最终要落盘的全量内容，本方法不会与磁盘合并。
+   *  调用方必须先 `reload()` 再取 `all()` 做 consolidate，否则界面在另一个进程删掉的
+   *  条目会随旧快照整份写回复活（M1/R2 同类洞）。这里不 reload 是因为 reload 只更新
+   *  `this.entries`，不能改变调用方已经算好的 entries，放了反而给人「安全了」的错觉。 */
   replaceAll(entries: readonly MemoryEntry[]): void {
     this.entries = [...entries];
     this.save();
   }
 
-  /** 获取所有用户偏好记忆（注入系统提示词用）。 */
-  userPreferences(): string[] {
-    return this.entries
+  /** 获取所有用户偏好记忆（按 relevanceScore 排序，供注入/界面读）。 */
+  userPreferences(): MemoryEntry[] {
+    const now = new Date().toISOString();
+    const scored = this.entries
       .filter((e) => e.kind === "user")
-      .map((e) => e.content);
+      .filter((e) => (e.status ?? "active") === "active")
+      .filter((e) => e.valid_until === undefined || e.valid_until > now)
+      .map((e) => ({ entry: e, score: this.userPreferenceScore(e) }));
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.entry);
+  }
+
+  /** 用户偏好的专用评分（无 query 时的绝对排序）：
+   *  confidence * 基础权重；[禁止] 开头 + 来源 task:* 降权（不删，只是往后排）。 */
+  private userPreferenceScore(entry: MemoryEntry): number {
+    let base = entry.confidence;
+    if (/^\[禁止\]/.test(entry.content) && /^task:/.test(entry.source)) base *= 0.5;
+    return base;
   }
 
   /** 获取相关经验（任务执行前调用）。 */
@@ -171,12 +231,12 @@ export function getMemoryStore(path?: string): MemoryStore {
 export function buildMemoryContext(store: MemoryStore, taskIntent: string): string {
   const parts: string[] = [];
 
-  // 用户偏好
+  // 用户偏好（取前 5 条按分数排好的）
   const prefs = store.userPreferences();
   if (prefs.length > 0) {
     parts.push("## 用户偏好（记住这些）");
     for (const p of prefs.slice(0, 5)) {
-      parts.push(`- ${p}`);
+      parts.push(`- ${p.content}`);
     }
   }
 

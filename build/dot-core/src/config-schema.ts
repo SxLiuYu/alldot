@@ -18,7 +18,13 @@ export const DOT_CORE_CONFIG_SCHEMA = {
     vision: {
       type: "object",
       additionalProperties: false,
-      properties: { enabled: { type: "boolean", default: D.vision.enabled } },
+      properties: {
+        enabled: {
+          type: "boolean",
+          default: D.vision.enabled,
+          description: "预留开关，当前版本不生效（没有消费点，开了也不会启用视觉能力）",
+        },
+      },
     },
     approvals: {
       type: "object",
@@ -110,6 +116,15 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         snapshots_max_gb: { type: "number", default: D.keepalive.snapshots_max_gb },
         backups_max_gb: { type: "number", default: D.keepalive.backups_max_gb },
         guard_log_max_mb: { type: "number", default: D.keepalive.guard_log_max_mb },
+        // keeper 从同一份 config.json 读这段；dot-core 运行时不使用，但不能判非法。
+        balance_probe: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            enabled: { type: "boolean" },
+            models: { type: "array", items: { type: "string" } },
+          },
+        },
       },
     },
     exec: {
@@ -135,6 +150,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           type: "boolean",
           default: D.dispatch.pushback_no_action,
           description: "零动手收工守门：全程没执行过任何动手操作就宣布完成时打回重做（最多 2 次，之后放行）；默认开",
+        },
+        default_workspace: {
+          type: ["string", "null"],
+          default: D.dispatch.default_workspace,
+          description: "explore 子任务的兜底工作区（过白名单后注入）；null=没配，没声明工作区的只读调研照旧报 workspace_missing",
         },
       },
     },
@@ -189,6 +209,9 @@ export const DOT_CORE_CONFIG_SCHEMA = {
     notify: {
       type: "object",
       additionalProperties: false,
+      // 这三个段（notify / voice / mobile_access）只有 dot-bridge 读，源是
+      // ~/.allbot/dot/config.json；写进 plugins.entries.dot-core.config 不生效。
+      description: "推送配置：只在 ~/.allbot/dot/config.json 里生效，插件配置（plugins.entries.dot-core.config）里写了不生效",
       properties: {
         enabled: {
           type: "boolean",
@@ -281,6 +304,34 @@ export const DOT_CORE_CONFIG_SCHEMA = {
             minorOverlapMinutes: {
               type: "number", default: 15, description: "重叠不超过这个分钟数算轻微",
             },
+            maxExtractionsPerSource: {
+              type: "number", default: D.proactive.agenda.maxExtractionsPerSource, minimum: 1, maximum: 1000,
+              description: "同一来源最多提取次数（含失败重试）；默认 2",
+            },
+            maxDailyExtractions: {
+              type: "number", default: D.proactive.agenda.maxDailyExtractions, minimum: 1, maximum: 1000000,
+              description: "每日 UTC 提取预留上限；默认 50",
+            },
+            extractionTimeoutMs: {
+              type: "number", default: D.proactive.agenda.extractionTimeoutMs, minimum: 1000, maximum: 3600000,
+              description: "单次提取模型调用超时毫秒；默认 180000",
+            },
+            retryBaseDelayMs: {
+              type: "number", default: D.proactive.agenda.retryBaseDelayMs, minimum: 1000, maximum: 3600000,
+              description: "失败重试指数退避基数毫秒；默认 60000",
+            },
+            rawBodyRetentionDays: {
+              type: "number", default: D.proactive.agenda.rawBodyRetentionDays, minimum: 0, maximum: 3650,
+              description: "原始正文 artifact 保留天数；0=不自动删除，默认 7",
+            },
+            extractionRetentionDays: {
+              type: "number", default: D.proactive.agenda.extractionRetentionDays, minimum: 0, maximum: 3650,
+              description: "提取结果 artifact 保留天数；0=不自动删除，默认 30",
+            },
+            keepRawBodyAfterSettle: {
+              type: "boolean", default: D.proactive.agenda.keepRawBodyAfterSettle,
+              description: "来源终态结算后是否仍保留原始正文；默认 false",
+            },
           },
         },
       },
@@ -288,7 +339,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
     mobile_access: {
       type: "object",
       additionalProperties: false,
-      description: "手机接入方式；默认 loopback（只本机，手机连不上）",
+      description: "手机接入方式；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。默认 loopback（只本机，手机连不上）",
       properties: {
         mode: {
           type: "string",
@@ -307,7 +358,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
     voice: {
       type: "object",
       additionalProperties: false,
-      description: "语音 ASR/TTS 上游；复用 nanoMuse 的 /v1/audio/* 接口，密钥走环境变量，不写进配置",
+      description: "语音 ASR/TTS 上游；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。复用 nanoMuse 的 /v1/audio/* 接口，密钥走环境变量，不写进配置",
       properties: {
         enabled: { type: "boolean", default: D.voice.enabled, description: "语音开关；默认关" },
         base_url: {
@@ -323,6 +374,17 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         voice: { type: "string", default: D.voice.voice, description: "TTS 音色" },
         max_asr_seconds: { type: "number", default: D.voice.max_asr_seconds },
         max_tts_chars: { type: "number", default: D.voice.max_tts_chars },
+      },
+    },
+    data_classes: {
+      type: "object",
+      additionalProperties: false,
+      description: "四类敏感数据开关；ask=读/改写前弹审批卡（默认），off=直接拒，allow=不用问。键名与 gate 的 DataClass 写死一致",
+      properties: {
+        credential: { type: "string", enum: ["ask", "off", "allow"], default: D.data_classes.credential },
+        browser_session: { type: "string", enum: ["ask", "off", "allow"], default: D.data_classes.browser_session },
+        chat_db: { type: "string", enum: ["ask", "off", "allow"], default: D.data_classes.chat_db },
+        trading_account: { type: "string", enum: ["ask", "off", "allow"], default: D.data_classes.trading_account },
       },
     },
   },

@@ -43,10 +43,10 @@ test("scheduler：declared.kind=agenda 的任务走 handler，不进通用工人
       sleep: async () => {},
       waitSliceMs: 10,
       verify: () => ({ ok: true, detail: "测试跳过" }),
-      agendaHandler: async (t) => {
-        handlerCalls.push(t.id);
+      agendaHandler: async (ctx) => {
+        handlerCalls.push(ctx.taskId);
         return {
-          taskId: t.id, workerId: "agenda", sessionKey: `task:${t.id}`,
+          taskId: ctx.taskId, workerId: "agenda", sessionKey: `task:${ctx.taskId}`,
           runId: null, outcome: "left", state: "awaiting_approval", detail: "提案已出",
         } satisfies WorkerRunReport;
       },
@@ -72,8 +72,8 @@ test("scheduler：没有 agenda 声明的任务仍走通用工人", async () => 
       sleep: async () => {},
       waitSliceMs: 10,
       verify: () => ({ ok: true, detail: "测试跳过" }),
-      agendaHandler: async (t) => {
-        handlerCalls.push(t.id);
+      agendaHandler: async (ctx) => {
+        handlerCalls.push(ctx.taskId);
         return null;
       },
     });

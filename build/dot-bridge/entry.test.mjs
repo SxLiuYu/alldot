@@ -69,7 +69,9 @@ test("入口：--port 0 --data-dir <temp> 真起服务，/health 与状态页可
   try {
     const url = await waitForListening(child);
 
-    const health = await fetch(`${url}/health`);
+    const health = await fetch(`${url}/health`, {
+      headers: { "x-dot-bridge-token": token },
+    });
     assert.equal(health.status, 200);
     const healthBody = await health.json();
     assert.equal(healthBody.ok, true);

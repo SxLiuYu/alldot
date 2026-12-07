@@ -106,6 +106,173 @@ test("整理：只合并完全重复、scope 并集、置信度取高、时间�
   assert.ok(result.entries.some((entry) => entry.kind === "task"));
 });
 
+test("整理：较晚条目置信度更高时，content/confidence/source 取高者，id/created_at 取最早者", () => {
+  const entries = [
+    { id: "early", kind: "user" as const, content: "偏好中文", scope: ["旧"], confidence: 0.4, source: "s-early", created_at: "2026-01-01" },
+    { id: "late", kind: "user" as const, content: "偏好  中文 ", scope: ["新"], confidence: 0.95, source: "s-late", created_at: "2026-06-01" },
+  ];
+  const result = consolidateMemories(entries);
+  assert.equal(result.merged, 1);
+  assert.equal(result.entries.length, 1);
+  const merged = result.entries[0]!;
+  assert.equal(merged.id, "early", "id 必须取最早那条，不被高置信度的较晚条目顶掉");
+  assert.equal(merged.created_at, "2026-01-01", "created_at 必须取最早那条");
+  assert.equal(merged.content, "偏好  中文 ", "content 取置信度高者的原文（含其空白差异）");
+  assert.equal(merged.confidence, 0.95);
+  assert.equal(merged.source, "s-late", "source 跟着高置信度内容走");
+  assert.deepEqual(merged.scope.sort(), ["新", "旧"]);
+});
+
+test("整理：supersedes 链把旧条标 status=superseded（不删）", () => {
+  const entries = [
+    { id: "old_1", kind: "user" as const, content: "先写骨架文件", scope: ["写文档"], confidence: 0.7, source: "s1", created_at: "2026-01-01" },
+    { id: "new_1", kind: "user" as const, content: "一次性写出整篇", scope: ["写文档"], confidence: 0.9, source: "s2", created_at: "2026-02-01", supersedes: "old_1" },
+  ];
+  const result = consolidateMemories(entries);
+  assert.equal(result.entries.length, 2, "两条都在（不删）");
+  assert.equal(result.supersededCount, 1);
+  const old = result.entries.find((e) => e.id === "old_1");
+  assert.equal(old?.status, "superseded");
+  const fresh = result.entries.find((e) => e.id === "new_1");
+  assert.equal(fresh?.status, undefined, "新条保持默认 active");
+  assert.equal(fresh?.supersedes, "old_1");
+});
+
+test("提炼入库：新发现和旧条目是矛盾（同 kind+scope 交集+对立词）时，新条 supersedes 旧条", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.add("user", "先写骨架文件建出来再补内容", {
+      scope: ["写文档", "骨架"], confidence: 0.7, source: "user-said",
+    });
+    let calls = 0;
+    const complete = async () => {
+      calls += 1;
+      return {
+        text:
+          '[{"kind":"user","content":"一次性写出整篇文档，不要先建骨架文件，推翻之前的做法","scope":["写文档","一次性写"],"confidence":0.9}]',
+      };
+    };
+    const added = await extractWithModel(
+      store,
+      {
+        userMessages: ["推翻之前的做法，一次性写出整篇文档"],
+        taskIntent: "写一篇文档",
+        success: true,
+        taskId: "task_cx",
+      },
+      complete,
+      "test-model",
+    );
+    assert.equal(added, 1);
+    assert.equal(calls, 1);
+    const all = store.all();
+    assert.equal(all.length, 2);
+    const old = all.find((e) => e.content.includes("骨架"))!;
+    const fresh = all.find((e) => e.content.includes("一次性写出"))!;
+    assert.ok(fresh.supersedes === old.id, "新条应写 supersedes 指向旧条");
+  } finally {
+    cleanup();
+  }
+});
+
+test("提炼入库：施工单点名的真实矛盾对（scope 只共享「写文档」1 词）判成 supersedes", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.add("user", "先写后补——第一步先用 files 的 write 建出骨架文件，之后逐段补内容", {
+      scope: ["先写后补", "骨架文件", "写文档", "使用说明"], confidence: 0.8, source: "user-said",
+    });
+    const complete = async () => ({
+      text:
+        '[{"kind":"user","content":"一次性写出整篇，不要先建骨架文件，推翻此前「先写后补」的做法","scope":["写文档","用户手册","使用指南","一次性写完"],"confidence":0.9}]',
+    });
+    const added = await extractWithModel(
+      store,
+      { userMessages: ["一次性写出整篇，不要先建骨架文件"], taskIntent: "写文档", success: true, taskId: "task_pair" },
+      complete,
+      "test-model",
+    );
+    assert.equal(added, 1);
+    const all = store.all();
+    const old = all.find((e) => e.content.includes("先写后补"))!;
+    const fresh = all.find((e) => e.content.includes("一次性写出整篇"))!;
+    assert.equal(fresh.supersedes, old.id);
+  } finally {
+    cleanup();
+  }
+});
+
+test("提炼入库：纯中文同对象「用中文回复 / 别用中文回复」判矛盾（N1）", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const old = store.add("user", "用中文回复", {
+      scope: ["回复", "中文"], confidence: 0.8, source: "user-said",
+    });
+    const complete = async () => ({
+      text: '[{"kind":"user","content":"别用中文回复，改用英文回复","scope":["回复","中文"],"confidence":0.9}]',
+    });
+    await extractWithModel(
+      store,
+      { userMessages: ["别用中文回复，改用英文回复"], taskIntent: "写回复", success: true, taskId: "task_n1" },
+      complete,
+      "test-model",
+    );
+    const fresh = store.all().find((e) => e.content.includes("别用中文回复"));
+    assert.ok(fresh && fresh.supersedes === old.id, "纯中文同对象否定对要判矛盾（去 \\b、认「别用」）");
+  } finally {
+    cleanup();
+  }
+});
+
+test("提炼入库：B5 收窄后「要/不要」不同对象不误标 superseded", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.add("user", "要用中文回复，总是检查文件是否存在", {
+      scope: ["回复", "文件"], confidence: 0.8, source: "user-said",
+    });
+    const complete = async () => ({
+      text: '[{"kind":"user","content":"不要用 Python 写脚本，别用浏览器打开本地文件","scope":["回复","脚本"],"confidence":0.9}]',
+    });
+    await extractWithModel(
+      store,
+      { userMessages: ["不要用 Python 写脚本"], taskIntent: "写脚本", success: true, taskId: "task_b5" },
+      complete,
+      "test-model",
+    );
+    assert.ok(store.all().every((e) => e.supersedes === undefined), "不同对象的要/不要不算矛盾");
+  } finally {
+    cleanup();
+  }
+});
+
+test("提炼入库：scope 无交集的不同 user 条目不算矛盾（不误合并）", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.add("user", "回复风格要用中文", {
+      scope: ["回复", "语言"], confidence: 0.8, source: "user-said",
+    });
+    const complete = async () => ({
+      text:
+        '[{"kind":"user","content":"用英文写文档更容易被别人看懂","scope":["文档","英文"],"confidence":0.9}]',
+    });
+    await extractWithModel(
+      store,
+      {
+        userMessages: ["写文档直接用英文"],
+        taskIntent: "写 README",
+        success: true,
+        taskId: "task_x",
+      },
+      complete,
+      "test-model",
+    );
+    const all = store.all();
+    assert.equal(all.length, 2);
+    assert.ok(all.every((e) => e.supersedes === undefined), "scope 无交集时不应写 supersedes");
+  } finally {
+    cleanup();
+  }
+});
+
 test("整理时机：24 小时最小间隔 + 10 分钟扫描节流", () => {
   const now = 1_000_000_000_000;
   assert.equal(evaluateAutoConsolidateTiming({ lastConsolidatedAtMs: now - 25 * 3600_000, lastScanAtMs: now - 11 * 60_000, nowMs: now }).decision, "run");
@@ -113,4 +280,27 @@ test("整理时机：24 小时最小间隔 + 10 分钟扫描节流", () => {
   const throttled = evaluateAutoConsolidateTiming({ lastConsolidatedAtMs: 0, lastScanAtMs: now - 60_000, nowMs: now });
   assert.equal(throttled.decision, "skip");
   assert.equal((throttled as { reason?: string }).reason, "scan-throttled");
+});
+
+test("提炼入库：对象包含不算矛盾（「用中文回复」vs「不用回复」不误标 superseded）", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const old = store.add("user", "用中文回复", {
+      scope: ["回复", "中文"], confidence: 0.8, source: "user-said",
+    });
+    const complete = async () => ({
+      text: '[{"kind":"user","content":"不用回复，少打字","scope":["回复","中文"],"confidence":0.9}]',
+    });
+    await extractWithModel(
+      store,
+      { userMessages: ["不用回复，少打字"], taskIntent: "写回复", success: true, taskId: "task_contain" },
+      complete,
+      "test-model",
+    );
+    const fresh = store.all().find((e) => e.content.includes("不用回复"));
+    assert.ok(fresh, "新条目要入库");
+    assert.notEqual(fresh.supersedes, old.id, "对象不同（中文回复 vs 回复）不算矛盾，不能把旧偏好标 superseded");
+  } finally {
+    cleanup();
+  }
 });

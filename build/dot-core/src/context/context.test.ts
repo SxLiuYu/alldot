@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { migrate, recordDecision, type TaskRow } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { ANCHOR_TEXT_LIMIT, buildAnchor, workspaceFromDeclared } from "./anchor.ts";
+import { INJECTION_TEXT_LIMIT, buildInjection } from "./inject.ts";
 import { createAnchorHook } from "./index.ts";
 
 test("锚点从账本拼出来：任务号、目标、工作区、规则都在", () => {
@@ -92,6 +93,32 @@ test("锚点超长截断到上限", () => {
     const anchor = buildAnchor({ db: tmp.db, taskId }) ?? "";
     assert.ok(anchor.length <= ANCHOR_TEXT_LIMIT + 20, `实际 ${anchor.length}`);
     assert.match(anchor, /锚点已截短/);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("超长决策行：锚点/注入都压到上限、不以换行开头、truncated 如实", () => {
+  const tmp = makeTempDb();
+  try {
+    migrate(tmp.db);
+    const taskId = createTask(tmp.db, { intent: "长决策测试" });
+    recordDecision(tmp.db, {
+      task_id: taskId,
+      question: "问".repeat(1500),
+      answer: "答".repeat(1500),
+      decided_by: "owner",
+    });
+
+    const anchor = buildAnchor({ db: tmp.db, taskId }) ?? "";
+    assert.ok(anchor.length <= ANCHOR_TEXT_LIMIT, `锚点 ${anchor.length} > ${ANCHOR_TEXT_LIMIT}`);
+    assert.ok(anchor.includes("锚点已截短"), "决策行应被截断并带标记");
+    assert.ok(!anchor.startsWith("\n"), "keep=0 时不能留下前导换行");
+
+    const injection = buildInjection(tmp.db, { taskId });
+    assert.ok(injection.text.length <= INJECTION_TEXT_LIMIT, `注入 ${injection.text.length} > ${INJECTION_TEXT_LIMIT}`);
+    assert.ok(!injection.text.startsWith("\n"));
+    assert.equal(injection.parts.budget.truncated, true, "锚点被截过，truncated 必须如实");
   } finally {
     tmp.cleanup();
   }

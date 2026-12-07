@@ -359,4 +359,23 @@ test("验证码确认单批准后回到 running；拒绝则交还人手", async 
   } finally {
     g.cleanup();
   }
+
+  // 孤儿扫描把 question 单关成 failed 时也要交还人手，不能永远停在 awaiting_approval
+  const h = makeFixture();
+  try {
+    const taskId = createTask(h.deps.db, { intent: "第三次验证码单变孤儿" });
+    let body = "验证码";
+    const { transport } = makeBrowserTransport(() => textResult(body));
+    const hand = createBrowserHand(h.deps, "logged_browser", { transport });
+    const third = await reachThirdCaptcha(h, hand, taskId);
+    assert.equal(third.code, "awaiting_approval");
+    h.deps.db.prepare("UPDATE approvals SET status = 'failed' WHERE id = ?").run(third.approvalId ?? "");
+
+    body = "页面正常";
+    const stopped = await hand.run({ action: "snapshot", taskId });
+    assert.equal(stopped.code, "human_required");
+    assert.equal(getTask(h.deps.db, taskId)?.state, "paused");
+  } finally {
+    h.cleanup();
+  }
 });

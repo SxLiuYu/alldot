@@ -146,7 +146,12 @@ export function readLedgerView(ledgerPath: string, opts: ReadLedgerOptions = {})
     }
 
     const openRows = listTasks(db, { state: [...OPEN_TASK_STATES], limit: opts.limitOpen ?? 20 });
-    const terminalRows = listTasks(db, { state: ["done", "failed", "cancelled"], limit: opts.limitTerminal ?? 10 });
+    // 终态任务按 updated_at 排：老任务今天完成也要冒到前面，别被 created_at 排序埋掉。
+    const terminalRows = listTasks(db, {
+      state: ["done", "failed", "cancelled"],
+      orderBy: "updated_at",
+      limit: opts.limitTerminal ?? 10,
+    });
     return {
       ...base,
       ok: true,

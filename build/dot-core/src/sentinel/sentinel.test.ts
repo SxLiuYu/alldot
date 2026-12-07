@@ -4,10 +4,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Sentinel, DEFAULT_SENTINEL_POLICY } from "./index.ts";
+import { Sentinel, getSentinel, DEFAULT_SENTINEL_POLICY } from "./index.ts";
 
 function fixture(): { sentinel: Sentinel; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "sentinel-test-"));
@@ -115,5 +115,57 @@ test("sentinel：reset 恢复默认", () => {
     assert.equal(f.sentinel.check("files", "exec").allowed, false);
   } finally {
     f.cleanup();
+  }
+});
+
+test("sentinel：同一实例改策略文件后 check 生效（按需重载）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sentinel-reload-"));
+  try {
+    const path = join(dir, "sentinel.json");
+    const s = new Sentinel(path);
+    assert.equal(s.check("files", "read").allowed, true);
+
+    // 外部直接改文件（模拟用户运行时修改策略）：收紧 read、放开 exec
+    writeFileSync(path, JSON.stringify({
+      ...DEFAULT_SENTINEL_POLICY,
+      files: { read: false, write: true, exec: true },
+    }), "utf8");
+    // 同 mtime/size 的极端情况由时间戳保证：写入内容不同 -> size/mtime 至少变一个
+    assert.equal(s.check("files", "read").allowed, false);
+    assert.equal(s.check("files", "exec").allowed, true);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("sentinel：策略文件损坏时沿用旧策略", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sentinel-corrupt-"));
+  try {
+    const path = join(dir, "sentinel.json");
+    const s = new Sentinel(path);
+    s.setPermission("files", { read: true, write: false, exec: false });
+    assert.equal(s.check("files", "write").allowed, false);
+
+    writeFileSync(path, "{ this is not json", "utf8");
+    assert.equal(s.check("files", "write").allowed, false);
+    assert.equal(s.check("files", "read").allowed, true);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("sentinel：getSentinel 接受临时 policyPath", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sentinel-singleton-"));
+  try {
+    const path = join(dir, "sentinel.json");
+    writeFileSync(path, JSON.stringify({
+      ...DEFAULT_SENTINEL_POLICY,
+      wechat: { read: true, write: false, exec: false },
+    }), "utf8");
+    const s = getSentinel(path);
+    assert.equal(s.check("wechat", "send").allowed, false);
+    assert.equal(s.check("files", "read").allowed, true);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });

@@ -15,6 +15,8 @@ import {
   listMilestones,
   listPlans,
   migrate,
+  openLedger,
+  queryEvents,
 } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import {
@@ -202,6 +204,38 @@ test("advanceMilestone：依次推进，最后一个返回 finished 且不改任
       throwsCode("not_current_milestone"),
     );
   } finally {
+    t.cleanup();
+  }
+});
+
+test("advanceMilestone：第二次推进被拒，另一连接也不重复写事件", () => {
+  const t = setup();
+  let second: ReturnType<typeof openLedger> | null = null;
+  try {
+    planTask(t.db, { taskId: t.taskId, goal: "归档", milestones: THREE, why: "三步" });
+    const m1 = listMilestones(t.db, t.taskId)[0];
+
+    // 用第二个连接模拟并发调用者：第一个推进已经提交，第二个再拿同一个里程碑来推。
+    // 校验只在事务外做时，第二个调用会重复标 done / 挪指针并多写事件；
+    // 现在事务内重读指针与状态，第二个调用回滚且返回原来的失败原因。
+    second = openLedger(t.path);
+    assert.equal(advanceMilestone(t.db, { taskId: t.taskId, milestoneId: m1.id }).finished, false);
+
+    const before = queryEvents(t.db, { taskId: t.taskId, limit: 1000 }).length;
+    assert.throws(
+      () => advanceMilestone(second!, { taskId: t.taskId, milestoneId: m1.id }),
+      (err: unknown) => err instanceof LedgerError && err.code === "not_current_milestone",
+    );
+    const after = queryEvents(t.db, { taskId: t.taskId, limit: 1000 }).length;
+    assert.equal(after, before);
+
+    // 重复推进不能把已经挪走的指针又改回去。
+    const current = listMilestones(t.db, t.taskId).filter((m) => m.state === "active");
+    assert.equal(current.length, 1);
+    assert.equal(getTask(t.db, t.taskId)?.milestone_id, current[0].id);
+    assert.equal(getMilestone(t.db, m1.id)?.state, "done");
+  } finally {
+    try { second?.close(); } catch { /* 已关 */ }
     t.cleanup();
   }
 });

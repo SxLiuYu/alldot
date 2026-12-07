@@ -16,7 +16,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,8 +30,10 @@ import {
   getTask,
   listApprovals,
   listWorkers,
+  markApprovalExecuting,
   migrate,
   openLedger,
+  recordSpend,
   requeueAttempts,
   requeueTask,
   setTaskState,
@@ -46,12 +48,15 @@ import { settleTask, type SettleOutcome } from "./settle.ts";
 import { resumeAfterDecision } from "./resume.ts";
 import { taskIdFromSessionKey } from "../hands/identity.ts";
 import { createBuiltinGovernor } from "../hands/builtin.ts";
+import { getLongTaskManager, resetLongTaskManager } from "../longtask/index.ts";
+import type { TaskCheckpoint } from "../longtask/index.ts";
 import type { PluginRuntimeLike, SubagentRunParamsLike } from "../plugin-api.ts";
 
 interface FakeRuntime {
   runtime: PluginRuntimeLike;
   calls: SubagentRunParamsLike[];
   waits: Array<{ runId: string; timeoutMs?: number }>;
+  cancels: string[];
 }
 
 function fakeRuntime(opts: {
@@ -60,9 +65,11 @@ function fakeRuntime(opts: {
 } = {}): FakeRuntime {
   const calls: SubagentRunParamsLike[] = [];
   const waits: Array<{ runId: string; timeoutMs?: number }> = [];
+  const cancels: string[] = [];
   return {
     calls,
     waits,
+    cancels,
     runtime: {
       subagent: {
         async run(params) {
@@ -74,6 +81,9 @@ function fakeRuntime(opts: {
           waits.push(params);
           if (opts.wait !== undefined) return opts.wait();
           return { status: "ok" };
+        },
+        cancel(params) {
+          cancels.push(params.runId);
         },
       },
     },
@@ -93,6 +103,7 @@ function makeDispatcher(
   extra: {
     verify?: () => { ok: boolean; detail: string };
     afterSettle?: (input: { taskId: string; outcome: SettleOutcome }) => Promise<unknown>;
+    now?: () => number;
   } = {},
 ): Dispatcher {
   return new Dispatcher({
@@ -101,6 +112,7 @@ function makeDispatcher(
     runtime: fake?.runtime,
     sleep: async () => {},
     waitSliceMs: 10,
+    now: extra.now,
     verify: extra.verify ?? (() => ({ ok: true, detail: "测试里跳过完整性校验" })),
     ...(extra.afterSettle === undefined ? {} : { afterSettle: extra.afterSettle }),
   });
@@ -208,6 +220,31 @@ test("派发：参数正确、全成功才 done、放锁、worker 行收尾", as
     assert.equal(task?.state, "done");
     assert.equal(getLock(t.db, `task:${taskId}`), null, "会话结束要放锁");
     assert.equal(listWorkers(t.db, taskId)[0]?.status, "done");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("派发：delegate 子任务一律不领、不起会话；带 parent_id 的 dsbot 照常领", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "父任务", state: "running" });
+    const child = createTask(t.db, { intent: "后台子任务", source: "delegate", state: "queued" });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
+    const normal = createTask(t.db, { intent: "带父任务的普通任务", source: "dsbot", state: "queued" });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, normal);
+    succeededStep(t.db, normal, 0, 1);
+
+    const fake = fakeRuntime();
+    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+
+    assert.equal(report.status, "dispatching");
+    assert.deepEqual(report.claimed, [normal]);
+    assert.equal(fake.calls.length, 1, "delegate 子任务不该起 subagent 会话");
+    assert.ok(fake.calls[0]?.message.includes(normal));
+    assert.equal(getTask(t.db, child)?.state, "queued", "子任务仍由父 runLoop 自己管理");
+    assert.equal(getTask(t.db, normal)?.state, "done");
   } finally {
     t.cleanup();
   }
@@ -334,6 +371,36 @@ test("派发：会话返回 error → failed", async () => {
   }
 });
 
+test("派发：runtime 报错但任务已被 recordSpend 置 paused → outcome 为 left、state 仍 paused", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "工人超预算" });
+    // 派发器会立刻认领，预算要在认领前写进任务行。
+    t.db.prepare("UPDATE tasks SET budget_tokens = 50 WHERE id = ?").run(taskId);
+    const fake = fakeRuntime({
+      onRun: async () => {
+        recordSpend(t.db, {
+          task_id: taskId,
+          id: "dispatch-budget-spend",
+          input_tokens: 100,
+          output_tokens: 0,
+        });
+        return { runId: "run_budget" };
+      },
+      wait: async () => ({ status: "error", error: "任务已paused（budget_exhausted），停止本轮" }),
+    });
+    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+
+    assert.equal(report.results[0]?.outcome, "left");
+    const task = getTask(t.db, taskId);
+    assert.equal(task?.state, "paused");
+    assert.equal(task?.state_reason, "budget_exhausted");
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("派发：会话超时 → paused + blocked_on 说明卡在哪", async () => {
   const t = makeTempDb();
   try {
@@ -349,6 +416,56 @@ test("派发：会话超时 → paused + blocked_on 说明卡在哪", async () =
     assert.ok((task?.blocked_on_json ?? "").includes("超时"), "blocked_on 要写清卡在超时");
     assert.equal(getLock(t.db, `task:${taskId}`), null);
   } finally {
+    t.cleanup();
+  }
+});
+
+test("派发：会话超时把检查点标为 timeout 并落盘（断点续跑入口能用）", async () => {
+  const t = makeTempDb();
+  const cpDir = mkdtempSync(join(tmpdir(), "dispatch-longtask-"));
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "超时要留检查点" });
+    succeededStep(t.db, taskId, 0, 1);
+    resetLongTaskManager();
+    getLongTaskManager(cpDir, { defaultTimeoutMs: 10_000 });
+    const fake = fakeRuntime({ wait: async () => ({ status: "timeout" }) });
+    const report = await makeDispatcher(t.db, testConfig({ session_timeout_ms: 60 }), fake).tickOnce();
+
+    assert.equal(report.results[0]?.outcome, "paused");
+    const path = join(cpDir, `${taskId}.json`);
+    assert.equal(existsSync(path), true, "超时后磁盘上必须有检查点");
+    const cp = JSON.parse(readFileSync(path, "utf8")) as TaskCheckpoint;
+    assert.equal(cp.status, "timeout");
+    assert.equal(cp.timeoutMs, 60);
+    assert.ok((cp.lastError ?? "").includes("工人会话超时"));
+    assert.equal(getLongTaskManager().canResume(taskId), true);
+  } finally {
+    resetLongTaskManager();
+    rmSync(cpDir, { recursive: true, force: true });
+    t.cleanup();
+  }
+});
+
+test("派发：USER_CONTROL 暂停不写 timeout 检查点", async () => {
+  const t = makeTempDb();
+  const cpDir = mkdtempSync(join(tmpdir(), "dispatch-longtask-"));
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "人在用电脑" });
+    resetLongTaskManager();
+    getLongTaskManager(cpDir, { defaultTimeoutMs: 10_000 });
+    const fake = fakeRuntime({
+      wait: async () => ({ status: "error", error: "[user_control] 你正在用电脑，任务先停下等你说继续" }),
+    });
+    const report = await makeDispatcher(t.db, testConfig({ session_timeout_ms: 60 }), fake).tickOnce();
+
+    assert.equal(report.results[0]?.outcome, "paused");
+    assert.equal(existsSync(join(cpDir, `${taskId}.json`)), false, "USER_CONTROL 不该写超时检查点");
+    assert.equal(getLongTaskManager().canResume(taskId), false);
+  } finally {
+    resetLongTaskManager();
+    rmSync(cpDir, { recursive: true, force: true });
     t.cleanup();
   }
 });
@@ -639,6 +756,132 @@ test("settle：全部步骤都被拒（一个都没成功）→ failed，不判�
   }
 });
 
+// ── 5b. B17/C1：失败原因带原文、缺信息转暂停（04-施工单 2.1/2.2/C1）──────────
+
+test("settle：致命失败 reason 带第一步错误原文与计数，不带模板头", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "写盘满了的文件" });
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+    const boom = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "files", subject_key: "k17", side_effect: "replayable",
+    });
+    endStep(t.db, boom.id, { status: "failed", error: "write_failed: ENOSPC no space left on device" });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "failed");
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /write_failed: ENOSPC no space left on device/, "失败原因要带第一步的错误原文");
+    assert.match(reason, /计数：failed=1/);
+    assert.doesNotMatch(reason, /^有 \d+ 步致命失败/, "不保留模板头");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：no_steps reason 带任务意图与声明的 workspace，不用 errorReason", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "帮我改桌面上的报告" });
+    t.db
+      .prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
+      .run(JSON.stringify({ workspace: "D:/tmp/report-ws" }), taskId);
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "failed");
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /帮我改桌面上的报告/);
+    assert.match(reason, /D:\/tmp\/report-ws/);
+    assert.match(reason, /no_steps/);
+    assert.doesNotMatch(reason, /^会话结束但一步都没做/, "不保留模板头");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：一步都没成功 reason 带意图与第一条没做成的记录，不带模板头", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "把结论写进 result.txt" });
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+    const denied = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "files", subject_key: "k17b", side_effect: "replayable",
+    });
+    endStep(t.db, denied.id, { status: "skipped", error: "denied: 这张请示卡被拒了" });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "failed");
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /把结论写进 result\.txt/);
+    assert.match(reason, /denied: 这张请示卡被拒了/);
+    assert.match(reason, /计数：succeeded=0/);
+    assert.doesNotMatch(reason, /^一步都没成功\(/, "不保留旧模板头");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：stall 的人话 error 走 needs-input → paused，文案中性不问「补充文件夹」", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "空转的任务" });
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+    const errorReason =
+      "[needs-input] 连续 3 次审查（共 15 步）没有新产物：最后 5 步的产物内容与之前完全一样（feishu events / files read；重复产物 a1b2c3d4e5f6）。这一段没在推进，停下来问你。";
+
+    const report = settleTask(t.db, taskId, { errorReason });
+    assert.equal(report.outcome, "paused");
+    const row = t.db
+      .prepare("SELECT state, state_reason, blocked_on_json FROM tasks WHERE id = ?")
+      .get(taskId) as { state?: string; state_reason?: string; blocked_on_json?: string };
+    assert.equal(row.state, "paused");
+    const blocked = JSON.parse(row.blocked_on_json ?? "null") as { type?: string; reason?: string };
+    assert.equal(blocked.type, "human");
+    assert.match(blocked.reason ?? "", /^needs_workspace:连续 3 次审查/);
+    assert.match(row.state_reason ?? "", /^需要你补充信息：连续 3 次审查/);
+    assert.match(row.state_reason ?? "", /没在推进/);
+    assert.doesNotMatch(row.state_reason ?? "", /需要你补充文件夹/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：四个缺信息码的 state_reason 是「需要你补充信息：<带码名的 detail>」，不出现「补充文件夹」", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const cases: Array<[string, string, string]> = [
+      ["workspace_missing", "缺工作区", "这个任务没说往哪个文件夹做"],
+      ["scope_missing", "缺权限范围", "飞书应用没开通日历权限"],
+      ["auth_failed", "缺认证", "认证失败，令牌过期"],
+      ["practice_root_missing", "缺练习目录", "练习目录不存在"],
+    ];
+    for (const [code, label, text] of cases) {
+      const taskId = createTask(t.db, { intent: `缺信息：${code}` });
+      setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+      const errorReason = `[needs-input] ${label}（${code}）：${text}`;
+      const report = settleTask(t.db, taskId, { errorReason });
+      assert.equal(report.outcome, "paused", code);
+      const row = t.db
+        .prepare("SELECT state, state_reason, blocked_on_json FROM tasks WHERE id = ?")
+        .get(taskId) as { state?: string; state_reason?: string; blocked_on_json?: string };
+      assert.equal(row.state, "paused", code);
+      assert.equal(row.state_reason, `需要你补充信息：${label}（${code}）：${text}`, code);
+      assert.match(row.state_reason ?? "", new RegExp(code), "文案里要带码名");
+      assert.doesNotMatch(row.state_reason ?? "", /补充文件夹/, code);
+      const blocked = JSON.parse(row.blocked_on_json ?? "null") as { reason?: string };
+      assert.ok((blocked.reason ?? "").startsWith("needs_workspace:"), code);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("settle：一步成功 + 一步被拒 → 仍判 done（被拒的那步不留死账）", () => {
   const t = makeTempDb();
   try {
@@ -675,7 +918,7 @@ test("settle：等审批中的任务不被改成 done/failed", () => {
 
 // ── 6. 闸门真的拦得住 ──────────────────────────────────────────────────────
 
-test("闸门：工人会话里的 exec 被拦下 → 建审批、任务转 awaiting_approval，派发器不自己批", async () => {
+test("闸门：工人会话里的名单外工具被拦下 → 建审批、任务转 awaiting_approval，派发器不自己批", async () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -683,13 +926,14 @@ test("闸门：工人会话里的 exec 被拦下 → 建审批、任务转 await
     const taskId = createTask(t.db, { intent: "推一下远端", source: "test" });
     const governor = createBuiltinGovernor({ db: t.db, config });
 
-    // 模拟工人会话里模型调 exec：真实 judgeTier 判 4 档 → ask。
+    // exec 已是 dotd 自己的手（DOT_HAND_TOOL_NAMES），钩子按设计跳过，由手内部的七步闸门拦。
+    // 钩子这层用名单外的工具名验证：judgeTier 判 4 档 → ask → 出单 → 任务转 awaiting_approval。
     let blocked: { block?: boolean; blockReason?: string } | undefined;
     const fake = fakeRuntime({
       onRun: async (params) => {
         blocked = await governor.beforeToolCall(
-          { toolName: "exec", params: { command: "git push origin main" }, toolCallId: "call-1" },
-          { toolName: "exec", sessionKey: params.sessionKey },
+          { toolName: "custom_tool", params: { command: "git push origin main" }, toolCallId: "call-1" },
+          { toolName: "custom_tool", sessionKey: params.sessionKey },
         );
         return { runId: "run_gate" };
       },
@@ -797,16 +1041,19 @@ test("超时 → paused → 自动重排一次；第二次超时不再重排", a
     assert.equal(first.results[0]?.outcome, "paused");
     assert.equal(getTask(t.db, taskId)?.state, "paused");
     assert.equal(getTask(t.db, taskId)?.run_epoch, 0);
+    assert.deepEqual(fake.cancels, ["run_1"], "超时收口前先取消旧 run");
 
     const second = await dispatcher.tickOnce();
     assert.equal(fake.calls.length, 2, "超时任务要有人接管：第二轮重新派发");
-    assert.equal(getTask(t.db, taskId)?.run_epoch, 1, "重排要 bump epoch（旧会话被 fencing）");
+    assert.equal(getTask(t.db, taskId)?.run_epoch, 1, "重排 bump epoch；旧会话已被取消，hand 侧还有 fencing 兜底");
     assert.equal(second.results[0]?.outcome, "paused");
+    assert.deepEqual(fake.cancels, ["run_1", "run_2"]);
 
     const third = await dispatcher.tickOnce();
     assert.equal(fake.calls.length, 2, "补救次数用完不再自动重排");
     assert.equal(third.status, "idle");
     assert.equal(getTask(t.db, taskId)?.state, "paused", "留在 paused 等真人");
+    assert.deepEqual(fake.cancels, ["run_1", "run_2"], "第三次没有新 run 可取消");
   } finally {
     t.cleanup();
   }
@@ -820,11 +1067,10 @@ test("桥上批完（只写账本、不重排）：派发这一轮把任务补�
     migrate(t.db);
     const taskId = createTask(t.db, { intent: "手机上点了同意但没人重排" });
     const config = testConfig();
-    const governor = createBuiltinGovernor({ db: t.db, config });
-    await governor.beforeToolCall(
-      { toolName: "exec", params: { command: "git push origin main" }, toolCallId: "c1" },
-      { toolName: "exec", sessionKey: `task:${taskId}` },
-    );
+    // 前置由 helper 直接构造：审批单待决 + 任务 awaiting_approval。
+    // 审批单怎么产生（钩子还是手内部闸门）不是本例的验证点，本例只验派发器补重排。
+    createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
     const [approval] = listApprovals(t.db, { task_id: taskId });
     assert.ok(approval !== undefined);
     assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
@@ -849,12 +1095,9 @@ test("审批通过：任务回 queued、epoch+1，下一轮 tick 能领到", asy
     migrate(t.db);
     const taskId = createTask(t.db, { intent: "被拦下等批的活" });
     const config = testConfig();
-    const governor = createBuiltinGovernor({ db: t.db, config });
-    // 走真实闸门：exec → 4 档 → 出单 → 任务转 awaiting_approval。
-    await governor.beforeToolCall(
-      { toolName: "exec", params: { command: "git push origin main" }, toolCallId: "c1" },
-      { toolName: "exec", sessionKey: `task:${taskId}` },
-    );
+    // 前置由 helper 直接构造：审批单待决 + 任务 awaiting_approval。
+    createApprovalRow(t.db, { taskId });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
     const [approval] = listApprovals(t.db, { task_id: taskId });
     assert.ok(approval !== undefined);
     assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
@@ -1102,6 +1345,90 @@ test("派发：工人报 [user_control]（人在用电脑）→ paused 等人，
     assert.equal(task?.state, "paused", "人在用电脑不是任务的错，不该判 failed");
     assert.match(task?.state_reason ?? "", /在用电脑/);
     assert.doesNotMatch(task?.state_reason ?? "", /\[user_control\]/, "前缀是内部标记，别给用户看");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 孤儿 executing 单：tickOnce 先关单再收口 ────────────────────────────────
+
+test("tickOnce：孤儿 executing 单关成 failed，任务转 paused + blocked_on human", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "崩溃后没人管" });
+    const approvalId = createApprovalRow(t.db, { taskId, subjectKey: "k:orphan-tick" });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    assert.equal(decideApproval(t.db, approvalId, { decision: "approved", decidedBy: "cli" }), true);
+    assert.equal(markApprovalExecuting(t.db, approvalId), true);
+
+    // 把时钟推进 20 分钟，超过 15 分钟阈值；无锁 → 判孤儿
+    const shifted = Date.now() + 20 * 60_000;
+    await makeDispatcher(t.db, testConfig(), fakeRuntime(), { now: () => shifted }).tickOnce();
+
+    const row = listApprovals(t.db, { task_id: taskId })[0];
+    assert.equal(row?.status, "failed");
+    assert.equal(row?.decision_note, "orphaned_execution:unknown");
+    const task = getTask(t.db, taskId);
+    assert.equal(task?.state, "paused");
+    const blocked = JSON.parse(task?.blocked_on_json ?? "{}") as { type?: string };
+    assert.equal(blocked.type, "human");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("tickOnce：sweep 关掉孤儿单后，队列里其他任务能继续推进（不被旧 executing 单卡死）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 任务 A：崩溃留下的 executing 孤儿单，卡在 awaiting_approval。
+    const orphanTask = createTask(t.db, { intent: "崩溃后没人管", source: "test" });
+    const orphanApproval = createApprovalRow(t.db, { taskId: orphanTask, subjectKey: "k:sweep-orphan" });
+    setTaskState(t.db, orphanTask, "awaiting_approval", { expect: ["queued"] });
+    assert.equal(decideApproval(t.db, orphanApproval, { decision: "approved", decidedBy: "cli" }), true);
+    assert.equal(markApprovalExecuting(t.db, orphanApproval), true);
+
+    // 任务 B：正常排队，工人会跑成功。
+    const liveTask = createTask(t.db, { intent: "队列里的下一个任务", source: "test" });
+    succeededStep(t.db, liveTask, 0, 1);
+
+    const fake = fakeRuntime();
+    const shifted = Date.now() + 20 * 60_000;
+    const report = await makeDispatcher(t.db, testConfig(), fake, { now: () => shifted }).tickOnce();
+
+    // 一轮 sweep：A 的旧单被关，任务转人工。
+    assert.equal(listApprovals(t.db, { task_id: orphanTask })[0]?.status, "failed");
+    assert.equal(listApprovals(t.db, { task_id: orphanTask })[0]?.decision_note, "orphaned_execution:unknown");
+    assert.equal(getTask(t.db, orphanTask)?.state, "paused");
+    // B 没被 A 卡住，同一轮被认领并跑完。
+    assert.deepEqual(report.claimed, [liveTask]);
+    assert.equal(report.results[0]?.outcome, "done");
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0]?.sessionKey, `task:${liveTask}`);
+    assert.equal(getTask(t.db, liveTask)?.state, "done");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("tickOnce：task 锁还活着时不关孤儿单，任务仍 awaiting_approval", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "worker 还活着" });
+    const approvalId = createApprovalRow(t.db, { taskId, subjectKey: "k:orphan-locked" });
+    setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
+    assert.equal(decideApproval(t.db, approvalId, { decision: "approved", decidedBy: "cli" }), true);
+    assert.equal(markApprovalExecuting(t.db, approvalId), true);
+    // 锁 1 小时后过期；注入时钟只推进 20 分钟，锁仍有效
+    acquireLock(t.db, `task:${taskId}`, { taskId, workerId: "worker-live", ttlMs: 60 * 60_000 });
+
+    const shifted = Date.now() + 20 * 60_000;
+    await makeDispatcher(t.db, testConfig(), fakeRuntime(), { now: () => shifted }).tickOnce();
+
+    assert.equal(listApprovals(t.db, { task_id: taskId })[0]?.status, "executing");
+    assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
   } finally {
     t.cleanup();
   }

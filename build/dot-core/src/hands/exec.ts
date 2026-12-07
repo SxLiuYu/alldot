@@ -24,16 +24,47 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
 import { DEFAULT_EXEC_WHITELIST, normalizeProgramName } from "../gate/policy.ts";
+import { getDataClasses } from "../gate/types.ts";
 import {
   type HandActResult,
   type HandDeps,
   type HandOutcome,
   type HandRequest,
+  type HandRunOverrides,
   type HandSpec,
   runHandShell,
 } from "./hand.ts";
 import { PracticeError } from "./practice.ts";
 import { declaredWorkspaceOf } from "./files.ts";
+
+/**
+ * 明文凭据目标（手层最后一道，闸门 judge.ts 已有同一条规则）：
+ * 内置 cat/head/tail/grep/rg/sed/wc 走 resolveIn，spawn 路径在 act 里逐个参数查。
+ */
+const CREDENTIAL_TARGET_RE = /\.allbot\/(?:dot\/(?:bridge-token|gateway-token|email\.json)|allbot\.json)(?=$|[\s/"'._~-]|\d)/i;
+/** .allbot 整棵树都不该当工作区：根就在这里时拒绝动手（契约 8）。 */
+const CREDENTIAL_ROOT_RE = /(?:^|[\\/])\.allbot(?:[\\/]|$)/i;
+
+function isCredentialTarget(abs: string): boolean {
+  return CREDENTIAL_TARGET_RE.test(abs.replace(/\\/g, "/"));
+}
+
+/**
+ * 命令参数里可能有多个路径（cat a b、grep 模式 文件…），逐个按 cwd 解析后查凭据。
+ * 不看 argv[0]：程序名由白名单管；只查看起来像路径或带 .allbot 段的 token。
+ */
+function refuseCredentialArgs(args: readonly string[], cwd: string): void {
+  for (const raw of args) {
+    const token = String(raw ?? "");
+    if (token === "") continue;
+    const norm = token.replace(/\\/g, "/").toLowerCase();
+    if (!norm.includes(".allbot/") && !/[/\\]/.test(norm) && !/^[a-z]:/i.test(norm) && !/^~/.test(norm)) continue;
+    const abs = isAbsolute(token) ? resolve(token) : resolve(cwd, token);
+    if (isCredentialTarget(abs) || isCredentialTarget(norm)) {
+      throw new PracticeError("credential_file", `明文凭据/令牌文件不许通过命令读改：${token}。请让用户在对话里提供内容，别读这个文件。`);
+    }
+  }
+}
 
 /**
  * Windows 上没有独立 exe 的 unix 只读命令，内置实现（2026-11-30 真机）：
@@ -49,12 +80,15 @@ function builtinReadonlyCommand(
   cwdRel: string,
 ): HandActResult | null {
   const norm = normalizeProgramName(program);
-  // 路径必须在工作区内（与 spawn 同一口径）。
+  // 路径必须在工作区内（与 spawn 同一口径），且不许指向明文凭据。
   const resolveIn = (p: string): string => {
     const abs = isAbsolute(p) ? resolve(p) : resolve(cwd, p);
     const root = resolve(cwd);
     if (abs !== root && !abs.startsWith(root + sep)) {
       throw new PracticeError("outside_root", `路径在工作区外：${p}`);
+    }
+    if (isCredentialTarget(abs)) {
+      throw new PracticeError("credential_file", `明文凭据/令牌文件不许通过命令读改：${p}。请让用户在对话里提供内容，别读这个文件。`);
     }
     return abs;
   };
@@ -683,6 +717,9 @@ function contextOf(deps: HandDeps, task: TaskRow, req: HandRequest): ExecContext
     throw new PracticeError("workspace_missing", "任务没声明工作区（declared.workspace）：命令不知道该在哪儿跑");
   }
   const rootAbs = resolve(root);
+  if (CREDENTIAL_ROOT_RE.test(rootAbs.replace(/\\/g, "/"))) {
+    throw new PracticeError("workspace_missing", "工作区指向 dot 自己的凭据/配置目录，命令手拒绝在这里跑；请换一个普通文件夹");
+  }
   const rawCwd = typeof req.params?.["cwd"] === "string" ? (req.params["cwd"] as string) : ".";
   let cwdRel = rawCwd.trim() === "" ? "." : rawCwd.trim();
   // 模型爱把「任务里给的工作区」整条填进 cwd（第十一轮两次 bad_path）。files 手早有
@@ -780,7 +817,11 @@ const execSpec: HandSpec<ExecContext> = {
       action,
       args: { command: cmd, cwd: ctx.cwdRel },
       target: ctx.cwdRel,
+      // 补传解析后的绝对根 + 命令里像路径的参数：judge.ts 的凭据检测与
+      // scopeOrUnknown 此前看不到工作区证据，写命令恒落 workspace_unknown。
+      workspace: ctx.root,
       reversible: false, // 由 judge 按命令本身再细分档
+      dataClasses: getDataClasses(),
     };
   },
 
@@ -791,6 +832,22 @@ const execSpec: HandSpec<ExecContext> = {
   snapshotTarget() {
     // 一条命令会改哪些文件执行前不可知：不拍快照（同内置 exec 的口径）。
     return null;
+  },
+
+  stepArgs(action, req, ctx, extra) {
+    // 账本说真话：exec 的第 2 档（verdict.handling="snapshot"）承诺先快照再放行，
+    // 但 snapshotTarget() 固定返回 null（改动面事前不可知），实际不拍快照。
+    // 与 builtin.ts 的内置 exec 口径对齐，把 snapshot 写成 unavailable_exec，
+    // 而不是共享默认分支的 "planned"（那只在真快照时才成立）。
+    const cmd = commandOf(req);
+    return {
+      action,
+      task_id: extra.taskId,
+      approval_id: extra.approvalId,
+      cmd,
+      cwd: ctx.cwdRel,
+      snapshot: extra.verdict.handling === "snapshot" ? "unavailable_exec" : "not_required",
+    };
   },
 
   act(_action, req, ctx): Promise<HandActResult> {
@@ -816,6 +873,13 @@ const execSpec: HandSpec<ExecContext> = {
     const argv = splitCommand(cmd);
     const program = argv[0] as string;
     const args = argv.slice(1);
+    // 手层最后一道：闸门漏掉时也不让 spawn 读到明文凭据（契约 8）。
+    // 内置路径已在 resolveIn 里查过，这里覆盖走 spawn 的 node/python/curl 等。
+    try {
+      refuseCredentialArgs(args, ctx.cwd);
+    } catch (err) {
+      return Promise.reject(err);
+    }
     // Windows 上没有独立 exe 的只读命令（pwd/ls/head/tail/wc）走内置实现：
     // 直接 spawn 会 ENOENT，模型只看到「程序跑不起来」。
     try {
@@ -950,6 +1014,10 @@ const execSpec: HandSpec<ExecContext> = {
   },
 };
 
-export async function runExecHand(deps: HandDeps, req: HandRequest): Promise<HandOutcome> {
-  return runHandShell(deps, req, execSpec);
+export async function runExecHand(
+  deps: HandDeps,
+  req: HandRequest,
+  overrides?: HandRunOverrides,
+): Promise<HandOutcome> {
+  return runHandShell(deps, req, execSpec, overrides);
 }

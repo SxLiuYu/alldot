@@ -363,7 +363,13 @@ export class GovernedExecutor {
           };
         }
         approvalId = requested.approval.id;
-      } else if (latest !== undefined && ["rejected", "expired", "revoked", "executed", "failed"].includes(latest.status)) {
+      } else if (
+        latest !== undefined &&
+        ["rejected", "expired", "revoked", "executed", "failed"].includes(latest.status) &&
+        // 孤儿 executing 单被扫描关成 failed 时，副作用未知且旧单已不占部分唯一索引，
+        // 同一动作必须能重新出单；其他终态仍按「同一动作只批一次」拒绝。
+        !(latest.status === "failed" && (latest.decision_note ?? "").startsWith("orphaned_execution:"))
+      ) {
         return { ...base, decision: "rejected", stepId: null, approvalId: latest.id, reason: `同一动作已有终态审批 ${latest.status}` };
       } else {
         const requested = await this.approvals.request({

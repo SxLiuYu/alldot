@@ -289,7 +289,8 @@ test("token 没配置：/health 回 503 + ok:false，其余一律 503", async ()
     assert.equal(health.status, 503);
     const healthBody = (await health.json()) as Record<string, any>;
     assert.equal(healthBody.ok, false);
-    assert.equal(healthBody.token.configured, false);
+    // 没配 token 时只剩粗状态：token 明细也要鉴权后才给。
+    assert.equal("token" in healthBody, false);
 
     const page = await fetch(`${url}/`);
     assert.equal(page.status, 503);
@@ -506,7 +507,7 @@ test("盘紧：keep.json 只剩 300MB 时 brain_task 直接拒，不往大脑发
     assert.ok(result.content[0]?.text.includes("盘紧"));
     assert.equal(brain.calls.length, 0, "盘紧时必须在大脑之前拦下");
 
-    const health = await fetch(`${url}/health`);
+    const health = await fetch(`${url}/health`, { headers: { "x-dot-bridge-token": token } });
     const healthBody = (await health.json()) as { admission: { allowed: boolean; reason: string } };
     assert.equal(healthBody.admission.allowed, false);
     assert.match(healthBody.admission.reason, /盘紧/);

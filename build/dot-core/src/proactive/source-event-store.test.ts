@@ -101,6 +101,111 @@ test("SourceEventStore：网页完整正文按 hash 存档，提取用截断正�
   }
 });
 
+test("ProactiveMonitor：onSourceEvent 失败时不推进 UID，下轮重试", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-retry-"));
+  const path = join(dir, "triggers.json");
+  try {
+    writeFileSync(path, JSON.stringify([{
+      id: "trg_mail", name: "mail", type: "email", enabled: true,
+      condition: { folder: "INBOX" }, taskTemplate: "新邮件 {{uid}}", cooldownSec: 0,
+      created_at: new Date().toISOString(),
+    }]));
+    let current = [{ uid: "1", subject: "会议", from: "a@b.com", date: "Mon" }];
+    let fail = true;
+    let saved = 0;
+    const monitor = new ProactiveMonitor(async () => {}, path, {
+      listUnreadEmails: async () => current,
+      onSourceEvent: async () => {
+        if (fail) throw new Error("保存失败");
+        saved += 1;
+      },
+    });
+    await monitor.tick(); // 基线
+    current = [{ uid: "2", subject: "新会议", from: "a@b.com", date: "Tue" }];
+    await monitor.tick(); // 保存失败：UID 2 不推进
+    assert.equal(monitor.list()[0]?.condition.seenUids?.includes("2"), false);
+    assert.equal(saved, 0);
+    fail = false;
+    await monitor.tick(); // 下轮重试成功
+    assert.equal(saved, 1);
+    assert.equal(monitor.list()[0]?.condition.seenUids?.includes("2"), true);
+    await monitor.tick(); // 已推进，不再派（UID 1 在基线里，UID 2 已处理）
+    assert.equal(saved, 1);
+    monitor.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ProactiveMonitor：取正文失败时 UID 不推进、不建任务，下轮重试", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-bodyfail-"));
+  const path = join(dir, "triggers.json");
+  try {
+    writeFileSync(path, JSON.stringify([{
+      id: "trg_mail", name: "mail", type: "email", enabled: true,
+      condition: { folder: "INBOX" }, taskTemplate: "新邮件 {{uid}}", cooldownSec: 0,
+      created_at: new Date().toISOString(),
+    }]));
+    let current = [{ uid: "7", subject: "会议", from: "a@b.com", date: "Mon" }];
+    let fail = true;
+    let tasks = 0;
+    const monitor = new ProactiveMonitor(async () => { tasks += 1; }, path, {
+      listUnreadEmails: async () => current,
+      fetchEmailBody: async () => {
+        if (fail) throw new Error("取正文失败");
+        return "真正的会议正文";
+      },
+    });
+    await monitor.tick(); // 基线
+    current = [{ uid: "8", subject: "新会议", from: "a@b.com", date: "Tue" }];
+    await monitor.tick(); // 正文失败：不建任务、UID 8 不推进
+    assert.equal(tasks, 0);
+    assert.equal(monitor.list()[0]?.condition.seenUids?.includes("8"), false);
+    fail = false;
+    await monitor.tick(); // 下轮重试成功
+    assert.equal(tasks, 1);
+    assert.equal(monitor.list()[0]?.condition.seenUids?.includes("8"), true);
+    monitor.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ProactiveMonitor：网页来源事件保存失败时不推进基线，下轮重试", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-webfail-"));
+  const path = join(dir, "triggers.json");
+  try {
+    writeFileSync(path, JSON.stringify([{
+      id: "trg_web", name: "web", type: "web_change", enabled: true,
+      condition: { url: "https://example.com/a" }, taskTemplate: "变了", cooldownSec: 0,
+      created_at: new Date().toISOString(),
+    }]));
+    let body = "v1";
+    let saveOk = false;
+    let saved = 0;
+    const monitor = new ProactiveMonitor(async () => {}, path, {
+      fetchImpl: (async () => ({ ok: true, text: async () => body })) as unknown as typeof fetch,
+      onSourceEvent: async () => {
+        if (!saveOk) throw new Error("保存失败");
+        saved += 1;
+      },
+    });
+    await monitor.tick(); // 基线 v1
+    const baseline = monitor.list()[0]?.lastHash;
+    body = "v2";
+    await monitor.tick(); // 保存失败：基线不推进
+    assert.equal(monitor.list()[0]?.lastHash, baseline);
+    assert.equal(saved, 0);
+    saveOk = true;
+    await monitor.tick(); // 下轮重试成功
+    assert.equal(saved, 1);
+    assert.notEqual(monitor.list()[0]?.lastHash, baseline);
+    monitor.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("ProactiveMonitor：onSourceEvent 与 taskTemplate 并存，不配时旧行为不变", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proactive-source-"));
   const events: SourceEventInput[] = [];

@@ -11,7 +11,7 @@
  */
 
 import { listMilestones, type LedgerDb, type MilestoneRow } from "../ledger/index.ts";
-import { buildAnchor } from "./anchor.ts";
+import { ANCHOR_TRUNCATION_MARKER, buildAnchor } from "./anchor.ts";
 
 /** 组装后的总字数上限。 */
 export const INJECTION_TEXT_LIMIT = 1800;
@@ -141,7 +141,7 @@ export function buildInjection(db: LedgerDb, input: BuildInjectionInput): Inject
         summaryChars: lines.length === 0 ? 0 : lines.join("\n").length,
         summaryCount: lines.length,
         droppedSummaries: dropped.length,
-        truncated: dropped.length > 0,
+        truncated: dropped.length > 0 || anchor.includes(ANCHOR_TRUNCATION_MARKER),
       },
     },
   };

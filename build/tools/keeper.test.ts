@@ -565,6 +565,396 @@ test("计划任务 dot-keeper 不在：红（看门狗自己没了）", () => {
 });
 
 // ---------------------------------------------------------------------------
+// R2：日报任务 dot-daily-report 探针
+// ---------------------------------------------------------------------------
+
+const HEALTHY_DAILY = {
+  taskExists: true,
+  taskEnabled: true,
+  lastTaskResult: 0,
+  lastRunTime: "2026-11-24T08:59:00.000Z",
+  lastRunHours: 23,
+  reportPath: "C:/Users/test/.allbot/dot/reports/2026-11-24.md",
+  reportExists: true,
+  reportNonEmpty: true,
+  error: "",
+};
+
+test("日报探针健康：任务在、结果 0、26 小时内、昨天日报非空 → 绿，无动作", () => {
+  const r = runKeeper({ plan: basePlan({ dailyReport: { ...HEALTHY_DAILY } }), noState: true });
+  assert.equal(row(r.json, "dailyReport").state, "green");
+  assert.ok(!actionIds(r.json).includes("fix_daily_report"));
+});
+
+test("日报探针：任务不存在 → 红 + 可执行的修复动作", () => {
+  const r = runKeeper({
+    plan: basePlan({
+      dailyReport: { ...HEALTHY_DAILY, taskExists: false, error: "找不到任务" },
+    }),
+    noState: true,
+  });
+  const d = row(r.json, "dailyReport");
+  assert.equal(d.state, "red");
+  assert.match(d.detail, /找不到任务/);
+  assert.match(d.action, /keeper-install\.ps1.*-DailyReport/);
+  assert.ok(actionIds(r.json).includes("fix_daily_report"));
+});
+
+test("日报探针：任务被禁用 → 红 + 启用命令", () => {
+  const r = runKeeper({
+    plan: basePlan({ dailyReport: { ...HEALTHY_DAILY, taskEnabled: false } }),
+    noState: true,
+  });
+  const d = row(r.json, "dailyReport");
+  assert.equal(d.state, "red");
+  assert.match(d.action, /schtasks \/Change \/TN "dot-daily-report" \/ENABLE/);
+  assert.ok(actionIds(r.json).includes("fix_daily_report"));
+});
+
+test("日报探针：LastTaskResult 非 0 → 红", () => {
+  const r = runKeeper({
+    plan: basePlan({ dailyReport: { ...HEALTHY_DAILY, lastTaskResult: 1 } }),
+    noState: true,
+  });
+  const d = row(r.json, "dailyReport");
+  assert.equal(d.state, "red");
+  assert.match(d.detail, /LastTaskResult=1/);
+});
+
+test("日报探针：LastTaskResult=267009（正在运行）→ 不判失败、无修复动作，跳过 26 小时/文件判定", () => {
+  const r = runKeeper({
+    plan: basePlan({
+      dailyReport: {
+        ...HEALTHY_DAILY,
+        lastTaskResult: 267009,
+        lastRunHours: 0.1,
+        reportExists: false,
+        reportNonEmpty: false,
+      },
+    }),
+    noState: true,
+  });
+  const d = row(r.json, "dailyReport");
+  assert.notEqual(d.state, "red");
+  assert.match(d.detail, /正在运行/);
+  assert.match(d.detail, /267009/);
+  assert.match(d.detail, /本轮不判失败/);
+  assert.ok(!actionIds(r.json).includes("fix_daily_report"));
+});
+
+test("日报探针：超过 26 小时没跑 → 红", () => {
+  const r = runKeeper({
+    plan: basePlan({ dailyReport: { ...HEALTHY_DAILY, lastRunHours: 40 } }),
+    noState: true,
+  });
+  assert.equal(row(r.json, "dailyReport").state, "red");
+  assert.match(row(r.json, "dailyReport").detail, /26 小时/);
+});
+
+test("日报探针：昨天文件不存在 / 空文件 → 红 + 补跑提示", () => {
+  for (const patch of [{ reportExists: false }, { reportExists: true, reportNonEmpty: false }]) {
+    const r = runKeeper({ plan: basePlan({ dailyReport: { ...HEALTHY_DAILY, ...patch } }), noState: true });
+    const d = row(r.json, "dailyReport");
+    assert.equal(d.state, "red");
+    assert.match(d.detail, /2026-11-24\.md/);
+    assert.match(d.action, /--complete-days/);
+    // 手动补跑命令必须和计划任务 Action 一致（否则补出来的日报没有微信段）。
+    assert.match(d.action, /--days 1 --complete-days --save --wechat/);
+    const fix = r.json.actions.find((a: any) => a.id === "fix_daily_report");
+    assert.ok(fix, "文件缺失时应有补跑动作");
+    assert.match(fix.cmd, /--days 1 --complete-days --save --wechat/);
+  }
+});
+
+test("日报探针：老 plan 没这字段不多出一行（兼容演练文件）", () => {
+  const r = runKeeper({ plan: { now: "2026-11-24T22:00:00Z" }, noState: true });
+  assert.ok(!r.json.rows.some((x: any) => x.id === "dailyReport"));
+});
+
+// ---------------------------------------------------------------------------
+// R11：周报任务 dot-weekly-brief 探针
+// ---------------------------------------------------------------------------
+
+const HEALTHY_WEEKLY = {
+  taskExists: true,
+  taskEnabled: true,
+  lastTaskResult: 0,
+  lastRunTime: "2026-11-30T09:00:00.000Z",
+  lastRunDays: 2,
+  reportPath: "C:/Users/test/.allbot/dot/reports/weekly-latest.md",
+  reportExists: true,
+  reportNonEmpty: true,
+  reportFreshDays: 2,
+  error: "",
+};
+
+test("周报探针健康：任务在、结果 0、8 天内、weekly-latest.md 非空 → 绿，无动作", () => {
+  const r = runKeeper({ plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY } }), noState: true });
+  const w = row(r.json, "weeklyReport");
+  assert.equal(w.state, "green");
+  assert.match(w.detail, /周一 09:00/);
+  assert.match(w.detail, /weekly-latest\.md/);
+  assert.ok(!actionIds(r.json).includes("fix_weekly_report"));
+});
+
+test("周报探针：任务不存在 → 红 + 可执行的修复动作", () => {
+  const r = runKeeper({
+    plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY, taskExists: false, error: "找不到任务" } }),
+    noState: true,
+  });
+  const w = row(r.json, "weeklyReport");
+  assert.equal(w.state, "red");
+  assert.match(w.detail, /任务不存在或查不到/);
+  assert.match(w.detail, /找不到任务/);
+  assert.match(w.action, /keeper-install\.ps1.*-WeeklyReport/);
+  assert.ok(actionIds(r.json).includes("fix_weekly_report"));
+});
+
+test("周报探针：任务被禁用 → 红 + 启用命令", () => {
+  const r = runKeeper({
+    plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY, taskEnabled: false } }),
+    noState: true,
+  });
+  const w = row(r.json, "weeklyReport");
+  assert.equal(w.state, "red");
+  assert.match(w.detail, /被禁用/);
+  assert.match(w.action, /schtasks \/Change \/TN "dot-weekly-brief" \/ENABLE/);
+  assert.ok(actionIds(r.json).includes("fix_weekly_report"));
+});
+
+test("周报探针：LastTaskResult 非 0 → 红，文案含结果码", () => {
+  const r = runKeeper({
+    plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY, lastTaskResult: 1 } }),
+    noState: true,
+  });
+  assert.equal(row(r.json, "weeklyReport").state, "red");
+  assert.match(row(r.json, "weeklyReport").detail, /LastTaskResult=1/);
+});
+
+test("周报探针：LastTaskResult=267009（正在运行）→ 不判失败、无修复动作，跳过 8 天/文件判定", () => {
+  const r = runKeeper({
+    plan: basePlan({
+      weeklyReport: {
+        ...HEALTHY_WEEKLY,
+        lastTaskResult: 267009,
+        lastRunDays: 0.01,
+        reportExists: false,
+        reportNonEmpty: false,
+        reportFreshDays: 20,
+      },
+    }),
+    noState: true,
+  });
+  const w = row(r.json, "weeklyReport");
+  assert.notEqual(w.state, "red");
+  assert.match(w.detail, /正在运行/);
+  assert.match(w.detail, /267009/);
+  assert.match(w.detail, /本轮不判失败/);
+  assert.ok(!actionIds(r.json).includes("fix_weekly_report"));
+});
+
+test("周报探针：超过 8 天没跑 → 红，文案含 8 天", () => {
+  const r = runKeeper({
+    plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY, lastRunDays: 12 } }),
+    noState: true,
+  });
+  assert.equal(row(r.json, "weeklyReport").state, "red");
+  assert.match(row(r.json, "weeklyReport").detail, /8 天/);
+});
+
+test("周报探针：周报文件缺失 / 空文件 / 过期 → 红，文案含原因", () => {
+  for (const patch of [
+    { reportExists: false },
+    { reportExists: true, reportNonEmpty: false },
+    { reportExists: true, reportNonEmpty: true, reportFreshDays: 20 },
+  ]) {
+    const r = runKeeper({ plan: basePlan({ weeklyReport: { ...HEALTHY_WEEKLY, ...patch } }), noState: true });
+    const w = row(r.json, "weeklyReport");
+    assert.equal(w.state, "red");
+    assert.match(w.detail, /weekly-latest\.md|周报文件/);
+    assert.match(w.detail, /不存在|空的|超过 8 天|过期/);
+    // 手动补跑命令必须和计划任务 Action 一致（周报还要带 --period week）。
+    const fix = r.json.actions.find((a: any) => a.id === "fix_weekly_report");
+    assert.ok(fix, "周报异常时应有补跑/修任务动作");
+    if (/node ".*daily-brief\.mjs/.test(fix.cmd)) {
+      assert.match(fix.cmd, /--period week --save --wechat/);
+      assert.match(w.action, /--period week --save --wechat/);
+    }
+  }
+});
+
+test("周报探针：老 plan 没这字段不多出一行（兼容演练文件）", () => {
+  const r = runKeeper({ plan: { now: "2026-11-24T22:00:00Z" }, noState: true });
+  assert.ok(!r.json.rows.some((x: any) => x.id === "weeklyReport"));
+});
+
+test("keeper.ps1 日报/周报修复命令与任务参数一致：都带 --wechat（周报还带 --period week）", () => {
+  const src = readFileSync(KEEPER, "utf8");
+  // daily-report.mjs 不认 --wechat（实测 exit 2）；补跑提示必须指向 daily-brief.mjs。
+  assert.match(src, /\$DailyReportScript = Join-Path \$ToolsDir 'daily-brief\.mjs'/);
+  const start = src.indexOf("# 13) R2：日报任务 dot-daily-report");
+  const end = src.indexOf("$overall = 'green'", start);
+  assert.ok(start >= 0 && end > start, "找不到日报/周报评判段落");
+  const block = src.slice(start, end);
+  // 日报：补跑命令（行内修复提示 + 文件缺失的 action）必须与计划任务 Action 一致。
+  // 源码里脚本路径是拼接出来的：node "' + $DailyReportScript + '" --days ...
+  const dailyCmds = block.match(/node "' \+ \$DailyReportScript \+ '"[^\r\n']*/g) ?? [];
+  assert.ok(dailyCmds.length >= 2, "日报应有多处补跑命令");
+  for (const cmd of dailyCmds) {
+    assert.match(cmd, /--days 1 --complete-days --save --wechat/);
+  }
+  // 周报：同理，必须带 --period week --save --wechat。
+  const weeklyCmds = block.match(/node "' \+ \$WeeklyReportScript \+ '"[^\r\n']*/g) ?? [];
+  assert.ok(weeklyCmds.length >= 2, "周报应有多处补跑命令");
+  for (const cmd of weeklyCmds) {
+    assert.match(cmd, /--period week --save --wechat/);
+  }
+});
+
+test("keeper-install.ps1 -WeeklyReport 默认 dry-run：打印任务名、daily-brief.mjs、参数与触发时间，不注册", () => {
+  const r = runPs(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL, "-WeeklyReport"], {
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /dot-weekly-brief/);
+  assert.match(r.stdout, /daily-brief\.mjs/);
+  assert.match(r.stdout, /--period week --save/);
+  assert.match(r.stdout, /node\.exe/);
+  assert.match(r.stdout, /每周一 09:00/);
+  assert.match(r.stdout, /未实际注册/);
+});
+
+test("Update-WeeklyReportTask 真注册：Register-ScheduledTask 带 -Action/-Trigger/-Settings", () => {
+  const src = readFileSync(INSTALL, "utf8");
+  const start = src.indexOf("function Update-WeeklyReportTask");
+  const fn = src.slice(start, src.indexOf("\nWrite-Output ", start));
+  assert.match(src, /\$WeeklyReportTaskName = 'dot-weekly-brief'/);
+  assert.match(fn, /New-ScheduledTaskAction\s+-Execute\s+\$node/);
+  assert.match(fn, /New-ScheduledTaskTrigger\s+-Weekly\s+-DaysOfWeek Monday/);
+  // CIM 回读 DaysOfWeek 在 Windows 上是位掩码（Monday=2），不能只认文字。
+  assert.match(fn, /-eq 2/);
+  assert.match(fn, /Register-ScheduledTask\s+-TaskName \$WeeklyReportTaskName\s+-Action \$action\s+-Trigger \$trigger\s+-Settings \$settings/);
+  assert.match(fn, /-Force/);
+  assert.match(fn, /找不到 node\.exe/);
+  assert.match(fn, /schtasks \/Create \/SC WEEKLY \/D MON \/ST 09:00/);
+  assert.match(src, /\$WeeklyReportTriggerAt = '9:00AM'/);
+  assert.match(fn, /daily-brief\.mjs/);
+  assert.match(fn, /--period week --save/);
+});
+
+test("fix_weekly_report 动作有真实执行分支：不会落到 default「未知动作，不执行」", () => {
+  const src = readFileSync(KEEPER, "utf8");
+  const start = src.indexOf("function Invoke-KeeperActions");
+  const exec = src.slice(start, src.indexOf("function Invoke-Keeper {", start));
+  assert.match(exec, /'fix_weekly_report'\s*\{/);
+  const branch = exec.slice(exec.indexOf("'fix_weekly_report'"), exec.indexOf("'fix_weekly_report'") + 400);
+  assert.match(branch, /Invoke-CommandWithTimeout/);
+  assert.match(branch, /120000/);
+});
+
+test("keeper-install.ps1 -DailyReport 默认 dry-run：打印 node 路径与 daily-brief 完整参数、Settings 与未实际更新", () => {
+  const r = runPs(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL, "-DailyReport"], {
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /dot-daily-report/);
+  assert.match(r.stdout, /daily-brief\.mjs/);
+  assert.match(r.stdout, /node\.exe/);
+  assert.match(r.stdout, /--days 1 --complete-days --save/);
+  assert.match(r.stdout, /StartWhenAvailable=True/);
+  assert.match(r.stdout, /RestartInterval=PT5M/);
+  assert.match(r.stdout, /未实际更新/);
+});
+
+test("Update-DailyReportTask 真正切 Action：Set-ScheduledTask 带 -Action", () => {
+  const src = readFileSync(INSTALL, "utf8");
+  const start = src.indexOf("function Update-DailyReportTask");
+  const fn = src.slice(start, src.indexOf("\nWrite-Output ", start));
+  assert.match(fn, /-Action\s+\$action/);
+  assert.match(fn, /New-ScheduledTaskAction\s+-Execute\s+\$nodeExe/);
+  assert.match(fn, /-Argument\s+\$actionArgument/);
+  assert.match(fn, /daily-brief\.mjs/);
+  // 找不到 node 时明确失败，不能假装成功。
+  assert.match(fn, /找不到 node\.exe/);
+});
+
+test("fix_daily_report 动作有真实执行分支：不会落到 default「未知动作，不执行」", () => {
+  const src = readFileSync(KEEPER, "utf8");
+  const start = src.indexOf("function Invoke-KeeperActions");
+  const exec = src.slice(start, src.indexOf("function Invoke-Keeper {", start));
+  // 分支必须存在，且确实调用带超时的命令执行 helper（cmd.exe /c + 120s）。
+  assert.match(exec, /'fix_daily_report'\s*\{/);
+  const branch = exec.slice(exec.indexOf("'fix_daily_report'"), exec.indexOf("'fix_daily_report'") + 400);
+  assert.match(branch, /Invoke-CommandWithTimeout/);
+  assert.match(branch, /120000/);
+  assert.match(src, /function Invoke-CommandWithTimeout/);
+  assert.match(src, /WaitForExit\(\$TimeoutMs\)/);
+  // 必须先异步读再 WaitForExit，否则卡住的子进程会让同步 ReadToEnd 无限阻塞。
+  assert.match(src, /ReadToEndAsync\(\)/);
+  assert.ok(src.indexOf("ReadToEndAsync()") < src.indexOf("WaitForExit($TimeoutMs)"));
+});
+
+test("Invoke-CommandWithTimeout 超时真的生效：子进程长 sleep 不会挂住 keeper", () => {
+  const src = readFileSync(KEEPER, "utf8");
+  const fnStart = src.indexOf("function Invoke-CommandWithTimeout");
+  const fnEnd = src.indexOf("function Invoke-KeeperActions", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, "找不到 Invoke-CommandWithTimeout 函数体");
+  const fn = src.slice(fnStart, fnEnd);
+  // 子进程睡 20 秒；超时设 200ms。全量并发时 PowerShell 启动可能吃掉 1 秒以上，
+  // 所以判据放宽到 8 秒，仍远小于 20 秒，能区分“超时生效”和“真的被拖住”。
+  const script = `${fn}\n$sw=[Diagnostics.Stopwatch]::StartNew(); $r = Invoke-CommandWithTimeout -CommandLine 'powershell.exe -NoProfile -Command Start-Sleep -Seconds 20' -TimeoutMs 200; $sw.Stop(); [Console]::Out.WriteLine('ELAPSED=' + $sw.ElapsedMilliseconds + ';OK=' + $r.ok + ';CODE=' + $r.code + ';DETAIL=' + $r.detail)`;
+  const r = spawnSync(PS, ["-NoProfile", "-Command", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(r.error, undefined, `启动 powershell 失败：${r.error?.message ?? ""}`);
+  assert.equal(r.status, 0, `脚本失败；stdout=${r.stdout}\nstderr=${r.stderr}`);
+  const m = /ELAPSED=(\d+)/.exec(r.stdout);
+  assert.ok(m, `没拿到内部计时：stdout=${r.stdout}\nstderr=${r.stderr}`);
+  const elapsed = Number(m[1]);
+  assert.ok(elapsed < 8000, `超时未生效：函数内部耗时 ${elapsed}ms，应当远小于子进程的 20s（超时 200ms）`);
+  assert.match(r.stdout, /OK=False/);
+  assert.match(r.stdout, /CODE=-1/);
+  // detail 里带中文，PowerShell 5.1 重定向到管道时可能按 OEM 编码输出，
+  // 这里只核对 ASCII 的 200ms 和静态源码里的 taskkill，避免测试受控制台编码影响。
+  assert.match(r.stdout, /200ms/);
+  assert.match(src, /taskkill\.exe \/PID \$proc\.Id \/T \/F/);
+});
+
+test("日报探针：At 接 $null 不报错（Get-RealPlan 在 plan 没 now 时会传 null）", { skip: process.platform !== "win32" }, () => {
+  const src = readFileSync(KEEPER, "utf8");
+  const fnStart = src.indexOf("function Get-DailyReportProbe");
+  const fnEnd = src.indexOf("function Get-KeeperVerdict", fnStart);
+  const fn = src.slice(fnStart, fnEnd);
+  const script = `${fn}\n$p = Get-DailyReportProbe -At \$null; [Console]::Out.WriteLine('REPORT=' + \$p.reportPath)`;
+  const r = spawnSync(PS, ["-NoProfile", "-Command", script], { encoding: "utf8", timeout: 30000 });
+  assert.equal(r.error, undefined, `启动 powershell 失败：${r.error?.message ?? ""}`);
+  assert.equal(r.status, 0, `Get-DailyReportProbe -At null 失败；stdout=${r.stdout}\nstderr=${r.stderr}`);
+  assert.match(r.stdout, /REPORT=.*\.md/);
+  assert.doesNotMatch(r.stderr ?? "", /参数转换/);
+});
+
+// ---------------------------------------------------------------------------
+// 真实路径烟雾：不能只用 -PlanFile 绕过 Get-RealPlan（那次就漏了 now=null 的 bug）
+// ---------------------------------------------------------------------------
+
+test("真实路径：keeper.ps1 -DryRun -Json -NoState -NoLedger 输出合法 JSON，含 dailyReport 行", { skip: process.platform !== "win32" }, () => {
+  const r = spawnSync(
+    PS,
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", KEEPER, "-DryRun", "-Json", "-NoState", "-NoLedger"],
+    { encoding: "utf8", timeout: 180000 },
+  );
+  assert.equal(r.error, undefined, `启动 powershell 失败：${r.error?.message ?? ""}`);
+  assert.equal(r.status, 0, `真实路径退出码非 0；stdout=${r.stdout?.slice(0, 2000)}\nstderr=${r.stderr}`);
+  const stdout = (r.stdout ?? "").trim();
+  assert.ok(stdout.startsWith("{"), `真实路径 stdout 不是 JSON：${stdout.slice(0, 500)}`);
+  const json = JSON.parse(stdout);
+  assert.ok(Array.isArray(json.rows), "真实路径输出缺 rows");
+  assert.ok(json.rows.some((x: any) => x.id === "dailyReport"), "真实路径必须出 dailyReport 行（Get-RealPlan 构造）");
+  assert.ok(json.rows.some((x: any) => x.id === "weeklyReport"), "真实路径必须出 weeklyReport 行（Get-RealPlan 构造）");
+  assert.ok(!/keeper 自身出错/.test(stdout + (r.stderr ?? "")), "真实路径不能有 keeper 自身出错");
+});
+
+// ---------------------------------------------------------------------------
 // keep.json：形状要能被桥直接读
 // ---------------------------------------------------------------------------
 
@@ -775,4 +1165,152 @@ test("keeper-install.ps1 -Remove 默认也只打印", () => {
   assert.equal(r.status, 0);
   assert.match(r.stdout, /schtasks \/Delete \/TN "dot-keeper" \/F/);
   assert.match(r.stdout, /未执行/);
+});
+
+// ---------------------------------------------------------------------------
+// dot-keeper 任务形状：两条注册路径 + -Verify 自检（2026-12-03 实测回归）
+// ---------------------------------------------------------------------------
+
+test("keeper-install.ps1 两条注册路径都带登录自启/失败重启/错过补跑/电池可用/5 分钟重复", () => {
+  const src = readFileSync(INSTALL, "utf8");
+  // 路径 A：Register-ScheduledTask（$registerScript 文案 + 真实 -Execute 块）
+  const regBlocks = src.split("$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew");
+  assert.equal(regBlocks.length, 3, "应有两处 Register-ScheduledTask 的 Settings 定义（片段 + 真执行）");
+  for (const block of regBlocks.slice(1)) {
+    const settings = block.slice(0, block.indexOf("\n", block.indexOf("Register-ScheduledTask")));
+    assert.match(settings, /-StartWhenAvailable/);
+    assert.match(settings, /-RestartCount 3/);
+    assert.match(settings, /-RestartInterval \(New-TimeSpan -Minutes 1\)/);
+    assert.match(settings, /-AllowStartIfOnBatteries/);
+    assert.match(settings, /-DontStopIfGoingOnBatteries/);
+  }
+  assert.equal((src.match(/New-ScheduledTaskTrigger -AtLogOn/g) ?? []).length, 2, "两个分支都要有登录触发");
+  assert.equal((src.match(/RepetitionInterval \(New-TimeSpan -Minutes \$EveryMinutes\)/g) ?? []).length, 2, "两个分支都要保留 5 分钟重复");
+
+  // 路径 B：New-KeeperTaskXml 降级导出
+  const xmlStart = src.indexOf("function New-KeeperTaskXml");
+  const xmlFn = src.slice(xmlStart, src.indexOf("\n}\n", xmlStart));
+  for (const needle of [
+    "<LogonTrigger>", "<TimeTrigger>", "<Interval>' + $interval + '</Interval>",
+    "<StartWhenAvailable>true</StartWhenAvailable>",
+    "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "<RestartOnFailure>", "<Interval>PT1M</Interval>", "<Count>3</Count>",
+  ]) {
+    assert.ok(xmlFn.includes(needle), `New-KeeperTaskXml 缺 ${needle}`);
+  }
+  assert.match(xmlFn, /\$interval = 'PT' \+ \[string\]\$EveryMinutes \+ 'M'/, "重复间隔必须由 -EveryMinutes 决定（默认 PT5M）");
+});
+
+if (process.platform === "win32") {
+  test("keeper-install.ps1 -Verify 用导出的 XML 自检：合格形状 exit 0，实测坏形状逐项报错 exit 1", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dot-keeper-shape-"));
+    const goodXml = join(dir, "good.xml");
+    const badXml = join(dir, "bad.xml");
+    // 坏形状 = 用户报告的机器实况：只有 TimeTrigger PT5M，电池两项 true，无登录/补跑/重启。
+    const other = join(dir, "other.xml");
+    writeFileSync(goodXml, [
+      "<Task><Triggers>",
+      "<LogonTrigger><Enabled>true</Enabled></LogonTrigger>",
+      "<TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition></TimeTrigger>",
+      "</Triggers><Settings>",
+      "<StartWhenAvailable>true</StartWhenAvailable>",
+      "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+      "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+      "<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>",
+      "</Settings><Actions Context=\"Author\"><Exec><Command>wscript.exe</Command>",
+      "<Arguments>keeper-hidden.vbs</Arguments></Exec></Actions></Task>",
+    ].join(""), "utf8");
+    writeFileSync(badXml, [
+      "<Task><Triggers><TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition></TimeTrigger></Triggers>",
+      "<Settings><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>",
+      "<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries></Settings></Task>",
+    ].join(""), "utf8");
+    // 间隔不对/重启间隔不对也要被抓住。
+    writeFileSync(other, [
+      "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger><TimeTrigger><Repetition><Interval>PT10M</Interval></Repetition></TimeTrigger></Triggers>",
+      "<Settings><StartWhenAvailable>true</StartWhenAvailable>",
+      "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+      "<RestartOnFailure><Interval>PT5M</Interval><Count>3</Count></RestartOnFailure></Settings></Task>",
+    ].join(""), "utf8");
+
+    const verify = (file: string) => runPs(
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL, "-Verify", "-ShapeXmlFile", file],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    const good = verify(goodXml);
+    assert.equal(good.status, 0, `合格形状应 exit 0；stdout=${good.stdout}\nstderr=${good.stderr}`);
+    assert.match(good.stdout, /自检通过/);
+
+    const bad = verify(badXml);
+    assert.equal(bad.status, 1, "实测坏形状必须 exit 1");
+    for (const msg of [/没有 LogonTrigger/, /StartWhenAvailable 不是 true/, /没有 RestartOnFailure/,
+      /DisallowStartIfOnBatteries 不是 false/, /StopIfGoingOnBatteries 不是 false/]) {
+      assert.match(bad.stdout, msg);
+    }
+
+    const wrong = verify(other);
+    assert.equal(wrong.status, 1, "重复间隔/重启间隔不符必须 exit 1");
+    assert.match(wrong.stdout, /重复间隔不是 PT5M/);
+    assert.match(wrong.stdout, /RestartOnFailure 的 Interval 不是 PT1M/);
+
+    // Action 纳入自检：可见 powershell（schtasks /Delete 再 -Execute 换来的）必须报红。
+    const visibleXml = join(dir, "visible.xml");
+    writeFileSync(visibleXml, readFileSync(goodXml, "utf8")
+      .replace("wscript.exe", "powershell.exe")
+      .replace("keeper-hidden.vbs", "-File keeper.ps1 -Execute"), "utf8");
+    const visible = verify(visibleXml);
+    assert.equal(visible.status, 1, "可见 powershell Action 必须 exit 1");
+    assert.match(visible.stdout, /Action 不是预期的隐藏启动/);
+    assert.doesNotMatch(visible.stdout, /schtasks \/Delete \/TN/, "自检提示不能给出删除现有隐藏启动任务的命令");
+  });
+}
+
+test("keeper-install.ps1 日报任务不存在时走 Register-ScheduledTask -Force（不是只 Set-ScheduledTask）", () => {
+  const src = readFileSync(INSTALL, "utf8");
+  const start = src.indexOf("function Update-DailyReportTask");
+  const fn = src.slice(start, src.indexOf("\nWrite-Output ", start));
+  assert.match(fn, /taskExists = \$false/, "查不到任务时标记不存在");
+  assert.match(fn, /Register-ScheduledTask\s+-TaskName \$DailyReportTaskName/, "不存在时必须注册");
+  assert.match(fn, /-Force/);
+  assert.match(fn, /New-ScheduledTaskTrigger -Daily -At '9:00AM'/, "注册时带每天 09:00 触发");
+  assert.match(fn, /if \(\$taskExists\)[\s\S]*Set-ScheduledTask[\s\S]*else[\s\S]*Register-ScheduledTask/, "两条分支要分开");
+});
+
+test("日报探针 00:00–09:00 查前天文件、09:00 后查昨天文件（Get-DailyReportProbe 两候选 + verdict 时段）", () => {
+  const ps = readFileSync(KEEPER, "utf8");
+  const fnStart = ps.indexOf("function Get-DailyReportProbe");
+  const fnEnd = ps.indexOf("function Get-WeeklyReportProbe", fnStart);
+  const fn = ps.slice(fnStart, fnEnd);
+  assert.match(fn, /AddDays\(-2\)/, "探针要同时给出前天路径");
+  assert.match(fn, /beforeNineReportPath/);
+  assert.match(fn, /hour\s*=\s*\$localAt\.Hour/);
+  const verdict = ps.slice(ps.indexOf("# 13) R2"), ps.indexOf("# 14) R11"));
+  assert.match(verdict, /-lt 9/, "09:00 前切前天文件");
+  assert.match(verdict, /beforeNineReportPath/);
+
+  if (process.platform === "win32") {
+    const script = `${fn}\n$at = [datetime]::new(2026,12,3,8,0,0,[DateTimeKind]::Local); $p = Get-DailyReportProbe -At $at; [Console]::Out.WriteLine('PATH=' + \$p.reportPath + ';EARLIER=' + \$p.beforeNineReportPath + ';HOUR=' + \$p.hour)`;
+    const r = spawnSync(PS, ["-NoProfile", "-Command", script], { encoding: "utf8", timeout: 30000 });
+    assert.equal(r.status, 0, `探针失败：${r.stdout}\n${r.stderr}`);
+    assert.match(r.stdout, /PATH=.*2026-12-02\.md/);
+    assert.match(r.stdout, /EARLIER=.*2026-12-01\.md/);
+    assert.match(r.stdout, /HOUR=8/);
+  }
+});
+
+test("查询失败不写成上次运行失败：日报/周报 LastTaskResult 查不到时文案区分", () => {
+  const r = runKeeper({
+    plan: basePlan({
+      dailyReport: { ...HEALTHY_DAILY, lastTaskResult: null, error: "Get-ScheduledTaskInfo 失败" },
+      weeklyReport: { ...HEALTHY_WEEKLY, lastTaskResult: "", error: "Get-ScheduledTaskInfo 失败" },
+    }),
+    noState: true,
+  });
+  const d = row(r.json, "dailyReport");
+  const w = row(r.json, "weeklyReport");
+  assert.match(d.detail, /上次运行结果查不到/);
+  assert.doesNotMatch(d.detail, /上次运行失败/);
+  assert.match(w.detail, /上次运行结果查不到/);
+  assert.doesNotMatch(w.detail, /上次运行失败/);
 });

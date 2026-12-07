@@ -133,6 +133,8 @@ export interface SubagentWaitResultLike {
 export interface SubagentRuntimeLike {
   run(params: SubagentRunParamsLike): Promise<SubagentRunResultLike>;
   waitForRun(params: { runId: string; timeoutMs?: number }): Promise<SubagentWaitResultLike>;
+  /** 可选：本地通道能中止旧 run；网关通道没有已证实的中止方法，不实现。 */
+  cancel?(params: { runId: string }): void;
 }
 
 export interface PluginRuntimeLike {

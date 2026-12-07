@@ -23,6 +23,8 @@ import {
 } from "../ledger/index.ts";
 
 export const ANCHOR_TEXT_LIMIT = 1200;
+/** 截断标记：inject 用它判断锚点是否被砍过（budget.truncated 要如实）。 */
+export const ANCHOR_TRUNCATION_MARKER = "…（锚点已截短）";
 
 export interface AnchorInput {
   db: LedgerDb;
@@ -126,11 +128,27 @@ export function buildAnchor(input: AnchorInput): string | null {
 
   const text = lines.join("\n");
   if (text.length <= ANCHOR_TEXT_LIMIT) return text;
-  const decisionLine = lines.find((line) => line.startsWith("你定过（"));
-  if (decisionLine !== undefined) {
-    const other = lines.filter((line) => line !== decisionLine).join("\n");
-    const keep = Math.max(0, ANCHOR_TEXT_LIMIT - decisionLine.length - 1);
-    return `${other.slice(0, keep)}\n${decisionLine}`;
+
+  // 决策行特别长时（例如 question/answer 各 1500 字），不能整行塞进去：
+  // 把决策行本身截到「其他行 + 它」刚好塞进预算，并带省略号；然后按原位置拼回。
+  const decisionIdx = lines.findIndex((line) => line.startsWith("你定过（"));
+  if (decisionIdx >= 0) {
+    const otherLines = lines.filter((_, i) => i !== decisionIdx);
+    const otherLen = otherLines.join("\n").length + (otherLines.length > 0 ? 1 : 0);
+    const budget = ANCHOR_TEXT_LIMIT - otherLen;
+    if (budget > ANCHOR_TRUNCATION_MARKER.length) {
+      const decisionLine = lines[decisionIdx] as string;
+      const shortDecision =
+        decisionLine.length > budget
+          ? `${decisionLine.slice(0, budget - ANCHOR_TRUNCATION_MARKER.length)}${ANCHOR_TRUNCATION_MARKER}`
+          : decisionLine;
+      const rebuilt = [...lines];
+      rebuilt[decisionIdx] = shortDecision;
+      const result = rebuilt.join("\n");
+      if (result.length <= ANCHOR_TEXT_LIMIT) return result;
+    }
   }
-  return `${text.slice(0, ANCHOR_TEXT_LIMIT)}\n…（锚点已截短）`;
+
+  // 兜底：整段截，保持省略号；不会出现其他行被清空后留下的前导换行。
+  return `${text.slice(0, ANCHOR_TEXT_LIMIT - ANCHOR_TRUNCATION_MARKER.length)}${ANCHOR_TRUNCATION_MARKER}`;
 }

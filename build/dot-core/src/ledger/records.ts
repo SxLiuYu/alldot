@@ -153,9 +153,15 @@ export function getTask(db: LedgerDb, id: string): TaskRow | null {
 export interface ListTasksFilter {
   state?: TaskState | TaskState[];
   source?: string;
+  /** 排除这些 source（如后台子任务的 delegate），在 SQL 层过滤，避免 limit 欠采样。 */
+  excludeSources?: string[];
   parent_id?: string | null;
   limit?: number;
   newestFirst?: boolean;
+  /** 排序字段：默认 created_at；推送候选要按 updated_at 才能看到老任务的新结果。 */
+  orderBy?: "created_at" | "updated_at";
+  /** 只取 updated_at >= 这个时刻（ISO 字符串）的任务，在 SQL 层过滤，避免 limit 欠采样。 */
+  updatedAfter?: string;
 }
 
 export function listTasks(db: LedgerDb, filter: ListTasksFilter = {}): TaskRow[] {
@@ -170,14 +176,23 @@ export function listTasks(db: LedgerDb, filter: ListTasksFilter = {}): TaskRow[]
     where.push("source = ?");
     params.push(filter.source);
   }
+  if (filter.excludeSources !== undefined && filter.excludeSources.length > 0) {
+    where.push(`source NOT IN (${filter.excludeSources.map(() => "?").join(",")})`);
+    params.push(...filter.excludeSources);
+  }
   if (filter.parent_id !== undefined) {
     where.push("parent_id IS ?");
     params.push(filter.parent_id as string);
   }
+  if (filter.updatedAfter !== undefined) {
+    where.push("updated_at >= ?");
+    params.push(filter.updatedAfter);
+  }
   const limit = Math.max(1, Math.floor(filter.limit ?? 200));
   const order = filter.newestFirst === false ? "ASC" : "DESC";
+  const orderBy = filter.orderBy === "updated_at" ? "updated_at" : "created_at";
   const sql = `SELECT * FROM tasks ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-               ORDER BY created_at ${order} LIMIT ?`;
+               ORDER BY ${orderBy} ${order} LIMIT ?`;
   params.push(limit);
   return db.prepare(sql).all(...params) as unknown as TaskRow[];
 }
@@ -506,6 +521,9 @@ export interface CreateApprovalInput {
   tier: number;
   title: string;
   detail: unknown;
+  /** 建单时的工具与参数，随 detail_json 保存供审批页核对。 */
+  tool?: string;
+  args?: unknown;
   subject_key: string;
   ttlMs?: number;
   now?: Date;
@@ -519,10 +537,15 @@ export function createApproval(
   db: LedgerDb,
   input: CreateApprovalInput,
 ): { approval: ApprovalRow; reused: boolean } {
-  const at = input.now ?? new Date();
-  const ttlMs = input.ttlMs ?? 24 * 3_600_000;
+    const at = input.now ?? new Date();
+    const ttlMs = input.ttlMs ?? 24 * 3_600_000;
+    const detail: Record<string, unknown> = input.detail !== null && typeof input.detail === "object" && !Array.isArray(input.detail)
+      ? { ...input.detail as Record<string, unknown> }
+      : { detail: input.detail ?? null };
+    if (input.tool !== undefined) detail["tool"] = input.tool;
+    if (input.args !== undefined) detail["args"] = input.args;
 
-  return inTransaction(db, () => {
+    return inTransaction(db, () => {
     const open = db
       .prepare(
         `SELECT * FROM approvals
@@ -545,7 +568,7 @@ export function createApproval(
       input.kind ?? "tool_call",
       input.tier,
       input.title,
-      typeof input.detail === "string" ? input.detail : canonicalJson(input.detail ?? null),
+      typeof input.detail === "string" ? input.detail : canonicalJson(detail),
       input.subject_key,
       isoPlus(ttlMs, at),
       nowIso(at),
@@ -647,7 +670,9 @@ export function decideApproval(
     if (Number(info.changes) === 0) return false;
     const row = getApproval(db, id);
     appendEvent(db, {
-      task_id: row?.task_id === undefined || row === null ? null : String(row.task_id),
+      task_id: row === null
+        ? null
+        : (row.task_id === undefined || row.task_id === null ? null : String(row.task_id)),
       type: "approval_decided",
       payload: {
         approval_id: id,
@@ -660,16 +685,18 @@ export function decideApproval(
   });
 }
 
-/** approved → executing（闸门放行前调用）。 */
+/** approved → executing（闸门放行前调用）。executing_at 供孤儿扫描判过期。 */
 export function markApprovalExecuting(db: LedgerDb, id: string): boolean {
   return inTransaction(db, () => {
     const info = db
-      .prepare("UPDATE approvals SET status = 'executing' WHERE id = ? AND status = 'approved'")
-      .run(id);
+      .prepare("UPDATE approvals SET status = 'executing', executing_at = ? WHERE id = ? AND status = 'approved'")
+      .run(nowIso(), id);
     if (Number(info.changes) === 0) return false;
     const row = getApproval(db, id);
     appendEvent(db, {
-      task_id: row === null ? null : String(row.task_id),
+      task_id: row === null
+        ? null
+        : (row.task_id === undefined || row.task_id === null ? null : String(row.task_id)),
       type: "approval_executing",
       payload: { approval_id: id },
     });
@@ -687,7 +714,9 @@ export function markApprovalExecuted(db: LedgerDb, id: string, ok: boolean): boo
     if (Number(info.changes) === 0) return false;
     const row = getApproval(db, id);
     appendEvent(db, {
-      task_id: row === null ? null : String(row.task_id),
+      task_id: row === null
+        ? null
+        : (row.task_id === undefined || row.task_id === null ? null : String(row.task_id)),
       type: "approval_executed",
       payload: { approval_id: id, to: next },
     });
@@ -706,7 +735,9 @@ export function revokeApproval(db: LedgerDb, id: string, note?: string | null): 
     if (Number(info.changes) === 0) return false;
     const row = getApproval(db, id);
     appendEvent(db, {
-      task_id: row === null ? null : String(row.task_id),
+      task_id: row === null
+        ? null
+        : (row.task_id === undefined || row.task_id === null ? null : String(row.task_id)),
       type: "approval_revoked",
       payload: { approval_id: id },
     });
@@ -736,6 +767,59 @@ export function expireDueApprovals(db: LedgerDb, at: Date = new Date()): number 
   });
 }
 
+/**
+ * 孤儿 executing 单收口：进程在批准之后、落终态之前崩溃时，审批会永远停在 executing
+ * （TTL 过期扫描只管 pending，已决扫描不含 executing），uniq_open_approval 又把它当活动单，
+ * 同一动作永远无法重放。这里把这类单关成 failed 并打标记，让 resume 走人工确认、
+ * 让 execution 允许同 subject_key 重新出单。
+ *
+ * 判孤儿的两个条件同时成立才关：
+ * 1. 时间：COALESCE(executing_at, decided_at, created_at) < at - minAgeMs（默认 15 分钟）；
+ * 2. 锁：task_id 为 NULL，或者没有 `task:<task_id>` 的未过期锁（worker 还活着说明不是孤儿）。
+ *
+ * 幂等：只 UPDATE status='executing' 的行，重复调用返回空数组。
+ */
+export function closeOrphanedExecutingApprovals(
+  db: LedgerDb,
+  at: Date = new Date(),
+  minAgeMs = 15 * 60_000,
+): string[] {
+  const nowText = nowIso(at);
+  const cutoff = isoPlus(-minAgeMs, at);
+  return inTransaction(db, () => {
+    const rows = db
+      .prepare(
+        `SELECT a.id AS id, a.task_id AS task_id FROM approvals a
+         WHERE a.status = 'executing'
+           AND COALESCE(a.executing_at, a.decided_at, a.created_at) < ?
+           AND (a.task_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM locks l
+             WHERE l.resource = 'task:' || a.task_id AND l.expires_at >= ?
+           ))`,
+      )
+      .all(cutoff, nowText) as Array<{ id?: string; task_id?: string | null }>;
+    if (rows.length === 0) return [];
+    const closed: string[] = [];
+    const update = db.prepare(
+      `UPDATE approvals SET status = 'failed', executed_at = ?, decision_note = 'orphaned_execution:unknown'
+       WHERE id = ? AND status = 'executing'`,
+    );
+    for (const row of rows) {
+      const id = String(row.id ?? "");
+      if (id === "") continue;
+      const info = update.run(nowText, id);
+      if (Number(info.changes) === 0) continue;
+      closed.push(id);
+      appendEvent(db, {
+        task_id: row.task_id === undefined || row.task_id === null ? null : String(row.task_id),
+        type: "approval_execution_orphaned",
+        payload: { approval_id: id, at: nowText },
+      });
+    }
+    return closed;
+  });
+}
+
 /** 校验状态枚举是否合法（桥/闸门解析外部输入时用）。 */
 export function isApprovalStatus(value: string): value is ApprovalStatus {
   return (APPROVAL_STATUSES as readonly string[]).includes(value);
@@ -743,7 +827,6 @@ export function isApprovalStatus(value: string): value is ApprovalStatus {
 
 // ────────────────────────────────────────────────────────────────────────────
 // decisions
-// ────────────────────────────────────────────────────────────────────────────
 
 export interface DecisionRow {
   id: string;
@@ -867,7 +950,7 @@ export interface ClaimTaskInput {
 
 export interface ClaimTaskResult {
   claimed: boolean;
-  reason: "claimed" | "task_not_found" | "not_queued" | "lock_held";
+  reason: "claimed" | "task_not_found" | "not_queued" | "lock_held" | "delegate_child";
   task: TaskRow | null;
   worker: WorkerRow | null;
   lock: LockRow | null;
@@ -904,6 +987,18 @@ export function claimTask(db: LedgerDb, id: string, input: ClaimTaskInput): Clai
       return {
         claimed: false,
         reason: "not_queued" as const,
+        task: before,
+        worker: null,
+        lock: null,
+        heldBy: null,
+      };
+    }
+    // 后台子任务由父 runLoop 自己起跑、自己落终态，派发器不许领。
+    // 这是唯一兜底闸：放在事务里、抢锁前，即使别处把它排回 queued 也领不走。
+    if (before.source === "delegate") {
+      return {
+        claimed: false,
+        reason: "delegate_child" as const,
         task: before,
         worker: null,
         lock: null,
@@ -1193,8 +1288,8 @@ export function recordSpend(
         input.task_id,
       );
       const task = db
-        .prepare("SELECT state, budget_tokens, spent_tokens FROM tasks WHERE id = ?")
-        .get(input.task_id) as { state: string; budget_tokens: number | null; spent_tokens: number } | undefined;
+        .prepare("SELECT state, budget_tokens, spent_tokens, run_epoch FROM tasks WHERE id = ?")
+        .get(input.task_id) as { state: string; budget_tokens: number | null; spent_tokens: number; run_epoch: number } | undefined;
       if (task !== undefined && task.budget_tokens !== null && task.budget_tokens > 0) {
         const ratio = Number(task.spent_tokens) / Number(task.budget_tokens);
         if (ratio >= 0.8) {
@@ -1210,14 +1305,23 @@ export function recordSpend(
           }
         }
         if (ratio >= 1 && !["done", "failed", "cancelled", "paused"].includes(task.state)) {
+          // 预算到顶就地停任务并 bump epoch：旧工人带着旧 epoch 写的步骤会被
+          // stale_writer 拒收；不能只置 paused 而不 fencing，否则循环还会继续烧钱。
+          // 注意：这里不调 releaseLocksOfTask——那是调度器收尾的职责。
+          const nextEpoch = Number(task.run_epoch) + 1;
           db.prepare(
             `UPDATE tasks SET state = 'paused', state_reason = 'budget_exhausted',
-               blocked_on_json = NULL, updated_at = ? WHERE id = ?`,
-          ).run(nowIso(), input.task_id);
+               blocked_on_json = NULL, run_epoch = ?, updated_at = ? WHERE id = ?`,
+          ).run(nextEpoch, nowIso(), input.task_id);
           appendEvent(db, {
             task_id: input.task_id,
             type: "budget_exhausted",
-            payload: { spent_tokens: task.spent_tokens, budget_tokens: task.budget_tokens, ratio },
+            payload: {
+              spent_tokens: task.spent_tokens,
+              budget_tokens: task.budget_tokens,
+              ratio,
+              run_epoch: nextEpoch,
+            },
           });
         }
       }

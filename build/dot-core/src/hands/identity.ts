@@ -18,6 +18,8 @@ export interface ToolCallIdentity {
   runId?: string;
   /** 钩子若能从 sessionKey 解析出任务就顺手存上；没有就留空，execute 再解析。 */
   taskId?: string | null;
+  /** 认领时的 run_epoch：fencing 用它，不用现场 getTask（任务可能已经 epoch+1 重排）。 */
+  runEpoch?: number;
 }
 
 export interface StoredIdentity extends ToolCallIdentity {
@@ -104,8 +106,8 @@ export class IdentityTable {
 }
 
 function stripTimestamp(stored: StoredIdentity): ToolCallIdentity {
-  const { agentId, sessionKey, sessionId, runId, taskId } = stored;
-  return { agentId, sessionKey, sessionId, runId, taskId };
+  const { agentId, sessionKey, sessionId, runId, taskId, runEpoch } = stored;
+  return { agentId, sessionKey, sessionId, runId, taskId, runEpoch };
 }
 
 /**

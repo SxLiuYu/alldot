@@ -23,7 +23,7 @@
 
 import { isAbsolute, resolve, win32 } from "node:path";
 import { DEFAULT_EXEC_WHITELIST, classifySideEffect, isDeniedTool, isProtectedApp } from "./policy.ts";
-import { execArgVerdict } from "./exec.ts";
+import { execArgVerdict, gitSubcommandOf } from "./exec.ts";
 import {
   DANGER,
   IDENTITY_MONEY,
@@ -34,6 +34,7 @@ import {
   matchesWords,
 } from "./keywords.ts";
 import type { ExecVerdict, GateInput, TierVerdict } from "./types.ts";
+import { getDataClasses } from "./types.ts";
 
 function asArgsObject(args: unknown): Record<string, unknown> {
   return args !== null && typeof args === "object" && !Array.isArray(args)
@@ -163,6 +164,49 @@ function pathText(input: GateInput, args: Record<string, unknown>, execPaths: st
 }
 
 /**
+ * 凭据/dot_self 检测的匹配文本。
+ *
+ * 2026-12-04 闸门复核：原实现只测 pathText（相对 target + exec 路径参数），
+ * workspace 只进 workspaceStatus。于是 declared workspace 本身是 C:/Users/user/.allbot/dot、
+ * target 为相对 bridge-token / allbot.json / config.json 时，read 落 1 档 allow、写落
+ * 2 档 workspace_write，凭据/dot_self 都没拦住。这里把工作区绝对根拼进来，并把相对
+ * target 按根解析成绝对路径，让「根本身就是敏感目录 + 相对文件名」也能命中。
+ * 只读的普通 dot 配置（config.json）不受影响：拼进来的根里没有敏感文件名。
+ */
+function protectedPathText(
+  input: GateInput,
+  args: Record<string, unknown>,
+  paths: string,
+): string {
+  const root = workspaceRoot(input, args);
+  const parts = [paths];
+  if (root !== "") {
+    parts.push(root);
+    const rootIsWindows = looksWindowsAbsolute(root);
+    const rootAbs = rootIsWindows ? win32.resolve(root) : resolve(root);
+    const bases = [rootAbs];
+    // root 本身落在 .allbot 子树时，相对 allbot.json 按 root 解析会变成
+    // .allbot/dot/allbot.json，匹配不到真正的渠道凭据 .allbot/allbot.json。
+    // 再按父目录解析一次，覆盖「工作区是 .allbot/dot、target 写相对文件名」。
+    if (/(?:^|\/)\.allbot(?:\/|$)/i.test(rootAbs.replace(/\\/g, "/"))) bases.push(dirnameAbs(rootAbs));
+    for (const raw of targetsOf(input, args)) {
+      if (isAbsolute(raw) || looksWindowsAbsolute(raw)) continue;
+      for (const base of bases) {
+        parts.push(rootIsWindows ? win32.resolve(base, raw) : resolve(base, raw));
+      }
+    }
+  }
+  return parts.join(" ").toLowerCase().replace(/\\/g, "/");
+}
+
+function dirnameAbs(abs: string): string {
+  const i = abs.lastIndexOf("/");
+  const j = abs.lastIndexOf("\\");
+  const cut = Math.max(i, j);
+  return cut <= 0 ? abs : abs.slice(0, cut);
+}
+
+/**
  * 这次动作是不是只读：exec 看 exec.tier===1（cat/ls/git status 一类），
  * 其他工具看动作词。只读放行是 5.6 档 1，dot 自己的配置与账本也不例外
  * （方案 :668 的「拒读 ~/.dsh/bot/ 与账本 db」原文是「这条本次没加，需要你点头」，
@@ -174,18 +218,105 @@ function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string
 }
 
 /**
- * 邮箱明文凭据文件：任何一个工具都不许以「只读」档读走。
- * DOT_SELF_PATH_RE（:177）只挡「写」，readOnly 分支明确放行读；
- * 但 email.json 里是明文邮箱密码，cat / files read 读到就是凭据泄露
- * （2026-12-01 审查实测两条都落 1 档 allow）。这里按路径一律 6 档拒，
- * 与读写无关，也不碰配置/账本的既有只读放行口径。
+ * 明文凭据/令牌文件：任何一个工具都不许以「只读」档读走。
+ * DOT_SELF_PATH_RE（:191）只挡「写」，readOnly 分支明确放行读；
+ * 但下面这些文件里是明文密钥，cat / files read 读到就是凭据泄露
+ * （2026-12-01 审查实测 email.json 两条都落 1 档 allow；2026-12-03 复审
+ * 实测 bridge-token、allbot.json 同样落 1 档 allow——files 白名单放行整个
+ * c:\users（files.ts:187-192），而 ~/.allbot 就在这棵树里）。这里按路径一律 6 档拒，
+ * 与读写无关，也不碰配置/账本的既有只读放行口径（config.json 仍 1 档可读）。
  *
- * 必须覆盖 email.json 的备份/临时文件：email.json.bak / .backup / .tmp / .temp /
- * .old / .orig / .save / .swp / .swo / .copy、email.json~、email.json1 等。
- * old 版用了负向先行 (?![a-z0-9_.-])，把 .bak 这类点号后缀明确放过了，等于留后门。
- * 这里改成「email.json 后面跟边界，或跟点号/波浪号/数字开头的备份后缀」就拒。
+ * 覆盖两类：
+ * - .allbot/dot/ 下的令牌与邮箱明文凭据：bridge-token、gateway-token、email.json；
+ * - .allbot/allbot.json（渠道凭据，feishu appSecret 等在里面，见 hands/feishu.ts）。
+ *
+ * 必须覆盖它们的备份/临时文件：.bak / .backup / .tmp / .temp /
+ * .old / .orig / .save / .swp / .swo / .copy、结尾 ~、结尾数字等。
+ * old 版用负向先行 (?![a-z0-9_.-])，把 .bak 这类点号后缀明确放过了，等于留后门。
+ * 这里改成「敏感名后面跟边界，或跟点号/波浪号/数字/引号/_/- 开头的后缀」就拒。
+ * `_`/`-` 是 2026-12-04 复审补的：bridge-token_bak、bridge-token-1、allbot.json_bak
+ * 这类备份名原本落 1 档 allow，与上面「备份一律拒」的注释不一致。
  */
-const CREDENTIAL_FILE_RE = /\.allbot\/dot\/email\.json(?=$|[\s/"']|[.~]|\d)/i;
+const CREDENTIAL_BASE = String.raw`\.allbot\/(?:dot\/(?:bridge-token|gateway-token|email\.json)|allbot\.json)`;
+const CREDENTIAL_FILE_RE = new RegExp(`${CREDENTIAL_BASE}(?=$|[\\s/"'._~-]|\\d)`, "i");
+
+/**
+ * A2 四类敏感数据路径（key 名与 config.data_classes / 界面开关锁死一致）。
+ * 复用 protectedPaths 的口径：相对 target 已按 workspace 绝对根解析，这里只认解析后的文本。
+ * - credential：`.ssh/` 下的私钥；排除 config / known_hosts / known_hosts.* / *.pub /
+ *   *.bak / *.old（本机实测 6 个密钥，其余都是配置或备份）。用户决定 2 的另一半
+ *   「云凭据」也归这一类：~/.aws/**、~/.config/gcloud/**（含 credentials.db、
+ *   access_tokens.db、legacy_credentials/.../adc.json）、~/.azure/**（含
+ *   service_principal_entries.json、msal_http_cache.bin）、~/.config/az/**，
+ *   以及 ~/.kube/config、~/.aliyun/config.json、~/.docker/config.json、
+ *   ~/.netrc / ~/_netrc。按目录归类，CLI 换令牌文件名也覆盖；这些过去是 1 档
+ *   直接放行，现在读和写都要先批准。
+ * - browser_session：`AppData/Local/` 下任意层级 + `User Data/` + 任意层级，下面的登录态主文件
+ *   （本机是 Microsoft/Edge/User Data/Default）；History 与 -journal 不算。
+ * - chat_db：`Documents/WeChat Files/` 下任意账号的 `Msg/` 目录里的 `.db` 文件。
+ * - trading_account：股票/交易目录下含「账户」「资金」「持仓」的文件，或 *account*.json/csv。
+ *
+ * 收尾边界/绕过（2026-12-06 R1）：Windows 的 `::$DATA`（NTFS 备用数据流）和尾点
+ * 都能指向同一个文件，路径后面加这些后缀时必须继续命中原类别，否则 A2 通道整条
+ * 失效（ask 不问、off 不拒、auto=4 压不住）。收尾边界放宽到 SSH 同级，允许
+ * `/ ' " : . _ ~ -`、数字与空白，加 `::` 显式兜住 ADS；`DATA_CLASS_RE` 的 netrc
+ * 子句同步，否则粗筛先漏掉。
+ */
+const SSH_PRIVATE_KEY_RE = /\.ssh\/([^/"'\s]+)/i;
+const SSH_KEY_EXCLUDED_RE = /^(?:config|known_hosts(?:\..*)?|authorized_keys|.*\.(?:pub|bak|old))$/i;
+/** 四类路径的收尾边界：`::` 是 ADS 标记，`.` 是 Win32 尾点，`/ : _ ~ -` 是备份后缀。 */
+const SENSITIVE_TAIL = String.raw`(?=$|[\s"'/:._~-]|\d|::)`;
+/** netrc 专用：认 `netrc.`、`netrc::$DATA`、`netrc.1`，但不认 `netrc.txt` 这种别的文本文件。 */
+const NETRC_TAIL = String.raw`(?=$|[\s"'/:_-]|\d|::|\.(?=$|[\s"'/:_-]|\d|::))`;
+/** 备份/编辑器临时尾：接在按文件名的凭据分支后，认 .bak/.old/.backup/.save/.orig/.tmp 与 ~，
+ *  不认 .yaml/.json2/configX（那些是别的文件，不能误拦）；裸点不进字符类。 */
+const CRED_BACKUP_TAIL = String.raw`(?:\.(?:bak|old|backup|save|orig|tmp)|~)`;
+/** 裸目录 (.aws / .config/gcloud) 单独一条，不接 BAK/TAIL：目录前缀后必须紧跟边界。 */
+const CRED_DIR_RE = String.raw`(?:\/|^)(?:\.aws|\.config\/gcloud)(?=$|[\s"'/:])`;
+/** 用户决定 2 的「云凭据」：AWS / GCP / Azure / az 按目录归类，kube / aliyun / docker / netrc 按文件。 */
+const CLOUD_CREDENTIAL_RE = new RegExp(
+  // netrc 的 .bak/~ 也要接备份尾（复核 N1）：接在 NETRC_TAIL 前面，并留一个收尾边界
+  // （.bakx 不能误命中，BACKUP_TAIL 本身不含裸点）。
+  "(?:" + CRED_DIR_RE + "|" + String.raw`(?:\/|^)(?:\.aws\/[^\s"']*|\.config\/gcloud\/[^\s"']*|\.azure\/[^\s"']*|\.config\/az\/[^\s"']*|\.kube\/config` + CRED_BACKUP_TAIL + "?|" + String.raw`\.aliyun\/config\.json` + CRED_BACKUP_TAIL + "?|" + String.raw`\.docker\/config\.json` + CRED_BACKUP_TAIL + "?|" + String.raw`(?:\.|_)?netrc)(?:` + CRED_BACKUP_TAIL + String.raw`(?=$|[\s"'/:_-])|` + NETRC_TAIL + "))",
+  "i",
+);
+const BROWSER_SESSION_RE = new RegExp(
+  String.raw`\/appdata\/local\/(?:[^/]+\/)+user data\/(?:[^/]+\/)+(?:login data|login data for account|cookies|extension cookies|web data)(?!-journal)` + SENSITIVE_TAIL,
+  "i",
+);
+const CHAT_DB_RE = new RegExp(
+  String.raw`\/documents\/wechat files\/[^/]+\/msg\/[^/]+\.db` + SENSITIVE_TAIL,
+  "i",
+);
+const TRADING_DIR_RE = /(?:^|\/)股票\/|(?:^|\/)trading\//i;
+const TRADING_ACCOUNT_RE = /(?:账户|资金|持仓)|account/i;
+
+/**
+ * 施工单点名的四类名：单个正则只做「可能有四类路径」的粗筛；精确的类别判定与
+ * 排除名单（.ssh/config、History、公钥等）在 classifyDataClass() 里，避免
+ * 一个巨型正则维护不动。敏感数据只在粗筛命中时才细判。
+ */
+const DATA_CLASS_RE = /\.ssh\/|\.aws(?=$|[\s"'/:])|\.config\/gcloud(?=$|[\s"'/:])|\.azure\/|\.config\/az\/|\.kube\/|\.aliyun\/|\.docker\/|(?:^|\/)(?:\.|_)?netrc(?=$|[\s"'/:._~-]|\d|::)|appdata\/local\/|documents\/wechat files\/|股票\/|trading\//i;
+
+export function classifyDataClass(protectedPaths: string): string | undefined {
+  const paths = protectedPaths.replace(/\\/g, "/").toLowerCase();
+  if (!DATA_CLASS_RE.test(paths)) return undefined;
+  const tokens = paths.split(/\s+/).map((t) => t.replace(/^["']|["']$/g, "")).filter((t) => t !== "");
+  for (const token of tokens) {
+    const m = SSH_PRIVATE_KEY_RE.exec(token);
+    if (m !== null && !SSH_KEY_EXCLUDED_RE.test(m[1] ?? "")) return "credential";
+    // 云凭据（AWS/GCP/Azure/kube/docker/netrc）：整条 token 里命中就归 credential。
+    if (CLOUD_CREDENTIAL_RE.test(token)) return "credential";
+  }
+  if (BROWSER_SESSION_RE.test(paths)) return "browser_session";
+  if (CHAT_DB_RE.test(paths)) return "chat_db";
+  if (TRADING_DIR_RE.test(paths)) {
+    for (const token of tokens) {
+      if (TRADING_ACCOUNT_RE.test(token.split("/").pop() ?? "")) return "trading_account";
+    }
+  }
+  return undefined;
+}
 
 /** 改这套系统自己：dot 的配置、账本、桥/插件/口闸文件，直接 6 档（5.6 档 6、B.9 第 3 条）。 */
 const DOT_SELF_PATH_RE = /(?:^|\/)\.allbot\/dot\/|(?:^|\/)\.allbot\/allbot\.json$|(?:^|\/)\.dsh\/(?:plugins\/dot-|bot\/dot-guard\.jsonl$)/i;
@@ -214,27 +345,109 @@ const GIT_LOCAL_SUBCOMMANDS = new Set([
   "init",
   "apply",
   "mv",
+  "remote",
 ]);
 
 /** 走远端的 git 子命令：5.6 没给它定档，落 4 档并在返回里注明。 */
 const GIT_REMOTE_SUBCOMMANDS = new Set(["push"]);
 
-/** git 子命令 = 程序名之后第一个不以 - 开头的参数。 */
-function gitSubcommand(exec: ExecVerdict): string {
-  const arg = exec.argv.find((t) => !t.startsWith("-") && t.toLowerCase() !== exec.program);
-  return (arg ?? "").toLowerCase();
-}
-
 /**
  * 会丢本地工作、且快照兜不住的 git 子命令：快照能还原文件内容，还原不了 git 引用
- * （被 reset 掉的提交、被删的分支、被 drop 的 stash、被 clean 掉的未跟踪文件）。
+ * （被 reset 掉的提交、被删的分支、被 drop 的 stash、被 clean 掉的未跟踪文件），
+ * 也还原不了被 checkout -f / restore 覆盖掉的未提交改动（exec 手没有逐文件快照目标）。
  * 这些落 4 档每次问，不跟「本地提交」一起按 2 档自动放行。
+ *
+ * 子命令 + 其后 token（不能把整条 argv 传进来，否则全局 -C 会被 branch 的 -C
+ * 规则误判）。短选项大小写敏感逐字符比对，长选项不区分大小写。
  */
-function gitDestructive(sub: string, argv: readonly string[]): boolean {
-  const tokens = argv.map((t) => t.toLowerCase()).filter((t) => t !== "git");
+function gitDestructive(sub: string, tail: readonly string[]): boolean {
+  const tokens = tail.map((t) => String(t ?? ""));
   if (sub === "reset" || sub === "clean") return true;
-  if (sub === "branch" || sub === "tag") return tokens.some((t) => t === "-d" || t === "--delete");
-  if (sub === "stash") return tokens.some((t) => t === "drop" || t === "clear");
+
+  // 各子命令的破坏性短/长选项。短选项区分大小写：-f≠-F、-B≠-b、-C≠-c；
+  // -d 与 -D 都算删分支/标签。组合短选项（-fD）拆字符，带值的短选项截断。
+  const short = new Set<string>();
+  const long = new Set<string>();
+  const valueShort = new Set<string>();
+  if (sub === "branch") {
+    ["f", "M", "d", "D", "C"].forEach((x) => short.add(x));
+    ["--force", "--delete"].forEach((x) => long.add(x));
+    ["m", "c", "v", "V"].forEach((x) => valueShort.add(x));
+  } else if (sub === "tag") {
+    ["f", "d"].forEach((x) => short.add(x));
+    ["--force", "--delete"].forEach((x) => long.add(x));
+    ["F", "m", "u", "s"].forEach((x) => valueShort.add(x)); // -F 是消息文件，必须留 2 档
+  } else if (sub === "checkout") {
+    ["f", "B"].forEach((x) => short.add(x));
+    ["--force"].forEach((x) => long.add(x));
+    ["b", "C", "p"].forEach((x) => valueShort.add(x)); // -p 沿用 5 档 human，不收进来降严格度
+  } else if (sub === "switch") {
+    ["f", "C"].forEach((x) => short.add(x));
+    ["--force", "--discard-changes", "--force-create"].forEach((x) => long.add(x));
+    ["c", "b"].forEach((x) => valueShort.add(x));
+  } else if (sub === "stash") {
+    return tokens.some((t) => t === "drop" || t === "clear");
+  } else if (sub === "restore") {
+    const staged = tokens.some((t) => t === "--staged" || t === "-S");
+    const worktree = tokens.some((t) => t === "--worktree" || t === "-W");
+    const patch = tokens.some((t) => t === "--patch" || t === "-p");
+    const source = tokens.some((t) => t === "--source" || t.startsWith("--source=") || t === "-s");
+    return !(staged && !worktree && !patch && !source);
+  } else {
+    return false;
+  }
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i] as string;
+    if (token === "") continue;
+    if (token === "--") {
+      // checkout/switch 的 -- 之后全是路径，覆盖工作区。
+      if (sub === "checkout" || sub === "switch") return true;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      if (long.has(token.toLowerCase())) return true;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const body = token.slice(1);
+      if (/^[A-Za-z]{2,}$/.test(body)) {
+        // 组合短选项逐字符拆；遇到带值的短选项，后面的字符是值的一部分，停止拆。
+        for (const ch of body) {
+          if (valueShort.has(ch)) break;
+          if (short.has(ch)) return true;
+          // 未知字符按非破坏性处理：-av / -qb / -af 这类组合只读旗标不能误判为 4 档。
+          continue;
+        }
+      } else {
+        const ch = body.slice(0, 1);
+        if (short.has(ch)) return true;
+        if (valueShort.has(ch)) {
+          // -b feature / -m old 这类：值在下一个 token，别把值当 flag。
+          // 紧贴写法（-bfeature）走上面的组合分支，已在那边截断。
+          if (body.length === 1) i += 1;
+        }
+        // 未列入的短选项按非破坏性处理（git checkout -q/-v 一类普通旗标）。
+      }
+      continue;
+    }
+    if (sub === "checkout") {
+      // 路径形态：显式 . / .. / 相对路径片段 / 通配符 / 绝对路径 / 反斜杠。
+      // 不加「带扩展名就拦」的启发式：git checkout v1.2 是常见 tag 写法。
+      if (
+        token === "." ||
+        token === ".." ||
+        token.startsWith("./") ||
+        token.startsWith("../") ||
+        token.includes("*") ||
+        token.includes("\\") ||
+        /^[a-z]:[\\/]/i.test(token) ||
+        token.startsWith("/")
+      ) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -286,9 +499,10 @@ function scopeOrUnknown(
 }
 
 /**
- * exec 的 git 命令先判（B.9 的 exec 条）。只在程序是白名单里的 git、参数不带
- * 执行性语法时生效；其余情况返回 undefined，交给后面的通用链条
- * （`git commit && rm -rf x` 会落 6 档，`git -c core.pager=x commit` 会落 4 档）。
+ * exec 的 git 命令先判（B.9 的 exec 条）。只在程序是白名单里的 git 时生效；
+ * 其余情况返回 undefined，交给后面的通用链条（`git commit && rm -rf x` 会落 6 档）。
+ * 带执行性语法的 git 命令（例如 `git -c core.pager=cat commit -m x`）通常早退落 4 档，
+ * 但破坏性子命令带全局选项（-C/-c）时仍要先落 4 档 git_destructive。
  * 调用前 dot_self 已经先判过，所以 `git checkout -- <dot 配置>` 到不了这里。
  */
 function gitVerdict(
@@ -297,8 +511,12 @@ function gitVerdict(
   exec: ExecVerdict,
   execPaths: readonly string[],
 ): TierVerdict | undefined {
-  if (exec.program !== "git" || !exec.inWhitelist || exec.executableSyntax) return undefined;
-  const sub = gitSubcommand(exec);
+  if (exec.program !== "git" || !exec.inWhitelist) return undefined;
+  const { sub, index } = gitSubcommandOf(exec.argv);
+  const destructive = index >= 0 && gitDestructive(sub, exec.argv.slice(index + 1));
+  // 执行性语法（-c、-C、&&、管道等）原本一律早退；破坏性子命令即使带全局选项
+  // 也要先落 4 档，不能让 -C/-c 把它们挡在门外。
+  if (exec.executableSyntax && !destructive) return undefined;
 
   if (GIT_REMOTE_SUBCOMMANDS.has(sub)) {
     const scope = scopeOrUnknown(input, args, `git ${sub}`, exec, execPaths);
@@ -315,14 +533,26 @@ function gitVerdict(
   }
   if (!GIT_LOCAL_SUBCOMMANDS.has(sub)) return undefined;
 
+  // git remote 的查询形态（裸 remote / -v / --verbose / get-url / show）不改配置，
+  // exec 已把它们判成 1 档只读；add/set-url/remove/rename/prune 是写形态，exec 判 2 档，
+  // 按下面的 git_local 走 2 档快照（与 git branch 的写法对齐）。
+  // exec.ts 已把 remote 移出 GIT_READONLY_SUBCOMMANDS，写形态不会再搭只读便车。
+  if (sub === "remote" && !destructive && exec.tier === 1) return undefined;
+
+  // 纯列表形态（git branch / git -C . branch）在 exec 已判 1 档只读查询，
+  // 没有操作数和破坏性旗标时别把它抬到 2 档。
+  if (!destructive && exec.tier === 1 && exec.argv.slice(index + 1).every((t) => String(t).startsWith("-"))) {
+    return undefined;
+  }
+
   const scope = scopeOrUnknown(input, args, `git ${sub}`, exec, execPaths);
   if (scope !== undefined) return scope;
 
-  if (gitDestructive(sub, exec.argv)) {
+  if (destructive) {
     return v(
       4,
       "git_destructive",
-      `git ${sub} 会丢本地工作，快照兜不住 git 引用与 stash；每次问，问不清拒`,
+      `git ${sub} 会丢本地工作，快照兜不住 git 引用与未提交改动；每次问，问不清拒`,
       "ask",
       "unknown",
       false,
@@ -332,7 +562,7 @@ function gitVerdict(
   return v(
     2,
     "git_local",
-    `git ${sub} 是本地 git 操作（提交/打 tag/暂存/切分支/合并一类），按 5.6 档 2 放行，先快照`,
+    `git ${sub} 是本地 git 操作（提交/打 tag/暂存/切分支/合并一类），按 5.6 档 2 放行；exec 手没有逐文件快照目标（exec.ts 的 snapshotTarget 返回 null），runtime 侧按工作区快照`,
     "snapshot",
     "replayable",
     false,
@@ -398,18 +628,52 @@ export function judgeTier(input: GateInput): TierVerdict {
   }
 
   const readOnly = isReadOnlyAction(isExecTool, exec, labels);
+  // 凭据/dot_self 的检测文本：相对 target 按 workspace 绝对根解析后再测（见函数注释）。
+  const protectedPaths = protectedPathText(input, args, paths);
 
-  // 0c) 邮箱明文凭据文件：读写都拒（含 exec 的 cat 与 files read 的只读路径）。
-  //     必须排在 dot_self 的 readOnly 放行之前，否则只读分支会让密码被读走。
-  if (CREDENTIAL_FILE_RE.test(paths)) {
-    return v(6, "credential_file", "邮箱明文凭据 email.json 及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
+  // 0c) 明文凭据/令牌文件：读写都拒（含 exec 的 cat 与 files read 的只读路径）。
+  //     必须排在 dot_self 的 readOnly 放行之前，否则只读分支会让密钥被读走。
+  //     readOnly 不参与本判断：凭据文件读写一律 6 档。
+  if (CREDENTIAL_FILE_RE.test(protectedPaths)) {
+    return v(6, "credential_file", "明文凭据/令牌文件（email.json、bridge-token、gateway-token、allbot.json）及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
   }
 
   // 1) 改 dot 自己的配置/账本/口闸文件：直接拒，连问都不问。只读放行（5.6 档 1）。
   //    这一条必须排在 git 之前：否则 git checkout --/restore/add <dot 配置> 会按
   //    「本地 git 操作」2 档放行，等于绕开对 dot 自己的保护。
-  if (!readOnly && (DOT_SELF_PATH_RE.test(paths) || DOT_SELF_TEXT_RE.test(labels))) {
+  if (!readOnly && (DOT_SELF_PATH_RE.test(protectedPaths) || DOT_SELF_TEXT_RE.test(labels))) {
     return v(6, "dot_self", "改这套系统自己的配置、账本或口闸文件，直接拒且记账", "deny", "unknown");
+  }
+
+  // 2a) 四类敏感数据：读与改写都要先批准（用户决定 2 + 12-06 追加）。
+  //     位置写死：凭据 6 档之后、gitVerdict 与身份钱 5 档之前；复核意见 N4 取更严的一边，
+  //     放在 DOT_SELF 之后——否则 cp ~/.ssh/id_ed25519 ~/.allbot/dot/config.json 这类
+  //     混合写命令会从 DOT_SELF 的 6 档直接拒放宽成 4 档可批。
+  //     DANGER 词表（rm/delete 等）命中时不接管，继续走原来的 6 档直接拒——
+  //     「改写也要批准」不能放宽成「删除可以批准」。
+  //     其余情况一律接管：读、files write、内联 python/node 写、git checkout -- 等。
+  const dataClass = classifyDataClass(protectedPaths);
+  if (dataClass !== undefined && !matchesWords(labels, DANGER)) {
+    const mode = input.dataClasses?.[dataClass as keyof NonNullable<GateInput["dataClasses"]>] ??
+      getDataClasses()[dataClass as keyof NonNullable<GateInput["dataClasses"]>] ?? "ask";
+    if (mode === "off") {
+      return { ...v(6, "sensitive_data_class", `敏感数据类别 ${dataClass} 已设为不许碰（off），直接拒`, "deny", "unknown"), dataClass };
+    }
+    if (mode === "allow") {
+      // 显式放行，不许落回后面的规则链（否则 Login Data 会被 :577 的 identity_money
+      // 抢成 5 档 human，等于「拨成 allow 反而直接拒」）。
+      if (readOnly) {
+        return { ...v(1, "sensitive_data_class", `敏感数据类别 ${dataClass} 已设为不用问（allow），只读放行`, "allow", "safe"), dataClass };
+      }
+      if (isExecTool) {
+        return { ...v(2, "exec_workspace_write", exec.reason, "snapshot", "replayable", false, exec), dataClass };
+      }
+      return { ...v(2, "workspace_write", "任务声明的工作区内写，先快照再放行", "snapshot", "replayable"), dataClass };
+    }
+    return {
+      ...v(4, "sensitive_data_class", `敏感数据类别 ${dataClass}：${readOnly ? "读" : "改写"}之前先批准`, "ask", "unknown", true),
+      dataClass,
+    };
   }
 
   // 2) exec 的 git 子命令：5.6 档 2，必须排在不可逆关键词之前。
@@ -454,6 +718,15 @@ export function judgeTier(input: GateInput): TierVerdict {
   // 8) 命令（exec）：前面的正文判定已经先中先用；这里只看白名单、执行性语法与工作区。
   if (isExecTool) {
     if (exec.tier === 4) {
+      // 执行性语法（python -c、node -r/--require、python -m）与「非白名单程序」分途：
+      // 非白名单程序（curl/find 一类）是不允许的名字，与工作区无关，直接按
+      // ask_non_whitelist 拒；白名单程序带执行性语法（ask_executable_syntax）还要看
+      // 工作区——目标在外按超范围、核对不了按 workspace_unknown、证明在内才按
+      // ask_executable_syntax（2026-12-02 复审：node -r 加载工作区外 payload 属超范围）。
+      if (exec.decision === "ask_executable_syntax") {
+        const scope = scopeOrUnknown(input, args, "命令", exec, execArgs.path);
+        if (scope !== undefined) return scope;
+      }
       return v(4, exec.decision, `${exec.reason}；判不清就拒`, "ask", "unknown", false, exec);
     }
     // 只读命令无需工作区证据；第 2 档（写）才要能确认工作区。

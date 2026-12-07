@@ -200,6 +200,23 @@ function taskDetail(id) {
     "select seq, title, done_when, state, summary from milestones where task_id = ? order by seq asc",
     [id],
   );
+  // 事件表只回最近 60 条，长任务的结论与做事审查会被后续事件挤掉，照 AlldotUi.cs 的
+  // worker_conclusion 先例单独查最新一条；page.html 读这两个独立字段。
+  const conclusionRow = one(
+    "select payload_json from events where task_id = ? and type = 'worker_conclusion' order by seq desc limit 1",
+    [id],
+  );
+  const conclusionPayload = conclusionRow ? safeJson(conclusionRow.payload_json) : null;
+  const conclusion = conclusionPayload && typeof conclusionPayload === "object" && typeof conclusionPayload.text === "string"
+    ? conclusionPayload.text
+    : null;
+  const progressCheckRow = one(
+    "select ts, payload_json from events where task_id = ? and type = 'progress_check' order by seq desc limit 1",
+    [id],
+  );
+  const progressCheck = progressCheckRow
+    ? { ts: progressCheckRow.ts, payload: safeJson(progressCheckRow.payload_json) }
+    : null;
   return {
     ok: true,
     task: taskRow(task),
@@ -208,6 +225,8 @@ function taskDetail(id) {
     source: task.source,
     steps,
     events: events.map((e) => ({ ...e, payload: safeJson(e.payload_json) })),
+    conclusion,
+    progressCheck,
     approvals: approvals.map((a) => ({ ...a, detail: safeJson(a.detail_json) })),
     snapshots,
     milestones,
@@ -368,6 +387,32 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // 四类数据开关：真身是 dot-core 的 /data-classes，走桥（路径名与 AlldotUi.cs 约定一致）
+    if (req.method === "GET" && path === "/api/dataclasses") {
+      const r = await bridge("GET", "/data-classes");
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/dataclasses") {
+      const body = await readBody(req);
+      const r = await bridge("POST", "/data-classes", body ?? {});
+      sendJson(res, r.status, r.json);
+      return;
+    }
+
+    // 记忆列表：真身是 dot-core 的 /memory，走桥
+    if (req.method === "GET" && path === "/api/memory") {
+      const r = await bridge("GET", "/memory");
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    const memDel = /^\/api\/memory\/([^/]+)$/.exec(path);
+    if ((req.method === "DELETE" || req.method === "POST") && memDel !== null) {
+      const r = await bridge("DELETE", `/memory/${encodeURIComponent(decodeURIComponent(memDel[1]))}`);
+      sendJson(res, r.status, r.json);
+      return;
+    }
+
     if (req.method === "GET" && path === "/api/autolog") {
       sendJson(res, 200, { ok: true, autoApprove: false, lines: [] });
       return;
@@ -432,7 +477,8 @@ const server = createServer(async (req, res) => {
       const id = decodeURIComponent(decide[1]);
       const body = await readBody(req);
       const decision = body.decision === "rejected" ? "rejected" : "approved";
-      const out = await bridge("POST", `/approvals/${encodeURIComponent(id)}/decide`, { decision });
+      const note = decision === "rejected" ? "界面拒绝" : "界面同意";
+      const out = await bridge("POST", `/approvals/${encodeURIComponent(id)}/decide`, { decision, note });
       sendJson(res, out.status, out.json);
       return;
     }

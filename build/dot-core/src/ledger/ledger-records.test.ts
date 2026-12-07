@@ -6,7 +6,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  acquireLock,
+  beginStep,
   cancelTask,
+  claimTask,
+  closeOrphanedExecutingApprovals,
   computeSubjectKey,
   createApproval,
   createMilestone,
@@ -18,7 +22,9 @@ import {
   expireDueApprovals,
   getArtifact,
   getTask,
+  getLock,
   isApprovalStatus,
+  LedgerError,
   latestPlan,
   listApprovals,
   listArtifacts,
@@ -33,8 +39,10 @@ import {
   markApprovalExecuted,
   markApprovalExecuting,
   migrate,
+  openLedger,
   parseBlockedOn,
   putArtifact,
+  queryEvents,
   recordDecision,
   recordSpend,
   revokeApproval,
@@ -106,6 +114,62 @@ test("tasks：建、查、列、改状态、取消都走账本入口并上链", 
       t.db.prepare("SELECT type FROM events ORDER BY seq ASC").all() as Array<{ type?: string }>
     ).map((r) => String(r.type));
     assert.deepEqual(types, ["task_created", "task_state_changed", "task_state_changed"]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("claimTask：delegate 后台子任务永不领，返回 delegate_child 且不动锁", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { declared: {}, id: "parent_1", intent: "父任务", source: "dsbot" });
+    const child = createTask(t.db, {
+      declared: {},
+      id: "child_delegate",
+      parent_id: parent.id,
+      intent: "后台调研",
+      source: "delegate",
+    });
+    const claim = claimTask(t.db, child.id, {
+      workerId: "w1",
+      sessionKey: `task:${child.id}`,
+    });
+    assert.equal(claim.claimed, false);
+    assert.equal(claim.reason, "delegate_child");
+    assert.equal(claim.task?.state, "queued");
+    assert.equal(claim.worker, null);
+    assert.equal(claim.lock, null);
+    assert.equal(claim.heldBy, null);
+    assert.equal(getLock(t.db, `task:${child.id}`), null, "兜底闸在抢锁前，不该留下锁");
+    assert.equal(getTask(t.db, child.id)?.state, "queued");
+
+    // 对照：普通任务照常领得到。
+    const normal = createTask(t.db, { declared: {}, id: "normal_1", intent: "普通任务", source: "dsbot", parent_id: parent.id });
+    const ok = claimTask(t.db, normal.id, { workerId: "w2", sessionKey: `task:${normal.id}` });
+    assert.equal(ok.claimed, true);
+    assert.equal(ok.reason, "claimed");
+    assert.equal(getTask(t.db, normal.id)?.state, "running");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("listTasks：excludeSources 在 SQL 层排除 source，且不受 limit 欠采样影响", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    createTask(t.db, { declared: {}, id: "delegate_1", intent: "子任务一", source: "delegate" });
+    createTask(t.db, { declared: {}, id: "dsbot_1", intent: "普通一", source: "dsbot" });
+    createTask(t.db, { declared: {}, id: "delegate_2", intent: "子任务二", source: "delegate" });
+    createTask(t.db, { declared: {}, id: "dsbot_2", intent: "普通二", source: "dsbot" });
+
+    const all = listTasks(t.db, { state: "queued" }).map((r) => r.id);
+    assert.deepEqual(all.sort(), ["delegate_1", "delegate_2", "dsbot_1", "dsbot_2"]);
+    const filtered = listTasks(t.db, { state: "queued", excludeSources: ["delegate"], newestFirst: false, limit: 2 }).map((r) => r.id);
+    assert.deepEqual(filtered, ["dsbot_1", "dsbot_2"], "两个普通任务都在 limit=2 内返回");
+    const bySource = listTasks(t.db, { state: "queued", source: "delegate", excludeSources: ["delegate"] });
+    assert.equal(bySource.length, 0);
   } finally {
     t.cleanup();
   }
@@ -354,6 +418,69 @@ test("spend_ledger：记账同时累加 tasks.spent_tokens", () => {
   }
 });
 
+test("spend_ledger：预算到顶一次暂停、bump epoch、事件带新 epoch，重放与后续 spend 不重复", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, {
+      intent: "预算闸测试",
+      declared: {},
+      source: "dsbot",
+      state: "running",
+      budget_tokens: 100,
+    }).id;
+    const epoch0 = getTask(t.db, taskId)?.run_epoch;
+
+    // 记 80：只触发 80% 通知，state 与 epoch 不变。
+    recordSpend(t.db, { task_id: taskId, id: "spend-80", input_tokens: 80, output_tokens: 0 });
+    assert.equal(getTask(t.db, taskId)?.state, "running");
+    assert.equal(getTask(t.db, taskId)?.run_epoch, epoch0);
+    assert.equal(queryEvents(t.db, { type: "budget_80_notified", taskId }).length, 1);
+    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 0);
+    const beforeCross = getTask(t.db, taskId)?.run_epoch;
+
+    // 再记 60 越线：恰好一次 paused + epoch+1 + 一条带新 epoch 的事件。
+    recordSpend(t.db, { task_id: taskId, id: "spend-cross", input_tokens: 60, output_tokens: 0 });
+    const afterCross = getTask(t.db, taskId);
+    assert.equal(afterCross?.state, "paused");
+    assert.equal(afterCross?.state_reason, "budget_exhausted");
+    assert.equal(afterCross?.run_epoch, (beforeCross ?? 0) + 1);
+    const exhausted = queryEvents(t.db, { type: "budget_exhausted", taskId });
+    assert.equal(exhausted.length, 1);
+    const payload = JSON.parse(String(exhausted[0].payload_json)) as Record<string, unknown>;
+    assert.equal(payload["run_epoch"], afterCross?.run_epoch);
+    assert.equal(payload["spent_tokens"], 140);
+    assert.equal(payload["budget_tokens"], 100);
+
+    // 同一确定性 id 重放：INSERT OR IGNORE changes=0 直接 return，epoch 与事件不变。
+    recordSpend(t.db, { task_id: taskId, id: "spend-cross", input_tokens: 60, output_tokens: 0 });
+    assert.equal(getTask(t.db, taskId)?.run_epoch, afterCross?.run_epoch);
+    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 1);
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 140);
+
+    // paused 之后新来的 spend 仍然记账，但不再 bump、不再追加事件。
+    recordSpend(t.db, { task_id: taskId, id: "spend-after", input_tokens: 7, output_tokens: 0 });
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 147);
+    assert.equal(getTask(t.db, taskId)?.run_epoch, afterCross?.run_epoch);
+    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 1);
+
+    // 旧 epoch 的工人再写步骤会被 stale_writer 拒收。
+    assert.throws(
+      () =>
+        beginStep(t.db, {
+          task_id: taskId,
+          kind: "tool",
+          subject_key: "stale-key",
+          side_effect: "safe",
+          run_epoch: epoch0 ?? 0,
+        }),
+      (err: unknown) => err instanceof LedgerError && err.code === "stale_writer",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("records 不写 steps：账本只有入口能写，SQL 直写会被链路核对抓到", () => {
   const t = makeTempDb();
   try {
@@ -370,6 +497,300 @@ test("records 不写 steps：账本只有入口能写，SQL 直写会被链路�
     const check = verifyStepsChain(t.db);
     assert.equal(check.ok, false);
     assert.equal(check.issues[0].kind, "orphan_row");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ─── 孤儿 executing 单 ──────────────────────────────────────────────────────
+
+function orphanFixture() {
+  const t = makeTempDb();
+  migrate(t.db);
+  const taskId = createTask(t.db, { intent: "孤儿单复现", declared: {}, source: "dsbot" }).id;
+  const { approval } = createApproval(t.db, {
+    task_id: taskId,
+    tier: 4,
+    title: "建日程",
+    detail: {},
+    subject_key: "subject:orphan",
+    now: new Date(Date.now() - 60 * 60_000),
+  });
+  decideApproval(t.db, approval.id, { decision: "approved", decidedBy: "cli" });
+  assert.equal(markApprovalExecuting(t.db, approval.id), true);
+  return { t, taskId, approvalId: approval.id };
+}
+
+test("markApprovalExecuting 写 executing_at", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "x", declared: {}, source: "dsbot" }).id;
+    const { approval } = createApproval(t.db, {
+      task_id: taskId, tier: 4, title: "x", detail: {}, subject_key: "subject:ts",
+    });
+    decideApproval(t.db, approval.id, { decision: "approved", decidedBy: "cli" });
+    assert.equal(markApprovalExecuting(t.db, approval.id), true);
+    const row = getApprovalRow(t.db, approval.id);
+    assert.ok(row?.executing_at, "executing_at 必须非空");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// 本地取行（getApproval 在 index 里导出，这里绕一圈只为类型清楚）。
+function getApprovalRow(db: ReturnType<typeof makeTempDb>["db"], id: string) {
+  return db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as {
+    status: string;
+    executing_at: string | null;
+    decision_note: string | null;
+    executed_at: string | null;
+  } | undefined;
+}
+
+test("closeOrphanedExecutingApprovals：minAge 内不动；过期且无锁转 failed 并写一条事件；幂等", () => {
+  const f = orphanFixture();
+  try {
+    const now = new Date();
+    // 刚进 executing，未过 15 分钟
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, now), []);
+
+    const later = new Date(now.getTime() + 20 * 60_000);
+    const closed = closeOrphanedExecutingApprovals(f.t.db, later);
+    assert.deepEqual(closed, [f.approvalId]);
+    const row = getApprovalRow(f.t.db, f.approvalId);
+    assert.equal(row?.status, "failed");
+    assert.ok(row?.executed_at);
+    assert.equal(row?.decision_note, "orphaned_execution:unknown");
+    const events = queryEvents(f.t.db, { type: "approval_execution_orphaned" });
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(events[0]!.payload_json)["approval_id"], f.approvalId);
+
+    // 重复调用返回空（行已不是 executing）
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, later), []);
+    assert.equal(queryEvents(f.t.db, { type: "approval_execution_orphaned" }).length, 1);
+
+    // 旧单已 failed，同 subject_key 重新出单不复用
+    const again = createApproval(f.t.db, {
+      task_id: f.taskId, tier: 4, title: "x", detail: {}, subject_key: "subject:orphan", now: later,
+    });
+    assert.equal(again.reused, false);
+    assert.notEqual(again.approval.id, f.approvalId);
+  } finally {
+    f.t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：有未过期 task 锁时不关", () => {
+  const f = orphanFixture();
+  try {
+    const now = new Date();
+    acquireLock(f.t.db, `task:${f.taskId}`, {
+      taskId: f.taskId, workerId: "worker-1", ttlMs: 60 * 60_000,
+    });
+    const later = new Date(now.getTime() + 20 * 60_000);
+    // 锁的 expires_at 是 now+1h，later 时仍有效
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, later), []);
+    assert.equal(getApprovalRow(f.t.db, f.approvalId)?.status, "executing");
+  } finally {
+    f.t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：executing_at 为 NULL 时按 decided_at/created_at 兜底", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "旧库行", declared: {}, source: "dsbot" }).id;
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    const { approval } = createApproval(t.db, {
+      task_id: taskId, tier: 4, title: "x", detail: {}, subject_key: "subject:legacy", now: old,
+    });
+    decideApproval(t.db, approval.id, { decision: "approved", decidedBy: "cli" });
+    // 模拟旧库：直接 SQL 改状态、清掉 executing_at，并把 decided_at 退回两小时前
+    t.db.prepare(
+      "UPDATE approvals SET status = 'executing', executing_at = NULL, decided_at = ? WHERE id = ?",
+    ).run(old.toISOString(), approval.id);
+    assert.equal(getApprovalRow(t.db, approval.id)?.executing_at, null);
+    const closed = closeOrphanedExecutingApprovals(t.db, new Date());
+    assert.deepEqual(closed, [approval.id]);
+    assert.equal(getApprovalRow(t.db, approval.id)?.status, "failed");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：进程崩溃后重启，旧 executing 单被关成 failed 并记事件", () => {
+  const t = makeTempDb();
+  let reopened: ReturnType<typeof openLedger> | null = null;
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "崩溃重启", declared: {}, source: "dsbot" }).id;
+    // 模拟真实崩溃现场：批准已落，但进程在 markApprovalExecuting 之后、落终态之前死了，
+    // 留一张 executing 单在库里。时间退回 40 分钟。
+    const crashedAt = new Date(Date.now() - 40 * 60_000);
+    const { approval } = createApproval(t.db, {
+      task_id: taskId, tier: 4, title: "崩溃前批准的动作", detail: {},
+      subject_key: "subject:crash-restart", now: crashedAt,
+    });
+    decideApproval(t.db, approval.id, { decision: "approved", decidedBy: "cli" });
+    assert.equal(markApprovalExecuting(t.db, approval.id), true);
+    t.db.prepare("UPDATE approvals SET executing_at = ? WHERE id = ?").run(crashedAt.toISOString(), approval.id);
+    const eventsBefore = queryEvents(t.db, { type: "approval_execution_orphaned" }).length;
+    assert.equal(eventsBefore, 0);
+
+    // 崩溃 → 进程重启：关掉旧连接，从同一个 db 文件重新开。
+    t.db.close();
+    reopened = openLedger(t.path);
+    const row = reopened.prepare("SELECT status, executing_at FROM approvals WHERE id = ?").get(approval.id) as
+      | { status: string; executing_at: string | null }
+      | undefined;
+    assert.equal(row?.status, "executing");
+    assert.ok(row?.executing_at);
+
+    const closed = closeOrphanedExecutingApprovals(reopened, new Date());
+    assert.deepEqual(closed, [approval.id]);
+    const after = reopened.prepare("SELECT * FROM approvals WHERE id = ?").get(approval.id) as {
+      status: string;
+      decision_note: string | null;
+      executed_at: string | null;
+    };
+    assert.equal(after.status, "failed");
+    assert.equal(after.decision_note, "orphaned_execution:unknown");
+    assert.ok(after.executed_at);
+    const events = queryEvents(reopened, { type: "approval_execution_orphaned" });
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(events[0]!.payload_json)["approval_id"], approval.id);
+  } finally {
+    if (reopened !== null) reopened.close();
+    t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：task 锁过期前不动，锁过期后才关", () => {
+  const f = orphanFixture();
+  try {
+    const now = new Date();
+    // 锁在 now+1h 过期。孤儿阈值 15 分钟：20 分钟时锁仍有效 → 不关。
+    acquireLock(f.t.db, `task:${f.taskId}`, {
+      taskId: f.taskId, workerId: "worker-1", ttlMs: 60 * 60_000,
+    });
+    const beforeExpiry = new Date(now.getTime() + 20 * 60_000);
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, beforeExpiry), []);
+    assert.equal(getApprovalRow(f.t.db, f.approvalId)?.status, "executing");
+
+    // 推到 70 分钟后锁已过期（expires_at = now+1h < now+70min），同一张单此时才关。
+    const afterExpiry = new Date(now.getTime() + 70 * 60_000);
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, afterExpiry), [f.approvalId]);
+    assert.equal(getApprovalRow(f.t.db, f.approvalId)?.status, "failed");
+    assert.equal(queryEvents(f.t.db, { type: "approval_execution_orphaned" }).length, 1);
+  } finally {
+    f.t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：连续两次 sweep 幂等，不重复写事件", () => {
+  const f = orphanFixture();
+  try {
+    const later = new Date(Date.now() + 20 * 60_000);
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, later), [f.approvalId]);
+    // 同一时刻再扫两次：都是空返回，事件仍只有一条。
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, later), []);
+    assert.deepEqual(closeOrphanedExecutingApprovals(f.t.db, new Date(later.getTime() + 60_000)), []);
+    assert.equal(getApprovalRow(f.t.db, f.approvalId)?.status, "failed");
+    assert.equal(queryEvents(f.t.db, { type: "approval_execution_orphaned" }).length, 1);
+    assert.equal(verifyChain(f.t.db).ok, true);
+  } finally {
+    f.t.cleanup();
+  }
+});
+
+// ─── B7：task_id 为 NULL 的审批 → 事件里 task_id 必须是 SQL NULL 不是 'null' 字符串 ──
+
+test("approvals：task_id 为 NULL 时四种事件都写 SQL NULL（不是字符串 'null'）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 造一张 task_id=NULL 的审批：createApproval 入口不支持，直接 SQL 插
+    t.db.prepare(
+      `INSERT INTO approvals (id, task_id, kind, tier, title, detail_json, subject_key,
+         status, pending_until, created_at)
+       VALUES (?, NULL, 'tool_call', 4, 'x', '{}', 'subject:no-task', 'pending', ?, ?)`,
+    ).run("apv_null", "2999-01-01T00:00:00Z", new Date().toISOString());
+
+    // 1) decideApproval → approval_decided
+    assert.equal(decideApproval(t.db, "apv_null", { decision: "approved", decidedBy: "cli" }), true);
+    let ev = t.db.prepare("SELECT task_id FROM events WHERE type = 'approval_decided'").get() as
+      | { task_id: unknown }
+      | undefined;
+    assert.ok(ev);
+    assert.strictEqual(ev!.task_id, null, `approval_decided 的 task_id 应是 SQL null，实际是 ${JSON.stringify(ev!.task_id)} (typeof ${typeof ev!.task_id})`);
+    assert.notStrictEqual(typeof ev!.task_id, "string", "task_id 绝不能是字符串 'null'");
+
+    // 2) markApprovalExecuting → approval_executing
+    assert.equal(markApprovalExecuting(t.db, "apv_null"), true);
+    ev = t.db.prepare("SELECT task_id FROM events WHERE type = 'approval_executing'").get() as
+      | { task_id: unknown }
+      | undefined;
+    assert.ok(ev);
+    assert.strictEqual(ev!.task_id, null);
+
+    // 3) markApprovalExecuted(ok) → approval_executed
+    assert.equal(markApprovalExecuted(t.db, "apv_null", true), true);
+    ev = t.db.prepare("SELECT task_id FROM events WHERE type = 'approval_executed'").get() as
+      | { task_id: unknown }
+      | undefined;
+    assert.ok(ev);
+    assert.strictEqual(ev!.task_id, null);
+
+    // 再造一张新的 NULL 审批走 revokeApproval
+    t.db.prepare(
+      `INSERT INTO approvals (id, task_id, kind, tier, title, detail_json, subject_key,
+         status, pending_until, created_at)
+       VALUES (?, NULL, 'tool_call', 4, 'x', '{}', 'subject:null-revoke', 'pending', ?, ?)`,
+    ).run("apv_null_revoke", "2999-01-01T00:00:00Z", new Date().toISOString());
+    assert.equal(revokeApproval(t.db, "apv_null_revoke", "test"), true);
+    ev = t.db.prepare("SELECT task_id FROM events WHERE type = 'approval_revoked'").get() as
+      | { task_id: unknown }
+      | undefined;
+    assert.ok(ev);
+    assert.strictEqual(ev!.task_id, null);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("approvals：task_id 正常的审批，四种事件仍正确写出 task_id（不能改坏）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "x", declared: {}, source: "dsbot" }).id;
+    const { approval } = createApproval(t.db, {
+      task_id: taskId, tier: 4, title: "x", detail: {}, subject_key: "subject:ok-task",
+    });
+    assert.equal(decideApproval(t.db, approval.id, { decision: "approved", decidedBy: "cli" }), true);
+    assert.equal(markApprovalExecuting(t.db, approval.id), true);
+    assert.equal(markApprovalExecuted(t.db, approval.id, true), true);
+
+    const types = ["approval_decided", "approval_executing", "approval_executed"] as const;
+    for (const type of types) {
+      const ev = t.db.prepare("SELECT task_id FROM events WHERE type = ?").get(type) as
+        | { task_id: unknown }
+        | undefined;
+      assert.ok(ev);
+      assert.strictEqual(ev!.task_id, taskId, `${type} 应写出正确 task_id`);
+    }
+
+    // revoke 另造一张
+    const { approval: rev } = createApproval(t.db, {
+      task_id: taskId, tier: 4, title: "y", detail: {}, subject_key: "subject:ok-revoke",
+    });
+    assert.equal(revokeApproval(t.db, rev.id, "x"), true);
+    const revEv = t.db.prepare("SELECT task_id FROM events WHERE type = 'approval_revoked'").get() as
+      | { task_id: unknown }
+      | undefined;
+    assert.ok(revEv);
+    assert.strictEqual(revEv!.task_id, taskId);
   } finally {
     t.cleanup();
   }

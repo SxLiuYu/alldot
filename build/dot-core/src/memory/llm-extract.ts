@@ -22,7 +22,60 @@ const NOTHING_TO_SAVE = "NOTHING_TO_SAVE";
 /** 比这还短的用户消息不值得提炼（对齐 extraction.ts 的 MINIMUM_USER_WORDS）。 */
 const MINIMUM_USER_WORDS = 3;
 const CONTENT_MAX_CHARS = 500;
-const MEMORY_KINDS: readonly MemoryKind[] = ["user", "task", "context"];
+const MEMORY_KINDS: readonly MemoryKind[] = ["user", "task", "context", "profile"];
+
+/**
+ * 真矛盾词对（全库扫出来只有这 4 条语义对立，其余是近似重复，交由 normalizeContent 防重）。
+ * 每一对是 "先" vs "后" 两个词，取条目正文和已有条目正文各跑一遍。
+ */
+const CONTRADICTION_PAIRS: ReadonlyArray<[RegExp, RegExp]> = [
+  [/先写骨架/, /一次性写(?:出|完)?/], // "先写骨架" vs "一次性写出"
+  [/一次性写出整篇|一次性写(?:出|完)?|全程.*(?:一次|直接)|一步到位/, /先写骨架|先建骨架|先搭骨架|先写后补/], // 上一版那条矛盾的翻版
+];
+
+/**
+ * 「要 X / 不要 X」这类成对偏好：中文 \b 不生效，裸的「要/不要」互对会把
+ * 不相干的偏好误标 superseded。这里要求动词+对象一致（都是「用中文」才算矛盾），
+ * 避免 scope 只有 1 词交集时把无关条目踢出注入。
+ */
+const SAME_OBJECT_PAIRS: ReadonlyArray<[RegExp, RegExp]> = [
+  // 「别用 / 不要用 / 不用」三种否定开头都认；`\b` 在纯中文前永不匹配，已去掉。
+  // 两侧各两个捕获组（动词+对象），areContradictions 取 [2] 做对象比较。
+  // 第 2 对（只捕获对象、取 [2] 恒 undefined）已删：pair1 覆盖它的全部形态。
+  [/(?:总是|应该|要)?\s*(用|做|写|读|改|发)\s*([^\s，。；、]{2,12})/, /(?:不要|不用|别用)\s*(用|做|写|读|改|发)?\s*([^\s，。；、]{2,12})/],
+];
+
+/** 两条记忆是否构成真矛盾（同 kind + scope 有交集 + 至少一对矛盾词命中）。 */
+function areContradictions(a: MemoryEntry, b: MemoryEntry): boolean {
+  if (a.kind !== b.kind) return false;
+  // scope 交集 ≥ 1
+  const aScope = new Set(a.scope.map((s) => s.toLowerCase()));
+  const intersects = b.scope.some((s) => aScope.has(s.toLowerCase()));
+  if (!intersects) return false;
+  const aContent = a.content;
+  const bContent = b.content;
+  for (const [left, right] of CONTRADICTION_PAIRS) {
+    if ((left.test(aContent) && right.test(bContent)) || (right.test(aContent) && left.test(bContent))) {
+      return true;
+    }
+  }
+  // 成对模板：动词+对象相同才算矛盾（用中文 / 不要用中文）。
+  for (const [left, right] of SAME_OBJECT_PAIRS) {
+    for (const [x, y] of [[aContent, bContent], [bContent, aContent]]) {
+      const l = left.exec(x);
+      const r = right.exec(y);
+      if (l === null || r === null) continue;
+      const lo = l[2];
+      const ro = r[2];
+      if (lo === undefined || ro === undefined) continue;
+      // 对象必须全等。原来的包含关系（lo.includes(ro) || ro.includes(lo)）会把
+      // 「用中文回复」与「不用回复」当成同一偏好，方向是多踢旧条目（与宁多勿漏相反）。
+      // supersedes 虽不删条目，措辞差一个字的偏好不该互相取代。
+      if (lo === ro) return true;
+    }
+  }
+  return false;
+}
 
 // ── 提炼提示词（extraction.ts 的中文化）──────────────────────────────────────
 
@@ -149,12 +202,28 @@ export async function extractWithModel(
   for (const candidate of candidates) {
     // 防重：与已有条目内容规范化后完全相同的不入库（对齐 extraction.ts 的防重清单）
     const normalized = candidate.content.replace(/\s+/g, "").toLowerCase();
-    if (existing.some((entry) => entry.content.replace(/\s+/g, "").toLowerCase() === normalized)) continue;
-    store.add(candidate.kind, candidate.content, {
+    const dup = existing.find((entry) => entry.content.replace(/\s+/g, "").toLowerCase() === normalized);
+    if (dup) continue;
+    // 矛盾链：同 kind + scope 有交集 + 矛盾词对命中 → 新条 supersedes 旧条，旧条不删。
+    const contradictor = existing.find(
+      (entry) => entry.kind === candidate.kind && areContradictions(entry, {
+        id: "", kind: candidate.kind, content: candidate.content,
+        scope: candidate.scope, confidence: candidate.confidence,
+        source: "", created_at: "",
+      }),
+    );
+    const opts: {
+      scope?: string[];
+      confidence?: number;
+      source?: string;
+      supersedes?: string;
+    } = {
       scope: candidate.scope,
       confidence: candidate.confidence,
       source: `llm:${ctx.taskId ?? "auto"}`,
-    });
+    };
+    if (contradictor) opts.supersedes = contradictor.id;
+    store.add(candidate.kind, candidate.content, opts);
     added += 1;
   }
   void model;
@@ -191,9 +260,14 @@ function normalizeContent(content: string): string {
 /**
  * 确定性整理：内容规范化后完全相同的条目合并为一条——保留置信度最高的正文与
  * 来源，scope 并集，id 取最早那条。「宁多勿漏」口径不变：只有完全重复才合并。
- * 返回（合并掉的条目数）；整理结果由 store.replaceAll 落盘。
+ * 另外扫一遍 supersedes 链，把被取代的条目标 status: "superseded"（不删）。
+ * 返回（合并掉的条目数 + 标 superseded 的条目数）；整理结果由 store.replaceAll 落盘。
  */
-export function consolidateMemories(entries: readonly MemoryEntry[]): { entries: MemoryEntry[]; merged: number } {
+export function consolidateMemories(entries: readonly MemoryEntry[]): {
+  entries: MemoryEntry[];
+  merged: number;
+  supersededCount: number;
+} {
   const byKey = new Map<string, MemoryEntry>();
   const merged: MemoryEntry[] = [];
   let mergedCount = 0;
@@ -206,11 +280,38 @@ export function consolidateMemories(entries: readonly MemoryEntry[]): { entries:
       continue;
     }
     mergedCount += 1;
-    const keep = existing.confidence >= entry.confidence ? existing : entry;
+    // content/confidence/source 取置信度高者；id/created_at 取最早那条（existing）。
+    const keepConfidence = entry.confidence > existing.confidence ? entry : existing;
     const scope = [...new Set([...existing.scope, ...entry.scope])];
-    byKey.set(key, { ...keep, scope });
+    byKey.set(key, {
+      id: existing.id,
+      kind: existing.kind,
+      content: keepConfidence.content,
+      scope,
+      confidence: keepConfidence.confidence,
+      source: keepConfidence.source,
+      created_at: existing.created_at,
+      status: existing.status,
+      supersedes: existing.supersedes,
+      valid_until: existing.valid_until,
+    });
   }
   for (const entry of byKey.values()) merged.push(entry);
+
+  // 扫 supersedes：存在 supersedes 字段时把被取代条目标成 superseded。
+  const idIndex = new Map<string, MemoryEntry>();
+  for (const e of merged) idIndex.set(e.id, e);
+  let supersededCount = 0;
+  for (const e of merged) {
+    if (e.supersedes) {
+      const target = idIndex.get(e.supersedes);
+      if (target && target.status !== "superseded") {
+        target.status = "superseded";
+        supersededCount += 1;
+      }
+    }
+  }
+
   merged.sort((a, b) => a.created_at.localeCompare(b.created_at));
-  return { entries: merged, merged: mergedCount };
+  return { entries: merged, merged: mergedCount, supersededCount };
 }

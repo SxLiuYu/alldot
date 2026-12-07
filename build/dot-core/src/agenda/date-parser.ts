@@ -185,6 +185,39 @@ export function parseRelativeTime(text: string, nowMs: number, timezone: string 
   return { ok: true, start: iso, timezone };
 }
 
+/**
+ * 严格校验模型直接给出的 ISO 时间（收尾方案 4.2）。
+ * 只接受带 Z 或明确偏移（+08:00）的时间；逐段比较拒绝 2026-02-30 这类自动滚动；
+ * 纯日期（无时间部分）返回 needsConfirmation，交给全天事件分支，不按 UTC 零点猜。
+ */
+export function validateIsoStrict(value: string): TimeParseResult {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value.trim());
+  if (m === null) return { ok: false, reason: "不是合法 ISO 时间" };
+  const [, yy, mm, dd, hh, min, ss, zone] = m;
+  const year = Number(yy);
+  const month = Number(mm);
+  const day = Number(dd);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return { ok: false, reason: `非法日期 ${value}` };
+  }
+  if (hh !== undefined) {
+    const h = Number(hh);
+    const minute = Number(min ?? 0);
+    const second = Number(ss ?? 0);
+    if (h > 23 || minute > 59 || second > 59) return { ok: false, reason: `非法时间 ${value}` };
+  }
+  if (zone === undefined || zone === "") {
+    return { ok: false, reason: "时间缺时区（Z 或 +08:00），需确认" };
+  }
+  if (hh === undefined) {
+    return { ok: false, reason: "只有日期没有时间，需按全天事件处理" };
+  }
+  const ms = Date.parse(value.trim());
+  if (!Number.isFinite(ms)) return { ok: false, reason: `无法解析时间 ${value}` };
+  return { ok: true, start: new Date(ms).toISOString(), timezone: zone };
+}
+
 /** 判断文本里是否含时间线索。没有线索时 MatterExtractor 不必调解析器。 */
 export function hasTimeClue(text: string): boolean {
   return /今天|明天|后天|下周|本周|这周|周[一二三四五六日天]|\d{4}[-/年]|(?:上午|下午|早上|晚上|傍晚)?\d{1,2}[点时:]\d{1,2}/.test(text);

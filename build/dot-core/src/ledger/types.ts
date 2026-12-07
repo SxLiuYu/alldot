@@ -135,6 +135,8 @@ export interface ApprovalRow {
   created_at: string;
   decided_at: string | null;
   executed_at: string | null;
+  /** 批准之后进入 executing 的时刻；进程崩溃后靠它判断孤儿单是否过期。旧库为 null。 */
+  executing_at: string | null;
 }
 
 export interface LockRow {

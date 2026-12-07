@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { appendEvent, listSteps, migrate } from "../ledger/index.ts";
+import { appendEvent, listApprovals, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { runFilesHand, workspaceFromIntent } from "./files.ts";
@@ -203,6 +203,38 @@ test("工作区文件手：list 走第 1 档、不拍快照", async () => {
   }
 });
 
+test("工作区文件手：list 指向 dot 凭据令牌或目录也拒（A4）", async () => {
+  const f = fixture();
+  try {
+    // 工作区是普通目录，dot 子树在工作区里面；之前把工作区根设成 .allbot/dot，
+    // 断言的是 DOT_TREE_RE 根检查，旧代码也会过，测不到 A4 本身。
+    const dotDir = join(f.workspace, ".allbot", "dot");
+    mkdirSync(dotDir, { recursive: true });
+    writeFileSync(join(dotDir, "bridge-token"), "secret");
+    const taskId = taskWithWorkspace(f, f.workspace);
+
+    // list 令牌文件：HAND_CREDENTIAL_RE 拦（明文凭据不许读写）。
+    const token = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "list", path: ".allbot/dot/bridge-token" },
+    );
+    assert.equal(token.ok, false, "list 令牌文件也查目标路径");
+    assert.equal(token.code, "bad_action");
+    assert.match(token.text, /明文凭据\/令牌文件不许通过 files 读写/);
+
+    // list dot 凭据目录本身：取更严的一边，列文件名也拒。
+    const dir = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "list", path: ".allbot/dot" },
+    );
+    assert.equal(dir.ok, false, "列 dot 凭据目录也不许（只暴露 bridge-token 名字也不行）");
+    assert.equal(dir.code, "bad_action");
+    assert.match(dir.text, /不许通过 files 读改或列出 dot 凭据目录/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("工作区文件手：read 读文件内容", async () => {
   const f = fixture();
   try {
@@ -281,6 +313,40 @@ test("工作区文件手：拿工作区根本身当目标 → 拒，而且一张
     }
     const snaps = f.db.db.prepare("select count(*) c from snapshots where task_id = ?").get(taskId) as { c: number };
     assert.equal(snaps.c, 0, "根目标不许产生快照（否则整个桌面被复制一遍）");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("四类敏感数据：读和写都出审批卡；自动同意开到 4 档也压不住", async () => {
+  const f = fixture();
+  try {
+    f.config.approvals.auto_approve_max_tier = 4; // 故意开到上限
+    const secrets = [
+      "C:/Users/user/.ssh/id_ed25519",
+      "C:/Users/user/AppData/Local/Microsoft/Edge/User Data/Default/Login Data",
+      "C:/Users/user/Documents/WeChat Files/wxid_og3z0w0u0va621/Msg/BizChatMsg.db",
+      "C:/Users/user/Documents/股票/数据/五模式_账户模拟.csv",
+    ];
+    for (const [i, path] of secrets.entries()) {
+      // 工作区就设在用户目录（files 的 checkRootAllowed 白名单放过 c:\users），
+      // 四类拦截靠 A2 的闸门，不靠工作区围栏。
+      const taskId = taskWithWorkspace(f, "C:/Users/user", `敏感数据动作 ${i}`);
+      for (const action of ["read", "write"] as const) {
+        const outcome = await runFilesHand(
+          { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+          { taskId, action, path, content: "改写" },
+        );
+        assert.equal(outcome.ok, false, `${action} ${path}: ${outcome.text}`);
+        assert.equal(outcome.code, "awaiting_approval", `${action} ${path}: ${outcome.text}`);
+        assert.equal(outcome.tier, 4, `${action} ${path}: ${outcome.tier}/${outcome.rule}`);
+        assert.ok(outcome.approvalId !== null);
+      }
+      // 同一任务上两步各出一张卡；绝不自动同意。
+      const approvals = listApprovals(f.db.db).filter((a) => a.task_id === taskId);
+      assert.equal(approvals.length, 2);
+      assert.ok(approvals.every((a) => a.status === "pending" && a.tier === 4));
+    }
   } finally {
     f.cleanup();
   }
@@ -426,6 +492,25 @@ test("崩溃恢复跳过重做时，把上次读到的正文带回去（否则�
     assert.equal(again.ok, true);
     assert.match(again.text, /没有重做/);
     assert.match(again.text, /第一行内容/, "上次的正文要带回来，不能只说「结果同上一次」");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("工作区文件手：工作区根就是 .allbot/dot 时任何操作都拒（DOT_TREE_RE 根检查）", async () => {
+  const f = fixture();
+  try {
+    // 工作区根本身是 dot 凭据树，即使 target 是普通文件名也拒。
+    const dotRoot = join(f.workspace, ".allbot", "dot");
+    mkdirSync(dotRoot, { recursive: true });
+    const taskId = taskWithWorkspace(f, dotRoot);
+    const out = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "write", path: "notes.txt", content: "x" },
+    );
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "bad_action");
+    assert.match(out.text, /不许通过 files 读改 dot 自己的凭据\/配置目录/);
   } finally {
     f.cleanup();
   }

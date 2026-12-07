@@ -24,6 +24,64 @@ export const DEFAULT_DISALLOWED_TOOLS = Object.freeze([
   "TaskStop",
 ]);
 
+/** ZCode 0.18.3 的事件钩子必须是 [{ hooks: [...] }] 嵌套形状；扁平数组会被 zod .strict() 静默丢弃。 */
+export const HOOK_EVENTS = ["PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure"] as const;
+
+export interface ZCodeRunConfig {
+  hooks: {
+    enabled: boolean;
+    timeoutMs: number;
+    maxOutputBytes: number;
+    events: Record<string, Array<{ hooks: Array<{ type: "process"; command: string; args: string[]; timeoutMs: number; onError: "deny" }> }>>;
+  };
+  mcp: { servers: Record<string, { type: "http"; url: string; headers: Record<string, string> }> };
+}
+
+export function buildZCodeRunConfig(registered: RegisteredRun, hookScript: string): ZCodeRunConfig {
+  const hookEntry = () => ({
+    hooks: [{
+      type: "process" as const,
+      command: process.execPath,
+      args: [hookScript, "--url", registered.hookUrl, "--token", registered.token],
+      timeoutMs: 120_000,
+      onError: "deny" as const,
+    }],
+  });
+  const events: ZCodeRunConfig["hooks"]["events"] = {};
+  for (const name of HOOK_EVENTS) events[name] = [hookEntry()];
+  // 顶层 mcpServers 只在 fallbackPaths 里被兼容读取；自生成的配置必须写 mcp.servers。
+  return {
+    hooks: { enabled: true, timeoutMs: 120_000, maxOutputBytes: 32_768, events },
+    mcp: { servers: { alldot: { type: "http", url: registered.mcpUrl, headers: registered.headers } } },
+  };
+}
+
+/** 探测钩子配置是否采用 ZCode 0.18.3 生效的形状；返回 ok:false 时 reason 含 hook_not_effective。 */
+export function hookConfigEffective(config: unknown): { ok: boolean; reason?: string } {
+  const events = (config as { hooks?: { events?: unknown } } | null)?.hooks?.events;
+  if (events === null || typeof events !== "object" || Array.isArray(events)) {
+    return { ok: false, reason: "hook_not_effective: config.hooks.events 缺失" };
+  }
+  for (const name of HOOK_EVENTS) {
+    const entries = (events as Record<string, unknown>)[name];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return { ok: false, reason: `hook_not_effective: ${name} 没有钩子条目` };
+    }
+    for (const entry of entries) {
+      const hooks = (entry as { hooks?: unknown } | null)?.hooks;
+      if (!Array.isArray(hooks) || hooks.length === 0) {
+        return { ok: false, reason: `hook_not_effective: ${name} 不是 [{hooks:[...]}] 嵌套形状` };
+      }
+      for (const hook of hooks) {
+        if ((hook as { type?: unknown } | null)?.type !== "process" || typeof (hook as { command?: unknown } | null)?.command !== "string") {
+          return { ok: false, reason: `hook_not_effective: ${name} 的 process 钩子字段不完整` };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
 export interface ZCodeRunOptions {
   db: LedgerDb;
   bridge: ZCodeBridge;
@@ -41,6 +99,10 @@ export interface ZCodeRunOptions {
   fixtureStatePath?: string | null;
   fixtureScenario?: string | null;
   keepHome?: boolean;
+  /** 预检用：覆盖默认工头 prompt，逼出一次确定性的工具调用。 */
+  promptOverride?: string;
+  /** 预检用：写盘前回调，核对钩子配置形状。 */
+  onConfig?: (config: ZCodeRunConfig) => void;
   onEvent?: (event: ZCodeStreamEvent) => void;
   onSession?: (sessionId: string) => void;
 }
@@ -56,6 +118,8 @@ export interface ZCodeRunResult {
   usage: ZCodeUsage | null;
   structured: ZCodeStructuredFinish | null;
   events: ZCodeStreamEvent[];
+  /** handleHook 实际收到的钩子次数（bridge.ts:396）；0 表示钩子没生效。 */
+  eventCount: number;
   stdout: string;
   stderr: string;
   homeRemoved: boolean;
@@ -198,37 +262,11 @@ export class ZCodeProcessManager {
     });
     writeFileSync(join(home.dir, "owner.json"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
     const configPath = join(home.home, ".zcode", "cli", "config.json");
-    const hookSpec = (event: string): unknown => ({
-      type: "process",
-      command: process.execPath,
-      args: [options.hookScript, "--url", registered.hookUrl, "--token", registered.token],
-      timeoutMs: 120_000,
-      onError: "deny",
-      event,
-    });
-    const config = {
-      hooks: {
-        enabled: true,
-        timeoutMs: 120_000,
-        maxOutputBytes: 32_768,
-        events: {
-          PreToolUse: [hookSpec("PreToolUse")],
-          PermissionRequest: [hookSpec("PermissionRequest")],
-          PostToolUse: [hookSpec("PostToolUse")],
-          PostToolUseFailure: [hookSpec("PostToolUseFailure")],
-        },
-      },
-      mcpServers: {
-        alldot: {
-          type: "http",
-          url: registered.mcpUrl,
-          headers: registered.headers,
-        },
-      },
-    };
+    const config = buildZCodeRunConfig(registered, options.hookScript);
+    options.onConfig?.(config);
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 
-    const prompt = [
+    const prompt = options.promptOverride ?? [
       "你是 alldot 的编码工头，只能在声明的工作区与范围内动作。",
       "必须使用 guarded 权限；不得尝试关闭钩子、修改 alldot 配置或访问未声明路径。",
       "完成后只输出一个 JSON 对象（不要 Markdown 代码块之外的解释），结构：",
@@ -442,6 +480,7 @@ export class ZCodeProcessManager {
         usage,
         structured,
         events,
+        eventCount: options.bridge.eventCountOf(registered.runId),
         stdout,
         stderr,
         homeRemoved: !options.keepHome,

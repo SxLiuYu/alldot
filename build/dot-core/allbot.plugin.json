@@ -10,7 +10,8 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": false,
+            "description": "预留开关，当前版本不生效（没有消费点，开了也不会启用视觉能力）"
           }
         }
       },
@@ -191,6 +192,21 @@
           "guard_log_max_mb": {
             "type": "number",
             "default": 50
+          },
+          "balance_probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },
@@ -240,6 +256,11 @@
             "type": "boolean",
             "default": true,
             "description": "零动手收工守门：全程没执行过任何动手操作就宣布完成时打回重做（最多 2 次，之后放行）；默认开"
+          },
+          "default_workspace": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "explore 子任务的兜底工作区（过白名单后注入）；null=没配，没声明工作区的只读调研照旧报 workspace_missing"
           }
         }
       },
@@ -297,6 +318,7 @@
       "notify": {
         "type": "object",
         "additionalProperties": false,
+        "description": "推送配置：只在 ~/.allbot/dot/config.json 里生效，插件配置（plugins.entries.dot-core.config）里写了不生效",
         "properties": {
           "enabled": {
             "type": "boolean",
@@ -442,6 +464,53 @@
                 "type": "number",
                 "default": 15,
                 "description": "重叠不超过这个分钟数算轻微"
+              },
+              "maxExtractionsPerSource": {
+                "type": "number",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 1000,
+                "description": "同一来源最多提取次数（含失败重试）；默认 2"
+              },
+              "maxDailyExtractions": {
+                "type": "number",
+                "default": 50,
+                "minimum": 1,
+                "maximum": 1000000,
+                "description": "每日 UTC 提取预留上限；默认 50"
+              },
+              "extractionTimeoutMs": {
+                "type": "number",
+                "default": 180000,
+                "minimum": 1000,
+                "maximum": 3600000,
+                "description": "单次提取模型调用超时毫秒；默认 180000"
+              },
+              "retryBaseDelayMs": {
+                "type": "number",
+                "default": 60000,
+                "minimum": 1000,
+                "maximum": 3600000,
+                "description": "失败重试指数退避基数毫秒；默认 60000"
+              },
+              "rawBodyRetentionDays": {
+                "type": "number",
+                "default": 7,
+                "minimum": 0,
+                "maximum": 3650,
+                "description": "原始正文 artifact 保留天数；0=不自动删除，默认 7"
+              },
+              "extractionRetentionDays": {
+                "type": "number",
+                "default": 30,
+                "minimum": 0,
+                "maximum": 3650,
+                "description": "提取结果 artifact 保留天数；0=不自动删除，默认 30"
+              },
+              "keepRawBodyAfterSettle": {
+                "type": "boolean",
+                "default": false,
+                "description": "来源终态结算后是否仍保留原始正文；默认 false"
               }
             }
           }
@@ -450,7 +519,7 @@
       "mobile_access": {
         "type": "object",
         "additionalProperties": false,
-        "description": "手机接入方式；默认 loopback（只本机，手机连不上）",
+        "description": "手机接入方式；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。默认 loopback（只本机，手机连不上）",
         "properties": {
           "mode": {
             "type": "string",
@@ -476,7 +545,7 @@
       "voice": {
         "type": "object",
         "additionalProperties": false,
-        "description": "语音 ASR/TTS 上游；复用 nanoMuse 的 /v1/audio/* 接口，密钥走环境变量，不写进配置",
+        "description": "语音 ASR/TTS 上游；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。复用 nanoMuse 的 /v1/audio/* 接口，密钥走环境变量，不写进配置",
         "properties": {
           "enabled": {
             "type": "boolean",
@@ -506,6 +575,17 @@
             "type": "number",
             "default": 450
           }
+        }
+      },
+      "data_classes": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "四类敏感数据开关；ask=读/改写前弹审批卡（默认），off=直接拒，allow=不用问。键名与 gate 的 DataClass 写死一致",
+        "properties": {
+          "credential": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
+          "browser_session": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
+          "chat_db": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
+          "trading_account": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" }
         }
       }
     }

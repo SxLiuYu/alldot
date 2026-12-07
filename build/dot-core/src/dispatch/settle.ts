@@ -3,14 +3,15 @@
  *
  * 三条规则，按优先级：
  * 1. 会话超时 → paused + blocked_on（说明卡在超时），交给恢复协议下次判断；
- * 2. 有致命失败步 → failed + state_reason（写清失败了几步、第一步的错是什么）；
+ * 2. 会话报 [needs-input]（缺工作区）→ paused + blocked_on(needs_workspace)，等人补充；
+ * 3. 有致命失败步 → failed + state_reason（写清失败了几步、第一步的错是什么）；
  *    致命 = 写类失败（side_effect != safe）或 interrupted/rolled_back。
  *    只读探测失败（side_effect=safe，如 files/list 列了工作区外的目录）不算致命，
  *    但写进 state_reason 留痕（2026-11-26：产物写出来了却因探测失败被判 failed）。
- * 3. 所有写类步骤都 succeeded/skipped 且至少一步 → done；
- * 4. 一步都没做 → failed（`no_steps`）。零步骤当成功是错的：工人会话「什么都没干」
+ * 4. 所有写类步骤都 succeeded/skipped 且至少一步 → done；
+ * 5. 一步都没做 → failed（`no_steps`）。零步骤当成功是错的：工人会话「什么都没干」
  *    却把任务标成完成，会让上游以为事情做完了。宁可标失败让人看。
- * 5. 有任务契约时，交付物没交齐或硬约束没满足 → paused（2026-11-27 加）。
+ * 6. 有任务契约时，交付物没交齐或硬约束没满足 → paused（2026-11-27 加）。
  *    前四条只看步骤，不看「答应的东西有没有交」；真机实测读到 20 步就收工、文件一个字没写，
  *    照样判 done。判定交给 src/plan/contract.ts 的 checkContract，这里只负责拦下。
  *
@@ -33,6 +34,27 @@ export type SettleOutcome = "done" | "failed" | "paused" | "left";
 
 /** 「会话超时」的统一措辞：派发器据此认领自己造成的 paused（做有界重排，见 scheduler）。 */
 export const TIMEOUT_REASON = "工人会话超时";
+
+/**
+ * 工人需要人补充信息时给会话报错加的统一前缀（方案 B 契约 4）。
+ * 与 local-worker 里工人侧的前缀同值；这里只认 prefixed 的 errorReason，
+ * 其它报错仍按 failed 收口，别把「模型 500」误判成「需要补充信息」。
+ */
+export const NEEDS_INPUT_PREFIX = "[needs-input]";
+
+/** needs-input 的 blocked_on.reason 前缀（契约 4/7：恢复协议据此认领）。 */
+export const NEEDS_WORKSPACE_PREFIX = "needs_workspace:";
+
+/**
+ * 需求补充信息的用户可见统一措辞（外显与 state_reason 共用）。
+ * 措辞中性（B17/C1 定夺）：needs-input 的 detail 可能是缺工作区、缺认证、缺权限
+ * 或「没在推进」，按码写死「补充文件夹」会问错方向。具体提示由 local-worker
+ * 拼进 detail（它知道硬失败码）。函数名与 NEEDS_WORKSPACE_PREFIX 保持不变：
+ * 前缀是恢复协议的认领键（scheduler.ts:618），拆前缀要同步改三处文件，不值得。
+ */
+export function needsWorkspaceReason(detail: string): string {
+  return `需要你补充信息：${detail}`;
+}
 
 export interface SettleOptions {
   /** 会话超时的说明（超时那条路径必传）。给了就按「超时 → paused」处理。 */
@@ -131,6 +153,49 @@ function countFatalFailures(db: LedgerDb, taskId: string): { fatal: number; beni
   return { fatal, benign };
 }
 
+/** 截断到 limit 字，超出加省略号（B17：失败原因带原文但要有界）。 */
+function clipText(text: string, limit: number): string {
+  const t = text.trim();
+  return t.length <= limit ? t : `${t.slice(0, limit)}…`;
+}
+
+/**
+ * 第一步致命失败步的 error 前 120 字（B17：失败原因带原文，不保留模板头）。
+ * 「致命」口径与 countFatalFailures 一致：failed 且不是 safe / 还没动手就拒的；
+ * 没有就退到第一条 interrupted / rolled_back 的 error。都没有返回 null。
+ */
+function firstFatalStepError(db: LedgerDb, taskId: string): string | null {
+  let interrupt: string | null = null;
+  for (const step of listSteps(db, taskId)) {
+    if (step.status === "failed") {
+      const code = failedCodeOf(step.error ?? null);
+      if (step.side_effect === "safe" || (code !== null && NO_EFFECT_CODES.has(code))) continue;
+      const error = (step.error ?? "").trim();
+      if (error !== "") return error;
+      continue;
+    }
+    if (step.status === "interrupted" || step.status === "rolled_back") {
+      if (interrupt === null) {
+        const error = (step.error ?? "").trim();
+        interrupt = error !== "" ? error : null;
+      }
+    }
+  }
+  return interrupt;
+}
+
+/** 任务声明的 workspace（declared_json.workspace），读不出来就空。 */
+function declaredWorkspaceOf(task: { declared_json: string }): string {
+  try {
+    const parsed: unknown = JSON.parse(task.declared_json === "" ? "{}" : task.declared_json);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const ws = (parsed as Record<string, unknown>)["workspace"];
+      return typeof ws === "string" ? ws.trim() : "";
+    }
+  } catch { /* 读不出来就空 */ }
+  return "";
+}
+
 /** 读任务状态 + 步的统计，不改任何东西（状态页与测试用）。 */
 export function inspectTaskRun(
   db: LedgerDb,
@@ -182,6 +247,28 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
     };
   }
 
+  // 需要人补充信息（方案 B 契约 4）：任务不是做砸了，是缺人才能给的东西。
+  // 落 paused + blocked_on(needs_workspace) + state_reason「需要你补充信息」，
+  // 不走 failed 也不当超时。恢复协议据此原样保留（契约 7）。
+  // 必须放在 errorReason→failed 之前：这个信号就是借会话 error 通道传上来的。
+  if (opts.errorReason !== undefined && opts.errorReason.startsWith(NEEDS_INPUT_PREFIX)) {
+    const detail = opts.errorReason.slice(NEEDS_INPUT_PREFIX.length).trim() || "工作区未提供";
+    const reason = needsWorkspaceReason(detail);
+    const after = setTaskState(db, taskId, "paused", {
+      reason,
+      blocked_on: { type: "human", reason: `${NEEDS_WORKSPACE_PREFIX}${detail}` },
+      expect: ["running"],
+    });
+    return {
+      taskId,
+      outcome: after === null ? "left" : "paused",
+      state: after?.state ?? task.state,
+      reason: after?.state_reason ?? reason,
+      counts,
+      stepCount,
+    };
+  }
+
   if (opts.errorReason !== undefined) {
     const reason = opts.errorReason;
     const after = setTaskState(db, taskId, "failed", {
@@ -202,10 +289,16 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   const fatal = countFatalFailures(db, taskId);
   if (fatal.fatal > 0) {
     const counts = countSteps(db, taskId);
+    // B17（审查员 2.1 定夺）：失败原因直接用第一步致命失败的原文，计数放尾部，
+    // 不保留「有 N 步致命失败」模板头——模板头让 selfeval 归不进原因桶。
+    const firstError = firstFatalStepError(db, taskId);
+    const head = firstError !== null
+      ? clipText(firstError, 120)
+      : `第 ${fatal.fatal} 步致命失败，账本里没留下错误原文`;
+    const benignNote = fatal.benign > 0 ? `，另有 ${fatal.benign} 步只读探测失败不算致命` : "";
     const reason =
-      `有 ${fatal.fatal} 步致命失败` +
-      `（failed=${counts.failed}，interrupted=${counts.interrupted}，rolled_back=${counts.rolled_back}；` +
-      `另有 ${fatal.benign} 步只读探测失败不算致命）`;
+      `${head}（计数：failed=${counts.failed}，interrupted=${counts.interrupted}，` +
+      `rolled_back=${counts.rolled_back}${benignNote}）`;
     const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
     return {
       taskId,
@@ -218,7 +311,11 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   }
 
   if (stepCount === 0) {
-    const reason = "会话结束但一步都没做（no_steps）";
+    // B17：no_steps 分支拿不到 opts.errorReason（settle.ts 上面的 early return 之后它必为
+    // undefined，见施工单 2.2 第 1 条），用任务自己的 intent 与 declared workspace 拼原因。
+    const ws = declaredWorkspaceOf(task);
+    const reason =
+      `${clipText(task.intent, 80)}：一步都没做（no_steps${ws !== "" ? `，声明的 workspace ${ws}` : ""}）`;
     const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
     return {
       taskId,
@@ -235,9 +332,17 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   // 理由是「写类步骤都成功或跳过」，可它什么也没做出来。
   // 「崩溃恢复跳过重做」那类 skipped 不算：活上一轮已经干成了，只是这一轮没重做。
   if (counts.succeeded === 0 && countReplaySkips(db, taskId) === 0) {
+    // B17：原因带任务意图与第一条被拒/失败步的原文，计数放尾部，不保留模板头。
+    const firstBlock = listSteps(db, taskId).find(
+      (s) => (s.status === "skipped" || s.status === "failed") && (s.error ?? "").trim() !== "",
+    );
+    const firstError = (firstBlock?.error ?? "").trim();
+    const head =
+      `${clipText(task.intent, 80)}：一步都没成功，没有产物` +
+      (firstError !== "" ? `，第一条没做成的记录是「${clipText(firstError, 80)}」` : "");
+    const interruptedNote = counts.interrupted > 0 ? `，interrupted=${counts.interrupted}` : "";
     const reason =
-      `一步都没成功（succeeded=0，skipped=${counts.skipped}，failed=${counts.failed}` +
-      `${counts.interrupted > 0 ? `，interrupted=${counts.interrupted}` : ""}）：没有产物，不算完成`;
+      `${head}（计数：succeeded=0，skipped=${counts.skipped}，failed=${counts.failed}${interruptedNote}）`;
     const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
     return {
       taskId,

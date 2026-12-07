@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { AccessMode } from "./bridge/access.ts";
+import { setDataClasses, type DataClassMode } from "./gate/types.ts";
 
 /** 手机接入方式：loopback=只本机，lan=局域网直连，tunnel=内网穿透，relay=自定义中继。 */
 export interface MobileAccessConfig {
@@ -130,6 +131,13 @@ export interface DotCoreConfig {
      * 2026-11-29 真机复盘 deepseek-v4.1-flash 有时不调工具就宣布完成。
      */
     pushback_no_action: boolean;
+    /**
+     * 只读调研（explore 子任务）的兜底工作区。父任务没声明工作区、delegate 也没填
+     * workspace 时，explore 子任务用它当根（注入前要过 files.checkRootAllowed 白名单）。
+     * null = 没配，explore 子任务里的 exec/files 照旧报 workspace_missing（fail-closed）。
+     * 账本统计里 workspace 用得最多的是 dot 仓库根，可把它配成这个键的值。
+     */
+    default_workspace: string | null;
   };
   /**
    * 本机工人的上下文预算治理（src/context/autocompact.ts，移植自 ZCode compact）。
@@ -200,12 +208,31 @@ export interface DotCoreConfig {
       minorOverlapPolicy: "keep_and_note" | "offer_alternatives";
       /** 重叠不超过这个分钟数算轻微。 */
       minorOverlapMinutes: number;
+      /** 同一来源允许的模型提取次数（含失败重试）。 */
+      maxExtractionsPerSource: number;
+      /** 每日（UTC）agenda 提取预留上限；按天+来源原子预留。 */
+      maxDailyExtractions: number;
+      /** 单次提取模型的超时毫秒。 */
+      extractionTimeoutMs: number;
+      /** 提取失败重试的指数退避基数毫秒。 */
+      retryBaseDelayMs: number;
+      /** 原始正文保留天数；0 = 不自动删除。 */
+      rawBodyRetentionDays: number;
+      /** 提取结果 artifact 保留天数；0 = 不自动删除。 */
+      extractionRetentionDays: number;
+      /** 来源终态结算后是否仍保留原始正文。 */
+      keepRawBodyAfterSettle: boolean;
     };
   };
   /** 手机接入：默认 loopback（老安装行为不变）。 */
   mobile_access: MobileAccessConfig;
   /** 语音：默认关，开之前要配好环境变量里的上游 key。 */
   voice: VoiceSettings;
+  /**
+   * 四类敏感数据的开关（读/改写之前是否要人批准）。默认四类全 "ask"。
+   * 键名与 gate 的 DataClass、界面 4 个开关 id 写死一致；取值 ask / off / allow。
+   */
+  data_classes: Record<"credential" | "browser_session" | "chat_db" | "trading_account", DataClassMode>;
 }
 
 /** B.4 的缺省值，逐字照抄；config.example.json 必须与本函数的输出一致（有测试）。 */
@@ -253,6 +280,7 @@ export function defaultConfig(): DotCoreConfig {
       lock_ttl_ms: 900000,
       zcode_foreman: false,
       pushback_no_action: true,
+      default_workspace: null,
     },
     // 2026-11-30 修正：原来写 200000，但模型池里所有模型（deepseek-v4.1-flash /
     // glm-5.3-flash）声明的 contextWindow 都是 131072。按 20 万算预算，auto compact
@@ -290,6 +318,13 @@ export function defaultConfig(): DotCoreConfig {
         diffIgnoreSelectors: ["nav", "footer", ".timestamp"],
         minorOverlapPolicy: "keep_and_note",
         minorOverlapMinutes: 15,
+        maxExtractionsPerSource: 2,
+        maxDailyExtractions: 50,
+        extractionTimeoutMs: 180_000,
+        retryBaseDelayMs: 60_000,
+        rawBodyRetentionDays: 7,
+        extractionRetentionDays: 30,
+        keepRawBodyAfterSettle: false,
       },
     },
     mobile_access: { mode: "loopback", allowed_cidrs: [] },
@@ -300,6 +335,12 @@ export function defaultConfig(): DotCoreConfig {
       voice: "alloy",
       max_asr_seconds: 58,
       max_tts_chars: 450,
+    },
+    data_classes: {
+      credential: "ask",
+      browser_session: "ask",
+      chat_db: "ask",
+      trading_account: "ask",
     },
   };
 }
@@ -380,6 +421,8 @@ function recordAt(path: string, value: Json): Record<string, unknown> {
  */
 export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfig): DotCoreConfig {
   const out = base === undefined ? defaultConfig() : cloneConfig(base);
+  // 模块级单例：缺省早退也要复位，否则测试之间/进程里的上一个用例值会留下来。
+  setDataClasses(out.data_classes);
   if (raw === undefined) return out;
   const root = objectAt(path, raw, [
     "vision",
@@ -399,6 +442,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "proactive",
     "mobile_access",
     "voice",
+    "data_classes",
   ]);
 
   if (root["vision"] !== undefined) {
@@ -567,6 +611,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       // 配置文件里写它会报「未知字段」（写进配置等于永远开不了）。
       "zcode_foreman",
       "pushback_no_action",
+      "default_workspace",
     ]);
     if (d["enabled"] !== undefined) out.dispatch.enabled = boolAt(`${path}.dispatch.enabled`, d["enabled"]);
     if (d["interval_ms"] !== undefined) {
@@ -596,6 +641,12 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (d["pushback_no_action"] !== undefined) {
       out.dispatch.pushback_no_action = boolAt(`${path}.dispatch.pushback_no_action`, d["pushback_no_action"]);
+    }
+    if (d["default_workspace"] !== undefined) {
+      const value = d["default_workspace"];
+      if (value === null) out.dispatch.default_workspace = null;
+      else if (typeof value === "string") out.dispatch.default_workspace = value.trim() === "" ? null : value.trim();
+      else fail(`${path}.dispatch.default_workspace`, "应为字符串或 null");
     }
   }
 
@@ -706,6 +757,13 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
         "diffIgnoreSelectors",
         "minorOverlapPolicy",
         "minorOverlapMinutes",
+        "maxExtractionsPerSource",
+        "maxDailyExtractions",
+        "extractionTimeoutMs",
+        "retryBaseDelayMs",
+        "rawBodyRetentionDays",
+        "extractionRetentionDays",
+        "keepRawBodyAfterSettle",
       ]);
       const a = out.proactive.agenda;
       if (ag["enabled"] !== undefined) a.enabled = boolAt(`${path}.proactive.agenda.enabled`, ag["enabled"]);
@@ -737,6 +795,28 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       }
       if (ag["minorOverlapMinutes"] !== undefined) {
         a.minorOverlapMinutes = Math.floor(numberAt(`${path}.proactive.agenda.minorOverlapMinutes`, ag["minorOverlapMinutes"], 1, 240));
+      }
+      // 阶段 E：预算/超时/退避必须为正数，保留天数允许 0（表示不自动删除）。
+      if (ag["maxExtractionsPerSource"] !== undefined) {
+        a.maxExtractionsPerSource = Math.floor(numberAt(`${path}.proactive.agenda.maxExtractionsPerSource`, ag["maxExtractionsPerSource"], 1, 1000));
+      }
+      if (ag["maxDailyExtractions"] !== undefined) {
+        a.maxDailyExtractions = Math.floor(numberAt(`${path}.proactive.agenda.maxDailyExtractions`, ag["maxDailyExtractions"], 1, 1_000_000));
+      }
+      if (ag["extractionTimeoutMs"] !== undefined) {
+        a.extractionTimeoutMs = Math.floor(numberAt(`${path}.proactive.agenda.extractionTimeoutMs`, ag["extractionTimeoutMs"], 1000, 3_600_000));
+      }
+      if (ag["retryBaseDelayMs"] !== undefined) {
+        a.retryBaseDelayMs = Math.floor(numberAt(`${path}.proactive.agenda.retryBaseDelayMs`, ag["retryBaseDelayMs"], 1000, 3_600_000));
+      }
+      if (ag["rawBodyRetentionDays"] !== undefined) {
+        a.rawBodyRetentionDays = Math.floor(numberAt(`${path}.proactive.agenda.rawBodyRetentionDays`, ag["rawBodyRetentionDays"], 0, 3650));
+      }
+      if (ag["extractionRetentionDays"] !== undefined) {
+        a.extractionRetentionDays = Math.floor(numberAt(`${path}.proactive.agenda.extractionRetentionDays`, ag["extractionRetentionDays"], 0, 3650));
+      }
+      if (ag["keepRawBodyAfterSettle"] !== undefined) {
+        a.keepRawBodyAfterSettle = boolAt(`${path}.proactive.agenda.keepRawBodyAfterSettle`, ag["keepRawBodyAfterSettle"]);
       }
     }
   }
@@ -783,6 +863,25 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
   }
 
+  if (root["data_classes"] !== undefined) {
+    const d = objectAt(`${path}.data_classes`, root["data_classes"], [
+      "credential",
+      "browser_session",
+      "chat_db",
+      "trading_account",
+    ]);
+    for (const key of ["credential", "browser_session", "chat_db", "trading_account"] as const) {
+      const value = d[key];
+      if (value === undefined) continue;
+      if (value !== "ask" && value !== "off" && value !== "allow") {
+        fail(`${path}.data_classes.${key}`, "只能是 ask / off / allow");
+      }
+      out.data_classes[key] = value;
+    }
+  }
+
+  // 解析完把取值送进 gate：判档在跑手的进程里读模块级单例，光有 out 里的值不够。
+  setDataClasses(out.data_classes);
   return out;
 }
 
@@ -799,7 +898,10 @@ export function loadConfig(path: string, opts: LoadConfigOptions = {}): DotCoreC
     text = readFileSync(path, "utf8");
   } catch (err) {
     const code = (err as { code?: string }).code;
-    if (code === "ENOENT" && missingOk) return defaultConfig();
+    if (code === "ENOENT" && missingOk) {
+      setDataClasses(defaultConfig().data_classes);
+      return defaultConfig();
+    }
     throw new ConfigError(path, `读不到：${(err as Error).message}`);
   }
 
@@ -857,6 +959,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     },
     mobile_access: { ...config.mobile_access, allowed_cidrs: [...config.mobile_access.allowed_cidrs] },
     voice: { ...config.voice },
+    data_classes: { ...config.data_classes },
   };
 }
 
@@ -895,6 +998,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     },
     mobile_access: { ...base.mobile_access, ...override.mobile_access },
     voice: { ...base.voice, ...override.voice },
+    data_classes: { ...base.data_classes, ...override.data_classes },
   };
 }
 

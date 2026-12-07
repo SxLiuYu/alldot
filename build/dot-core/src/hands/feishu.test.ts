@@ -302,6 +302,32 @@ test("批过之后再调同一个建日程：直接执行，不再开新单", as
   }
 });
 
+test("换结束时间或日历算另一张单：批过的 create 不能复用", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "明天下午三点和查理开会" });
+    const { impl, calls } = fakeFetch(() => OK_TOKEN);
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const base = { summary: "和查理开会", start: "2026-11-26 15:00", end: "2026-11-26 16:00" };
+    const first = await hand.run({ taskId, action: "create", params: base });
+    assert.equal(first.code, "awaiting_approval");
+    decideApproval(f.deps.db, String(first.approvalId), { decision: "approved", decidedBy: "cli", note: "自检" });
+    setTaskState(f.deps.db, taskId, "running", { blocked_on: null, reason: "自检：放回执行" });
+
+    for (const params of [
+      { ...base, end: "2026-11-26 17:00" },
+      { ...base, calendar_id: "cal_other" },
+    ]) {
+      const out = await hand.run({ taskId, action: "create", params });
+      assert.equal(out.code, "awaiting_approval", "参数换了不能复用旧批单");
+    }
+    assert.equal(listApprovals(f.deps.db).length, 3, "两次变更各开一张新单");
+    assert.deepEqual(calls, [], "等批准时不碰飞书");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("自动同意上限 4：建日程不用人点，批单记成 system 批准并留事件", async () => {
   const tmp = makeTempDb();
   migrate(tmp.db);
@@ -400,5 +426,181 @@ test("飞书接口报错：落 failed 步骤，错误码来自飞书原话", asy
     assert.equal(steps[0]?.status, "failed");
   } finally {
     f.cleanup();
+  }
+});
+
+// ── R7：群/会话列表 + 按时间读群消息（只读） ──────────────────────────
+
+test("R7 别名归一与只读分类：chats/messages 都是 1 档只读", () => {
+  for (const a of ["chats", "chat", "list_chats", "会话", "群"]) {
+    assert.equal(normalizeFeishuAction(a), "chats", `别名 ${a}`);
+  }
+  for (const a of ["messages", "message", "list_messages", "消息", "聊天记录"]) {
+    assert.equal(normalizeFeishuAction(a), "messages", `别名 ${a}`);
+  }
+  assert.equal(isFeishuReadOnly("chats"), true);
+  assert.equal(isFeishuReadOnly("messages"), true);
+});
+
+test("R7 参数白名单：chats 只留分页键，messages 只留 chat/时间/分页键，非法值夹住或丢弃", () => {
+  const now = 1_800_000_000;
+  const chats = filterFeishuParams("chats", {
+    page_size: "1000", page_token: " tok_x ", limit: "999", evil: 1, chat_id: "oc_x",
+  }, now);
+  assert.deepEqual(chats, { page_size: 100, page_token: "tok_x", limit: 100 });
+
+  const chatsBad = filterFeishuParams("chats", { page_size: "abc", limit: "xyz", evil: 1 }, now);
+  assert.deepEqual(chatsBad, {}, "非法分页值丢掉，不认识的键不往下递");
+  assert.equal(filterFeishuParams("chats", { limit: 0 }, now).limit, 1, "limit 下限夹到 1");
+
+  const msgs = filterFeishuParams("messages", {
+    chat: " oc_1 ", time_min: 1_700_000_000, time_max: 1_700_008_600,
+    page_size: 50, page_token: "tok_y", limit: 30, evil: 1,
+  }, now);
+  assert.deepEqual(msgs, {
+    chat_id: "oc_1", time_min: 1_700_000_000, time_max: 1_700_008_600,
+    page_size: 50, page_token: "tok_y", limit: 30,
+  });
+  assert.equal(filterFeishuParams("messages", { page_size: "1000" }, now).page_size, 50, "messages 页大小封顶 50");
+  assert.equal(filterFeishuParams("messages", { page_size: "abc" }, now).page_size, undefined);
+  // 默认时间窗最近 24 小时
+  const def = filterFeishuParams("messages", { chat_id: "oc_1" }, now);
+  assert.equal(def.time_min, now - 86400);
+  assert.equal(def.time_max, now);
+});
+
+test("R7 前置校验：messages 缺 chat_id 报 missing_chat_id 并提示先 chats；chats 不挑参数", () => {
+  assert.equal(validateFeishuRequest("messages", {})?.code, "missing_chat_id");
+  assert.match(validateFeishuRequest("messages", {})?.text ?? "", /chats/);
+  assert.equal(validateFeishuRequest("messages", { chat_id: "oc_1" }), null);
+  assert.equal(validateFeishuRequest("chats", {}), null);
+});
+
+test("R7 只读：列群走 /im/v1/chats，带 page_size/page_token，解析 items 与分页游标", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看看飞书有哪些群" });
+    let chatsUrl = "";
+    const { impl, calls } = fakeFetch((url) => {
+      if (url.includes("tenant_access_token")) return OK_TOKEN;
+      chatsUrl = url;
+      return {
+        code: 0,
+        data: {
+          items: [{
+            chat_id: "oc_1", name: "项目群", chat_mode: "group", chat_type: "private",
+            description: "desc", owner_id: "ou_1", extra: "drop-me",
+          }],
+          has_more: true,
+          page_token: "tok_more",
+        },
+      };
+    });
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const out = await hand.run({ taskId, action: "chats", params: { page_size: 30, page_token: "tok_in" } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(chatsUrl, /\/im\/v1\/chats\?/);
+    assert.match(chatsUrl, /page_size=30/);
+    assert.match(chatsUrl, /page_token=tok_in/);
+    assert.match(out.text, /项目群/);
+    assert.match(out.text, /oc_1/);
+    const data = (out as { data?: {
+      chats?: Array<Record<string, unknown>>; count?: number; has_more?: boolean; page_token?: string;
+    } }).data;
+    assert.equal(data?.count, 1);
+    assert.equal(data?.has_more, true);
+    assert.equal(data?.page_token, "tok_more");
+    assert.deepEqual(data?.chats?.[0], {
+      chat_id: "oc_1", name: "项目群", chat_mode: "group", chat_type: "private",
+      description: "desc", owner_id: "ou_1",
+    });
+    assert.equal(calls.length, 2, "换 token + 列群，实际 " + calls.join(" | "));
+    const steps = listSteps(f.deps.db, taskId);
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0]?.tier, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("R7 只读：messages 走 /im/v1/messages，text 解析、图片给占位，不贴原始 JSON", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看看项目群最近的消息" });
+    let msgUrl = "";
+    const { impl } = fakeFetch((url) => {
+      if (url.includes("tenant_access_token")) return OK_TOKEN;
+      msgUrl = url;
+      return {
+        code: 0,
+        data: {
+          items: [
+            {
+              message_id: "om_1", msg_type: "text", create_time: "1800000000000", chat_id: "oc_1",
+              sender: { id: "ou_1", name: "张三" }, mentions: [],
+              body: { content: JSON.stringify({ text: "明天下雨记得带伞" }) },
+            },
+            {
+              message_id: "om_2", msg_type: "image", create_time: "1799999900000", chat_id: "oc_1",
+              sender: { id: "ou_2", name: "李四" }, mentions: [],
+              body: { content: JSON.stringify({ image_key: "img_v2_secret", width: 800 }) },
+            },
+          ],
+          has_more: false,
+          page_token: "",
+        },
+      };
+    });
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const out = await hand.run({
+      taskId, action: "messages",
+      params: { chat_id: "oc_1", time_min: 1799990000, time_max: 1800000000, page_size: 20 },
+    });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    const u = new URL(msgUrl);
+    assert.equal(u.pathname, "/open-apis/im/v1/messages");
+    assert.equal(u.searchParams.get("container_id_type"), "chat");
+    assert.equal(u.searchParams.get("container_id"), "oc_1");
+    assert.equal(u.searchParams.get("start_time"), "1799990000");
+    assert.equal(u.searchParams.get("end_time"), "1800000000");
+    assert.equal(u.searchParams.get("page_size"), "20");
+    assert.equal(u.searchParams.get("sort_type"), "ByCreateTimeDesc");
+    assert.match(out.text, /张三/);
+    assert.match(out.text, /明天下雨记得带伞/);
+    assert.match(out.text, /\[图片\]/);
+    assert.doesNotMatch(out.text, /image_key|img_v2_secret|image_key/);
+    assert.doesNotMatch(out.text, /\{"text"/);
+    const data = (out as { data?: {
+      chat_id?: string; messages?: Array<Record<string, unknown>>; count?: number;
+      window?: { start: number; end: number };
+    } }).data;
+    assert.equal(data?.chat_id, "oc_1");
+    assert.equal(data?.count, 2);
+    assert.deepEqual(data?.window, { start: 1799990000, end: 1800000000 });
+    assert.equal((data?.messages?.[0]?.body as { content: string }).content, "明天下雨记得带伞");
+    assert.equal((data?.messages?.[1]?.body as { content: string }).content, "[图片]");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("R7 只读闸门：chats/messages 即使默认判高档也降到 1 档直接做", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 0; // 不自动同意；只看闸门是否把只读动作压到 1 档
+    const deps: HandDeps = { db: tmp.db, config };
+    const { impl, calls } = fakeFetch((url) =>
+      url.includes("tenant_access_token") ? OK_TOKEN : { code: 0, data: { items: [], has_more: false } },
+    );
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+    const taskId = createTask(tmp.db, { intent: "读飞书群" });
+    const out = await hand.run({ taskId, action: "chats", params: {} });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.equal(out.tier, 1);
+    assert.equal(calls.length, 2);
+  } finally {
+    tmp.cleanup();
   }
 });

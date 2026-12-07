@@ -27,7 +27,7 @@ import {
 import { appendEvent, verifyChain } from "./events.ts";
 import { verifyStepsChain, type StepChainIssue } from "./chain-view.ts";
 import { releaseExpiredLocks, releaseLocksOfTask } from "./locks.ts";
-import { createApproval, makeBlockedOn } from "./records.ts";
+import { createApproval, makeBlockedOn, setTaskState } from "./records.ts";
 import { missingTables } from "./schema.ts";
 import { markStepInterrupted, openSteps } from "./steps.ts";
 import type { SideEffect, StepRow, TaskRow } from "./types.ts";
@@ -79,6 +79,8 @@ export interface RecoveryReport {
   tasksAwaitingHuman: string[];
   /** 第 3 步：回 queued 的任务（带 attempt）。 */
   tasksRequeued: RequeuedTaskReport[];
+  /** 第 3 步：进程重启时未独立续跑、直接判 failed 的后台子任务数。 */
+  delegateChildrenFailed: number;
   /** 第 3 步：原样保留、需要重发通知的任务（awaiting_approval / paused）。 */
   awaitingResent: Array<{ taskId: string; state: string; approvalId: string | null }>;
   /** 第 3 步：重排/转等待时一并放掉的死 worker 锁。 */
@@ -180,7 +182,7 @@ function bumpEpoch(db: LedgerDb, at: Date): Array<{ taskId: string; from: number
   const rows = db
     .prepare(
       `SELECT id, run_epoch FROM tasks
-       WHERE state = 'running'
+       WHERE state = 'running' AND source <> 'delegate'
        ORDER BY created_at ASC, id ASC`,
     )
     .all() as Array<{ id?: string; run_epoch?: number }>;
@@ -252,11 +254,12 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
   const tasksRequeued: RequeuedTaskReport[] = [];
   const awaitingResent: Array<{ taskId: string; state: string; approvalId: string | null }> = [];
   const locksReleasedForRecoveredTasks: Array<{ resource: string; taskId: string }> = [];
+  let delegateChildrenFailed = 0;
 
   // ── 第 3 步：逐任务 ──────────────────────────────────────────────
   inTransaction(db, () => {
     const running = db
-      .prepare("SELECT * FROM tasks WHERE state = 'running' ORDER BY created_at ASC, id ASC")
+      .prepare("SELECT * FROM tasks WHERE state = 'running' AND source <> 'delegate' ORDER BY created_at ASC, id ASC")
       .all() as unknown as TaskRow[];
 
     for (const task of running) {
@@ -367,6 +370,29 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
       }
     }
 
+    // 后台子任务不独立续跑：进程重启后父 run 已经没了，子任务没人通知、没人收口。
+    // 留在 queued/running 只会在下一 tick 撞上 claimTask 的 delegate 兜底闸（或永远卡住），
+    // 直接判 failed；父任务重排后再 delegate 时，去重对 failed 不挡，能正常重派。
+    const delegateChildren = db
+      .prepare(
+        `SELECT id, state FROM tasks
+         WHERE source = 'delegate' AND state IN ('queued','running','awaiting_approval','paused')
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all() as Array<{ id?: string; state?: string }>;
+    let failedCount = 0;
+    for (const row of delegateChildren) {
+      const id = String(row.id ?? "");
+      if (id.length === 0) continue;
+      const changed = setTaskState(db, id, "failed", {
+        reason: "进程重启，后台子任务不独立续跑",
+        blocked_on: null,
+        expect: ["queued", "running", "awaiting_approval", "paused"],
+      });
+      if (changed !== null) failedCount += 1;
+    }
+    delegateChildrenFailed = failedCount;
+
     // awaiting_approval / paused：原样保留，只登记「要重发一次通知」。
     const keep = db
       .prepare(
@@ -404,6 +430,7 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
     tasksRequeued,
     awaitingResent,
     expiredLocks: released.length,
+    delegateChildrenFailed,
   });
 
   const event = appendEvent(db, {
@@ -417,6 +444,7 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
       orphans,
       tasks_awaiting_human: tasksAwaitingHuman,
       tasks_requeued: tasksRequeued,
+      delegate_children_failed: delegateChildrenFailed,
       awaiting_resent: awaitingResent,
       locks_released_for_recovered_tasks: locksReleasedForRecoveredTasks,
       expired_locks_released: released.map((l) => ({
@@ -444,6 +472,7 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
     orphans,
     tasksAwaitingHuman,
     tasksRequeued,
+    delegateChildrenFailed,
     awaitingResent,
     locksReleasedForRecoveredTasks,
     expiredLocksReleased: released.map((l) => ({
@@ -462,9 +491,13 @@ function buildHeadline(x: {
   tasksRequeued: RequeuedTaskReport[];
   awaitingResent: Array<unknown>;
   expiredLocks: number;
+  delegateChildrenFailed: number;
 }): string {
   const bits: string[] = [];
   bits.push(`恢复了 ${x.tasksRequeued.length} 个任务`);
+  if (x.delegateChildrenFailed > 0) {
+    bits.push(`${x.delegateChildrenFailed} 个后台子任务随进程重启判失败`);
+  }
   if (x.tasksAwaitingHuman.length > 0) {
     bits.push(`${x.tasksAwaitingHuman.length} 个停下来等你确认（执行结果不明，没有重做）`);
   }

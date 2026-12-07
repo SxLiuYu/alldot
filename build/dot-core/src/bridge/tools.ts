@@ -14,6 +14,7 @@ import type { BrainClient } from "./upstream.ts";
 import { BrainHttpError, BrainUnavailableError } from "./upstream.ts";
 import type { AdmissionDecision, KeepView } from "./keep.ts";
 import { diskAdmission } from "./keep.ts";
+import { workspaceGateRefusal } from "../hands/files.ts";
 
 export interface ToolTextContent {
   type: "text";
@@ -180,6 +181,27 @@ function clockOf(d: Date): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// brain_task 前门的两道窄口径（2026-12-07，账本真实样本钉的）：
+// 11 条 no_steps 失败里只有「只回两个字：收到」是真闲聊，其余 10 条是动作任务
+// 工人零步失败——所以闲聊判定只拦「整句就是确认/致谢」这一种，判不清一律放行。
+// 2026-12-08 复核：原「纯问句且无动作词」会误杀「这个文件有多少行？」这类
+// 有动作要求的只读问句（实跑确认返回拒绝话术），收紧的证据不足，删掉。
+// ────────────────────────────────────────────────────────────────────────────
+
+/** 整句就是确认/致谢（允许「只回两个字：」这类元指令前缀）。 */
+const CHAT_ACK_RE =
+  /^(?:只回(?:复)?(?:\s*两\s*个?字|\s*一句话)?\s*[:：，,]?\s*)?(?:收到|好的|好滴|好嘞|嗯+|哦+|噢+|好|行|ok|okay|了解|明白|知道了|可以|谢谢|多谢|感谢|辛苦了|麻烦了)\s*[。！!？?～~.、,\s]*$/i;
+
+export function chitChatRefusal(intent: string): string | null {
+  const text = typeof intent === "string" ? intent.trim() : "";
+  if (text === "") return null;
+  if (CHAT_ACK_RE.test(text)) {
+    return "这句是纯确认/致谢，不用建任务：要回话请改用 brain_reply 工具；brain_task 只收要动手的活。";
+  }
+  return null;
+}
+
 function cardOf(value: unknown): string | null {
   const rec = asRecord(value);
   if (rec === null) return null;
@@ -237,6 +259,8 @@ async function runBrainTask(args: Record<string, unknown>, ctx: BridgeToolContex
     return textResult("桥 token 未配置（~/.allbot/dot/bridge-token），拒绝提交任务。", undefined, true);
   }
   const intent = requireString(args, "intent");
+  const chitChat = chitChatRefusal(intent);
+  if (chitChat !== null) return textResult(chitChat, undefined, true);
   const admission = ctx.admission();
   if (!admission.allowed) {
     return textResult(admission.reason ?? "盘紧，暂停接新任务", undefined, true);
@@ -274,6 +298,11 @@ async function runBrainTask(args: Record<string, unknown>, ctx: BridgeToolContex
     ...(chatId === undefined ? {} : { chat: chatId }),
   };
   if (Object.keys(sourceRef).length === 0) sourceRef.via = "dot-bridge/mcp";
+
+  // 建任务前的 workspace 闸：只对「一看就要动 exec/files 手」的任务生效，
+  // 判「往哪儿做」复用 files 手的 workspaceFromIntent（URL/桌面点名都由它兜）。
+  const wsRefusal = workspaceGateRefusal(intent, declared ?? {});
+  if (wsRefusal !== null) return textResult(wsRefusal, undefined, true);
 
   const { value } = await ctx.client.createTask({
     intent,

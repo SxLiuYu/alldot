@@ -97,7 +97,7 @@ const READ_TOOLS = new Set([
 
 const WRITE_TOOLS = new Set(["write", "edit", "create", "mkdir", "copy", "move", "write_file"]);
 
-const READ_ACTIONS = new Set(["read", "list", "glob", "grep", "search", "view", "screenshot", "status"]);
+const READ_ACTIONS = new Set(["read", "list", "glob", "grep", "search", "view", "screenshot", "status", "accounts"]);
 const WRITE_ACTIONS = new Set(["write", "edit", "create", "mkdir", "copy", "move", "type", "fill"]);
 const UNKNOWN_ACTIONS = new Set([
   "delete", "remove", "rm", "uninstall", "install", "submit", "send", "upload", "pay",

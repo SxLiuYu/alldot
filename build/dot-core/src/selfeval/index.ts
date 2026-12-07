@@ -74,11 +74,14 @@ const FAILURE_PATTERNS: ReadonlyArray<readonly [FailureKind, RegExp]> = [
 ];
 
 /**
- * 结算器写的汇总行（"有 3 步没成功（failed=2…）"）不是失败原因本身，
- * 计入会把真实原因淹掉，直接跳过。见 src/dispatch/settle.ts。
+ * 结算器写的汇总行不是失败原因本身，计入会把真实原因淹掉，直接跳过。
+ * 见 src/dispatch/settle.ts。B17 之后结算器的新 reason 以任务意图/错误原文开头，
+ * 不会被这里误伤；这里只挡旧模板头与恢复协议行，三类旧头都列全（施工单 2.2 第 3 条）：
+ * 「有 N 步没成功/致命失败」、「会话结束但一步都没做（no_steps）」、「一步都没成功」。
  * 恢复协议写的 "recovered: replayable, requeued" 同理：说明的是「已重排」，不是根因。
  */
-const AGGREGATE_REASON_RE = /^有 \d+ 步没成功|^recovered:/i;
+const AGGREGATE_REASON_RE =
+  /^有 \d+ 步没成功|^有 \d+ 步致命失败|^会话结束但一步都没做|^一步都没成功|^recovered:/i;
 
 const TOP_LIMIT = 5;
 

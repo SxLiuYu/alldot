@@ -72,6 +72,8 @@ export interface DelegationResult {
   timedOut: boolean;
   error: string | null;
   rawEvents?: unknown[];
+  /** 预检发现钩子没生效（eventCount=0 或钩子配置形状无效）；工头据此报 unavailable。 */
+  hookNotEffective?: boolean;
   /** 同一 delegationId 已成功收尾时，本次直接复用旧结果。 */
   reused?: boolean;
 }

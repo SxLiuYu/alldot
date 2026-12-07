@@ -9,6 +9,35 @@
 /** 六档。1 读、2 工作区内写、3 浏览器可逆、4 每次问、5 交人手、6 直接拒。 */
 export type Tier = 1 | 2 | 3 | 4 | 5 | 6;
 
+/** 四类敏感数据的键名（与 config.data_classes / 界面开关一一对应）。 */
+export type DataClass = "credential" | "browser_session" | "chat_db" | "trading_account";
+/** 每个开关的取值：ask = 第 4 档出卡；off = 第 6 档拒；allow = 显式放行。 */
+export type DataClassMode = "ask" | "off" | "allow";
+export type DataClasses = Record<DataClass, DataClassMode>;
+
+const DEFAULT_DATA_CLASSES: DataClasses = {
+  credential: "ask",
+  browser_session: "ask",
+  chat_db: "ask",
+  trading_account: "ask",
+};
+let moduleDataClasses: DataClasses = { ...DEFAULT_DATA_CLASSES };
+
+/** 设置模块级取值；缺省的键按 "ask"。测试之间要复位，别互相污染。 */
+export function setDataClasses(m: Partial<DataClasses> | null | undefined): void {
+  moduleDataClasses = {
+    credential: m?.credential ?? "ask",
+    browser_session: m?.browser_session ?? "ask",
+    chat_db: m?.chat_db ?? "ask",
+    trading_account: m?.trading_account ?? "ask",
+  };
+}
+
+/** 返回副本，外部改不到模块内部那份。 */
+export function getDataClasses(): DataClasses {
+  return { ...moduleDataClasses };
+}
+
 /** B.8 steps.side_effect 的三值。 */
 export type SideEffect = "safe" | "replayable" | "unknown";
 
@@ -47,6 +76,8 @@ export interface GateInput {
   protectedApps?: readonly string[];
   /** 浏览器动作是否可逆；false 视为提交类 4 档。 */
   reversible?: boolean;
+  /** 四类敏感数据的开关取值；不给按全 "ask"。 */
+  dataClasses?: DataClasses;
 }
 
 export interface TierVerdict {
@@ -61,6 +92,8 @@ export interface TierVerdict {
   judgeNeeded: boolean;
   /** exec 时附带命令判定细节。 */
   exec?: ExecVerdict;
+  /** A2 命中的敏感数据类别（credential / browser_session / chat_db / trading_account）。 */
+  dataClass?: string;
 }
 
 /** execArgVerdict 的结论。判不清时 refuseIfUnclear=true：4 档问不清就拒。 */

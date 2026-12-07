@@ -164,7 +164,11 @@ export async function createHarness(label, options = {}) {
       hookScript: HOOK_SCRIPT,
       fixturePath: FIXTURE_CLI,
       localAgent: options.localAgent,
+      // 验收命令等批准：测试默认 5 秒，避免 4 档验收命令在 harness 里卡
+      // DelegationManager 的默认 90000；要更长就传 managerApprovalWaitMs。
+      approvalWaitMs: options.managerApprovalWaitMs ?? 5_000,
       logger: () => {},
+      ...(options.probeSandbox === undefined ? {} : { probeSandbox: options.probeSandbox }),
     });
   }
 

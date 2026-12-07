@@ -30,6 +30,7 @@ import { readFileSync } from "node:fs";
 import {
   beginStep,
   computeSubjectKey,
+  StaleWriterError,
   appendEvent,
   endStep,
   findOpenApprovalBySubjectKey,
@@ -83,6 +84,7 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "wechat",
   "feishu",
   "email",
+  "exec",
 ]);
 /**
  * 返回给模型的正文上限（A.10：手的输出由我们的代码截短）。
@@ -179,10 +181,14 @@ export interface HandDeps {
   logger?: (level: "info" | "warn" | "error", message: string) => void;
   now?: () => Date;
   /**
-   * 少数「改了要马上生效」的配置项（目前只有自动同意档位）。
+   * 少数「改了要马上生效」的配置项（自动同意档位 + 四类数据开关）。
    * 没给就用 config 里那份启动快照（src/runtime/live-config.ts）。
+   * refreshDataClasses 在拼 GateInput 前调用，独立派发器进程不必等下一次 autoMax 判定才刷新。
    */
-  liveSettings?: { autoApproveMaxTier: () => number };
+  liveSettings?: {
+    autoApproveMaxTier: () => number;
+    refreshDataClasses?: () => void;
+  };
 }
 
 export interface HandApprovalFields {
@@ -206,6 +212,8 @@ export interface HandRequest {
   params?: Record<string, unknown>;
   /** 审批卡结构化展示字段；由调用方（如主动值班 coordinator）注入，手没消费就忽略。 */
   approval_detail?: HandApprovalFields;
+  /** 这个动作必须人工明确批准；runHandShell 会跳过自动同意。 */
+  forceManualApproval?: boolean;
 }
 
 export type HandCode =
@@ -219,12 +227,14 @@ export type HandCode =
   | "practice_root_missing"
   | "workspace_missing"
   | "denied"
+  | "read_only"
   | "human_required"
   | "awaiting_approval"
   | "bad_action"
   | "busy"
   | "human_took_over"
   | "captcha_handoff"
+  | "stale_run"
   | "failed";
 
 export type HandData = ListResult | MkdirResult | WriteResult | Record<string, unknown> | null;
@@ -314,6 +324,8 @@ export interface HandSpec<C = unknown> {
   gateInput(action: string, req: HandRequest, ctx: C): GateInput;
   /** 闸门判完后的最后修正；只用于补判档缺口（例如只读电脑动作）。 */
   adjustVerdict?(verdict: TierVerdict, action: string, req: HandRequest, ctx: C): TierVerdict;
+  /** 是否禁用自动同意（如飞书 create 必须真人点）。 */
+  forceManualApproval?(action: string, req: HandRequest, ctx: C): boolean;
   /** 主题键参数（同一动作重发必须得到同一个 key）。 */
   subjectParams(action: string, req: HandRequest, ctx: C): unknown;
   /** 快照目标；null = 不拍（例如只读）。抛错按 snapshot_failed 处理。 */
@@ -554,11 +566,16 @@ function acquireApproval<C>(
   // 这是一件**安全开关**，所以边界写死在代码里：
   //   · 上限最多到 4 档（配置里写 9 也只当 4）；
   //   · 5 档（身份/钱）与 6 档（危险/直接拒）永远不自动 —— 那两档本来就是「交还人手」；
+  //   · 四类敏感数据即使自动同意开到 4 档也必须出卡（verdict.dataClass 是 A2 打的标记）；
   //   · 每一次自动同意都落一条 approval_auto_approved 事件，账本里查得到是谁放的。
-  const autoMax = Math.min(
-    4,
-    Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
-  );
+  const autoMax = req.forceManualApproval === true ||
+    spec.forceManualApproval?.(action, req, ctx) === true ||
+    verdict.dataClass !== undefined
+    ? 0
+    : Math.min(
+        4,
+        Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
+      );
   if (autoMax > 0 && row.status === "pending" && verdict.tier <= autoMax) {
     try {
       decideApproval(deps.db, row.id, {
@@ -588,13 +605,28 @@ function acquireApproval<C>(
   return { mode: "wait", approvalId: row.id, created: true, row };
 }
 
+/** 单次调用可换的依赖：只让调用方（如 explore 只读代理）换判档，别的都沿用这只手自己的。 */
+export interface HandRunOverrides {
+  judge?: (input: GateInput) => TierVerdict;
+  /**
+   * 判档拒绝时回给模型的错误码。默认 `denied`（工人的硬失败，直接停）；
+   * explore 传 `read_only`：让模型知道「这只手在这个代理里不能用」，可以换只读方式再来。
+   */
+  denyCode?: HandCode;
+}
+
 /**
  * 跑一次手：A.4 的七步（差异面由 spec 提供）。
  * 任何异常都转成 `failed` 结果；动手之后的异常一定先把步骤标 failed 再返回：
  * 留一个 started 的步骤等恢复协议，比谎报成功好，但比当场标失败差。
  */
-export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: HandSpec<C>): Promise<HandOutcome> {
-  const judge = deps.judge ?? judgeTier;
+export async function runHandShell<C>(
+  deps: HandDeps,
+  req: HandRequest,
+  spec: HandSpec<C>,
+  overrides?: HandRunOverrides,
+): Promise<HandOutcome> {
+  const judge = overrides?.judge ?? deps.judge ?? judgeTier;
   const log = deps.logger ?? (() => {});
 
   // ── 1) 身份 ──────────────────────────────────────────────────────────────
@@ -649,6 +681,9 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
   if (invalid !== null) return refusal(invalid.code, invalid.text, { taskId: task.id });
 
   // ── 3) 闸门 ──────────────────────────────────────────────────────────────
+  // 判档前先触发四类数据开关的 20 秒重读，独立派发器进程拨开关后这一下就按新值判，
+  // 不用等 autoMax 阶段（判档之后）才刷新。网关进程 POST 已即时 setDataClasses，这里无害。
+  deps.liveSettings?.refreshDataClasses?.();
   const gateInput = spec.gateInput(action, req, ctx);
   if (spec.gateTool !== undefined && gateInput.tool !== spec.gateTool) {
     // 允许「账本工具名」与「闸门工具名」不同：clean_browser 记账用自己名字，
@@ -663,7 +698,7 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
 
   if (verdict.tier === 6 || verdict.handling === "deny") {
     log("warn", `${spec.toolName} ${action} 被闸门拒绝：${verdict.rule}`);
-    return refusal("denied", `拒绝执行：${verdict.reason}（规则 ${verdict.rule}）`, base);
+    return refusal(overrides?.denyCode ?? "denied", `拒绝执行：${verdict.reason}（规则 ${verdict.rule}）`, base);
   }
   if (verdict.tier === 5 || verdict.handling === "human") {
     log("warn", `${spec.toolName} ${action} 按第 5 档交还人手：${verdict.rule}`);
@@ -682,6 +717,8 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
   // 工人从头又做了一遍，账本里同一个 subject_key 出现两条 succeeded。
   // 方案第 1 步验收 4 要的是「不会悄悄从头再做一遍」，所以这里按账本拦住：
   // 只在本轮是恢复（run_epoch > 0）时生效，正常一轮里连点同一个按钮不受影响。
+  // 去重只认 succeeded；认领时记下的 epoch 若已落后（会话超时重排），由下面的
+  // beginStep fencing 拦成 stale_run，动作不会执行。
   if (task.run_epoch > 0) {
     const prior = findSucceededStepBySubjectKey(deps.db, task.id, subjectKey);
     if (prior !== null) {
@@ -804,7 +841,7 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
       const step = beginStep(deps.db, {
         task_id: task.id,
         milestone_id: task.milestone_id,
-        run_epoch: task.run_epoch,
+        run_epoch: identity?.runEpoch ?? task.run_epoch,
         kind: "tool",
         tool: spec.toolName,
         subject_key: subjectKey,
@@ -818,6 +855,9 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
       const message = (err as Error).message;
       log("error", `beginStep 失败：${message}`);
       if (approvalId !== null) markApprovalExecuted(deps.db, approvalId, false);
+      if (err instanceof StaleWriterError) {
+        return refusal("stale_run", `记账失败，动作没有执行：${message}`, { ...base, approvalId });
+      }
       return refusal("failed", `记账失败，动作没有执行：${message}`, { ...base, approvalId });
     }
 
@@ -836,6 +876,13 @@ export async function runHandShell<C>(deps: HandDeps, req: HandRequest, spec: Ha
             );
             snapshotRef = row.id;
             log("info", `已快照 ${target.label}（snapshot ${row.id}）`);
+          }
+        } else {
+          // 第 2 档承诺「先快照再放行」，但手声明快照目标不存在（例如 exec 改动面
+          // 事前不可知）：不拍快照。这个空快照要能在日志里看得见，否则会被当成正常拍过。
+          log("warn", `第 2 档动作的快照目标为 null：${spec.toolName}/${action} 不拍快照，只记账`);
+          if (spec.toolName === "exec") {
+            log("warn", `第 2 档 exec 没有逐文件快照目标，不拍快照`);
           }
         }
       } catch (err) {

@@ -6,9 +6,15 @@ import { join } from "node:path";
 
 import {
   beginStep,
+  closeOrphanedExecutingApprovals,
+  computeSubjectKey,
+  createApproval,
   createTask,
+  decideApproval,
   getStep,
   getTask,
+  listApprovals,
+  markApprovalExecuting,
   migrate,
   openLedger,
   recordSpend,
@@ -102,5 +108,89 @@ test("steps.parent_id 可持久化并进入行快照", () => {
     const event = f.db.prepare("SELECT payload_json FROM events WHERE type='step_started' AND task_id=? ORDER BY seq DESC LIMIT 1").get(f.task.id) as { payload_json: string };
     assert.ok(event);
     assert.match(event.payload_json, /parent_id/);
+  } finally { f.cleanup(); }
+});
+
+test("孤儿 failed 审批（orphaned_execution:）允许同 subject_key 重新出单", async () => {
+  const f = fixture();
+  try {
+    const args = { action: "submit" };
+    const subjectKey = computeSubjectKey(f.task.id, "logged_browser", { action: "submit", args });
+    const oldRow = createApproval(f.db, {
+      task_id: f.task.id, subject_key: subjectKey, tier: 4,
+      title: "旧单", detail: {},
+    });
+    const old = oldRow.approval.id;
+    f.db.prepare(
+      "UPDATE approvals SET status = 'failed', decision_note = ? WHERE id = ?",
+    ).run("orphaned_execution:unknown", old);
+
+    const call = {
+      taskId: f.task.id, tool: "logged_browser", action: "submit",
+      args, workspace: f.dir, approvalWaitMs: 0,
+    };
+    const result = await f.executor.execute(call);
+    assert.notEqual(result.decision, "rejected", "不该被终态审批挡回");
+    assert.ok(result.approvalId, "应产生新审批单");
+    assert.notEqual(result.approvalId, old, "必须是一张新单");
+    const rows = listApprovals(f.db, { task_id: f.task.id });
+    const fresh = rows.find((r) => r.id === result.approvalId);
+    assert.equal(fresh?.subject_key, subjectKey);
+    assert.equal(fresh?.status, "pending");
+  } finally { f.cleanup(); }
+});
+
+test("孤儿 sweep 关单后，同 subject_key 能重新出卡（走真 db，非手工 UPDATE）", async () => {
+  const f = fixture();
+  try {
+    const args = { action: "submit" };
+    const subjectKey = computeSubjectKey(f.task.id, "logged_browser", { action: "submit", args });
+    const { approval } = createApproval(f.db, {
+      task_id: f.task.id, subject_key: subjectKey, tier: 4,
+      title: "崩溃前的旧卡", detail: {}, now: new Date(Date.now() - 40 * 60_000),
+    });
+    const old = approval.id;
+    decideApproval(f.db, old, { decision: "approved", decidedBy: "cli" });
+    assert.equal(markApprovalExecuting(f.db, old), true);
+    // 把 executing_at 退回 40 分钟前，模拟进程崩在半路；锁表里没有 task:<id> 锁。
+    f.db.prepare("UPDATE approvals SET executing_at = ? WHERE id = ?").run(
+      new Date(Date.now() - 40 * 60_000).toISOString(), old,
+    );
+    const closed = closeOrphanedExecutingApprovals(f.db, new Date());
+    assert.deepEqual(closed, [old]);
+    assert.equal(listApprovals(f.db, { task_id: f.task.id }).find((r) => r.id === old)?.status, "failed");
+
+    const call = {
+      taskId: f.task.id, tool: "logged_browser", action: "submit",
+      args, workspace: f.dir, approvalWaitMs: 0,
+    };
+    const result = await f.executor.execute(call);
+    assert.notEqual(result.decision, "rejected", "孤儿单已关，不该永久挡住同动作");
+    assert.ok(result.approvalId, "应产生新审批单");
+    assert.notEqual(result.approvalId, old, "必须是新单，不能复用旧 executing 单");
+    const fresh = listApprovals(f.db, { task_id: f.task.id }).find((r) => r.id === result.approvalId);
+    assert.equal(fresh?.subject_key, subjectKey);
+    assert.equal(fresh?.status, "pending");
+  } finally { f.cleanup(); }
+});
+
+test("普通终态 failed 审批仍挡回同一动作", async () => {
+  const f = fixture();
+  try {
+    const args = { action: "submit" };
+    const subjectKey = computeSubjectKey(f.task.id, "logged_browser", { action: "submit", args });
+    const oldRow = createApproval(f.db, {
+      task_id: f.task.id, subject_key: subjectKey, tier: 4,
+      title: "旧单", detail: {},
+    });
+    const old = oldRow.approval.id;
+    f.db.prepare("UPDATE approvals SET status = 'failed', decision_note = ? WHERE id = ?").run("用户拒绝", old);
+    const call = {
+      taskId: f.task.id, tool: "logged_browser", action: "submit",
+      args, workspace: f.dir, approvalWaitMs: 0,
+    };
+    const result = await f.executor.execute(call);
+    assert.equal(result.decision, "rejected");
+    assert.equal(result.approvalId, old);
   } finally { f.cleanup(); }
 });

@@ -4,7 +4,9 @@
  * 这一层只做接线，不做业务：
  *   1. 跑 A.7 两条启动断言（只读 api.config，失败就抛，让 allbot 判定加载失败）
  *   2. 读配置：`<dotDir>/config.json` 打底，`plugins.entries.dot-core.config`（api.pluginConfig）
- *      覆盖其上——这样两个位置写都算数，不会「写进 allbot.json 却被静默忽略」
+ *      覆盖其上——这样两个位置写都算数，不会「写进 allbot.json 却被静默忽略」。
+ *      例外：notify / voice / mobile_access 只有 dot-bridge 读，源是
+ *      `~/.allbot/dot/config.json`，写进插件配置不会生效（加载时打 warn）。
  *   3. 打开账本并迁移；写心跳（keeper 的 fail-closed 判据，见 src/hands/heartbeat.ts）
  *   4. 接上：练习手 + 身份钩子、内置工具治理钩子、锚点钩子、gateway_start 恢复、桥路由
  *   5. gateway_start 起派发器（取活循环），gateway_stop 停（src/dispatch/）
@@ -16,7 +18,7 @@
  * build/dot-core/安装说明.md 里，由安装的人执行。
  */
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   migrate,
@@ -102,9 +104,15 @@ import { createRecallPluginTool, RECALL_TOOL_NAME, registerAnchorHook } from "./
 import { afterSettle, createZCodeForeman, Dispatcher } from "./src/dispatch/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatch/local-worker.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
-import { SourceEventStore } from "./src/proactive/source-event-store.ts";
+import {
+  ingestAgendaSource,
+  type IngestResult,
+} from "./src/agenda/ingest.ts";
+import { recoverAgenda, recoverAgendaSideEffects } from "./src/agenda/recovery.ts";
 import { createAgendaHandler } from "./src/agenda/coordinator.ts";
+import { cleanupExpiredAgendaArtifacts } from "./src/agenda/retention.ts";
 import type { PlannerConfig } from "./src/agenda/planner.ts";
+import type { FeishuHandLike } from "./src/agenda/feishu-calendar.ts";
 import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
@@ -112,7 +120,9 @@ import { createReplyService, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
 import { createLiveAutoApproveMaxTier } from "./src/runtime/live-config.ts";
+import { claimDispatcherLock, clearOwnedDispatcherLock } from "./src/runtime/dispatcher-lock.ts";
 import { proposeImprovementsWithReason, proposalsToday } from "./src/selfimprove/index.ts";
+import { runHealthCheck } from "./src/selfimprove/health.ts";
 import { deployReadyPatch, generatePatchForProposal } from "./src/selfimprove/pipeline.ts";
 import {
   registerHookCompat,
@@ -139,6 +149,10 @@ export interface DotCoreOptions {
   snapshotsRoot?: string;
   /** 心跳间隔毫秒；默认 60000，0 = 只写一次不设定时器（测试用）。 */
   heartbeatIntervalMs?: number;
+  /** 常驻清理间隔毫秒；默认 24 小时，测试可缩短。 */
+  retentionIntervalMs?: number;
+  /** 测试用：覆盖常驻清理每次调用的时钟（同日去重仍按真实日期）。 */
+  retentionNow?: () => number;
   /** 直接给配置对象（测试用；给了就不读文件，也不叠 pluginConfig）。 */
   config?: DotCoreConfig;
   /** 测试用：替掉邮箱探针，不启动 Python、不连接邮箱。 */
@@ -232,9 +246,17 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   });
   const configFile = opts.configPath ?? configPathIn(paths.dotDir);
   let config = opts.config ?? loadConfig(configFile, { missingOk: true });
-  if (opts.config === undefined && isPlainObject(api.pluginConfig) && Object.keys(api.pluginConfig).length > 0) {
+  const pluginConfig = api.pluginConfig;
+  if (opts.config === undefined && isPlainObject(pluginConfig) && Object.keys(pluginConfig).length > 0) {
+    const bridgeOnly = ["notify", "voice", "mobile_access"].filter((k) => k in pluginConfig);
+    if (bridgeOnly.length > 0) {
+      log(
+        "warn",
+        `插件配置里的 ${bridgeOnly.join(" / ")} 不会被 dot-bridge 读到；请写到 ~/.allbot/dot/config.json`,
+      );
+    }
     try {
-      config = parseConfig(api.pluginConfig, "plugins.entries.dot-core.config", config);
+      config = parseConfig(pluginConfig, "plugins.entries.dot-core.config", config);
       log("info", "配置：已叠加 plugins.entries.dot-core.config");
     } catch (err) {
       throw new Error(`plugins.entries.dot-core.config 不合法：${(err as Error).message}`);
@@ -255,6 +277,31 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     // 账本打不开＝没有唯一写入口＝不许跑（A.5）。静默降级会让手裸奔。
     throw new Error(`dot-core 账本打不开（${paths.ledgerPath}）：${(err as Error).message}`);
   }
+
+  // ── 2.6) 阶段 E：agenda 保留清理；失败只记日志，不影响主流程 ────────────
+  // 同日去重在 retention.ts 内按 last_cleanup_day 保证。生产由下面的常驻定时器
+  // 至少每 24 小时再调一次，进程活着时不会只在启动时清理一次。
+  const retentionSettings = {
+    rawBodyRetentionDays: config.proactive.agenda.rawBodyRetentionDays,
+    extractionRetentionDays: config.proactive.agenda.extractionRetentionDays,
+    keepRawBodyAfterSettle: config.proactive.agenda.keepRawBodyAfterSettle,
+  };
+  const retentionNow = opts.retentionNow ?? (() => Date.now());
+  const runRetention = (reason: string): void => {
+    try {
+      const report = cleanupExpiredAgendaArtifacts(db, retentionSettings, retentionNow);
+      if (report.deleted.length > 0 || report.errors.length > 0) {
+        log(
+          "info",
+          `agenda 保留清理（${reason}）：删除 ${report.deleted.length} 个 artifact，保护 ${report.skippedProtected.length} 个来源，错误 ${report.errors.length} 条`,
+        );
+      }
+      for (const error of report.errors) log("warn", `agenda 保留清理错误（${reason}）：${error}`);
+    } catch (err) {
+      log("warn", `agenda 保留清理失败（${reason}，不影响主流程）：${(err as Error).message}`);
+    }
+  };
+  runRetention("启动");
 
   // ── 2.5) 同进程两份 dot-core：常驻工作只给第一份 ─────────────────────────
   const isPrimary = claimPrimary(paths.ledgerPath);
@@ -356,7 +403,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     notify,
     snapshotsRoot,
     logger: log,
-    liveSettings: { autoApproveMaxTier: liveAutoApprove },
+    liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses },
   };
   const handTools: HandToolSpec[] = [];
   const addHand = (name: string, make: () => HandToolSpec): void => {
@@ -379,7 +426,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     name: FILES_TOOL_NAME,
     description: FILES_TOOL_DESCRIPTION,
     parameters: FILES_TOOL_PARAMETERS,
-    run: (req) => runFilesHand(handDeps, req),
+    run: (req, overrides) => runFilesHand(handDeps, req, overrides),
   }));
   // 命令手（2026-11-27）：工人的工具表里原来没有它，所以「写完跑测试」只能去点桌面开终端，
   // 16 步全耗在 desktop 上最后卡住。这里挂进来，带白名单与工作区 cwd，判档交给 judge。
@@ -387,7 +434,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     name: EXEC_TOOL_NAME,
     description: EXEC_TOOL_DESCRIPTION,
     parameters: EXEC_TOOL_PARAMETERS,
-    run: (req) => runExecHand(handDeps, req),
+    run: (req, overrides) => runExecHand(handDeps, req, overrides),
   }));
   addHand(DESKTOP_TOOL_NAME, () => {
     // 20 秒（MCP 客户端默认）在复杂屏幕上不够：真机账本里 Snapshot/Screenshot 连续超时把任务打死。
@@ -397,7 +444,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       name: DESKTOP_TOOL_NAME,
       description: DESKTOP_TOOL_DESCRIPTION,
       parameters: DESKTOP_TOOL_PARAMETERS,
-      run: (req) => hand.run(req),
+      run: (req, overrides) => hand.run(req, overrides),
     };
   });
   for (const [kind, name, description] of [
@@ -410,7 +457,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         name,
         description,
         parameters: BROWSER_TOOL_PARAMETERS,
-        run: (req) => hand.run(req),
+        run: (req, overrides) => hand.run(req, overrides),
       };
     });
   }
@@ -423,7 +470,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         name: WECHAT_TOOL_NAME,
         description: WECHAT_TOOL_DESCRIPTION,
         parameters: WECHAT_TOOL_PARAMETERS,
-        run: (req) => hand.run(req),
+        run: (req, overrides) => hand.run(req, overrides),
       };
     });
   }
@@ -440,12 +487,29 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         name: FEISHU_TOOL_NAME,
         description: FEISHU_TOOL_DESCRIPTION,
         parameters: FEISHU_TOOL_PARAMETERS,
-        run: (req) => hand.run(req),
+        run: (req, overrides) => hand.run(req, overrides),
       };
     });
   } else {
     log("warn", "飞书手没挂上：allbot.json 里没有 channels.feishu 的 appId/appSecret");
   }
+  // 阶段 C：对外暴露的飞书查重/建日程手（桥恢复与 agenda handler 共用）。
+  // agendaFeishuHand 由 addHand 惰性创建，这里封一层 FeishuHandLike；没凭据时是 undefined，
+  // 桥会如实回 feishu_check_unavailable，派发器不注入 agendaHandler。
+  const agendaFeishu: FeishuHandLike | undefined = agendaFeishuHand === undefined ? undefined : {
+    run: async (req) => {
+      const raw = req as Record<string, unknown>;
+      const out = await agendaFeishuHand!.run({
+        taskId: req.taskId,
+        action: req.action,
+        params: req.params,
+        toolCallId: typeof raw["toolCallId"] === "string" ? raw["toolCallId"] : "",
+        forceManualApproval: raw["forceManualApproval"] === true,
+        ...(req.approval_detail === undefined ? {} : { approval_detail: req.approval_detail }),
+      });
+      return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data, approvalId: out.approvalId };
+    },
+  };
 
   // 邮箱：没配置也挂上，调用时如实回「未配置」（与方案一致，不假装成功）。
   // 凭据只在 helper 子进程里读 ~/.allbot/dot/email.json，不进工人参数与账本。
@@ -455,7 +519,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       name: EMAIL_TOOL_NAME,
       description: EMAIL_TOOL_DESCRIPTION,
       parameters: EMAIL_TOOL_PARAMETERS,
-      run: (req) => hand.run(req),
+      run: (req, overrides) => hand.run(req, overrides),
     };
   });
 
@@ -507,6 +571,15 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       log("info", `清了 ${reapedCount} 条僵尸工人行（status=running 但超过 30 分钟没心跳）`);
     }
     const report = recover(db, { approvalTtlHours: config.approvals.ttl_hours });
+    if (config.proactive.agenda.enabled) {
+      const recovered = recoverAgenda(db);
+      if (recovered.createdTasks.length > 0 || recovered.needsReview.length > 0) {
+        log(
+          "warn",
+          `主动值班启动恢复：补建任务 ${recovered.createdTasks.length}，转人工提案 ${recovered.needsReview.length}`,
+        );
+      }
+    }
     log(
       "info",
       `恢复协议：${report.headline}（epoch+${report.runEpochBumped.length}，孤儿 ${report.orphans.length}，` +
@@ -556,6 +629,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       selfImproveConfig: config,
       // /settings 读写的就是 dot 自己的 config.json（用实际加载的那个路径，不是默认路径）
       configPath: configFile,
+      feishu: agendaFeishu,
       /**
        * 自我优化的最后一段：审批一落定就接着往下走，不用人再手动调函数
        * （2026-11-25 复核：applyProposal 全仓没有生产调用点，点「同意」什么也不会发生）。
@@ -650,6 +724,9 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         db,
         snapshotsRoot,
         hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
+        // 验收命令等批准的口径与本机工人一致（node -e / node --test 实测 4 档，
+        // 不等会把委派直接判失败并留孤儿审批单）。
+        approvalWaitMs: config.approvals.inline_wait_ms,
         logger: log,
       })
     : undefined;
@@ -668,7 +745,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         // 身份表在、而这次 toolCallId 没登记过 → 一律 refusal("identity_missing")。
         // 工人不是宿主会话、不触发 before_tool_call 钩子，所以由工人在每次调用前
         // 自己补登记（local-worker.ts runLoop 里的 identityTable.remember）。
-        handDeps: { notify, snapshotsRoot, identity, liveSettings: { autoApproveMaxTier: liveAutoApprove } },
+        handDeps: { notify, snapshotsRoot, identity, liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses } },
         extraHands: handTools,
         // dot_recall 进工人的工具表（读账本，不落步骤）；系统提示词里会给一句用法。
         enableRecall: true,
@@ -765,6 +842,28 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     }
   };
 
+  // ── 自我优化：部署后健康回看（每天最多一次，只出卡不回滚）────────────────
+  // 与提案共用结算后的时机，但完全独立：不动 lastProposeAt 的语义。
+  let lastHealthAt = 0;
+  const healthAfterSettle = (): void => {
+    if (config.self_improve.enabled !== true) return;
+    if (Date.now() - lastHealthAt < 24 * 60 * 60 * 1000) return;
+    lastHealthAt = Date.now();
+    try {
+      const out = runHealthCheck(db, { logger: log });
+      if (out.due) log("info", `自我优化健康回看：${out.detail}`);
+    } catch (err) {
+      log("warn", `自我优化健康回看失败：${(err as Error).message}`);
+    }
+  };
+
+  const agendaRecovery = agendaFeishu === undefined || !config.proactive.agenda.enabled
+    ? undefined
+    : () => recoverAgendaSideEffects(db, {
+        feishu: agendaFeishu,
+        markExecutingUncertain: true,
+      });
+
   const dispatch = new Dispatcher({
     db,
     config,
@@ -775,7 +874,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     lockKey: paths.ledgerPath,
     runtime: subagent === undefined ? undefined : { subagent },
     logger: log,
-    agendaHandler: config.proactive.agenda.enabled && agendaFeishuHand !== undefined
+    agendaHandler: config.proactive.agenda.enabled && agendaFeishu !== undefined
       ? createAgendaHandler({
           deps: {
             db,
@@ -788,25 +887,21 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
               ignoreCategories: config.proactive.agenda.ignoreCategories,
               minorOverlapPolicy: config.proactive.agenda.minorOverlapPolicy,
               minorOverlapMinutes: config.proactive.agenda.minorOverlapMinutes,
+              maxExtractionsPerSource: config.proactive.agenda.maxExtractionsPerSource,
+              maxDailyExtractions: config.proactive.agenda.maxDailyExtractions,
+              retryBaseDelayMs: config.proactive.agenda.retryBaseDelayMs,
+              extractionTimeoutMs: config.proactive.agenda.extractionTimeoutMs,
+              rawBodyRetentionDays: config.proactive.agenda.rawBodyRetentionDays,
+              extractionRetentionDays: config.proactive.agenda.extractionRetentionDays,
+              keepRawBodyAfterSettle: config.proactive.agenda.keepRawBodyAfterSettle,
               autoCreate: false,
-            } satisfies PlannerConfig,
-          },
-          feishu: {
-            run: async (req) => {
-              const raw = req as Record<string, unknown>;
-              const out = await agendaFeishuHand!.run({
-                taskId: req.taskId,
-                action: req.action,
-                params: req.params,
-                toolCallId: typeof raw["toolCallId"] === "string" ? raw["toolCallId"] : "",
-                ...(req.approval_detail === undefined ? {} : { approval_detail: req.approval_detail }),
-              });
-              return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data };
             },
           },
+          feishu: agendaFeishu,
           identity: identity,
         })
       : undefined,
+    recoverAgendaSideEffects: agendaRecovery,
     afterSettle: async (input) => {
       const report = await afterSettle(
         {
@@ -822,11 +917,35 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         input,
       );
       await proposeAfterSettle(input.taskId);
+      healthAfterSettle();
       return report;
     },
   });
   dispatch.start();
   registerHookCompat(api, "gateway_start", () => dispatch.start(), "dot-core.dispatch.start");
+
+  // 网关派发器也写 dispatcher.lock（2026-12-08 复核 B1）：CLI `dispatch` 的
+  // residentDispatcherOf 只认这把锁；以前只有 serve() 写，网关正常在跑时磁盘无锁，
+  // `dispatch` 一律报错退出 2。现在网关进程开着派发器时写同一把锁，CLI 能认出它。
+  // 读写/判活口径统一走 runtime/dispatcher-lock.ts（复核 B4/B3）：死锁视为无锁照常
+  // 覆盖；删除只认 owner+pid，不误删 serve() 或别的进程。
+  const gatewayLockPath = join(dirname(paths.ledgerPath), "dispatcher.lock");
+  const markGatewayDispatcher = () => {
+    if (!config.dispatch.enabled || subagent === undefined) return;
+    try {
+      claimDispatcherLock(gatewayLockPath, {
+        pid: process.pid,
+        owner: "gateway",
+        ledgerPath: paths.ledgerPath,
+      });
+    } catch { /* 写锁失败不影响网关本身；CLI 会按没锁处理 */ }
+  };
+  const clearGatewayDispatcher = () => {
+    try { clearOwnedDispatcherLock(gatewayLockPath, "gateway", process.pid); }
+    catch { /* 锁不在或坏形状，无需删 */ }
+  };
+  markGatewayDispatcher();
+  registerHookCompat(api, "gateway_start", () => markGatewayDispatcher(), "dot-core.dispatch.lock");
 
   // ── 主动监控：默认关；开了才轮询触发器（含 email）───────────────────────
   // 2026-12-01 之前 ProactiveMonitor 是死代码（没有任何生产构造/start 调用），
@@ -837,44 +956,44 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   let proactiveMonitor: ProactiveMonitor | undefined;
   if (config.proactive.enabled) {
     const runEmail = opts.proactiveEmailRunner ?? createEmailRunner();
-    const sourceEvents = config.proactive.agenda.enabled ? new SourceEventStore(db) : undefined;
-    const savedEventIds = new Map<string, string>();
     const monitor = new ProactiveMonitor(
       async (trigger, events) => {
         const isAgenda = config.proactive.agenda.enabled && trigger.agenda?.enabled === true;
-        const sourceId = events?.[0] === undefined ? undefined : savedEventIds.get(events[0].sourceKey);
-        if (isAgenda && sourceId === undefined) return; // 事件没保存成功就不建 agenda 任务
+        if (isAgenda) {
+          // 阶段 B：来源任务已由 onSourceEvent → ingestAgendaSource 在同事务建好。
+          // ingest 成功即成功；onTrigger 不再按 sourceKey 做全局去重守卫，
+          // 否则同一来源多次事件会互相吞掉。非 agenda 模板路径保持旧行为。
+          log("info", `主动监控触发器 ${trigger.name} 的来源任务已由 ingest 建好，跳过模板建任务`);
+          return;
+        }
         try {
           const row = createTask(db, {
-            intent: isAgenda ? `主动值班：${trigger.name}` : trigger.taskTemplate,
-            declared: isAgenda
-              ? { kind: "agenda", source_event_id: sourceId, proposal_id: "" }
-              : { proactive: true, trigger_id: trigger.id, trigger_type: trigger.type },
+            intent: trigger.taskTemplate,
+            declared: { proactive: true, trigger_id: trigger.id, trigger_type: trigger.type },
             source: "proactive",
             source_ref: { via: "proactive", trigger: trigger.name },
           });
           log("info", `主动监控触发器 ${trigger.name} 建了任务 ${row.id}`);
         } catch (err) {
-          log("warn", `主动监控触发器 ${trigger.name} 建任务失败：${(err as Error).message}`);
+          // 建任务失败必须抛：监控要在事件落盘且任务建出后才推进 UID/网页基线。
+          throw err;
         }
       },
       join(paths.dotDir, "triggers.json"),
       {
         webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
-        onSourceEvent: sourceEvents === undefined ? undefined : async (event) => {
+        onSourceEvent: config.proactive.agenda.enabled ? async (event) => {
           // 触发器没开 agenda 就只走旧模板路径，不保存来源事件。
           const trigger = monitor.list().find((t) => t.id === event.triggerId);
           if (trigger?.agenda?.enabled !== true) return;
-          try {
-            const saved = sourceEvents.record(event);
-            savedEventIds.set(event.sourceKey, saved.event.id);
-            log("info", `来源事件 ${saved.event.id} ${saved.isNew ? "已记录" : "重复跳过"}`);
-          } catch (err) {
-            log("warn", `来源事件保存失败：${(err as Error).message}`);
-          }
-        },
+          // 来源保存 + agenda 任务创建 + dispatched 是同一个事务；失败必须抛，
+          // ProactiveMonitor 才不会推进 UID / 网页游标。
+          const saved: IngestResult = ingestAgendaSource(db, event);
+          log("info", `来源事件 ${saved.sourceId} ${saved.isNew ? "已记录并派发" : "重复跳过"}，任务 ${saved.taskId}`);
+        } : undefined,
         fetchEmailBody: async (uid) => {
-          const out = await runEmail("read", { uid });
+          // 监控取正文不能标已读：用户还没处理，未读状态必须先留着。
+          const out = await runEmail("read", { uid, peek: true });
           if (out.ok !== true || typeof out["body"] !== "string") throw new Error("邮箱原文读取失败");
           return out["body"] as string;
         },
@@ -981,11 +1100,16 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       }, 5 * 60 * 1000)
     : undefined;
   (tightTimer as { unref?: () => void } | undefined)?.unref?.();
+  const retentionTimer = isPrimary
+    ? setInterval(() => runRetention("定时"), opts.retentionIntervalMs ?? 24 * 60 * 60 * 1000)
+    : undefined;
+  (retentionTimer as { unref?: () => void } | undefined)?.unref?.();
   const stopChannel = registerHookCompat(
     api,
     "gateway_stop",
     async () => {
       dispatch.stop();
+      clearGatewayDispatcher();
       if (zcodeForeman !== undefined) await zcodeForeman.close();
     },
     "dot-core.dispatch.stop",
@@ -1008,8 +1132,10 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     dispatch,
     stop: () => {
       dispatch.stop();
+      clearGatewayDispatcher();
       proactiveMonitor?.stop();
       heartbeat.stop();
+      if (retentionTimer !== undefined) clearInterval(retentionTimer);
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
       if (sweepBoot !== undefined) clearTimeout(sweepBoot);
       if (tightTimer !== undefined) clearInterval(tightTimer);

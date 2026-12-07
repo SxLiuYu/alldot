@@ -31,7 +31,7 @@ import {
 import { makeTempDb, createTask } from "../ledger/test-helpers.ts";
 import { defaultConfig } from "../config.ts";
 import { IdentityTable } from "./identity.ts";
-import { runPracticeHand, type HandDeps } from "./hand.ts";
+import { runHandShell, runPracticeHand, type HandDeps, type HandSpec } from "./hand.ts";
 import { readTextFileForCheck } from "./practice.ts";
 import { existsSync as exists, readdirSync, readFileSync } from "node:fs";
 
@@ -471,6 +471,111 @@ test("第 2 档先快照：覆盖前把旧内容复制到 snapshots 根，并落
     assert.equal(readFileSync(latest.ref, "utf8"), "旧内容");
 
     assert.ok(readdirSync(snapshotsRoot).includes(taskId));
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ── 认领 epoch 的 fencing：旧 run 不许在新 epoch 里动手 ──────────────────────
+
+function spyHandSpec(actSpy: () => void): HandSpec<Record<string, never>> {
+  return {
+    toolName: "practice",
+    normalize: () => "write",
+    badActionText: "只支持 write",
+    prepare: () => ({ ok: true, ctx: {} }),
+    gateInput: () => ({
+      tool: "practice",
+      action: "write",
+      args: { path: "fence.txt" },
+      target: "fence.txt",
+      workspace: ".",
+      inWorkspace: true,
+    }),
+    subjectParams: () => ({ action: "write", path: "fence.txt" }),
+    snapshotTarget: () => null,
+    act: () => {
+      actSpy();
+      return { data: {}, summary: "写好了" };
+    },
+  };
+}
+
+function allowJudge(): HandDeps["judge"] {
+  return () => ({
+    tier: 1,
+    reason: "测试注入：放行",
+    rule: "test_allow",
+    handling: "allow",
+    sideEffect: "replayable",
+    judgeNeeded: false,
+  });
+}
+
+test("旧 epoch 认领的动作：stale_run，不调 act、不落步骤、目标文件没写", async () => {
+  const f = makeFixture({ judge: allowJudge() });
+  try {
+    // 认领时 epoch 0，任务现场已 epoch 1（超时重排后的新会话）
+    const taskId = createTask(f.deps.db, { intent: "旧会话的活", state: "running", run_epoch: 1 });
+    const table = new IdentityTable();
+    f.deps.identity = table;
+    table.remember("call-stale", { sessionKey: `task:${taskId}`, taskId, runEpoch: 0 });
+
+    let actCalls = 0;
+    const spec = spyHandSpec(() => { actCalls += 1; });
+    const out = await runHandShell(f.deps, { action: "write", toolCallId: "call-stale" }, spec);
+    assert.equal(out.code, "stale_run");
+    assert.equal(out.ok, false);
+    assert.match(out.text, /记账失败，动作没有执行/);
+    assert.equal(actCalls, 0);
+    assert.equal(listSteps(f.deps.db, taskId).length, 0);
+    assert.equal(existsSync(join(f.root, "fence.txt")), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("身份表不带 runEpoch 时回落现场 epoch；已有 succeeded 仍走 3.6 的不重做", async () => {
+  const f = makeFixture({ judge: allowJudge() });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "重排后的活", state: "running", run_epoch: 0 });
+    const table = new IdentityTable();
+    f.deps.identity = table;
+    let actCalls = 0;
+    const spec = spyHandSpec(() => { actCalls += 1; });
+
+    table.remember("call-first", { sessionKey: `task:${taskId}`, taskId });
+    const first = await runHandShell(f.deps, { action: "write", toolCallId: "call-first" }, spec);
+    assert.equal(first.code, "ok", first.text);
+    assert.equal(actCalls, 1);
+    assert.equal(listSteps(f.deps.db, taskId).length, 1);
+
+    // 同 subject_key 已有 succeeded，且现场 epoch > 0：3.6 短路，不是 stale_run
+    f.deps.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    table.remember("call-second", { sessionKey: `task:${taskId}`, taskId });
+    const second = await runHandShell(f.deps, { action: "write", toolCallId: "call-second" }, spec);
+    assert.equal(second.code, "ok");
+    assert.match(second.text, /没有重做/);
+    assert.equal(actCalls, 1, "3.6 短路不会再调 act");
+    assert.equal(listSteps(f.deps.db, taskId).length, 2, "只多一条 skipped 步骤");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("身份表不带 runEpoch、现场 epoch 0：正常执行成功（兼容回归）", async () => {
+  const f = makeFixture({ judge: allowJudge() });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "正常一轮", state: "running", run_epoch: 0 });
+    const table = new IdentityTable();
+    f.deps.identity = table;
+    table.remember("call-normal", { sessionKey: `task:${taskId}`, taskId });
+    let actCalls = 0;
+    const spec = spyHandSpec(() => { actCalls += 1; });
+    const out = await runHandShell(f.deps, { action: "write", toolCallId: "call-normal" }, spec);
+    assert.equal(out.code, "ok", out.text);
+    assert.equal(actCalls, 1);
+    assert.equal(listSteps(f.deps.db, taskId).length, 1);
   } finally {
     f.cleanup();
   }

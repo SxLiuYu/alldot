@@ -1,12 +1,15 @@
 /** 里程碑委派契约、ZCode/本地同构收尾与审批后续跑。 */
 
-import { existsSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   appendEvent,
   beginStep,
   computeSubjectKey,
+  createMilestone,
+  createTask,
   endStep,
   findSucceededStepBySubjectKey,
   getApproval,
@@ -14,17 +17,20 @@ import {
   getTask,
   listApprovals,
   listSteps,
+  migrate,
+  openLedger,
   putArtifact,
   recordSpend,
   updateMilestone,
   type LedgerDb,
   type StepRow,
 } from "../../ledger/index.ts";
-import type { ExecutionResult, GovernedExecutor } from "../../runtime/execution.ts";
+import { GovernedExecutor, type ExecutionResult } from "../../runtime/execution.ts";
 import { ProcessExecutionAdapter } from "../../runtime/process-adapter.ts";
 import { LocalFileAdapter } from "../../runtime/fake-adapters.ts";
-import type { ZCodeBridge } from "./bridge.ts";
-import { ZCodeProcessManager, type ZCodeRunResult } from "./runner.ts";
+import { ApprovalService } from "../../runtime/approval-service.ts";
+import { ZCodeBridge } from "./bridge.ts";
+import { ZCodeProcessManager, hookConfigEffective, type ZCodeRunResult } from "./runner.ts";
 import type {
   DelegationContract,
   DelegationResult,
@@ -34,10 +40,100 @@ import type {
 
 const SUMMARY_LIMIT = 300;
 
+/**
+ * 钩子探测的结论：探针没确认钩子生效就标 hookNotEffective，让工头回 unavailable。
+ * 施工单第一组验收 3/4/6：形状自检失败、eventCount<1、超时、预检异常都在此列。
+ */
+export interface HookProbeResult {
+  /** 探针确认钩子生效：可以继续真委派。 */
+  ok: boolean;
+  /** 探针没确认钩子生效：工头必须回 unavailable，不许静默跑完。 */
+  hookNotEffective?: boolean;
+  reason?: string;
+}
+
 export interface LocalAgentContext {
   contract: DelegationContract;
   sessionKey: string;
   execute: (action: NonNullable<DelegationContract["localActions"]>[number]) => Promise<ExecutionResult>;
+}
+
+/**
+ * 钩子探测的隔离沙箱。探针任务/步骤/事件/花费全部落在这套临时账本里，
+ * 委派结束后整体销毁，生产账本不留一条假任务（复核价值 B1/B2、N5/N7）。
+ * 测试可注入自己的沙箱以断言探针落点和清理动作。
+ *
+ * 工作区也隔离（价值 blocking 1）：探针 prompt 只是「请别改文件」，模型未必照做。
+ * 若探针在真 contract.workspace 上跑，模型一次写动作产生的 tier-2 快照会落进
+ * snapshotsRoot=临时目录，随 close() 一起删掉，用户拿不到回滚副本；写动作本身
+ * 却已经落在真工作区上。现在探针工作区是临时目录，钩子判档、桥记账、快照链路
+ * 全部照常走真代码，只是不碰用户文件。
+ */
+export interface ProbeSandbox {
+  db: LedgerDb;
+  bridge: ZCodeBridge;
+  executor: GovernedExecutor;
+  /** 探针任务 Id，沙箱内唯一；生产账本永不出现。 */
+  probeTaskId: string;
+  probeMilestoneId: string;
+  snapshotsRoot: string;
+  /** 探针专用工作区：临时目录，探针期间模型的所有动作都落在这里。 */
+  probeWorkspace: string;
+  /** 探针在 probeWorkspace 内允许动的范围；沿用契约的相对形状但重新落根。 */
+  probeAllowedPaths: string[];
+  close: () => Promise<void>;
+}
+
+export type ProbeSandboxFactory = (runId: string) => Promise<ProbeSandbox>;
+
+/**
+ * 把契约声明的范围重新落根到探针工作区：探针不需要也不允许碰真工作区的任何路径。
+ * 绝对路径一律换成「探针工作区里的同名末段」，相对路径照原样 resolve 到新根。
+ */
+function rebaseAllowedPaths(workspace: string, allowedPaths: string[], probeWorkspace: string): string[] {
+  return allowedPaths.map((p) => (isAbsolute(p) ? join(probeWorkspace, basename(p)) : resolve(probeWorkspace, p)))
+    .map((abs) => (inside(probeWorkspace, abs) ? abs : probeWorkspace));
+}
+
+/**
+ * 默认沙箱：在 os.tmpdir() 下建独立 SQLite 账本 + 独立 loopback 桥 + 独立 executor。
+ * 桥监听 127.0.0.1:0，钩子 URL 指向它，行为与生产桥一致（同一 judge/gate/executor）。
+ */
+export async function createDefaultProbeSandbox(runId: string): Promise<ProbeSandbox> {
+  const dir = mkdtempSync(join(tmpdir(), "alldot-zcode-probe-"));
+  // 同 delegationId 重入时 runId 相同；探针 id 再带随机后缀（价值 B2），
+  // 即使沙箱意外复用也不会撞 UNIQUE。
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const db = openLedger(join(dir, "probe.db"));
+  migrate(db);
+  const snapshotsRoot = join(dir, "snapshots");
+  // 探针工作区必须是新空目录：模型若违背 prompt 写了文件，也只落在这。
+  const probeWorkspace = join(dir, "workspace");
+  mkdirSync(probeWorkspace, { recursive: true });
+  const executor = new GovernedExecutor(db, {
+    snapshotsRoot,
+    approvalService: new ApprovalService(db, { inlineWaitMs: 0 }),
+    workerId: `zcode-probe:${runId}`,
+  });
+  executor.registerAdapter(new ProcessExecutionAdapter());
+  executor.registerAdapter(new LocalFileAdapter(), ["read"]);
+  const bridge = new ZCodeBridge({ db, executor, approvalWaitMs: 0 });
+  await bridge.start();
+  return {
+    db,
+    bridge,
+    executor,
+    probeTaskId: `task_probe_${runId}_${suffix}`,
+    probeMilestoneId: `ms_probe_${runId}_${suffix}`,
+    snapshotsRoot,
+    probeWorkspace,
+    probeAllowedPaths: [probeWorkspace],
+    close: async () => {
+      await bridge.close();
+      try { db.close(); } catch { /* 已关就算了 */ }
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清不掉不阻断 */ }
+    },
+  };
 }
 
 export type LocalAgent = (context: LocalAgentContext) => Promise<ZCodeStructuredFinish>;
@@ -54,6 +150,13 @@ export interface DelegationManagerOptions {
   localAgent?: LocalAgent;
   runner?: ZCodeProcessManager;
   logger?: (line: string) => void;
+  /** 探针沙箱工厂；默认在临时账本+独立桥里跑，生产账本零残留。测试可注入断言。 */
+  probeSandbox?: ProbeSandboxFactory;
+  /**
+   * 验收命令等批准的最长毫秒数；不传按 90000（config.approvals.inline_wait_ms 的线上实测值）。
+   * 只管验收命令，local-subagent 回退路径的每次工具调用恒为 0（见 runLocal 里的注释）。
+   */
+  approvalWaitMs?: number;
 }
 
 export interface DelegateOptions {
@@ -65,6 +168,11 @@ export interface DelegateOptions {
   fixtureActionsPath?: string | null;
   fixtureStatePath?: string | null;
   timeoutMs?: number;
+  /** 真机前置探测：先跑一次必然产生 tool_decision 的良性调用，钩子没生效就拒绝委派。opt-in。 */
+  probe?: boolean;
+  probeTimeoutMs?: number;
+  /** 负向测试用：写盘前把钩子配置改成无效形状，验证探测能拦住而不是静默跑完。 */
+  corruptConfig?: (config: unknown) => void;
 }
 
 function inside(root: string, target: string): boolean {
@@ -200,7 +308,7 @@ export class DelegationManager {
       result = await this.runZcode(contract, options, runId, beforeSeq, sessionKey);
       const noNewSteps = maxStepSeq(this.options.db, contract.taskId) === beforeSeq;
       const waitingApproval = getTask(this.options.db, contract.taskId)?.state === "awaiting_approval";
-      if (!result.ok && noNewSteps && !waitingApproval && prefer === "auto") {
+      if (!result.ok && !result.hookNotEffective && noNewSteps && !waitingApproval && prefer === "auto") {
         this.options.logger?.(`ZCode 未能启动，降级本地子助手：${result.error ?? "unknown"}`);
         appendEvent(this.options.db, {
           task_id: contract.taskId,
@@ -242,6 +350,120 @@ export class DelegationManager {
     }
   }
 
+  /**
+   * 真机前置探测：起一次良性 ZCode 调用，断言 bridge 真的收到钩子。
+   *
+   * 第 3 轮复核（价值 B1/B2、N5/N7）改为**独立临时账本沙箱**：探针任务、步骤、事件、
+   * 花费全落临时库，委派结束即销毁。生产账本零条假任务，也不会再出现同 delegationId
+   * 重入时 createTask 的 UNIQUE 冲突（沙箱每次新建、id 带 runId+随机后缀）。
+   * 本轮（价值 blocking 2）：eventCount<1 / 超时 / 预检异常从「探测未遂继续跑」改成判
+   * hookNotEffective 并让工头回 unavailable；fixture 豁免。
+   */
+  private async verifyHook(
+    contract: DelegationContract,
+    options: DelegateOptions,
+    runId: string,
+  ): Promise<HookProbeResult> {
+    if (!options.probe || this.options.capability.runtime === "fixture") return { ok: true };
+    const task = getTask(this.options.db, contract.taskId);
+    if (task === null) return { ok: false, hookNotEffective: true, reason: "hook_not_effective: 探针找不到任务（task_not_found）" };
+
+    const factory = this.options.probeSandbox ?? createDefaultProbeSandbox;
+    let sandbox: ProbeSandbox;
+    try {
+      sandbox = await factory(runId);
+    } catch (error) {
+      return { ok: false, hookNotEffective: true, reason: `hook_not_effective: 探针沙箱启动失败 ${(error as Error).message}` };
+    }
+    try {
+      const { db, bridge, probeTaskId, probeMilestoneId, probeWorkspace, probeAllowedPaths } = sandbox;
+      // 探针工作区来自沙箱（临时目录），不是真契约工作区：模型违背 prompt 写文件也只落临时目录，
+      // 快照随之留在沙箱内被 close() 清掉，用户文件与回滚副本都不受影响（价值 blocking 1）。
+      const probePaths = probeAllowedPaths ?? rebaseAllowedPaths(contract.workspace, contract.allowedPaths, probeWorkspace);
+      // 沙箱内建探针任务：id 带 runId + 随机后缀，同 delegationId 重入时不会撞 UNIQUE
+      // （价值 B2）。预算不设：假任务不需要 budget 事件（N7）。
+      createTask(db, {
+        id: probeTaskId,
+        intent: "一次性钩子自检（独立临时账本，委派结束时销毁）",
+        source: "zcode-hook-probe",
+        state: "running",
+        declared: { workspace: probeWorkspace },
+        budget_tokens: null,
+      });
+      createMilestone(db, {
+        id: probeMilestoneId,
+        task_id: probeTaskId,
+        seq: 1,
+        title: "钩子自检",
+        done_when: "非验收用",
+        state: "active",
+      });
+      const probeContract: DelegationContract = {
+        ...contract,
+        taskId: probeTaskId,
+        milestoneId: probeMilestoneId,
+        workspace: probeWorkspace,
+        allowedPaths: probePaths,
+        sessionKey: `zcode-probe:${runId}`,
+      };
+      const probeId = `${runId}_probe`;
+      const registered = bridge.registerRun(probeContract, {
+        runId: probeId,
+        epoch: 0,
+        workerId: `zcode:${probeId}`,
+      });
+      let configWritten: unknown = null;
+      const run = await this.runner.run({
+        db,
+        bridge,
+        capability: this.options.capability,
+        contract: probeContract,
+        registered,
+        epoch: 0,
+        runtimeDir: this.options.runtimeDir,
+        hookScript: this.options.hookScript,
+        realHome: this.options.realHome,
+        timeoutMs: options.probeTimeoutMs ?? 20_000,
+        promptOverride: [
+          "这是一次钩子自检。只执行下面一个动作，不要做别的，也不要修改任何文件：",
+          '用 Bash 工具执行 `node -e "process.stdout.write(\'alldot-hook-probe\')"`。',
+          "执行完直接输出：{\"summary\":\"probe\",\"files\":[],\"tests\":[],\"cost\":{\"tokens\":0}}",
+        ].join("\n"),
+        onConfig: (config) => {
+          options.corruptConfig?.(config);
+          configWritten = JSON.parse(JSON.stringify(config));
+        },
+      });
+      const shape = hookConfigEffective(configWritten);
+      if (!shape.ok) return { ok: false, hookNotEffective: true, reason: shape.reason };
+      // 施工单第一组验收 3/4/6（价值 blocking 2）：eventCount<1 / 超时 / 预检异常一律判
+      // hookNotEffective，让工头回 unavailable，不允许在无 alldot 钩子记账/判档下继续真委派。
+      // 上两轮把它降级成「探测未遂继续跑」的理由是「模型可能合法地零工具调用」——探针 prompt
+      // 已经指定了一个确定的 node -e 动作，零工具调用在这个上下文里就是钩子链路没通；分不清
+      // 就按 fail-closed 走，回落到本机工人比在无闸门下跑编码任务安全。
+      if (run.timedOut) {
+        return {
+          ok: false,
+          hookNotEffective: true,
+          reason: `hook_not_effective: 探针超时（${options.probeTimeoutMs ?? 20_000}ms），钩子链路未确认`,
+        };
+      }
+      if (run.eventCount < 1) {
+        return {
+          ok: false,
+          hookNotEffective: true,
+          reason: `hook_not_effective: 探针 eventCount=${run.eventCount}（指定动作未产生钩子事件，钩子未生效或模型未调工具）`,
+        };
+      }
+      return { ok: true };
+    } catch (error) {
+      // 预检异常同样 fail-closed：沙箱起不来 / 桥收不到，都不能证明钩子生效。
+      return { ok: false, hookNotEffective: true, reason: `hook_not_effective: 预检异常 ${(error as Error).message}` };
+    } finally {
+      await sandbox.close();
+    }
+  }
+
   private async runZcode(
     contract: DelegationContract,
     options: DelegateOptions,
@@ -251,6 +473,12 @@ export class DelegationManager {
   ): Promise<DelegationResult> {
     const task = getTask(this.options.db, contract.taskId);
     if (task === null) throw new Error("task_not_found");
+    const probe = await this.verifyHook(contract, options, runId);
+    if (!probe.ok && probe.hookNotEffective === true) {
+      // 钩子没生效（形状自检失败 / eventCount<1 / 超时 / 预检异常）：工头据此回 unavailable，
+      // 不静默跑完（施工单第一组验收 4，价值 blocking 2）。
+      return this.failureResult(contract, runId, null, beforeSeq, probe.reason ?? "hook_not_effective", undefined, "zcode", true);
+    }
     this.recordSkills(contract, sessionKey, task.run_epoch);
     const registered = this.options.bridge.registerRun(contract, {
       runId,
@@ -385,6 +613,10 @@ export class DelegationManager {
         args,
         target: action.target,
         workspace: contract.workspace,
+        // 这里**故意**是 0，不是漏写：local-subagent 回退路径的每次工具调用都不等批准。
+        // 与 runAcceptance（验收命令）等 90 秒正好相反，原因是子代理一个任务要调很多次工具，
+        // 每次都最多卡 90 秒，任务会被审批切成几十段、谁也说不清卡在哪一步。
+        // 需要人批的动作在这里直接返回「等批准」，由上层把任务挂起或让用户看到那张卡。
         approvalWaitMs: 0,
       });
       executed.push(result);
@@ -443,7 +675,10 @@ export class DelegationManager {
         workspace: contract.workspace,
         inWorkspace: true,
         externalCallId: `acceptance:${runId}:${index}`,
-        approvalWaitMs: 0,
+        // 验收命令必须等批准：node -e / node --test 实测都落 4 档，
+        // 原来写 0 会立刻拿到「等批准」把委派判成 failed，还在账本留一张孤儿审批单。
+        // 口径与本机工人一致，取 config.approvals.inline_wait_ms（线上实测 90000）。
+        approvalWaitMs: this.options.approvalWaitMs ?? 90_000,
       });
       if (result.stepId) stepIds.push(result.stepId);
       tests.push({ command, ok: result.ok, output: result.text.slice(0, 4000) });
@@ -468,6 +703,9 @@ export class DelegationManager {
     },
     sessionKey: string,
   ): Promise<DelegationResult> {
+    // 委派收口：注销 bridge 上的 run，晚到的钩子用旧 token 已拿不到 RunContext。
+    // local 路径没注册过 run，finishRun 对未知 runId 是空操作。
+    this.options.bridge.finishRun(runId);
     const acceptance = await this.runAcceptance(contract, runId, sessionKey);
     const ok = meta.ok && acceptance.ok;
     const tests = acceptance.tests.length > 0 ? acceptance.tests : inputFinish.tests;
@@ -559,7 +797,11 @@ export class DelegationManager {
     error: string,
     run?: ZCodeRunResult,
     path: "zcode" | "local" = "zcode",
+    hookNotEffective = false,
   ): DelegationResult {
+    // 失败也是 run 的终点：同样注销，旧 token 不能再写。
+    // finishRun 对未 register 的 runId 是空操作（探针失败时真 runId 还没注册）。
+    this.options.bridge.finishRun(runId);
     const steps = listSteps(this.options.db, contract.taskId).filter((step) => step.seq > beforeSeq);
     appendEvent(this.options.db, {
       task_id: contract.taskId,
@@ -581,6 +823,7 @@ export class DelegationManager {
       timedOut: run?.timedOut ?? false,
       error,
       rawEvents: run?.events,
+      hookNotEffective,
     };
   }
 

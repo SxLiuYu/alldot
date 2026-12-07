@@ -6,6 +6,7 @@
  */
 
 import type { Matter } from "./matter-extractor.ts";
+import { validateIsoStrict } from "./date-parser.ts";
 
 export type ProposalAction = "create" | "confirm_time" | "ignore" | "already_scheduled";
 
@@ -44,6 +45,20 @@ export interface PlannerConfig {
   minorOverlapPolicy?: "keep_and_note" | "offer_alternatives";
   /** 重叠不超过这个分钟数算「轻微」。默认 15。 */
   minorOverlapMinutes?: number;
+  /** 每来源最多提取次数（含重试），默认 2；超了保持待处理不消耗。 */
+  maxExtractionsPerSource?: number;
+  /** 每日 agenda 模型调用上限，默认 50。 */
+  maxDailyExtractions?: number;
+  /** 失败重试指数退避基数毫秒，默认 60000。 */
+  retryBaseDelayMs?: number;
+  /** 单次提取模型调用超时毫秒，默认 180000。 */
+  extractionTimeoutMs?: number;
+  /** 原始正文 artifact 保留天数；0=不自动删除，默认 7。 */
+  rawBodyRetentionDays?: number;
+  /** 提取结果 artifact 保留天数；0=不自动删除，默认 30。 */
+  extractionRetentionDays?: number;
+  /** 来源终态结算后是否仍保留原始正文，默认 false。 */
+  keepRawBodyAfterSettle?: boolean;
 }
 
 export interface PlannerDeps {
@@ -111,7 +126,11 @@ export async function plan(
     };
   }
 
-  const startMs = Date.parse(matter.start);
+  const checked = validateIsoStrict(matter.start);
+  if (!checked.ok) {
+    return { ...base, action: "confirm_time", reason: `时间格式不合法：${checked.reason}` };
+  }
+  const startMs = Date.parse(checked.start);
   if (!Number.isFinite(startMs)) {
     return { ...base, action: "confirm_time", reason: "开始时间不是合法 ISO" };
   }

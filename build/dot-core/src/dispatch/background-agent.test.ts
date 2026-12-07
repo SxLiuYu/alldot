@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { migrate } from "../ledger/index.ts";
+import { getTask } from "../ledger/records.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import {
@@ -124,6 +125,8 @@ test("后台 delegate：立刻返回派出，完成通知注入下一轮，账�
     const seen: Array<{ parent: boolean; messages: WorkerMessage[] }> = [];
     let parentTurn = 0;
     let childTurn = 0;
+    /** 子任务刚起跑（子第一次调模型）时账本里的状态，必须是 running，不能是 queued。 */
+    const childStateAtStart: string[] = [];
     const complete: ModelComplete = async ({ messages, tools }) => {
       seen.push({ parent: isParentCall(tools), messages: messages.map((m) => ({ ...m })) });
       if (isParentCall(tools)) {
@@ -136,6 +139,10 @@ test("后台 delegate：立刻返回派出，完成通知注入下一轮，账�
         return turns[parentTurn - 1] ?? { text: "收工", toolCalls: [] };
       }
       childTurn += 1;
+      if (childTurn === 1) {
+        const child = f.db.db.prepare("SELECT id FROM tasks WHERE parent_id = ?").get(taskId) as { id: string } | undefined;
+        if (child) childStateAtStart.push(String(getTask(f.db.db, child.id)?.state));
+      }
       return { text: "子任务做完了：账本里有步骤", toolCalls: [] };
     };
     const rt = createLocalWorkerRuntime({
@@ -156,6 +163,7 @@ test("后台 delegate：立刻返回派出，完成通知注入下一轮，账�
     const delegateResult = parentCalls[1]!.messages.find((m) => m.role === "tool")?.content ?? "";
     assert.match(delegateResult, /已派出/);
     assert.match(delegateResult, /subagent_send/);
+    assert.deepEqual(childStateAtStart, ["running"], "后台子任务起跑时账本必须是 running，不能停在 queued");
     // 第 2 轮父调用前，完成通知已注入
     const secondTurnMessages = parentCalls[1]!.messages;
     assert.ok(
@@ -167,6 +175,68 @@ test("后台 delegate：立刻返回派出，完成通知注入下一轮，账�
     const events = f.db.db.prepare("SELECT type FROM events WHERE task_id = ?").all(taskId) as Array<{ type: string }>;
     assert.ok(events.some((row) => row.type === "local_subagent_started"));
     assert.ok(events.some((row) => row.type === "local_subagent_completed"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态，不留 queued/running", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "派个慢后台活" });
+    let parentTurn = 0;
+    const realNow = Date.now;
+    let jumped = false;
+    let clock = realNow();
+    // 把 15 分钟窗口在子任务起跑后快进跳过，避免测试真等 15 分钟。
+    // 每次调用跳 3 分钟：deadline 在收工块开头按当时的钟算，下一轮循环判断必定超时。
+    Date.now = () => jumped ? (clock += 3 * 60_000) : realNow();
+    const complete: ModelComplete = async ({ tools }) => {
+      if (isParentCall(tools)) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "慢慢查", background: true }) }] };
+        }
+        return { text: "收工", toolCalls: [] };
+      }
+      jumped = true;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return { text: "查完了", toolCalls: [] };
+    };
+    let childId = "";
+    try {
+      const rt = createLocalWorkerRuntime({
+        db: f.db.db,
+        config: f.config,
+        complete,
+        handDeps: { judge: ALLOW_JUDGE },
+        extraHands: [],
+        maxSteps: 6,
+        backgroundNotifyWaitMs: 0,
+      });
+      const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "开始" });
+      const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+      assert.equal(result.status, "ok", String(result.error ?? ""));
+      const parentText = (result as unknown as { text?: string }).text ?? "";
+      assert.match(parentText, /仍在跑，本次先收工/, "父任务确实走到了 15 分钟窗口丢弃分支");
+      const child = f.db.db.prepare("SELECT id, state FROM tasks WHERE parent_id = ?").get(taskId) as { id: string; state: string } | undefined;
+      assert.ok(child);
+      childId = child!.id;
+      assert.ok(child!.state === "running" || child!.state === "queued", "父收工时子任务还在跑");
+    } finally {
+      Date.now = realNow;
+    }
+    // 子 promise 随后落定：run.promise 的 finally 必须自己写终态。
+    // 机器忙时固定等 700ms 会假红，改成轮询最多 5 秒，到终态立即往下走。
+    const deadline = Date.now() + 5_000;
+    let finalState = String(getTask(f.db.db, childId)?.state);
+    while (finalState !== "done" && finalState !== "failed" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      finalState = String(getTask(f.db.db, childId)?.state);
+    }
+    assert.ok(finalState === "done" || finalState === "failed", `孤儿子任务要落终态，实际 ${finalState}`);
+    assert.notEqual(finalState, "queued");
+    assert.notEqual(finalState, "running");
   } finally {
     f.cleanup();
   }
