@@ -835,6 +835,69 @@ test("本机工人：compactHistoryOnce 与 wrapUp 入口在超预算时不发�
   }
 });
 
+test("本机工人：任务没声明预算时用 config.budget.tokens 兜底，超了照样停（2026-12-08）", async () => {
+  const f = fixture();
+  try {
+    // 账本 269 个任务 budget_tokens 全是 NULL，这道闸以前从没触发过。
+    // 现在没声明预算的任务按 config.budget.tokens 兜底。
+    f.config.budget.tokens = 500;
+    const taskId = createTask(f.db.db, { intent: "列一下", state: "running" });
+    // 测试替身 createTask 用 `?? 2_000_000` 兜底，传 null 也会被填成 200 万；
+    // 真账本里没声明预算的任务是 NULL（269 个全 NULL），这里直接改回去。
+    f.db.db.prepare("UPDATE tasks SET budget_tokens = NULL WHERE id = ?").run(taskId);
+    recordSpend(f.db.db, { task_id: taskId, id: "fallback-spend", input_tokens: 600, output_tokens: 0 });
+    let calls = 0;
+    const complete: ModelComplete = async () => {
+      calls += 1;
+      return { text: "做完了", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 5,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "error");
+    assert.match(String(result.error), /停止本轮/);
+    assert.match(String(result.error), /配置兜底/, "报错要说清是兜底值，不是任务自己声明的");
+    assert.equal(calls, 0, "兜底闸在循环头就拦住，一次模型请求都不发");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("本机工人：显式声明预算的任务不受兜底值影响（声明 1000 > 兜底 500 时不拦）", async () => {
+  const f = fixture();
+  try {
+    f.config.budget.tokens = 500;
+    const taskId = createTask(f.db.db, { intent: "列一下", state: "running", budget_tokens: 1000 });
+    recordSpend(f.db.db, { task_id: taskId, id: "declared-spend", input_tokens: 600, output_tokens: 0 });
+    let calls = 0;
+    const complete: ModelComplete = async () => {
+      calls += 1;
+      return { text: "做完了", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 5,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    // 声明 1000、已花 600，没超；兜底 500 更小但不该拿来判这个任务。
+    assert.notEqual(result.status, "error", `声明预算的任务不该被兜底值拦：${result.error ?? ""}`);
+    // 模型说「做完了」不调工具 → 收工守门打回 2 次 → 第 3 次放行，所以是 3 次不是 1 次。
+    assert.equal(calls, 3, "模型被调了 3 次（收工守门打回 2 次后放行）");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("本机工人：模型池回 usage 时解析成 ModelTurn.usage（prompt/completion 与 input/output 都认）", async () => {
   const realFetch = globalThis.fetch;
   try {

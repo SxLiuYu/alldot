@@ -1294,6 +1294,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
    * 预算闸：超预算就不再发模型请求、不再执行工具。
    * 每次查都重读账本——recordSpend 在越过 100% 时会把任务置 paused 并 bump epoch，
    * 循环里缓存的 task 对象看不到这个变化，必须以账本为准。
+   *
+   * 任务自己没声明预算（budget_tokens 为空）时用 config.budget.tokens 兜底。
+   * 2026-12-08：账本 269 个任务的 budget_tokens 全是 NULL，这道闸从未触发过，
+   * 最贵那条烧到 2,126,007 token 才被用户手动取消（task_063312d5dc12c76236930）。
+   * 兜底值取配置里的 budget.tokens（默认 200 万），显式声明过预算的任务不受影响。
    */
   function budgetGate(taskId: string): { status: "error"; error: string } | null {
     let fresh: TaskRow | null;
@@ -1302,12 +1307,13 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     } catch {
       return null; // 账本读不到不挡干活
     }
-    if (
-      fresh !== null &&
-      Number(fresh.budget_tokens) > 0 &&
-      Number(fresh.spent_tokens) >= Number(fresh.budget_tokens)
-    ) {
-      const error = `任务已超预算（${fresh.spent_tokens}/${fresh.budget_tokens} tokens），停止本轮`;
+    if (fresh === null) return null;
+    const declared = Number(fresh.budget_tokens);
+    const limit = declared > 0 ? declared : Number(deps.config.budget.tokens);
+    const spent = Number(fresh.spent_tokens);
+    if (limit > 0 && spent >= limit) {
+      const source = declared > 0 ? "任务声明" : "配置兜底";
+      const error = `任务已超预算（${spent}/${limit} tokens，${source}），停止本轮`;
       log("warn", `工人（${taskId}）${error}`);
       return { status: "error", error };
     }
