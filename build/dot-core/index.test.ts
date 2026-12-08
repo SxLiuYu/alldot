@@ -418,6 +418,36 @@ test("主动监控接线：enabled=true 构造 ProactiveMonitor 并 start，enab
   }
 });
 
+test("主动监控接线：同一账本注册两份，只起一个轮询（防重复建任务）", () => {
+  // 真机 2026-12-08：dot-core 插件在同一个网关进程里被注册了 10 份，
+  // 每份都 new 一个 ProactiveMonitor。不管的话配了触发器会建出多份重复任务。
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, { practice: { root: practiceRoot }, proactive: { enabled: true, poll_interval_ms: 600000 } });
+  writeFileSync(join(h.dotDir, "triggers.json"), "[]", "utf8");
+  const handles: Array<{ stop: () => void }> = [];
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const handle = registerDotCore(h.api, {
+        home: h.dir,
+        dotDir: h.dotDir,
+        heartbeatIntervalMs: 0,
+        proactiveEmailRunner: async () => ({ ok: true, messages: [] }),
+      });
+      h.db = handle.db;
+      handles.push(handle);
+    }
+    const starts = h.logs.filter((l) => l.includes("主动监控已启动")).length;
+    assert.equal(starts, 1, "同一账本只允许一个主动监控轮询");
+    // 日志可能因插件内部两条路径各写一次，只要求至少各留一条跳过记录。
+    assert.ok(h.logs.filter((l) => l.includes("这份跳过")).length >= 2, "其余实例要记跳过日志");
+  } finally {
+    for (const handle of handles) handle.stop();
+    h.cleanup();
+  }
+});
+
 test("主动值班第0期：agenda 开启时来源事件入账本，默认不写入", async () => {
   const h = makeHarness(BASE_ALLBOT);
   const practiceRoot = join(h.dir, "练习");

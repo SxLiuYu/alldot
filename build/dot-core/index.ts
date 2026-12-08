@@ -953,8 +953,15 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // taskTemplate 交给 createTask（与桥接任务同一条账本入口），source=proactive。
   // email 探针复用邮箱手的 helper 路子：list --unread-only，不连真邮箱除非用户开了总开关
   // 且配置了 email.json；探针没配好时返回 false，不假装成功。
+  // 真机 2026-12-08 看到 dot-core 插件在同一个网关进程里被注册了 10 份，每份都会
+  // new 一个 ProactiveMonitor。派发器有 dispatcher.lock 兜底，主动监控没有——
+  // 不管的话，配了触发器之后一个事件会被建出 7～10 个重复任务。这里按账本路径
+  // 做进程级去重：同一账本只起一个轮询循环。用账本路径当键（不用布尔标记）是
+  // 为了测试里每个用例用自己的临时账本，互不影响。
+  const proactiveRegistry = globalThis as unknown as { __dotProactiveByLedger?: Set<string> };
+  const proactiveLedgers = (proactiveRegistry.__dotProactiveByLedger ??= new Set<string>());
   let proactiveMonitor: ProactiveMonitor | undefined;
-  if (config.proactive.enabled) {
+  if (config.proactive.enabled && !proactiveLedgers.has(paths.ledgerPath)) {
     const runEmail = opts.proactiveEmailRunner ?? createEmailRunner();
     const monitor = new ProactiveMonitor(
       async (trigger, events) => {
@@ -1016,9 +1023,12 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     );
     monitor.start(config.proactive.poll_interval_ms);
     proactiveMonitor = monitor;
+    proactiveLedgers.add(paths.ledgerPath);
     log("info", `主动监控已启动（轮询 ${config.proactive.poll_interval_ms} 毫秒，触发器文件 ${join(paths.dotDir, "triggers.json")}）`);
-  } else {
+  } else if (!config.proactive.enabled) {
     log("info", "主动监控未启用（config.proactive.enabled=false）：不轮询、不建自动任务");
+  } else {
+    log("info", "主动监控已在本进程的另一个实例里为同一账本启动，这份跳过（避免重复轮询建重复任务）");
   }
 
   // ── 快照回收：配置里 keepalive.snapshots_max_gb 早就写了，但一直没人执行 ──
@@ -1134,6 +1144,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       dispatch.stop();
       clearGatewayDispatcher();
       proactiveMonitor?.stop();
+      proactiveLedgers.delete(paths.ledgerPath);
       heartbeat.stop();
       if (retentionTimer !== undefined) clearInterval(retentionTimer);
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
