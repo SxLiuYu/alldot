@@ -18,7 +18,7 @@ import {
   type PushEvent,
   type PushSend,
 } from "./push.ts";
-import { migrate } from "../ledger/index.ts";
+import { appendEvent, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 
 /** 假时钟：startPushLoop 只能通过注入的 now() 感知时间。 */
@@ -138,6 +138,63 @@ test("pickPushEvents：父任务 + 21 个 delegate 子任务后父任务完成�
     const results = out.filter((e) => e.kind === "result").map((e) => e.key);
     assert.ok(results.includes(`result:${parent}`), `父任务完成的结果丢了：${JSON.stringify(results)}`);
     assert.equal(results.length, 1, "子任务未终态，不该出现在 result 候选里");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文一起推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "查一下昨天的归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(60_000), isoAgo(50_000));
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "最新是 auction_2026-12-07.json" },
+    });
+
+    const cancelled = createTask(t.db, { intent: "被叫停的任务", state: "cancelled" });
+    setTimestamps(t.db, cancelled, isoAgo(60_000), isoAgo(40_000));
+
+    const parent = createTask(t.db, { intent: "父任务还在跑", state: "running" });
+    const child = createTask(t.db, { intent: "子任务", state: "done", source: "delegate" });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
+    setTimestamps(t.db, child, isoAgo(30_000), isoAgo(20_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.deepEqual(
+      out.map((e) => e.key),
+      [`result:${done}`],
+      `只该推那条完成的任务：${JSON.stringify(out.map((e) => e.key))}`,
+    );
+    assert.match(out[0]?.text ?? "", /^【alldot】做完了：查一下昨天的归档/);
+    assert.match(out[0]?.text ?? "", /结论：最新是 auction_2026-12-07\.json/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：失败任务带原因，取消的子任务一条都不冒出来", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const bad = createTask(t.db, {
+      intent: "跑一遍体检",
+      state: "failed",
+      state_reason: "工作区不存在",
+    });
+    setTimestamps(t.db, bad, isoAgo(60_000), isoAgo(50_000));
+    const parent = createTask(t.db, { intent: "父任务", state: "running" });
+    const child = createTask(t.db, { intent: "子任务", state: "cancelled", source: "delegate" });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
+    setTimestamps(t.db, child, isoAgo(30_000), isoAgo(20_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.deepEqual(out.map((e) => e.key), [`result:${bad}`]);
+    assert.match(out[0]?.text ?? "", /^【alldot】没做成：跑一遍体检/);
+    assert.match(out[0]?.text ?? "", /原因：工作区不存在/);
   } finally {
     t.cleanup();
   }

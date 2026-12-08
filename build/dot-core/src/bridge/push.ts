@@ -15,7 +15,35 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
 import { openLedger } from "../ledger/db.ts";
+import { queryEvents } from "../ledger/events.ts";
 import { listTasks } from "../ledger/index.ts";
+
+/** 推文里每条首行的标记，用户靠它在飞书里一眼认出是 alldot 发的。 */
+const TAG = "【alldot】";
+/** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
+const BRIEF = 60;
+/** 结论的截断长度：够看清做成了什么，又不至于把一整篇报告塞进聊天窗口。 */
+const CONCLUSION = 260;
+
+function brief(text: string, max = BRIEF): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length > max ? `${one.slice(0, max)}…` : one;
+}
+
+/** 取这条任务最后一条 worker_conclusion 的正文；没有就返回空串。 */
+function lastConclusion(db: ReturnType<typeof openLedger>, taskId: string): string {
+  try {
+    const rows = queryEvents(db, { type: "worker_conclusion", taskId, limit: 200 });
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const payload = rows[i].payload_json;
+      const parsed = JSON.parse(payload) as { text?: unknown };
+      if (typeof parsed.text === "string" && parsed.text.trim() !== "") return parsed.text;
+    }
+  } catch {
+    /* 读结论失败就只推摘要，不能让整条推送丢掉 */
+  }
+  return "";
+}
 
 /** 一条要推给用户的事。key 是去重键，形如 approval:apv_x / result:task_x。 */
 export interface PushEvent {
@@ -36,36 +64,47 @@ export function pickPushEvents(ledgerPath: string, now: Date, windowMs = 15 * 60
     out.push({
       key: `approval:${it.id}`,
       kind: "approval",
-      text: `要你批一下（第 ${it.tier} 档）：${it.summary}\n手机上打开 alldot 页面就能点同意/拒绝。`,
+      text: `${TAG}要你批一下（第 ${it.tier} 档）：${brief(it.summary, 120)}\n打开 alldot 界面的「审批」抽屉就能点同意或拒绝。`,
     });
   }
   const since = now.getTime() - windowMs;
-  let tasks: Array<{ id: string; state: string; intent: string; updated_at: string }> = [];
   let db: ReturnType<typeof openLedger> | null = null;
   try {
     db = openLedger(ledgerPath, { readOnly: true, createDir: false });
-    // 窗口内终态任务全要：按 updated_at 在 SQL 层过滤并排序。
+    // 窗口内终态任务全取：按 updated_at 在 SQL 层过滤并排序。
     // 旧写法按 created_at 取前 20 条，昨天建今天完成的老任务/晚完成的父任务会被挤掉，result 永久丢失。
-    tasks = listTasks(db, {
+    const tasks = listTasks(db, {
       state: ["done", "failed", "cancelled"],
       orderBy: "updated_at",
       updatedAfter: new Date(since).toISOString(),
       limit: 1000,
-    }) as unknown as typeof tasks;
+    });
+    for (const t of tasks) {
+      const at = Date.parse(t.updated_at);
+      if (!Number.isFinite(at) || at < since) continue;
+      // 只推用户关心的事（2026-12-08 定的口径，用户要求「推有用的，别刷屏」）：
+      // - 取消不推：绝大多数是自己叫停的，推了只是噪音（曾经一天十几条）。
+      // - 子任务不推：delegate 子任务终态一次能出二十几条，父任务完成时已经代表结果了。
+      if (t.state === "cancelled") continue;
+      if (t.parent_id !== null && t.parent_id !== undefined && t.parent_id !== "") continue;
+      const conclusion = lastConclusion(db, t.id);
+      const done = t.state === "done";
+      const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
+      const tail = conclusion !== ""
+        ? `${done ? "结论" : "原因"}：${brief(conclusion, CONCLUSION)}`
+        : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
+          ? `原因：${brief(t.state_reason, CONCLUSION)}`
+          : "";
+      out.push({ key: `result:${t.id}`, kind: "result", text: tail === "" ? head : `${head}\n${tail}` });
+    }
   } catch {
-    tasks = [];
+    /* 读不到账本就只推审批，不抛 */
   } finally {
     try {
       db?.close();
     } catch {
       /* 关不上不影响结果 */
     }
-  }
-  for (const t of tasks) {
-    const at = Date.parse(t.updated_at);
-    if (!Number.isFinite(at) || at < since) continue;
-    const label = t.state === "done" ? "做完了" : t.state === "cancelled" ? "已取消" : "没做成";
-    out.push({ key: `result:${t.id}`, kind: "result", text: `任务${label}：${t.intent.slice(0, 80)}` });
   }
   return out;
 }
