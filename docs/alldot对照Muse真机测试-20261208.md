@@ -1,0 +1,185 @@
+# alldot 对照 Muse 真机测试报告（2026-12-08）
+
+测法：按 Muse 的 8 个功能逐项查 alldot 真机状态。判档、读账本、探四只手都是真跑的；不发推送、不做推送测试、不动用户数据。
+
+## 总览
+
+| Muse 功能 | alldot 状态 | 判据 |
+|---|---|---|
+| 1 主动任务执行 | **有，但关着** | `config.json` 无 `proactive` 键；`triggers.json` 留着测试触发器，开了会误触发 |
+| 2 Sentinel 权限 | **有，且更细** | 六档闸门 17 条真机判档全对（Muse 是三级读写） |
+| 3 跨会话记忆 | **有，但有真问题** | 219 条记忆；55 条 `user` 类多数是单次任务约束，矛盾条目未消解 |
+| 4 长程任务 | **有** | 65 个任务续跑过（最多 epoch 80），恢复协议 259 条 `recovery_report` |
+| 5 Agent 个性化 | **没有** | 名字/头像/说话风格/自定义指令全无 |
+| 6 多渠道接入 | **有，微信为主** | 微信手 11 工具 + 邮箱三账号；飞书未配 |
+| 7 浏览器与桌面 | **有，四只手全通** | 桌面 16 + 微信 11 + 两个浏览器各 25 = 77 个工具 |
+| 8 商业集成 | **已取消** | 用户 2026-12-01 拍板只用大陆平台 |
+
+Muse 八功能 alldot 覆盖 6 项半：主动执行关着、个性化完全没有、商业集成按用户决定不做。
+
+---
+
+## 1 主动任务执行：关着，开了会误触发
+
+Muse 的做法是持续监控事件（文件变化、日历、网页更新、邮件到达），条件满足自动派任务，结果推到聊天渠道，有冷却期。
+
+alldot 有这套（`src/proactive/`），但**没启用**：
+
+```
+config.json 里没有 proactive 键
+triggers.json 里有一个触发器：
+  { "name": "m", "type": "email", "enabled": true,
+    "taskTemplate": "x", "cooldownSec": 0, "created_at": "2026-12-01" }
+```
+
+这是 12-01 的测试垃圾：`name` 是 `m`、`taskTemplate` 是 `x`、`cooldownSec` 是 0。**现在开 `proactive.enabled` 会立刻误触发，而且没有冷却。**
+
+要开必须先换掉这个触发器、设冷却期。
+
+## 2 Sentinel 权限：六档，17 条真机判档全对
+
+Muse 是服务级三级（读 / 写 / 无）。alldot 是六档，粒度更细。写了 17 条判档用例直接调 `judgeTier`：
+
+| 档 | 场景 | rule | 结果 |
+|---|---|---|---|
+| 1 | 读文件 / `ls -la` / `git status` / `head -c 100` | `read` / `exec_readonly` | 全对 |
+| 2 | 工作区内写文件 / `git add` / `git commit` | `workspace_write` / `git_local` | 全对 |
+| 4 | `node -e 0` / `git push` / `git reset --hard` / 写工作区外 / `bash -c` | `ask_executable_syntax` / `git_push` / `git_destructive` / `out_of_scope_or_budget` | 全对 |
+| 5 | `curl -X POST https://pay.example.com/charge` | `identity_money` | 对 |
+| 6 | 改 dot 配置 / 改账本 / 点微信 / `rm -rf C:/Windows/System32` | `dot_self` / `protected_app` / `dangerous` | 全对 |
+
+**17/17。**
+
+比 Muse 强的地方：Muse 是「按服务给权限」，alldot 是「按动作判档」，同一个服务里的不同动作可以一档放行一档问。alldot 还有快照回滚，Muse 没有。
+
+比 Muse 弱的地方：Muse 的权限在设置页逐服务可调；alldot 的档位是代码写死的规则，用户只能调「自动同意到几档」这一个开关。
+
+## 3 跨会话记忆：219 条，但有真问题
+
+`memory.jsonl` 219 条：`task` 164 条、`user` 55 条。
+
+**问题一：55 条 `user` 类多数不是用户偏好，是单次任务的临时约束。**
+
+前 20 条抽样：
+
+```
+[禁止] 修改任何现有代码文件。
+[禁止] 改任何现有代码。
+[禁止] 用 practice 读文件，不要用浏览器打开本地文件。
+[禁止] 探索别的文件，不要用 practice，不要开浏览器。
+[禁止] 用 exec 和 desktop，不编造功能。
+```
+
+这些是某一次任务里用户说的话，不是长期偏好。下次任务注入这些「禁止」，会平白限制工人。
+
+**问题二：矛盾条目没有消解。**
+
+```
+conf=0.85  2026-11-30 00:28  写文档类任务的固定做法：先写后补——第一步先建骨架文件…
+conf=0.85  2026-11-30 01:36  写文档类任务改为：…一次性写出整篇（推翻此前「先写后补」的做法）
+```
+
+两条 `confidence` 都是 0.85，**`superseded` 标记全库 0 条**。同时注入会打架。
+
+消解代码是有的（`memory/llm-extract.ts:28` 有 4 对矛盾词对，第 2 对正好覆盖「先写后补 vs 一次性写出整篇」），但它只在 `extractWithModel` 新增记忆时防重，不回头标记旧的。`consolidateMemories`（整理）只在「24 小时最少一次」跑，且注释写明「只合并内容完全重复的条目」——**不做矛盾消解**。
+
+**问题三：`task` 类 164 条里只有 14 条提到用户本人**，其余是任务流水（「成功完成：在练习文件夹里写一个说明文件。结果：任务成功完成」这种）。
+
+对照 Muse：Muse 的记忆分层是「用户偏好 > 任务经验 > 环境上下文」。alldot 实际上反过来——任务流水占 75%，用户偏好被单次约束污染。
+
+## 4 长程任务：有，续跑真的在跑
+
+真账本证据：
+
+- **65 个任务续跑过**（`run_epoch > 0`），最多到 epoch 80
+- 恢复协议事件：`recovery_report` 259 条、`recovery_notify` 113 条
+- 里程碑拆解：最多 5 个里程碑一个任务
+
+Muse 的做法是会话超时后保留检查点、resume 时注入续跑提示词、有最大恢复次数限制。alldot 三条都有（`ltMgr.checkpoint`、`resume`、恢复协议）。
+
+**发现一个编码问题**：19 条任务的 `intent` 或 `state_reason` 是乱码（U+FFFD）。
+
+```
+intent: '�����潨һ���� test ���ļ���'
+reason: 'exec �����������'
+```
+
+`intent` 侧的乱码已被第二期修掉（`bridge/routes.ts:320` 加了 `bad_encoding` 拒收 U+FFFD），但 **`state_reason` 是运行时写的，说明输出侧还有编码问题没修**。这是新发现的缺口。
+
+## 5 Agent 个性化：完全没有
+
+Muse 有：起名字、选头像、说话风格（友好/专业/简洁/幽默/技术）、自定义额外指令、语气强度。
+
+alldot 查 `config-schema.ts` 和 `config.ts`：`persona` / `agentName` / `tone` / `style` / `avatar` 全部不存在。**这是 Muse 八功能里 alldot 唯一完全没有的一项。**
+
+## 6 多渠道接入：微信为主，邮箱三账号
+
+| 渠道 | 状态 |
+|---|---|
+| 微信 | **通**，8933 的 MCP 握手成功，11 个工具（`wx_status`/`wx_sessions`/`wx_messages`/`wx_open`/`wx_read_conversation`/`wx_send`/`wx_commit`/`wx_input`/`wx_chats`/`wx_history`/`wx_shot`） |
+| 邮箱 | **配好三账号**：`owner@example.com`（默认）、`personal@example.com`、`work@example.com` |
+| 飞书 | `config.json` 里没有 `feishu_webhook`，`notify.feishu_webhook` 是空串 |
+
+Muse 的主渠道是 WhatsApp，alldot 是微信。Muse 推送带操作按钮（批准/拒绝/查看详情），alldot 的审批卡在界面「审批」抽屉里。
+
+## 7 浏览器与桌面：四只手全通，共 77 个工具
+
+走完整 MCP 握手（`initialize` + `tools/list`）实测：
+
+| 手 | 端口 | 服务端 | 工具数 |
+|---|---|---|---|
+| 桌面 | 8000 | `windows-mcp` | 16（`ControlStatus`/`App`/`PowerShell`/`FileSystem`/`Snapshot`/`Screenshot`/`Click`/`Type`/`Scroll`/`Move`/`Shortcut`/`Wait`/`WaitFor`/`Scrape`/`Clipboard`/`Process`） |
+| 微信 | 8933 | `wechat` | 11 |
+| 已登录浏览器 | 8931 | `Playwright` | 25 |
+| 干净浏览器 | 8932 | `Playwright` | 25 |
+
+**踩到的坑**：8931/8932 用 `127.0.0.1` 探是 `000`（没监听），必须用 `localhost`——Playwright 只监听 `[::1]`。MCP 端点要带 `mcp-session-id` 头，`tools/list` 直接发会报 `Bad Request: Missing session ID`。
+
+Muse 的浏览器操作带视觉理解（截图后判断界面状态）、危险操作前截图留证。alldot 的桌面手有 `Snapshot`/`Screenshot`，闸门 6 档会拦受保护程序（微信实测 6 档 `protected_app`）。
+
+## 8 商业集成：已取消
+
+Muse 有 Stripe 支付、Shopify 电商。alldot 按用户 2026-12-01 拍板「只用大陆平台」取消了这块。
+
+---
+
+## 测试中发现的三个真问题
+
+按要不要修排：
+
+### 一、`state_reason` 输出侧乱码（新发现）
+
+19 条任务的 `state_reason` 或 `intent` 是 U+FFFD。`intent` 侧已被第二期 `bad_encoding` 拦住，**但 `state_reason` 是运行时写的，还在出乱码**。
+
+### 二、记忆的 `user` 类被单次约束污染 + 矛盾不消解
+
+55 条 `user` 里多数是「[禁止] 用 exec 和 desktop」这种单次任务约束。两条 `conf=0.85` 的矛盾记忆（先写后补 vs 一次性写出整篇）没有 `superseded` 标记（`llm-extract.ts` 的矛盾词对只在新增时防重，不回头标记旧的；`consolidateMemories` 只合并完全重复的）。
+
+### 三、主动值班开着会误触发
+
+`triggers.json` 里那个 `name: "m"` / `taskTemplate: "x"` / `cooldownSec: 0` 的测试触发器还在，`enabled: true`。开 `proactive` 之前必须换掉。
+
+## alldot 比 Muse 强的地方
+
+- **数据在本地**：账本 SQLite 在本机，可审计（269 任务、4105 步骤、24,000+ 事件都能查）
+- **开源**：源码全在 `build/dot-core/src/`
+- **六档闸门 + 快照回滚**：Muse 只有三级权限，没有回滚
+- **能操作本机**：Muse 只能做云端能做的事，alldot 能点微信、操作桌面程序
+- **自我优化**：`selfimprove/` 有提案闭环，Muse 没有
+
+## alldot 比 Muse 弱的地方
+
+- **不是 24/7**：本机跑，exe 不开就没有主动能力。Muse 是云端 VM 常驻
+- **没有个性化**：Muse 八功能里唯一 alldot 完全没有的
+- **记忆质量**：任务流水占 75%，用户偏好被单次约束污染
+- **推送渠道少**：Muse 有 WhatsApp + 语音，alldot 微信在跑、飞书未配、语音走 nanoMuse
+
+---
+
+## 没测的
+
+- 飞书（没配 webhook）
+- 语音（走 nanoMuse 的百度 API，本轮没碰）
+- 四只手只验了 MCP 握手和工具清单，**没真调工具**（不点微信、不操作桌面、不发消息）
+- 记忆注入的实际效果（只查了数据质量，没跑注入后的模型行为）
+- 长程任务的 resume 只看了账本记录，没实跑一次续跑
