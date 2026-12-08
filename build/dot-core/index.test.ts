@@ -448,6 +448,53 @@ test("主动监控接线：同一账本注册两份，只起一个轮询（防�
   }
 });
 
+test("主动监控接线：定时触发器建任务时带上工作区（触发器自己的优先于 default_workspace）", async () => {
+  // 2026-12-08 真机第一个主动任务 1 步都没做就失败：declared 里没有 workspace，
+  // default_workspace 的兜底只对 explore 子任务生效；补上后又因为工作区是 dot 源码目录、
+  // 读 t0 数据全被 outside_root 拒掉，所以触发器要能自己指定工作区。
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  const defaultWs = join(h.dir, "工作区");
+  const triggerWs = join(h.dir, "数据区");
+  mkdirSync(practiceRoot, { recursive: true });
+  mkdirSync(defaultWs, { recursive: true });
+  mkdirSync(triggerWs, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    dispatch: { default_workspace: defaultWs },
+    proactive: { enabled: true, poll_interval_ms: 600000 },
+  });
+  writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([{
+    id: "trg_test_schedule",
+    name: "定时体检",
+    type: "schedule",
+    enabled: true,
+    condition: { everyMinutes: 1440, workspace: triggerWs },
+    taskTemplate: "看一眼数据",
+    cooldownSec: 3600,
+    created_at: new Date().toISOString(),
+  }]), "utf8");
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir,
+      dotDir: h.dotDir,
+      heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async () => ({ ok: true, messages: [] }),
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    // monitor.start 立刻跑一轮；schedule 没有 lastFired 时首次必触发。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const rows = listTasks(handle.db).filter((t) => t.source === "proactive");
+    assert.equal(rows.length, 1, "定时触发器首次应建恰好 1 条任务");
+    const declared = JSON.parse(rows[0]!.declared_json) as { workspace?: string };
+    assert.equal(declared.workspace, triggerWs, "触发器自己的 workspace 优先");
+    assert.equal(rows[0]!.budget_tokens, 80_000, "主动任务要带默认预算上限，防止跑飞");
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("主动值班第0期：agenda 开启时来源事件入账本，默认不写入", async () => {
   const h = makeHarness(BASE_ALLBOT);
   const practiceRoot = join(h.dir, "练习");

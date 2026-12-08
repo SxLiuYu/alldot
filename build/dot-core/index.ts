@@ -974,9 +974,32 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           return;
         }
         try {
+          // 主动任务必须自带工作区：default_workspace 的兜底只对 explore 子任务生效
+          // （local-worker.ts 的 agentType === "explore"），普通任务不带就报
+          // workspace_missing。触发器自己写了 workspace 就用它的（要读别的目录时），
+          // 否则用 dispatch.default_workspace。2026-12-08 真机第一个主动任务就是这样
+          // 先报 workspace_missing、补了默认工作区后又全被 outside_root 拒掉。
+          const triggerWorkspace = trigger.condition.workspace;
+          const workspace =
+            typeof triggerWorkspace === "string" && triggerWorkspace.trim() !== ""
+              ? triggerWorkspace
+              : config.dispatch.default_workspace;
+          // 主动任务没人盯着，给个默认预算上限：模板写得含糊时模型会一直换做法，
+          // 不给上限第一版模板真机烧到 15 万 token 才被人叫停。正常一次 3～4 个
+          // 里程碑约 3～4 万 token，留一倍余量取 8 万。
+          const declaredBudget = Number(trigger.condition.budgetTokens);
+          const budgetTokens = Number.isFinite(declaredBudget) && declaredBudget > 0
+            ? Math.floor(declaredBudget)
+            : 80_000;
           const row = createTask(db, {
             intent: trigger.taskTemplate,
-            declared: { proactive: true, trigger_id: trigger.id, trigger_type: trigger.type },
+            budget_tokens: budgetTokens,
+            declared: {
+              proactive: true,
+              trigger_id: trigger.id,
+              trigger_type: trigger.type,
+              ...(typeof workspace === "string" && workspace.trim() !== "" ? { workspace } : {}),
+            },
             source: "proactive",
             source_ref: { via: "proactive", trigger: trigger.name },
           });

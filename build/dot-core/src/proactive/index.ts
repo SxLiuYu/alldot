@@ -49,6 +49,15 @@ export interface Trigger {
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
     emailBaselined?: boolean;
+    /** 建任务时给的工作区；缺省用 dispatch.default_workspace。
+     *  exec 手与 files 手只允许在工作区根下活动（checkRootAllowed），要读别处的
+     *  数据就得把触发器的工作区指到那个根——2026-12-08 真机第一个主动任务
+     *  就是因为工作区是 dot 源码目录、读 t0 数据全被 outside_root 拒掉。 */
+    workspace?: string;
+    /** 建任务时的 token 预算上限；缺省 60000。
+     *  主动任务没人盯着，模板写得含糊时模型会一直换做法；不给上限的话
+     *  第一版模板真机烧到 15 万 token 才被人叫停。 */
+    budgetTokens?: number;
   };
   /** 触发后执行的任务描述模板（支持 {{}} 插值）。 */
   taskTemplate: string;
