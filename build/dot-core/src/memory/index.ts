@@ -213,10 +213,15 @@ export class MemoryStore {
     return base;
   }
 
-  /** 获取相关经验（任务执行前调用）。 */
+  /** 获取相关经验（任务执行前调用）。
+   *  2026-12-08 真机查出：降级成 task 的 `[禁止]` 单次约束仍会从「相关经验」进来
+   *  （`[禁止] 用 exec 和 desktop` 这类），以及「成功完成…结果：任务成功完成」
+   *  这种零信息流水。注入前剔掉，多取几条再截 3 条，免得过滤完不够用。 */
   taskExperience(query: string): MemoryEntry[] {
-    return this.search(query, 3)
+    return this.search(query, 6)
       .filter((s) => s.entry.kind === "task")
+      .filter((s) => !isUselessExperience(s.entry.content))
+      .slice(0, 3)
       .map((s) => s.entry);
   }
 
@@ -229,6 +234,16 @@ export class MemoryStore {
   all(): MemoryEntry[] {
     return [...this.entries];
   }
+}
+
+/** 「成功完成：<意图>。结果：任务成功完成」——只说了做完了，没说什么做成了，注入就是占字数。 */
+const EMPTY_TASK_RESULT = /^成功完成：[\s\S]*结果：任务成功完成\s*$/;
+
+/** 当「相关经验」注入没有信息量的条目。 */
+function isUselessExperience(content: string): boolean {
+  const text = content.trim();
+  if (text.startsWith("[禁止]")) return true;
+  return EMPTY_TASK_RESULT.test(text);
 }
 
 // ── 全局单例 ──────────────────────────────────────────────────────────────────

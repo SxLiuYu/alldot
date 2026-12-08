@@ -108,10 +108,10 @@ test("pickPushEvents：21 个新任务 + 1 个昨天建今天完成的老任务�
     migrate(t.db);
     for (let i = 0; i < 21; i++) {
       const id = createTask(t.db, { intent: `新任务${i}`, state: "done" });
-      setTimestamps(t.db, id, isoAgo(60_000 - i * 1_000), isoAgo(60_000 - i * 1_000));
+      setTimestamps(t.db, id, isoAgo(600_000 - i * 1_000), isoAgo(600_000 - i * 1_000));
     }
     const old = createTask(t.db, { intent: "昨天建今天完成", state: "done" });
-    setTimestamps(t.db, old, isoAgo(24 * 3600_000), isoAgo(30_000));
+    setTimestamps(t.db, old, isoAgo(24 * 3600_000), isoAgo(300_000));
 
     const out = pickPushEvents(t.path, FIXED_NOW);
     const results = out.filter((e) => e.kind === "result").map((e) => e.key);
@@ -127,7 +127,7 @@ test("pickPushEvents：父任务 + 21 个 delegate 子任务后父任务完成�
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "父任务", state: "done" });
-    setTimestamps(t.db, parent, isoAgo(2 * 3600_000), isoAgo(10_000));
+    setTimestamps(t.db, parent, isoAgo(2 * 3600_000), isoAgo(300_000));
     for (let i = 0; i < 21; i++) {
       const child = createTask(t.db, { intent: `子任务${i}`, state: "queued", source: "delegate" });
       // 子任务建在父任务之后、今天完成之前，旧写法按 created_at DESC 取 20 条会把父任务挤掉。
@@ -148,7 +148,7 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
   try {
     migrate(t.db);
     const done = createTask(t.db, { intent: "查一下昨天的归档", state: "done" });
-    setTimestamps(t.db, done, isoAgo(60_000), isoAgo(50_000));
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
     appendEvent(t.db, {
       task_id: done,
       type: "worker_conclusion",
@@ -185,7 +185,7 @@ test("pickPushEvents：失败任务带原因，取消的子任务一条都不冒
       state: "failed",
       state_reason: "工作区不存在",
     });
-    setTimestamps(t.db, bad, isoAgo(60_000), isoAgo(50_000));
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
     const parent = createTask(t.db, { intent: "父任务", state: "running" });
     const child = createTask(t.db, { intent: "子任务", state: "cancelled", source: "delegate" });
     t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
@@ -195,6 +195,24 @@ test("pickPushEvents：失败任务带原因，取消的子任务一条都不冒
     assert.deepEqual(out.map((e) => e.key), [`result:${bad}`]);
     assert.match(out[0]?.text ?? "", /^【alldot】没做成：跑一遍体检/);
     assert.match(out[0]?.text ?? "", /原因：工作区不存在/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：刚 done 的 30 秒内不推，等 90 秒稳住再推（防里程碑 done→queued 误报）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "多里程碑任务", state: "done" });
+    setTimestamps(t.db, id, isoAgo(60_000), isoAgo(30_000));
+
+    assert.deepEqual(pickPushEvents(t.path, FIXED_NOW), [], "30 秒前的 done 还在闪，不推");
+
+    // 同一个任务 95 秒前更新、现在仍是 done（没被 requeue 回去），这时才推
+    setTimestamps(t.db, id, isoAgo(60_000), isoAgo(95_000));
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.deepEqual(out.map((e) => e.key), [`result:${id}`]);
   } finally {
     t.cleanup();
   }

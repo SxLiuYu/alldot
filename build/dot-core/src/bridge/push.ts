@@ -55,8 +55,19 @@ export interface PushEvent {
 /** 发送一条；实现自己吞异常，失败返回 ok=false 与原因。 */
 export type PushSend = (text: string) => Promise<{ ok: boolean; detail: string }>;
 
+/** 终态要「稳」多久才推（2026-12-08 真机抓到误报）：
+ *  本地工人做完一个里程碑会先 settle 成 done，紧接着里程碑管理器把它 requeue 回 queued
+ *  （`task_requeued` 事件，间隔不到 1 秒）。15 秒一轮的轮询正好可能抓到那个瞬间，
+ *  结果推给用户「做完了」，其实才做完第 1/4 个里程碑。等 90 秒还没变再推。 */
+const SETTLE_GRACE_MS = 90_000;
+
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
-export function pickPushEvents(ledgerPath: string, now: Date, windowMs = 15 * 60_000): PushEvent[] {
+export function pickPushEvents(
+  ledgerPath: string,
+  now: Date,
+  windowMs = 15 * 60_000,
+  settleGraceMs = SETTLE_GRACE_MS,
+): PushEvent[] {
   const out: PushEvent[] = [];
   const ap = listApprovals(ledgerPath, now);
   for (const it of ap.items) {
@@ -87,6 +98,8 @@ export function pickPushEvents(ledgerPath: string, now: Date, windowMs = 15 * 60
       // - 子任务不推：delegate 子任务终态一次能出二十几条，父任务完成时已经代表结果了。
       if (t.state === "cancelled") continue;
       if (t.parent_id !== null && t.parent_id !== undefined && t.parent_id !== "") continue;
+      // 刚变成终态的先不推：多里程碑任务会在 done 与 queued 之间闪一下。
+      if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
       const conclusion = lastConclusion(db, t.id);
       const done = t.state === "done";
       const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;

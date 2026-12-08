@@ -200,6 +200,30 @@ test("memory：status=superseded 与 valid_until 缺省时按 active 算且不�
   }
 });
 
+test("memory：相关经验不注入 [禁止] 单次约束与零信息流水，但有用经验要留着", () => {
+  const f = fixture();
+  try {
+    f.store.add("task", "[禁止] 用 exec 和 desktop，不编造功能", { scope: ["exec", "desktop"] });
+    f.store.add("task", "成功完成：在练习文件夹里写一个说明文件。结果：任务成功完成", {
+      scope: ["练习", "文件"],
+    });
+    f.store.add("task", "失败教训：在 D:/项目/t0 整理接口清单失败，原因：到 40 步还没收工", {
+      scope: ["t0", "接口", "整理"],
+    });
+
+    const injected = buildMemoryContext(f.store, "整理 t0 的接口文档");
+    assert.ok(!injected.includes("[禁止]"), `单次约束还在：${injected}`);
+    assert.ok(!injected.includes("结果：任务成功完成"), `零信息流水还在：${injected}`);
+    assert.ok(injected.includes("40 步还没收工"), `有用的失败教训被误伤：${injected}`);
+
+    const exp = f.store.taskExperience("整理 t0 的接口文档");
+    assert.equal(exp.length, 1);
+    assert.match(exp[0].content, /^失败教训/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("memory：界面删条目后工人整理 replaceAll 不复活已删记忆（R2/M1）", () => {
   const dir = mkdtempSync(join(tmpdir(), "mem-replaceall-"));
   try {
