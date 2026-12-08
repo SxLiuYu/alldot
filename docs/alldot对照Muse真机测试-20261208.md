@@ -228,7 +228,19 @@ Muse 有 Stripe 支付、Shopify 电商。alldot 按用户 2026-12-01 拍板「�
 
 ### 三、主动值班：测试触发器已清空
 
-`triggers.json` 里那个 `name:"m"` / `taskTemplate:"x"` / `cooldownSec:0` 的测试触发器已换成空数组（备份 `triggers.json.bak-20261208`）。现在开 `proactive.enabled` 不会误触发。主动值班本身仍关着。
+`triggers.json` 里那个 `name:"m"` / `taskTemplate:"x"` / `cooldownSec:0` 的测试触发器已换成空数组（备份 `triggers.json.bak-20261208`）。现在开 `proactive.enabled` 不会误触发。主动值班本身当时仍关着。
+
+### 四、主动值班已开，并修掉「一个事件建多份任务」的坑
+
+用户 2026-12-08 说「开」之后：
+
+- `~/.allbot/dot/config.json` 加 `proactive.enabled=true`、`agenda.enabled=true`（备份 `config.json.bak-proactive-20261208`）
+- 重启网关，日志确认 `主动监控已启动（轮询 60000 毫秒）`
+- 但日志里这行打了 **7 次**：dot-core 插件在同一网关进程里被注册了 10 份，每份都 new 一个 `ProactiveMonitor`。配了触发器后一个事件会被建出 7～10 个重复任务（派发器有 `dispatcher.lock` 兜底，主动监控没有）
+- 已修（`e5d3c08`）：按账本路径做进程级去重，同一账本只起一个轮询；其余实例记「这份跳过」。用账本路径当键是为了测试各用临时账本互不影响
+- 重启后验证：`主动监控已启动` 正好 1 次，`这份跳过` 20 次，网关健康 200，`source=proactive` 任务 0 条
+
+**现在的实际状态**：开关开着，但触发器是空数组，所以不会自己干活。要配触发器（邮件到达 / 网页变化 / 定时）才会动。agenda 出的是草稿，`autoCreate` 固定 false，必须人工审批。
 
 ### 验证
 
