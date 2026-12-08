@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { createLocalVoiceUpstream } from "./local-voice.ts";
+import { asrExtension, createLocalVoiceUpstream } from "./local-voice.ts";
 
 test("createLocalVoiceUpstream：返回实现 VoiceUpstream 的对象", () => {
   const v = createLocalVoiceUpstream();
@@ -19,6 +19,19 @@ test("本地语音 helper 文件存在", () => {
   // local-voice.ts 在 build/dot-core/src/bridge → ../../../tools/local-voice.py
   const helper = new URL("../../../tools/local-voice.py", import.meta.url);
   assert.equal(existsSync(helper), true, `helper 应在 ${helper.pathname}`);
+});
+
+test("asrExtension：按 content-type 给扩展名，手机传 wav 不再被当成 webm", () => {
+  assert.equal(asrExtension("blob", "audio/wav"), "wav");
+  assert.equal(asrExtension("blob", "audio/x-wav; codec=pcm"), "wav");
+  assert.equal(asrExtension("blob", "audio/mp4"), "m4a");
+  assert.equal(asrExtension("blob", "audio/mpeg"), "mp3");
+  // 没有 content-type 时退回文件名
+  assert.equal(asrExtension("voice.wav", ""), "wav");
+  assert.equal(asrExtension("voice.M4A", "application/octet-stream"), "m4a");
+  // 都不认识才用浏览器录音的默认容器
+  assert.equal(asrExtension("blob", ""), "webm");
+  assert.equal(asrExtension("voice.bin", "application/octet-stream"), "webm");
 });
 
 test("PATH 里能找到 python（本地引擎依赖它跑 edge-tts / whisper）", () => {

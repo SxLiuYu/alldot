@@ -11,6 +11,10 @@ import json
 import os
 import sys
 
+# huggingface.co 在本机连不上（2026-12 实测 ConnectTimeout），模型只能走镜像；
+# ALLDOT_HF_ENDPOINT 可覆盖。必须在 import faster_whisper 之前设好，它读 env 决定去哪个 Hub。
+os.environ.setdefault("HF_ENDPOINT", os.environ.get("ALLDOT_HF_ENDPOINT", "https://hf-mirror.com"))
+
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 

@@ -51,11 +51,41 @@ function lastJson<T>(stdout: string): T | null {
   try { return JSON.parse(line) as T; } catch { return null; }
 }
 
+/**
+ * 上传音频的扩展名：faster-whisper 靠 ffmpeg 按扩展名猜容器，写错就当坏文件拒掉。
+ * 2026-12-08 真机踩到：手机 App 传 wav，桥一律存成 voice.webm，识别直接报
+ * `InvalidDataError: Invalid data found when processing input`。浏览器录音是 webm，
+ * 手机原生录音多是 wav/m4a，所以按 content-type、再按文件名、最后才回 webm。
+ */
+export function asrExtension(filename: string, contentType: string): string {
+  const ct = (contentType ?? "").toLowerCase();
+  const map: Record<string, string> = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/vnd.wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/webm": "webm",
+    "video/webm": "webm",
+  };
+  const byType = map[ct.split(";")[0]?.trim() ?? ""];
+  if (byType !== undefined) return byType;
+  const byName = /\.([a-z0-9]{2,5})$/i.exec(filename ?? "")?.[1]?.toLowerCase();
+  if (byName !== undefined && ["wav", "mp3", "m4a", "ogg", "opus", "webm", "flac"].includes(byName)) return byName;
+  return "webm";
+}
+
 export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural"): VoiceUpstream {
   return {
-    async transcript(audio: Uint8Array, _filename: string, _contentType: string): Promise<string> {
+    async transcript(audio: Uint8Array, filename: string, contentType: string): Promise<string> {
       const dir = mkdtempSync(join(tmpdir(), "dot-asr-"));
-      const audioPath = join(dir, "voice.webm");
+      const audioPath = join(dir, `voice.${asrExtension(filename, contentType)}`);
       try {
         writeFileSync(audioPath, audio);
         const r = await runPython(["asr", audioPath]);
