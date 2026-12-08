@@ -161,6 +161,27 @@ test("memory：userPreferences 按置信度排序，[禁止]+task: 来源降权"
   }
 });
 
+test("memory：注入侧 excludeOneOff 剔除单次任务约束，界面看全量", () => {
+  const f = fixture();
+  try {
+    // 长跑偏好：用户当面说的习惯，来源不是任何任务
+    f.store.add("user", "[习惯] 中文回复", { confidence: 0.7, source: "auto-extract" });
+    // 单次任务约束：某次任务里说的「不要用 exec」，来源是那个任务
+    f.store.add("user", "[禁止] 用 exec 和 desktop", { confidence: 0.9, source: "task:task_abc" });
+    // 模型提炼的单任务做法（llm:task_* 来源）
+    f.store.add("user", "写文档只读点名的段落", { confidence: 0.85, source: "llm:task_def" });
+
+    const injected = f.store.userPreferences({ excludeOneOff: true });
+    assert.equal(injected.length, 1, "注入侧只留长期偏好");
+    assert.equal(injected[0].content, "[习惯] 中文回复");
+
+    const full = f.store.userPreferences();
+    assert.equal(full.length, 3, "界面看全量不受影响");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("memory：status=superseded 与 valid_until 缺省时按 active 算且不过滤", () => {
   const f = fixture();
   try {

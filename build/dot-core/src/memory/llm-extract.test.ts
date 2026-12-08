@@ -149,7 +149,7 @@ test("提炼入库：新发现和旧条目是矛盾（同 kind+scope 交集+对�
       calls += 1;
       return {
         text:
-          '[{"kind":"user","content":"一次性写出整篇文档，不要先建骨架文件，推翻之前的做法","scope":["写文档","一次性写"],"confidence":0.9}]',
+          '[{"kind":"user","content":"以后写文档都一次性写出整篇，不要先建骨架文件，推翻之前的做法","scope":["写文档","一次性写"],"confidence":0.9}]',
       };
     };
     const added = await extractWithModel(
@@ -183,7 +183,7 @@ test("提炼入库：施工单点名的真实矛盾对（scope 只共享「写�
     });
     const complete = async () => ({
       text:
-        '[{"kind":"user","content":"一次性写出整篇，不要先建骨架文件，推翻此前「先写后补」的做法","scope":["写文档","用户手册","使用指南","一次性写完"],"confidence":0.9}]',
+        '[{"kind":"user","content":"以后写文档一次性写出整篇，不要先建骨架文件，推翻此前「先写后补」的做法","scope":["写文档","用户手册","使用指南","一次性写完"],"confidence":0.9}]',
     });
     const added = await extractWithModel(
       store,
@@ -208,7 +208,7 @@ test("提炼入库：纯中文同对象「用中文回复 / 别用中文回复�
       scope: ["回复", "中文"], confidence: 0.8, source: "user-said",
     });
     const complete = async () => ({
-      text: '[{"kind":"user","content":"别用中文回复，改用英文回复","scope":["回复","中文"],"confidence":0.9}]',
+      text: '[{"kind":"user","content":"以后别用中文回复，改用英文回复","scope":["回复","中文"],"confidence":0.9}]',
     });
     await extractWithModel(
       store,
@@ -300,6 +300,88 @@ test("提炼入库：对象包含不算矛盾（「用中文回复」vs「不用
     const fresh = store.all().find((e) => e.content.includes("不用回复"));
     assert.ok(fresh, "新条目要入库");
     assert.notEqual(fresh.supersedes, old.id, "对象不同（中文回复 vs 回复）不算矛盾，不能把旧偏好标 superseded");
+  } finally {
+    cleanup();
+  }
+});
+
+test("整理：没有 supersedes 字段的历史矛盾条目，主动扫描补链并标 superseded", () => {
+  // 真账本 2026-12-08 的两条：模型提炼写的，但没有 supersedes 链（矛盾词对是后加的）。
+  const entries = [
+    {
+      id: "old_sk", kind: "user" as const,
+      content: "写文档类任务的固定做法：先写后补——第一步先用 files 的 write 建出骨架文件",
+      scope: ["先写后补", "骨架文件", "写文档"], confidence: 0.85, source: "llm:task_a",
+      created_at: "2026-11-30T00:28:15.113Z",
+    },
+    {
+      id: "new_one", kind: "user" as const,
+      content: "写文档类任务改为：把源码全部读完之后一次性写出整篇，不要先建骨架文件",
+      scope: ["写文档", "一次性写完"], confidence: 0.85, source: "llm:task_b",
+      created_at: "2026-11-30T01:36:05.367Z",
+    },
+  ];
+  const result = consolidateMemories(entries);
+  assert.equal(result.entries.length, 2, "两条都在（不删）");
+  assert.equal(result.supersededCount, 1, "主动扫描应标 1 条 superseded");
+  const old = result.entries.find((e) => e.id === "old_sk")!;
+  const fresh = result.entries.find((e) => e.id === "new_one")!;
+  assert.equal(old.status, "superseded", "较早那条被标 superseded");
+  assert.equal(fresh.supersedes, "old_sk", "较晚那条记 supersedes 指向较早那条");
+  assert.equal(fresh.status, undefined, "较晚那条保持 active");
+});
+
+test("整理：主动矛盾扫描不误伤 scope 无交集的条目", () => {
+  const entries = [
+    {
+      id: "a", kind: "user" as const,
+      content: "先写骨架文件再补内容", scope: ["写文档"],
+      confidence: 0.8, source: "s1", created_at: "2026-01-01",
+    },
+    {
+      id: "b", kind: "user" as const,
+      content: "一次性写出整篇", scope: ["发邮件"],
+      confidence: 0.8, source: "s2", created_at: "2026-02-01",
+    },
+  ];
+  const result = consolidateMemories(entries);
+  assert.equal(result.supersededCount, 0, "scope 无交集不构成矛盾");
+  assert.ok(result.entries.every((e) => e.supersedes === undefined));
+});
+
+test("整理：task 类条目之间不跑矛盾消解（任务流水互相不是矛盾）", () => {
+  const entries = [
+    {
+      id: "t1", kind: "task" as const,
+      content: "成功完成：只读分析，不要写文件、不要改代码", scope: ["只读分析"],
+      confidence: 0.8, source: "task:a", created_at: "2026-01-01",
+    },
+    {
+      id: "t2", kind: "task" as const,
+      content: "失败教训：写文件、改代码都试过了", scope: ["只读分析"],
+      confidence: 0.6, source: "task:b", created_at: "2026-02-01",
+    },
+  ];
+  const result = consolidateMemories(entries);
+  assert.equal(result.supersededCount, 0, "task 流水不做矛盾消解");
+});
+
+test("提炼入库：任务来源、无承诺词的 user 候选压成 task（防污染偏好）", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    // 模型可能把「这次任务里的要求」标成 user；没有「以后/记住/每次」就不该算偏好。
+    const complete = async () => ({
+      text: '[{"kind":"user","content":"只用 rg/grep 看代码，不要跑探针脚本","scope":["只读分析"],"confidence":0.8}]',
+    });
+    await extractWithModel(
+      store,
+      { userMessages: ["只用 rg/grep 看代码，不要跑探针脚本"], taskIntent: "只读看代码", success: true, taskId: "task_coerce" },
+      complete,
+      "test-model",
+    );
+    const entry = store.all()[0]!;
+    assert.equal(entry.kind, "task", "无承诺词的任务来源偏好压成 task");
+    assert.equal(entry.source, "llm:task_coerce");
   } finally {
     cleanup();
   }

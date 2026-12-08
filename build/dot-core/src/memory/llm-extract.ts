@@ -45,6 +45,21 @@ const SAME_OBJECT_PAIRS: ReadonlyArray<[RegExp, RegExp]> = [
   [/(?:总是|应该|要)?\s*(用|做|写|读|改|发)\s*([^\s，。；、]{2,12})/, /(?:不要|不用|别用)\s*(用|做|写|读|改|发)?\s*([^\s，。；、]{2,12})/],
 ];
 
+/** 把「不要/别用/禁止…」开头的片段抹掉。SAME_OBJECT_PAIRS 的 left 正则在任意
+ *  位置找「动词+对象」，如果不先抹否定，一条「不要读文件内容」会被当成肯定式
+ *  「读文件内容」，跟另一条同样是否定的「[禁止] 读文件内容」判成互相矛盾。
+ *  2026-12-08 真库里 20 多条假阳性全出自这里（规则提取把一句约束切成两条碎片）。 */
+function stripNegation(text: string): string {
+  return text.replace(/(?:不要|不用|别用|禁止|不允许|不许)[^\s，。；、]{0,8}/g, "");
+}
+
+/** 整条就是禁令（`[禁止] …` / `不要…` / `别…` / `禁止…`）。这类条目的正文里
+ *  虽然可能出现「用 practice」这种肯定式片段，但整句是否定，不能当肯定式去跟
+ *  另一条禁令比对——两条「不要用X」是同一个意思，不是矛盾。 */
+function isProhibition(text: string): boolean {
+  return /^(?:\[禁止\]|不要|别|禁止|不许|不允许)/.test(text.trim());
+}
+
 /** 两条记忆是否构成真矛盾（同 kind + scope 有交集 + 至少一对矛盾词命中）。 */
 function areContradictions(a: MemoryEntry, b: MemoryEntry): boolean {
   if (a.kind !== b.kind) return false;
@@ -55,14 +70,24 @@ function areContradictions(a: MemoryEntry, b: MemoryEntry): boolean {
   const aContent = a.content;
   const bContent = b.content;
   for (const [left, right] of CONTRADICTION_PAIRS) {
-    if ((left.test(aContent) && right.test(bContent)) || (right.test(aContent) && left.test(bContent))) {
-      return true;
-    }
+    const aLeft = left.test(aContent);
+    const aRight = right.test(aContent);
+    const bLeft = left.test(bContent);
+    const bRight = right.test(bContent);
+    // 两条都同时含左右词（例如都写成「一次性写出整篇，不要先建骨架」）时判不出方向，
+    // 不构成矛盾——否则同一说法的两个版本会互相取代。
+    if (aLeft && aRight && bLeft && bRight) continue;
+    if ((aLeft && bRight) || (bLeft && aRight)) return true;
   }
   // 成对模板：动词+对象相同才算矛盾（用中文 / 不要用中文）。
   for (const [left, right] of SAME_OBJECT_PAIRS) {
     for (const [x, y] of [[aContent, bContent], [bContent, aContent]]) {
-      const l = left.exec(x);
+      // 整条是禁令的那侧不能当肯定式：`[禁止] 用 practice 读文件` 剥掉开头的
+      // 「禁止」后还剩「用 practice」，会被 left 当肯定式，跟另一条「不要用 practice」
+      // 撞成矛盾——两条禁令其实是同一个意思。
+      if (isProhibition(x)) continue;
+      // 先把否定片段抹掉，否则「不要读X」会被 left 当成肯定式「读X」。
+      const l = left.exec(stripNegation(x));
       const r = right.exec(y);
       if (l === null || r === null) continue;
       const lo = l[2];
@@ -166,6 +191,9 @@ export function parseMemoryCandidates(text: string): MemoryCandidate[] {
   return out;
 }
 
+/** 强承诺词：说了这些才当长期偏好（对齐 auto-extract.ts 的 EXPLICIT_USER_SPEECH）。 */
+const STRONG_COMMIT = /(?:以后|之后|今后|总是|一直|每次|都要|记得|记住|别忘了?)/;
+
 export interface LlmExtractContext {
   userMessages: readonly string[];
   taskIntent: string;
@@ -204,10 +232,17 @@ export async function extractWithModel(
     const normalized = candidate.content.replace(/\s+/g, "").toLowerCase();
     const dup = existing.find((entry) => entry.content.replace(/\s+/g, "").toLowerCase() === normalized);
     if (dup) continue;
+    // 来源是任务、又没有「以后/记住/每次」这类承诺词的 user 候选，压成 task：
+    // 它只是这一次任务的要求，不是长期偏好。真库里 13 条 `llm:task_*` 的 user
+    // 就是这样误落成偏好的（2026-12-08 查出）。
+    const kind: MemoryKind =
+      candidate.kind === "user" && ctx.taskId !== undefined && !STRONG_COMMIT.test(candidate.content)
+        ? "task"
+        : candidate.kind;
     // 矛盾链：同 kind + scope 有交集 + 矛盾词对命中 → 新条 supersedes 旧条，旧条不删。
     const contradictor = existing.find(
-      (entry) => entry.kind === candidate.kind && areContradictions(entry, {
-        id: "", kind: candidate.kind, content: candidate.content,
+      (entry) => entry.kind === kind && areContradictions(entry, {
+        id: "", kind, content: candidate.content,
         scope: candidate.scope, confidence: candidate.confidence,
         source: "", created_at: "",
       }),
@@ -223,7 +258,7 @@ export async function extractWithModel(
       source: `llm:${ctx.taskId ?? "auto"}`,
     };
     if (contradictor) opts.supersedes = contradictor.id;
-    store.add(candidate.kind, candidate.content, opts);
+    store.add(kind, candidate.content, opts);
     added += 1;
   }
   void model;
@@ -260,7 +295,8 @@ function normalizeContent(content: string): string {
 /**
  * 确定性整理：内容规范化后完全相同的条目合并为一条——保留置信度最高的正文与
  * 来源，scope 并集，id 取最早那条。「宁多勿漏」口径不变：只有完全重复才合并。
- * 另外扫一遍 supersedes 链，把被取代的条目标 status: "superseded"（不删）。
+ * 再主动扫一遍矛盾（同 kind + scope 交集 + 矛盾词对 → 较晚那条 supersedes 较早那条），
+ * 然后统一把被取代的条目标 status: "superseded"（不删）。
  * 返回（合并掉的条目数 + 标 superseded 的条目数）；整理结果由 store.replaceAll 落盘。
  */
 export function consolidateMemories(entries: readonly MemoryEntry[]): {
@@ -297,6 +333,28 @@ export function consolidateMemories(entries: readonly MemoryEntry[]): {
     });
   }
   for (const entry of byKey.values()) merged.push(entry);
+
+  // 主动矛盾扫描：supersedes 链只在模型提炼恰好撞上时才有，规则提取写的和历史
+  // 条目都没链。这里补一遍确定性扫描：同一 kind、scope 有交集、命中矛盾词对的
+  // 两条，较晚那条记 supersedes 指向较早那条（只登记链，status 由下面统一标）。
+  // 2026-12-08 真账本：219 条里那条「先写后补 vs 一次性写出整篇」正是这样漏掉的——
+  // 两条都是 11-30 模型提炼写的，但矛盾词对是之后才加的，所以从未被标。
+  const chrono = [...merged].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  for (const entry of chrono) {
+    if ((entry.status ?? "active") !== "active" || entry.supersedes) continue;
+    // 只对长期信念（user/context）做矛盾消解。task 是一次次任务的流水记录，
+    // 两条不同任务的「成功完成：…」和「[禁止] …」不是互相矛盾，硬比只会产生噪声
+    // ——2026-12-08 真库试跑时 219 条里冒出 20 多条假阳性全出自 task 对 task。
+    if (entry.kind !== "user" && entry.kind !== "context") continue;
+    const older = chrono.find(
+      (o) =>
+        o.id !== entry.id &&
+        (o.status ?? "active") === "active" &&
+        o.created_at < entry.created_at &&
+        areContradictions(o, entry),
+    );
+    if (older !== undefined) entry.supersedes = older.id;
+  }
 
   // 扫 supersedes：存在 supersedes 字段时把被取代条目标成 superseded。
   const idIndex = new Map<string, MemoryEntry>();

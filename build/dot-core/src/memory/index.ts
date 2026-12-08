@@ -136,13 +136,15 @@ export class MemoryStore {
     return this.entries.filter((e) => e.kind === kind);
   }
 
-  /** 检索记忆。query 是当前任务描述/上下文。 */
+  /** 检索记忆。query 是当前任务描述/上下文。已被取代（superseded）的条目不参与。 */
   search(query: string, topK = 5): MemorySearchResult[] {
     const q = query.toLowerCase();
-    const scored = this.entries.map((entry) => ({
-      entry,
-      score: this.relevanceScore(q, entry),
-    }));
+    const scored = this.entries
+      .filter((entry) => (entry.status ?? "active") === "active")
+      .map((entry) => ({
+        entry,
+        score: this.relevanceScore(q, entry),
+      }));
     return scored
       .filter((s) => s.score > 0.1)
       .sort((a, b) => b.score - a.score)
@@ -177,16 +179,30 @@ export class MemoryStore {
     this.save();
   }
 
-  /** 获取所有用户偏好记忆（按 relevanceScore 排序，供注入/界面读）。 */
-  userPreferences(): MemoryEntry[] {
+  /** 获取所有用户偏好记忆（按 relevanceScore 排序，供注入/界面读）。
+   *  `excludeOneOff=true` 时把单次任务约束剔掉——注入侧用它，界面看全量时不用。
+   *  这些条目仍留在库里，按 scope 当 task 经验匹配。 */
+  userPreferences(opts: { excludeOneOff?: boolean } = {}): MemoryEntry[] {
     const now = new Date().toISOString();
     const scored = this.entries
       .filter((e) => e.kind === "user")
       .filter((e) => (e.status ?? "active") === "active")
       .filter((e) => e.valid_until === undefined || e.valid_until > now)
+      .filter((e) => (opts.excludeOneOff === true ? this.isLongTermPreference(e) : true))
       .map((e) => ({ entry: e, score: this.userPreferenceScore(e) }));
     scored.sort((a, b) => b.score - a.score);
     return scored.map((s) => s.entry);
+  }
+
+  /** 长期偏好的判据：不是「[禁止]」开头，也不是从单个任务里抽出来的做法。
+   *  2026-12-08 真账本查出 55 条 user 里 40 条是 `[禁止]+task:*`、13 条是
+   *  `llm:task_*` 的单任务做法——把这类无条件当「用户偏好」注入新任务，
+   *  会平白限制工人（例如某次说「不要用 exec」，之后所有任务都不敢用）。 */
+  private isLongTermPreference(entry: MemoryEntry): boolean {
+    if (entry.content.startsWith("[禁止]")) return false;
+    if (/^task:/.test(entry.source)) return false;
+    if (/^llm:task_/.test(entry.source)) return false;
+    return true;
   }
 
   /** 用户偏好的专用评分（无 query 时的绝对排序）：
@@ -231,8 +247,8 @@ export function getMemoryStore(path?: string): MemoryStore {
 export function buildMemoryContext(store: MemoryStore, taskIntent: string): string {
   const parts: string[] = [];
 
-  // 用户偏好（取前 5 条按分数排好的）
-  const prefs = store.userPreferences();
+  // 用户偏好（取前 5 条按分数排好的；单次任务约束不进这里）
+  const prefs = store.userPreferences({ excludeOneOff: true });
   if (prefs.length > 0) {
     parts.push("## 用户偏好（记住这些）");
     for (const p of prefs.slice(0, 5)) {
