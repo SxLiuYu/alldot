@@ -751,6 +751,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         // 验收命令等批准的口径与本机工人一致（node -e / node --test 实测 4 档，
         // 不等会把委派直接判失败并留孤儿审批单）。
         approvalWaitMs: config.approvals.inline_wait_ms,
+        // 自动同意上限与本机工人吃同一个实时值（改 config.json 最多 20 秒生效）。
+        autoApproveMaxTier: liveAutoApprove,
         logger: log,
       })
     : undefined;
@@ -811,6 +813,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           // 钩子桥等审批的口径与本机工人/工头一致（config.approvals.inline_wait_ms）。
           approvalWaitMs: config.approvals.inline_wait_ms,
           runTimeoutMs: config.dispatch.session_timeout_ms,
+          // 自动同意上限与本机工人吃同一个实时值（无头每步弹卡的洞就是没接这个）。
+          autoApproveMaxTier: liveAutoApprove,
           // 进程级单例：网关会把这个插件装多份，globalThis 登记表只留一个工人
           //（zcode-worker.ts 的 lockKey 口径）。
           lockKey: "dot-core.zcode-worker",

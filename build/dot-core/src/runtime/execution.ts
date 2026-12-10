@@ -33,6 +33,7 @@ import {
   renderHumanHandoffCard,
   type ApprovalCard,
 } from "./approval-service.ts";
+import { clampAutoApproveTier } from "./live-config.ts";
 
 export interface AdapterRequest {
   taskId: string;
@@ -90,6 +91,7 @@ export type AuthorizationDecision =
   | "snapshot"
   | "ask"
   | "approved"
+  | "auto_approved"
   | "denied"
   | "human"
   | "pending"
@@ -129,6 +131,9 @@ export interface GovernedExecutorOptions {
   approvalService?: ApprovalService;
   now?: () => Date;
   workerId?: string;
+  /** 自动同意上限的实时 getter（接 runtime/live-config.ts 的 createLiveAutoApproveMaxTier）；
+   *  不给 = 0（每次问，fail-closed）。取值 clamp 0..4，5/6 档永不自动同意。 */
+  autoApproveMaxTier?: () => number;
 }
 
 function asArgs(args: unknown): Record<string, unknown> {
@@ -144,6 +149,40 @@ function firstPath(call: GovernedCall, args: Record<string, unknown>): string | 
     if (typeof value === "string" && value !== "") return value;
   }
   return null;
+}
+
+/** ask 请示卡的标题说人话（真机投诉：卡片只剩「需要人工决定」没法审）：
+ * 「要执行：<命令前 80 字>」「要写文件：<路径>」，不用内部工具名当标题。 */
+export function humanAskTitle(call: GovernedCall, args: Record<string, unknown>): string {
+  const command = [call.command, args["command"], args["cmd"]].find(
+    (x) => typeof x === "string" && x.trim() !== "",
+  ) as string | undefined;
+  if (command !== undefined) return `要执行：${command.trim().replace(/\s+/g, " ").slice(0, 80)}`;
+  const target = firstPath(call, args);
+  const action = String(call.action ?? "").toLowerCase();
+  if (target !== null && /(write|edit|create|delete|save|append|mkdir|touch|move|copy|rename)/.test(action)) {
+    return `要写文件：${target}`;
+  }
+  if (target !== null && /(read|glob|grep|list|view)/.test(action)) return `要读文件：${target}`;
+  return `要执行：${target ?? (action !== "" ? action : "这一步")}`;
+}
+
+/** ask 请示卡：title 说人话，question 带判档事由（不再回退成「需要人工决定」）。 */
+function askCardFor(
+  task: TaskRow,
+  call: GovernedCall,
+  args: Record<string, unknown>,
+  verdict: TierVerdict,
+): ApprovalCard {
+  const target = firstPath(call, args);
+  return {
+    title: humanAskTitle(call, args),
+    question: `允许这一步吗：${verdict.reason}`,
+    options: ["同意", "拒绝"],
+    detail:
+      `${task.intent}\n工具：${call.tool}${call.action ? `/${call.action}` : ""}` +
+      `${target !== null ? `\n目标：${target}` : ""}\n判档：第 ${verdict.tier} 档（${verdict.rule}）`,
+  };
 }
 
 function resolveWorkspace(task: TaskRow, call: GovernedCall): string | null {
@@ -325,8 +364,21 @@ export class GovernedExecutor {
       };
     }
 
+    // 自动同意（口径对齐 hands/hand.ts）：ask 档且 tier ≤ auto_approve_max_tier 时不再逐条
+    // 弹卡，直接放行，仍落 tool_decision(auto_approved) 与步骤记账。上限取构造时给的实时
+    // getter（runtime/live-config.ts，改 config.json 最多 20 秒生效），clamp 0..4；5/6 档
+    // 在上面已拦。四类敏感数据（verdict.dataClass）不吃自动同意——本地工人那边即使自动同意
+    // 开到 4 档也必须出卡（hand.ts 的 forcedAlways 同款）。
     let approvalId: string | null = null;
+    let autoApproved = false;
     if (verdict.handling === "ask") {
+      const autoMax = clampAutoApproveTier(this.opts.autoApproveMaxTier?.() ?? 0);
+      if (verdict.dataClass === undefined && verdict.tier < 5 && verdict.tier <= autoMax) {
+        autoApproved = true;
+      }
+    }
+    if (verdict.handling === "ask" && !autoApproved) {
+      const askCard = askCardFor(task, call, args, verdict);
       const latest = listApprovals(this.db, { task_id: task.id, limit: 200 }).find((row) => row.subject_key === subjectKey);
       const open = findOpenApprovalBySubjectKey(this.db, subjectKey) ?? (latest?.status === "approved" || latest?.status === "executing" ? latest : null);
       if (call.deferApproval === true && (open === null || open.status === "pending")) {
@@ -349,6 +401,8 @@ export class GovernedExecutor {
           tool: call.tool,
           args,
           subjectKey,
+          title: askCard.title,
+          card: askCard,
           waitMs: call.approvalWaitMs,
         });
         if (requested.status !== "approved" || !this.approvals.claim(requested.approval.id)) {
@@ -378,6 +432,8 @@ export class GovernedExecutor {
           tool: call.tool,
           args,
           subjectKey,
+          title: askCard.title,
+          card: askCard,
           waitMs: call.approvalWaitMs,
         });
         if (requested.status !== "approved" || !this.approvals.claim(requested.approval.id)) {
@@ -451,14 +507,14 @@ export class GovernedExecutor {
       }
     }
 
-    this.decisionEvent(task.id, call, verdict, approvalId ? "approved" : verdict.handling, {
+    this.decisionEvent(task.id, call, verdict, approvalId ? "approved" : autoApproved ? "auto_approved" : verdict.handling, {
       step_id: step.id,
       approval_id: approvalId,
       snapshot_id: snapshotId,
     });
     const authorization: Authorization = {
       allowed: true,
-      decision: approvalId ? "approved" : verdict.handling === "snapshot" ? "snapshot" : "allow",
+      decision: approvalId ? "approved" : autoApproved ? "auto_approved" : verdict.handling === "snapshot" ? "snapshot" : "allow",
       verdict,
       task,
       stepId: step.id,

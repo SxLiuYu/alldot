@@ -69,6 +69,8 @@ export interface ZCodeForemanDeps {
   corruptConfig?: (config: unknown) => void;
   /** 验收命令等批准的最长毫秒数；不传按 90000。线上取 config.approvals.inline_wait_ms。 */
   approvalWaitMs?: number;
+  /** 自动同意上限的实时 getter（runtime/live-config.ts）；不给 = 每次问（fail-closed）。 */
+  autoApproveMaxTier?: () => number;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -119,6 +121,7 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
           snapshotsRoot: deps.snapshotsRoot,
           adapters: { files: fileHand, read: fileHand, exec: new ProcessExecutionAdapter() },
           workerId: "zcode-foreman",
+          ...(deps.autoApproveMaxTier === undefined ? {} : { autoApproveMaxTier: deps.autoApproveMaxTier }),
         });
         bridge = new ZCodeBridge({ db: deps.db, executor, logger: (line) => log("info", line) });
         await bridge.start();

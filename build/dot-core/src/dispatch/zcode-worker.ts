@@ -313,6 +313,8 @@ export interface ZCodeWorkerDeps {
   detect?: () => ZCodeCapability;
   /** 钩子桥等审批的毫秒；线上取 config.approvals.inline_wait_ms（默认 90000）。 */
   approvalWaitMs?: number;
+  /** 自动同意上限的实时 getter（runtime/live-config.ts）；不给 = 每次问（fail-closed）。 */
+  autoApproveMaxTier?: () => number;
   /** 单次无头进程的上限（runner 到点 kill 进程组）。默认 600000，对齐 session_timeout_ms。 */
   runTimeoutMs?: number;
   /** 外置进度监督的拍距（毫秒）。默认 15000；测试注入小值。 */
@@ -417,6 +419,7 @@ export function createZCodeWorkerRuntime(deps: ZCodeWorkerDeps): ZCodeWorkerRunt
         snapshotsRoot: deps.snapshotsRoot,
         adapters: { files: fileHand, read: fileHand, exec: new ProcessExecutionAdapter() },
         workerId: "zcode-worker",
+        ...(deps.autoApproveMaxTier === undefined ? {} : { autoApproveMaxTier: deps.autoApproveMaxTier }),
       });
       const created = new ZCodeBridge({
         db: deps.db,
