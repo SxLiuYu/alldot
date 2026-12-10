@@ -688,6 +688,42 @@ test("settle 守门：同一调用重复到 REPEAT_LIMIT 次 → 账本口径判
   }
 });
 
+test("settle 守门：同 epoch 4 次委派同技能（zcode-skill 记录步）不判打转（补审 blocking 1 探针）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "settle-skill-spin-"));
+  try {
+    const db = openLedger(join(dir, "dot.db"));
+    migrate(db);
+    const task = createTask(db, {
+      intent: "反复用同一个技能干活",
+      declared: { workspace: dir, scope: ["."] },
+      source: "test",
+      state: "running",
+      profile: "balanced",
+    });
+    const epoch = Number(getTask(db, task.id)?.run_epoch ?? 0);
+    // 复现探针：delegation.recordSkills 每派一次子代理写一条 zcode-skill:<name>
+    // succeeded 步，同一任务内 run_epoch 不递增——4 次委派同技能凑满 REPEAT_LIMIT，
+    // 原来会被 findSpinRepeat 判 failed。技能选中记录不是重复动作，不该计打转。
+    for (let i = 0; i < 4; i += 1) {
+      const step = beginStep(db, {
+        task_id: task.id,
+        run_epoch: epoch,
+        kind: "tool",
+        tool: "zcode.skill",
+        subject_key: "zcode-skill:research",
+        side_effect: "safe",
+      });
+      endStep(db, step.id, { status: "succeeded" });
+    }
+    const report = settleTask(db, task.id);
+    assert.equal(report.outcome, "done", `技能选中记录不计打转，正常收口：${report.reason ?? ""}`);
+    assert.doesNotMatch(report.reason ?? "", /严格打转/);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("kill -9 验收（走派发器真路径）：硬杀工人进程 → 重派续跑 → done 且产物内容完整", async () => {
   const statePath = join(tmpdir(), `zcode-kill9-state-${Date.now()}.json`);
   const world = await makeWorld("kill9", {

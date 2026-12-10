@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LongTaskManager } from "./index.ts";
+import { LongTaskManager, feedFromArtifactContent, ledgerArtifactFeeds } from "./index.ts";
+import { beginStep, endStep, migrate, putArtifact } from "../ledger/index.ts";
+import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 
 function fixture(config?: ConstructorParameters<typeof LongTaskManager>[1]): { mgr: LongTaskManager; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "longtask-test-"));
@@ -264,6 +266,75 @@ test("longtask：持久化——新实例能读到", () => {
     assert.ok(cp);
     assert.equal(cp.stage, "持久化测试");
   } finally {
+    f.cleanup();
+  }
+});
+
+test("longtask：PATH_KEYS 误报过滤——URL/带换行的不当文件路径（补审）", () => {
+  const feed = feedFromArtifactContent(
+    JSON.stringify({
+      action: { file_path: "https://example.com/a.txt" },
+      data: { path: "docs/结论.md" },
+      files: ["src/x.ts", "http://bad.example/y"],
+    }),
+  );
+  assert.deepEqual(feed.paths, ["docs/结论.md", "src/x.ts"]);
+});
+
+test("longtask：产物寻址失败留「已回收」注记，不无声丢（补审）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "回补" });
+    const step = beginStep(t.db, {
+      task_id: taskId,
+      run_epoch: 0,
+      kind: "tool",
+      tool: "files",
+      subject_key: "w1",
+      side_effect: "safe",
+    });
+    // result_ref 指向一个不在账本里的 hash（原文被回收）。
+    endStep(t.db, step.id, {
+      status: "succeeded",
+      result_ref: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    });
+    const feeds = ledgerArtifactFeeds(t.db, taskId);
+    assert.ok((feeds.get(String(step.seq))?.content ?? "").includes("已回收"), "寻址失败要有「已回收」注记");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("longtask：恢复提示词——产物原文包 untrusted 边界、预算优先保最新产物（补审）", () => {
+  const f = fixture();
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "续跑回补" });
+    // 4 条产物正文，每条约 8000 字符（单条上限）；24k 总预算只够 3 条。
+    for (let i = 1; i <= 4; i += 1) {
+      const step = beginStep(t.db, {
+        task_id: taskId,
+        run_epoch: 0,
+        kind: "tool",
+        tool: "files",
+        subject_key: `w${i}`,
+        side_effect: "safe",
+      });
+      const body = `STEP-MARK-${i} ` + "x".repeat(8000);
+      endStep(t.db, step.id, { status: "succeeded", result_ref: putArtifact(t.db, body).hash });
+    }
+    f.mgr.checkpoint(taskId, { stage: "做到一半" });
+    const prompt = f.mgr.buildResumePrompt(taskId, { db: t.db });
+    assert.ok(prompt);
+    assert.ok(prompt.includes("<untrusted-data>"), "产物正文必须包在数据边界里");
+    assert.ok(prompt.includes("STEP-MARK-4"), "最新的产物必须回补");
+    assert.ok(prompt.includes("STEP-MARK-3"));
+    assert.ok(prompt.includes("STEP-MARK-2"));
+    assert.ok(!prompt.includes("STEP-MARK-1"), "预算不够时丢最老的，不丢最新的（补审：原取最老）");
+  } finally {
+    t.cleanup();
     f.cleanup();
   }
 });

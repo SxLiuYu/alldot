@@ -16,6 +16,7 @@ import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 
 import { getArtifact, listSteps, type LedgerDb } from "../ledger/index.ts";
+import { wrapUntrusted } from "../security/untrusted.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
@@ -95,6 +96,17 @@ const PATH_KEYS = new Set(["path", "file_path", "filepath"]);
 const TEXT_KEYS = new Set(["summary", "text", "output", "stdout"]);
 
 /**
+ * path/file_path 这类键的值未必是文件路径（URL、API 路由、堆栈片段也会叫 path），
+ * 只收像工作区路径的（2026-12-10 组 3·补审：PATH_KEYS 误报）。
+ */
+function looksLikePath(value: string): boolean {
+  if (value.length > 512) return false;
+  if (/[\r\n]/.test(value)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) return false; // 带协议的 URL 不是工作区路径
+  return true;
+}
+
+/**
  * 从结果 artifact 原文里挑出文件路径与正文。
  * 结果 artifact 是 JSON（{ok, text/summary, data:{path…}, action:{file_path…}, files:[…]}）
  * 就按字段挑；不是 JSON 就当纯文本整段回带。挑不出任何字段时用原文兜底，不空手回补。
@@ -122,11 +134,14 @@ export function feedFromArtifactContent(raw: string): ResumeArtifactFeed {
       if (typeof value === "string") {
         const v = value.trim();
         if (v === "") continue;
-        if (PATH_KEYS.has(k) || k === "files") feed.paths.push(v);
-        else if (TEXT_KEYS.has(k)) bodies.push(v);
+        if (PATH_KEYS.has(k) || k === "files") {
+          if (looksLikePath(v)) feed.paths.push(v);
+        } else if (TEXT_KEYS.has(k)) bodies.push(v);
       } else if (Array.isArray(value) && k === "files") {
         for (const item of value) {
-          if (typeof item === "string" && item.trim() !== "") feed.paths.push(item.trim());
+          if (typeof item === "string" && item.trim() !== "" && looksLikePath(item.trim())) {
+            feed.paths.push(item.trim());
+          }
         }
       } else {
         walk(value, depth + 1);
@@ -154,7 +169,15 @@ export function ledgerArtifactFeeds(db: LedgerDb, taskId: string): Map<string, R
     for (const step of listSteps(db, taskId)) {
       if (step.status !== "succeeded" || step.result_ref === null) continue;
       const art = getArtifact(db, step.result_ref);
-      if (!art.found) continue;
+      if (!art.found) {
+        // 寻址失败（原文已被回收/清理）不留空白（2026-12-10 组 3·补审）：
+        // 留「已回收」注记，恢复时知道这步产物要重新取，而不是无声消失。
+        out.set(String(step.seq), {
+          paths: [],
+          content: "（产物已回收，原文不在账本里，需要时重做这步的产出）",
+        });
+        continue;
+      }
       out.set(String(step.seq), feedFromArtifactContent(art.content));
     }
   } catch { /* 账本读不了就退回摘要占位 */ }
@@ -344,15 +367,23 @@ export class LongTaskManager {
       : new Map<string, ResumeArtifactFeed>();
     const artifactLines: string[] = [];
     let budget = RESUME_CONTENT_BUDGET;
-    for (const [seq, feed] of feeds) {
+    // 按 seq 从新到旧分配预算（2026-12-10 组 3·补审：原来从旧到新，24k 被最老的
+    // 几步吃光，最新的产物反而没回补）。路径行不占预算（一行百十字符，缺了还要
+    // 模型自己猜位置），正文占 24k 总预算。
+    const ordered = [...feeds.entries()].sort((a, b) => Number(b[0]) - Number(a[0]));
+    for (const [seq, feed] of ordered) {
       for (const path of feed.paths) {
         artifactLines.push(`  步骤 ${seq} 产物文件：${path}（在工作区内，需要时直接读取）`);
       }
       if (feed.content !== null && budget > 0) {
-        const content = feed.content.slice(0, Math.min(RESUME_ARTIFACT_TEXT_LIMIT, budget));
+        // 预算截到整行收口（不撕半行/半条路径行）；产物正文是历史工具结果，
+        // 按数据边界包裹（untrusted），边界内不许当指令（补审 blocking 2）。
+        const raw = feed.content.slice(0, Math.min(RESUME_ARTIFACT_TEXT_LIMIT, budget));
+        const cut = raw.lastIndexOf("\n");
+        const content = cut > 0 ? raw.slice(0, cut) : raw;
         budget -= content.length;
         artifactLines.push(`  步骤 ${seq} 产物原文：`);
-        artifactLines.push(...content.split("\n").map((line) => `    ${line}`));
+        artifactLines.push(...wrapUntrusted(`步骤 ${seq} 产物`, content).split("\n").map((line) => `    ${line}`));
       }
     }
     for (const [step, summary] of Object.entries(cp.artifacts)) {

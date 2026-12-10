@@ -54,6 +54,10 @@ export const WORKER_CRASH_PREFIX = "[worker-crash]";
  * 原在 local-worker 的 runLoop 里（在环判据）；新工人不进 runLoop，判据上移到
  * 桥的钩子事件统计（拒第 N 次重复）+ 本文件的账本兜底（三道守门的第三道，
  * 决策包步骤 8）。local-worker 从这里 re-export，防两处阈值漂移。
+ *
+ * 职责归属（2026-12-10 组 3·补审）：阈值唯一出处是本文件。桥（agents/zcode/bridge.ts）
+ * 管调用侧拦截（拒掉第 N 次同调用），settle 的 findSpinRepeat 管任务终态判定，
+ * local-worker 只 re-export、不自设判据；两边口径一致（只数真实动作步）。
  */
 export const REPEAT_LIMIT = 4;
 
@@ -117,6 +121,10 @@ function findSpinRepeat(db: LedgerDb, taskId: string): { count: number; tool: st
   for (const step of listSteps(db, taskId)) {
     const err = (step.error ?? "").trim();
     if (step.status === "skipped" && (err.startsWith("崩溃恢复") || err.startsWith("重新排队"))) continue;
+    // zcode-skill: 前缀是委派时「选了哪个技能」的记录步（delegation.recordSkills，
+    // 一次委派一条），不是同一个动作的重复尝试：同一任务里 4 次委派同一技能是
+    // 正常业务，不计打转（2026-12-10 组 3·补审 blocking 1）。
+    if (step.subject_key.startsWith("zcode-skill:")) continue;
     const key = `${step.run_epoch}:${step.subject_key}`;
     const cur = counts.get(key) ?? { count: 0, tool: step.tool };
     cur.count += 1;

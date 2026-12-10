@@ -34,6 +34,7 @@ import type {
   SubagentWaitResultLike,
 } from "../plugin-api.ts";
 import { appendEvent, getMilestone, getTask, listSteps, type LedgerDb } from "../ledger/index.ts";
+import { wrapUntrusted } from "../security/untrusted.ts";
 import { workspaceFromDeclared } from "../context/anchor.ts";
 import { ZCodeBridge } from "../agents/zcode/bridge.ts";
 import { detectZCode } from "../agents/zcode/detect.ts";
@@ -527,7 +528,9 @@ export function createZCodeWorkerRuntime(deps: ZCodeWorkerDeps): ZCodeWorkerRunt
       if (ltMgr.canResume(task.id)) {
         const resumePrompt = ltMgr.buildResumePrompt(task.id, { db: deps.db });
         if (resumePrompt !== null) {
-          prompt = `${prompt}\n\n${resumePrompt}`;
+          // 恢复提示词含历史工具结果/产物原文（外部数据），按数据边界包裹再进初始 prompt
+          // （2026-12-10 组 3·补审 blocking 2）。
+          prompt = `${prompt}\n\n${wrapUntrusted("断点续跑回补", resumePrompt)}`;
           ltMgr.resume(task.id);
           log("info", `任务 ${task.id} 无头工人断点续跑（第 ${ltMgr.get(task.id)?.resumeCount ?? 1} ）`);
         }

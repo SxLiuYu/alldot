@@ -3017,7 +3017,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         personalizeContext = "\n\n" + buildPersonalizePrompt(pStore.get());
       } catch { /* 个性化模块不可用不影响任务执行 */ }
 
-      const fullExtra = (params.extraSystemPrompt ?? "") + memoryContext + personalizeContext + resumePrompt;
+      // 恢复提示词含历史工具结果/产物原文（外部数据），按数据边界包裹后再进系统提示词
+      // （2026-12-10 组 3·补审 blocking 2；内部已包的正文会被中和标签，语义不变）。
+      const fullExtra =
+        (params.extraSystemPrompt ?? "") + memoryContext + personalizeContext +
+        (resumePrompt === "" ? "" : wrapUntrusted("断点续跑回补", resumePrompt));
       const entry: LocalRun = { promise: Promise.resolve({ status: "error", error: "runLoop 尚未启动" }), aborted: false };
       entry.promise = runLoop(task, fullExtra, { isSub: false, isAborted: () => entry.aborted }).then(async (result) => {
           // 工人的收尾结论落账本（2026-12-03）：runLoop 返回的 text 只被 scheduler 丢了，

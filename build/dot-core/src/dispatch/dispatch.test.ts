@@ -470,6 +470,30 @@ test("派发：USER_CONTROL 暂停不写 timeout 检查点", async () => {
   }
 });
 
+test("派发：工人 [needs-input] → paused + blocked_on(needs_workspace)，不判 failed（补审·端到端走 Dispatcher）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "缺工作区等补充" });
+    succeededStep(t.db, taskId, 0, 1);
+    // 行为变更回归网（补审 blocking 3）：scheduler 把 [needs-input] 从 failed 改成了
+    // paused，但此前只有直调 settleTask 的测试。这里走 Dispatcher 真路径（tickOnce →
+    // finish → settle），防止调度层又把它当普通 error 判 failed。
+    const fake = fakeRuntime({
+      wait: async () => ({ status: "error", error: "[needs-input] 缺工作区（needs_workspace）：把项目文件夹路径发我" }),
+    });
+    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+
+    assert.equal(report.results[0]?.outcome, "paused");
+    const task = getTask(t.db, taskId);
+    assert.equal(task?.state, "paused", "[needs-input] 走 Dispatcher 也必须落 paused，不判 failed");
+    assert.ok((task?.blocked_on_json ?? "").includes("needs_workspace"), "blocked_on 要带 needs_workspace 认领键");
+    assert.ok((task?.state_reason ?? "").includes("需要你补充信息"), "state_reason 用统一措辞");
+  } finally {
+    t.cleanup();
+  }
+});
+
 // ── 3. 先来先做 ────────────────────────────────────────────────────────────
 
 test("派发：按 created_at 先来先做", async () => {
