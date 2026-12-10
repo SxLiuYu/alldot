@@ -44,7 +44,7 @@ export function renderToolApprovalCard(input: {
 }): ApprovalCard {
   const where = input.target ? `\n目标：${input.target}` : "";
   return {
-    title: `需要批准：${input.tool}${input.action ? `/${input.action}` : ""}`,
+    title: `要执行：${input.tool}${input.action ? `/${input.action}` : ""}`,
     question: `允许这一步吗：${input.reason}`,
     options: ["同意", "拒绝"],
     detail: `${input.taskIntent}\n工具：${input.tool}${input.action ? `/${input.action}` : ""}${where}`,
@@ -117,7 +117,9 @@ export class ApprovalService {
         taskIntent: task?.intent ?? "(未找到任务原话)",
         tool: input.tool,
         action: input.kind === "handoff" ? "handoff" : null,
-        reason: input.title ?? "需要人工决定",
+        // 没给 title 时也要有事由：「允许这一步吗：需要人工决定」这种没内容的话
+        // 是 2026-12-10 真机投诉的空卡，不许再出现（2026-12-11 说人话补漏）。
+        reason: input.title ?? "会真实动手，影响真实环境",
       });
     const created = createGateApproval(this.db, {
       ...input,

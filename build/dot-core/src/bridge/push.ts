@@ -50,6 +50,30 @@ function briefConclusion(text: string, max = CONCLUSION): string {
   return `${(cut > 0 ? head.slice(0, cut) : head).trimEnd()}…`;
 }
 
+/** 结果正文只收两小句（2026-12-11 用户拍板「说人话」）：一句话结论 + 一句话东西在哪。
+ *  工具输出原文不当正文：围栏代码块（```…```）整段剔掉，没合上的围栏整段当输出丢掉；
+ *  句界按。！？；和换行算（连续句界算一处），超两句收在句界并补「…」，不切半句。 */
+function twoSentences(text: string): string {
+  const t = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^```[\s\S]*$/g, " ")
+    .trim();
+  const marks = "。！？；\n";
+  let cuts = 0;
+  for (let i = 0; i < t.length; i++) {
+    if (!marks.includes(t[i] as string)) continue;
+    let j = i;
+    while (j + 1 < t.length && marks.includes(t[j + 1] as string)) j++;
+    cuts += 1;
+    if (cuts === 2) {
+      const head = t.slice(0, j + 1).trim();
+      return t.slice(j + 1).trim() === "" ? head : `${head}…`;
+    }
+    i = j;
+  }
+  return t;
+}
+
 /** 结论选段（2026-12-09 真机改，task_44f5b0f1）：一个任务可以有多条 worker_conclusion
  *  （每个 run 收工落一条），「字面最后一条」不等于「结论」——那个任务最后一条是 501 字的
  *  「为什么不写文件」自辩，真正的交付物（2529 字邮件清单）在更早的条目里，推送却选了自辩。
@@ -233,11 +257,16 @@ export function pickPushEvents(
         links = `\n点一下就批：\n同意 ${agreeUrl}\n拒绝 ${rejectUrl}`;
       }
     }
+    // 标题一行讲要干什么（审批单 title），正文一行讲影响什么（问句剥掉「允许这一步吗：」前缀）
+    // （2026-12-11 说人话：请示话术不许原样搬上推送）。
+    const what = it.title.trim() !== "" ? it.title : it.summary;
+    const why = it.summary.replace(/^允许这一步吗：\s*/, "").trim();
+    const whyLine = why !== "" && why !== what.trim() ? `\n${brief(why, 120)}` : "";
     out.push({
       key: `approval:${it.id}`,
       kind: "approval",
       text:
-        `${TAG}要你批一下（第 ${it.tier} 档）：${brief(it.summary, 120)}\n` +
+        `${TAG}要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${whyLine}\n` +
         (links !== "" ? links : "打开 alldot 界面的「审批」抽屉就能点同意或拒绝。"),
       // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
       // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
@@ -245,6 +274,7 @@ export function pickPushEvents(
         approvalId: it.id,
         tier: it.tier,
         summary: it.summary,
+        what: it.title,
       }),
     });
   }
@@ -291,8 +321,11 @@ export function pickPushEvents(
       const noChange = isNoChangeConclusion(resultText);
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
       const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
-      const tail = resultText !== ""
-        ? `${done ? "结论" : "原因"}：${briefConclusion(resultText)}`
+      // 正文只收「一句话结论 + 一句话东西在哪」（twoSentences）；工具输出原文不当正文，
+      // 剔完围栏什么都不剩时才退回 state_reason 的一句短因。
+      const body = twoSentences(resultText);
+      const tail = body !== ""
+        ? `${done ? "结论" : "原因"}：${briefConclusion(body)}`
         : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
           ? `原因：${brief(t.state_reason, CONCLUSION)}`
           : "";

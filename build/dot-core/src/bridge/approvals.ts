@@ -30,6 +30,8 @@ export interface ApprovalItem {
   taskId: string | null;
   tier: number;
   summary: string;
+  /** 账本里的一句话标题（「要干什么」）；推送卡片标题用它，summary（问句/事由）放正文。 */
+  title: string;
   createdAt: string;
   expiresAt: string;
   expired: boolean;
@@ -99,6 +101,7 @@ export function toApprovalItem(row: ApprovalRow, now: Date, ttlMs = DEFAULT_TTL_
     taskId: row.task_id,
     tier: row.tier,
     summary: approvalSummaryText(row),
+    title: row.title,
     createdAt: row.created_at,
     expiresAt: approvalExpiresAt(row, ttlMs),
     expired: isExpired(row, now, ttlMs),

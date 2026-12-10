@@ -24,8 +24,10 @@ export type FeishuCard = Record<string, unknown>;
 export interface ApprovalCardInput {
   approvalId: string;
   tier: number;
-  /** 要批什么 / 事由，账本里给人看的一句话。 */
+  /** 要批什么 / 事由，账本里给人看的一句话（问句或事由，正文「影响什么」用它）。 */
   summary: string;
+  /** 「要干什么」标题（审批单 title，例如「要执行：npm test」）；不给就退回 summary。 */
+  what?: string;
 }
 
 function trunc(text: string, max: number): string {
@@ -33,13 +35,22 @@ function trunc(text: string, max: number): string {
   return one.length > max ? `${one.slice(0, max)}…` : one;
 }
 
-/** 审批卡：标题写清要批什么、第几档，正文写事由，两个按钮带回调参数。
+/** 问句前缀「允许这一步吗：」是给模型的请示话术，卡片上是废话——标题已写「要你批一下」。 */
+function stripAskPrefix(text: string): string {
+  return text.replace(/^允许这一步吗：\s*/, "").trim();
+}
+
+/** 审批卡：标题一行讲要干什么、正文一行讲影响什么，两个按钮带回调参数。
  *  2026-12-09 减负：卡片只保留标题、事由、同意/拒绝按钮——
  *  链接兜底行（「按钮点了没反应就用链接」）和批单/任务/有效至的 meta 行都删了。
- *  链接只走文本推送（push.ts），meta 进账本的审批详情里看。 */
+ *  链接只走文本推送（push.ts），meta 进账本的审批详情里看。
+ *  2026-12-11 说人话：标题用审批单 title（要干什么），正文用事由（影响什么），
+ *  并剥掉「允许这一步吗：」这类请示前缀——不许出现「允许这一步吗：需要人工决定」的空话。 */
 export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
+  const what = stripAskPrefix((input.what ?? "").trim() !== "" ? (input.what as string) : input.summary);
+  const why = stripAskPrefix(input.summary);
   const elements: unknown[] = [
-    { tag: "div", text: { tag: "lark_md", content: `**要批什么 / 事由**：${input.summary}` } },
+    { tag: "div", text: { tag: "lark_md", content: why === "" ? what : why } },
     {
       tag: "action",
       actions: [
@@ -61,7 +72,7 @@ export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
-      title: { tag: "plain_text", content: `要你批一下（第 ${input.tier} 档）：${trunc(input.summary, 60)}` },
+      title: { tag: "plain_text", content: `要你批一下（第 ${input.tier} 档）：${trunc(what, 60)}` },
       template: "orange",
     },
     elements,
