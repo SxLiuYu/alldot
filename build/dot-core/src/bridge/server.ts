@@ -14,9 +14,18 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -50,7 +59,8 @@ import {
   type McpContext,
 } from "./mcp.ts";
 import { buildApprovalNotice, DEFAULT_DSBOT_BOT, DEFAULT_NOTIFY_ERROR_PATH, DEFAULT_NOTIFY_OUTBOX_PATH, DsBotNotifier, joinApprovalText, splitApprovalText, type ApprovalNotice, type Notifier } from "./notify.ts";
-import { createFeishuWebhookSender, createWechatSender, startPushLoop } from "./push.ts";
+import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, startPushLoop } from "./push.ts";
+import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
 import { renderStatusPage } from "./page.ts";
 import { resolveDotPaths, type DotPathOptions, type DotPaths } from "./paths.ts";
 import {
@@ -590,6 +600,77 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     });
   }
 
+  /** 只留最近 5 份旧 token 备份，别让备份目录越长越乱。 */
+  function pruneTokenBackups(): void {
+    try {
+      const dir = dirname(paths.tokenPath);
+      const prefix = `${basename(paths.tokenPath)}.bak-`;
+      const olds = readdirSync(dir)
+        .filter((name) => name.startsWith(prefix))
+        .sort();
+      for (const name of olds.slice(0, Math.max(0, olds.length - 5))) {
+        unlinkSync(join(dir, name));
+      }
+    } catch {
+      // 清理失败不影响轮换本身。
+    }
+  }
+
+  /**
+   * POST /api/token/rotate —— 换一把桥 token。
+   *
+   * 旧 token 立刻失效（TokenCache 按 mtime 重读，forwardToGateway 每请求读文件），
+   * 等价于把其它设备踢下线：它们下次请求会 401，要重新输入新钥匙。
+   * 本设备靠响应体 + Set-Cookie 自动换成新的，不会把自己锁在外面。
+   * 旧值备份成 bridge-token.bak-<时间>，留最近 5 份，写坏了能手工还原。
+   */
+  function handleTokenRotate(res: ServerResponse): void {
+    if (fixedToken !== null) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "fixed_token",
+        message: "这个桥用的是注入的固定 token（测试/内嵌），不能轮换",
+      });
+      return;
+    }
+    const next = randomBytes(32).toString("hex");
+    const stamp = now().toISOString().replace(/[:.]/g, "-");
+    const backup = `${paths.tokenPath}.bak-${stamp}`;
+    try {
+      copyFileSync(paths.tokenPath, backup);
+    } catch {
+      // 原文件不存在也允许：轮换等价于首次写入。
+    }
+    const tmp = `${paths.tokenPath}.tmp-${process.pid}`;
+    try {
+      mkdirSync(dirname(paths.tokenPath), { recursive: true });
+      writeFileSync(tmp, `${next}\n`, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, paths.tokenPath);
+      pruneTokenBackups();
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // 临时文件可能都没建出来。
+      }
+      sendJson(res, 500, {
+        ok: false,
+        error: "rotate_failed",
+        message: `写新 token 失败：${errorMessage(err)}`,
+      });
+      return;
+    }
+    res.setHeader("Set-Cookie", tokenCookie(next));
+    sendJson(res, 200, {
+      ok: true,
+      token: next,
+      rotated_at: now().toISOString(),
+      backup,
+      note: "旧钥匙已失效：其它设备下次请求会 401，要重新输入这把新钥匙；这台设备已经自动换好。",
+    });
+    logger("[dot-bridge] 桥 token 已轮换：旧 token 立即失效，其它设备被踢");
+  }
+
   /** GET /api/voice/status —— 前端据此决定用上游还是浏览器 Web Speech。 */
   function handleVoiceStatus(res: ServerResponse): void {
     const st = voiceStatus(voice);
@@ -920,6 +1001,76 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
   }
 
+  /**
+   * 一键批准链接：GET /a/<批单号>?d=agree|reject&e=<过期秒>&s=<HMAC>。
+   * 签名过了才落结论，落完跳一个一句人话的结果页。重复点是幂等的。
+   */
+  async function handleApprovalLink(
+    res: ServerResponse,
+    approvalId: string,
+    url: URL,
+    tokenState: TokenState,
+  ): Promise<void> {
+    const verdict = verifyApprovalLink({
+      approvalId,
+      decision: url.searchParams.get("d"),
+      exp: url.searchParams.get("e"),
+      sig: url.searchParams.get("s"),
+      secret: tokenState.token,
+      now: now(),
+    });
+    if (!verdict.ok) {
+      const why =
+        verdict.reason === "expired"
+          ? "这个链接已经过期了。去 alldot 界面的「审批」抽屉里处理，或者等下一条新的推送。"
+          : "这个链接不是 alldot 发的，或者已经失效（桥 token 换过）。请去 alldot 界面的「审批」抽屉里处理。";
+      sendHtml(res, verdict.reason === "expired" ? 410 : 403, approvalResultHtml({ ok: false, title: "链接不能用了", detail: why }));
+      return;
+    }
+    const result = answerApproval(paths.ledgerPath, approvalId, verdict.decision, now(), approvalsTtlMs);
+    if (result.ok) {
+      // 收口跟 /api/approvals/answer 完全一样：同一个 resumeAfterDecision，不另写状态机。
+      try {
+        const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
+        try {
+          const resume = resumeAfterDecision(db, approvalId);
+          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口：${resume.detail}`);
+        } finally {
+          try {
+            db.close();
+          } catch {
+            /* 关不上算了，进程退出会释放 */
+          }
+        }
+      } catch (err) {
+        logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
+      }
+      sendHtml(
+        res,
+        200,
+        approvalResultHtml({
+          ok: true,
+          title: verdict.decision === "agree" ? "已同意" : "已拒绝",
+          detail:
+            verdict.decision === "agree"
+              ? "alldot 接着往下做了，做完会再推给你一条结果。"
+              : "这一步不会执行。任务会停下或按别的做法继续。",
+        }),
+      );
+      return;
+    }
+    const already = result.error === "already_decided";
+    sendHtml(
+      res,
+      already ? 200 : result.status,
+      approvalResultHtml({
+        ok: already,
+        title: already ? "已经处理过了" : "没能记下",
+        detail: already ? "这张单之前已经批过或拒过，不会重复记账。" : result.message,
+      }),
+    );
+  }
+
   async function handleMcp(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1006,6 +1157,26 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
+    // 一键批准链接（2026-12-09）：免 token，靠 HMAC 签名授权「这一张单的这一个决定」。
+    // 必须放在 token 校验之前——手机上点链接时带不了桥 token。签名用桥 token 算，
+    // 桥 token 轮换后旧链接自动失效。
+    const linkMatch = /^\/a\/([^/]+)$/.exec(path);
+    if (linkMatch !== null) {
+      if (method !== "GET") {
+        sendEmpty(res, 405, { Allow: "GET" });
+        return;
+      }
+      let id: string;
+      try {
+        id = decodeURIComponent(linkMatch[1] ?? "");
+      } catch {
+        sendHtml(res, 400, approvalResultHtml({ ok: false, title: "链接打不开", detail: "批单号解码失败。" }));
+        return;
+      }
+      await handleApprovalLink(res, id, url, tokenState);
+      return;
+    }
+
     if (tokenState.token === null) {
       rejectLockedDown(res, tokenState);
       return;
@@ -1067,6 +1238,15 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         return;
       }
       await handleApprovalAnswer(req, res);
+      return;
+    }
+
+    if (path === "/api/token/rotate") {
+      if (method !== "POST") {
+        sendEmpty(res, 405, { Allow: "POST" });
+        return;
+      }
+      handleTokenRotate(res);
       return;
     }
 
@@ -1219,25 +1399,64 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
           listeningPort = actualPort;
           const url = `http://${host}:${actualPort}`;
           logger(`[dot-bridge] listening on ${url}`);
-          // 推送到手机：只推「要你批」和「任务结果」，进度不推。微信优先，飞书兜底。
+          // 推送到手机：只推「要你批」和「任务结果」。通道优先级（2026-12-09 用户定）：
+          // 应用机器人（charlie，消息有头像有名字）> 飞书 webhook（兜底）> 微信（已弃用）。
           const nc = dotCfg.notify;
-          const pushSender =
-            nc.wechat_python !== "" && nc.wechat_script !== ""
-              ? createWechatSender(nc.wechat_python, nc.wechat_script, nc.wechat_marker)
-              : nc.feishu_webhook !== ""
-                ? createFeishuWebhookSender(nc.feishu_webhook)
-                : null;
+          const webhookSender =
+            nc.feishu_webhook !== "" ? createFeishuWebhookSender(nc.feishu_webhook) : null;
+          let appBotSender: ReturnType<typeof createFeishuAppBotSender> | null = null;
+          if (nc.feishu_app_chat_id !== "") {
+            try {
+              const allbot = JSON.parse(readFileSync(paths.configPath, "utf8")) as {
+                channels?: { feishu?: { appId?: unknown; appSecret?: unknown; domain?: unknown } };
+              };
+              const f = allbot.channels?.feishu ?? {};
+              const appId = typeof f.appId === "string" ? f.appId.trim() : "";
+              const appSecret = typeof f.appSecret === "string" ? f.appSecret.trim() : "";
+              if (appId !== "" && appSecret !== "") {
+                appBotSender = createFeishuAppBotSender({
+                  appId,
+                  appSecret,
+                  chatId: nc.feishu_app_chat_id,
+                  ...(f.domain === "lark" ? { domain: "lark" as const } : {}),
+                });
+              }
+            } catch {
+              // 读不到凭据就退回 webhook，别把推送整个关掉。
+              appBotSender = null;
+            }
+          }
+          const pushSender: ReturnType<typeof createFeishuAppBotSender> | null =
+            appBotSender !== null
+              ? async (text, card) => {
+                  // 审批卡片只走应用机器人；回落 webhook 时退回文本（webhook 兜底链路不变）。
+                  const r = await appBotSender(text, card);
+                  if (r.ok) return r;
+                  if (webhookSender !== null) return webhookSender(text);
+                  return r;
+                }
+              : webhookSender !== null
+                ? webhookSender
+                : nc.wechat_python !== "" && nc.wechat_script !== ""
+                  ? createWechatSender(nc.wechat_python, nc.wechat_script, nc.wechat_marker)
+                  : null;
           if (nc.enabled && pushSender !== null) {
+            const linkBase = nc.approval_link_base.trim();
             stopPush = startPushLoop({
               ledgerPath: paths.ledgerPath,
               sender: pushSender,
               seenPath: join(paths.dotDir, "state", "push-seen.jsonl"),
               pollSec: nc.poll_sec,
               log: (line) => logger(`[dot-bridge] ${line}`),
+              ...(linkBase === "" ? {} : { link: { base: linkBase, secret: currentToken().token } }),
             });
-            logger(`[dot-bridge] 推送已开：${nc.wechat_python !== "" ? "微信（不切桌面）" : "飞书"}，只推审批与任务结果`);
+            logger(
+              `[dot-bridge] 推送已开：${appBotSender !== null ? "应用机器人（charlie）" : nc.feishu_webhook !== "" ? "飞书 webhook" : "微信（不切桌面）"}，只推审批与任务结果` +
+                (appBotSender !== null && webhookSender !== null ? "（应用机器人失败自动回落 webhook）" : "") +
+                (linkBase === "" ? "（没配 notify.approval_link_base，审批不给一键链接）" : "（审批带一键批准链接）"),
+            );
           } else if (nc.enabled) {
-            logger("[dot-bridge] notify.enabled 开着但两条通道都没配，推送不生效");
+            logger("[dot-bridge] notify.enabled 开着但三条通道都没配，推送不生效");
           }
           resolve({ port: actualPort, url });
         };

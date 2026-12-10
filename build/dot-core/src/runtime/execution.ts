@@ -273,10 +273,9 @@ export class GovernedExecutor {
       snapshotId: null,
     } as const;
 
-    if (task.state === "paused" && task.state_reason === "budget_exhausted") {
-      this.decisionEvent(task.id, call, verdict, "denied", { reason_code: "budget_exhausted" });
-      return { ...base, decision: "denied", stepId: null, approvalId: null, reason: "预算已达 100%，任务已暂停" };
-    }
+    // 预算不再拦工具（2026-12-09 用户拍板「不设置预算」）。这里原来有一道
+    // 「paused + budget_exhausted 就拒」，现在 recordSpend 不再置这个状态；
+    // 留着只会让手工改过 state_reason 的老任务莫名被拒。
 
     if (verdict.tier === 6 || verdict.handling === "deny") {
       this.decisionEvent(task.id, call, verdict, "rejected");

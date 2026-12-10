@@ -625,18 +625,19 @@ async function s11() {
     }
     assert.equal(sumSpend(h.db, h.taskId), 1000);
     assert.equal(getTask(h.db, h.taskId).spent_tokens, 1000);
-    assert.equal(getTask(h.db, h.taskId).state, "paused");
-    assert.equal(getTask(h.db, h.taskId).state_reason, "budget_exhausted");
+    // 2026-12-09 用户拍板不设预算：到顶不再暂停，只记一笔提醒。
+    assert.equal(getTask(h.db, h.taskId).state, "running");
     assert.equal(eventRows(h.db, "budget_80_notified", h.taskId).length, 1);
-    assert.equal(eventRows(h.db, "budget_exhausted", h.taskId).length, 1);
+    assert.equal(eventRows(h.db, "budget_over_100_noted", h.taskId).length, 1);
+    assert.equal(eventRows(h.db, "budget_exhausted", h.taskId).length, 0);
     const restarted = openLedger(h.dbPath, { readOnly: true });
     try {
       const injection = buildInjection(restarted, { taskId: h.taskId });
-      assert.match(injection.text, /预算：已用 1000 \/ 1000 token/);
+      assert.match(injection.text, /花销：已用 1000 \/ 1000 token（不设上限/);
       assert.match(injection.text, /100%/);
       assert.match(injection.text, /80%/);
     } finally { restarted.close(); }
-    return { ok: true, evidence: "80% 事件仅一次；100% state=paused/budget_exhausted；spend_ledger=1000；第二连接可重建锚点" };
+    return { ok: true, evidence: "80% 事件仅一次；100% 只记 budget_over_100_noted、任务仍 running；spend_ledger=1000；第二连接可重建锚点" };
   }, { budgetTokens: 1000 });
 }
 

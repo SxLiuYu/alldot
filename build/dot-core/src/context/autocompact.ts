@@ -36,9 +36,13 @@ export const DEFAULT_MICROCOMPACT_KEEP_RECENT_TOOL_RESULTS = 5;
 export const DEFAULT_MICROCOMPACT_MIN_TOKEN_SAVINGS = 256;
 export const DEFAULT_MICROCOMPACT_THRESHOLD_RATIO = 0.9;
 export const DEFAULT_MICROCOMPACT_THRESHOLD_BUFFER_TOKENS = 2_000;
-/** alldot 工人里会产生大段结果的工具；recall/skillbook 是只读小结果，不参与清理。 */
+/**
+ * alldot 工人里会产生大段结果的工具；recall/skillbook 是只读小结果，不参与清理。
+ * 2026-12-09 加 email：真机一单「读历史邮件建日程」读了 24 封（约 4.1 万字正文），
+ * 之前 email 不在名单里，旧正文一条都清不掉，154 次模型调用每次都重发全部正文。
+ */
 export const MICROCOMPACT_COMPACTABLE_TOOLS = [
-  "practice", "desktop", "logged_browser", "clean_browser", "files", "exec",
+  "practice", "desktop", "logged_browser", "clean_browser", "files", "exec", "email",
 ] as const;
 
 // ── 类型 ─────────────────────────────────────────────────────────────────────

@@ -380,6 +380,8 @@ export const EXEC_TOOL_DESCRIPTION =
   "看代码的常用写法（都能直接用）：`cat 文件` 看全文、`rg 关键词 目录` 搜索、`sed -n '100,150p' 文件` 看指定行段、" +
   "大文件一次看多段用 `sed -n '1,30p;200,300p' 文件`（分号隔开）、" +
   "`head -n 50 文件`/`tail -n 50 文件` 看头尾、`wc -l 文件` 数行。这些只读命令直接跑；会改东西的命令要人批。" +
+  "会改东西的命令调用时必须在 `why` 里用一句中文写清「这条命令干什么」——审批卡给用户看的事由第一行就是这句，" +
+  "别让用户面对一行原命令猜。" +
   "通配符会替你展开：`rg 关键词 backend/*.py`、`cat docs/*.md` 都能用（引号里的模式不展开，`rg -g '*.py'` 照旧传给 rg）。";
 
 export const EXEC_TOOL_PARAMETERS = {
@@ -389,6 +391,10 @@ export const EXEC_TOOL_PARAMETERS = {
     cmd: {
       type: "string",
       description: "要跑的命令，例如 `node --test` 或 `git status --short`。不要带管道/重定向。",
+    },
+    why: {
+      type: "string",
+      description: "这条命令干什么，一句中文（例如「装依赖，准备跑测试」）。会改东西的命令必填：审批卡事由第一行就是这句，命令原文只作核对。",
     },
     cwd: { type: "string", description: "工作区内的相对路径，默认 `.`。" },
     timeout_ms: { type: "number", description: "超时毫秒，默认 120000，最多 300000。" },
@@ -1006,10 +1012,20 @@ const execSpec: HandSpec<ExecContext> = {
 
   approvalCard(action, req, _ctx, task) {
     const cmd = commandOf(req);
+    const raw = (req.params ?? {}) as Record<string, unknown>;
+    const why = typeof raw["why"] === "string" ? raw["why"].trim() : "";
+    // 事由第一行说人话（工人调用里带的 why；没带就退回任务意图），
+    // 命令原文放后面截 200 字做核对（2026-12-09 用户：贴原命令看不懂）。
+    const human = why !== "" ? why : `任务：${String(task.intent ?? "").replace(/\s+/g, " ").trim()}`;
+    const cmdShow = cmd.length > 200 ? `${cmd.slice(0, 200)}…` : cmd;
     return {
       args: { action, cmd },
-      title: `跑命令：${cmd.slice(0, 60)}`,
-      detail: `任务：${task.intent}\n命令：${cmd}\n这条命令可能会改文件，执行前没法逐条快照。`,
+      title: `跑命令：${human.slice(0, 60)}`,
+      detail: {
+        question: `${human}\n命令：${cmdShow}`,
+        options: ["同意", "拒绝"],
+        detail: `任务：${task.intent}\n命令：${cmd}\n这条命令可能会改文件，执行前没法逐条快照。`,
+      },
     };
   },
 };

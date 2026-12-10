@@ -22,6 +22,7 @@
  * 出请示卡、账本里写明「工作区来自任务原话」。
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -345,12 +346,42 @@ function gateInputFor(action: FilesAction, req: HandRequest, root: string): Gate
   };
 }
 
+/** 多里程碑任务里 watch-cursor.json 的写回只能在最后一个里程碑做（2026-12-10 审查：
+ *  真机 task_2b4874b8 在里程碑 2/5 就写了游标，终态拿已推进的游标比对成【无新增】，
+ *  真实新增全漏推）。单里程碑/无里程碑任务不拦；查不出里程碑也不拦，别把正常写打死。 */
+function cursorWriteRefusal(deps: HandDeps, task: TaskRow, action: string, req: HandRequest): string | null {
+  if (action !== "write") return null;
+  const p = String(req.path ?? "").replace(/\\/g, "/");
+  if (!/(?:^|\/)watch-cursor\.json$/i.test(p)) return null;
+  const current = task.milestone_id;
+  if (current === null || current === undefined || current === "") return null;
+  try {
+    const max = deps.db.prepare("SELECT MAX(seq) AS m FROM milestones WHERE task_id = ?").get(task.id) as
+      | { m: number | null }
+      | undefined;
+    const cur = deps.db.prepare("SELECT seq FROM milestones WHERE id = ?").get(current) as
+      | { seq: number | null }
+      | undefined;
+    if (cur?.seq == null || max?.m == null || cur.seq >= max.m) return null;
+    return (
+      `游标写回（watch-cursor.json）只能在最后一个里程碑做，现在是第 ${cur.seq}/${max.m} 个里程碑：` +
+      "先把本轮全部新增汇总成终态结论，游标留到最后一个里程碑、且作为最后一个工具调用再写。" +
+      "中途写游标会让后面拿已推进的游标把真实新增判成「无新增」，推送就全漏了。"
+    );
+  } catch {
+    return null;
+  }
+}
+
 const filesSpec: HandSpec<FilesContext> = {
   toolName: FILES_TOOL_NAME,
   normalize: (req) => normalizeFilesAction(req.action),
   badActionText: FILES_ACTION_HELP,
 
-  prepare(_deps: HandDeps, task: TaskRow) {
+  prepare(deps: HandDeps, task: TaskRow, action: string, req: HandRequest) {
+    // 游标写回只许在最后一个里程碑做（2026-12-10 审查）。
+    const cursorRefusal = cursorWriteRefusal(deps, task, action, req);
+    if (cursorRefusal !== null) return { ok: false as const, code: "bad_action" as const, text: cursorRefusal };
     const declared = declaredWorkspaceOf(task);
     if (declared !== null) {
       const root = resolve(declared);
@@ -381,7 +412,18 @@ const filesSpec: HandSpec<FilesContext> = {
   },
 
   subjectParams(action, req) {
-    return { action, path: req.path ?? null, overwrite: req.overwrite === true };
+    return {
+      action,
+      path: req.path ?? null,
+      overwrite: req.overwrite === true,
+      // 内容哈希进幂等键（2026-12-10 审查：崩溃恢复按 subject_key 去重把同路径的
+      // 纠正写当成「同一步已成功」跳过，真机 task_2b4874b8 的保守游标就是这么丢的）。
+      // 只进哈希不进原文，键长不变、不泄内容；不同内容=不同步骤，照常执行。
+      content_sha256:
+        typeof req.content === "string" && req.content !== ""
+          ? createHash("sha256").update(req.content, "utf8").digest("hex")
+          : null,
+    };
   },
 
   validate(action, req, ctx) {

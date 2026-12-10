@@ -133,11 +133,12 @@ export function buildMemoryExtractionPrompt(input: {
     "规则：",
     "- 只用上面给出的内容做判断，不要试图去验证或进一步调查",
     "- 用户明确说「记住…」「以后…」的立即存为 user 类",
+    "- 「我是谁 / 住哪 / 用什么设备 / 长期习惯」这类稳定的人物信息存为 profile 类（不是 user）",
     "- 已经在已有记忆清单里的不要再存",
     "- 没有任何值得存的，只输出 NOTHING_TO_SAVE，不要解释",
     "",
     "有值得存的就输出一个 JSON 数组（不要 markdown 代码块之外的解释）：",
-    '[{"kind":"user|task|context","content":"一句话记忆","scope":["触发词"],"confidence":0.8}]',
+    '[{"kind":"user|task|context|profile","content":"一句话记忆","scope":["触发词"],"confidence":0.8}]',
     existing,
   ].filter(Boolean).join("\n");
 }

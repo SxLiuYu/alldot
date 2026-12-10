@@ -19,6 +19,7 @@ import { DESKTOP_ACTIONS } from "./desktop.ts";
 import { BROWSER_ACTIONS } from "./browser.ts";
 
 export const WECHAT_TOOL_NAME = "wechat";
+export const WECOM_TOOL_NAME = "wecom";
 export const DESKTOP_TOOL_NAME = "desktop";
 export const LOGGED_BROWSER_TOOL_NAME = "logged_browser";
 export const CLEAN_BROWSER_TOOL_NAME = "clean_browser";
@@ -34,6 +35,8 @@ export const LOGGED_BROWSER_TOOL_DESCRIPTION = [
   "操作「已经登录过」的浏览器（带着你的登录态）：navigate 打开网址、click 点击、type 输入、fill_form 填表、",
   "press_key 按键、select_option 选择、tabs 切标签、snapshot 读页面、screenshot 截图、wait_for 等元素、",
   "handle_dialog 处理弹窗、evaluate 取页面数据。碰到验证码会停下来问你。提交前也会先问你。",
+  "公司邮箱不要用浏览器读：走 email 手（IMAP）。网页版兜底地址是 https://mail.company.example.com:32035",
+  "（必须带 :32035 端口；不带端口的 mail.company.example.com 在本机 443 不通，开了必超时）。",
 ].join("");
 
 export const CLEAN_BROWSER_TOOL_DESCRIPTION = [
@@ -58,6 +61,9 @@ export const EMAIL_TOOL_DESCRIPTION = [
   "read 按 uid 读正文并返回附件文件名/大小/类型（默认标已读，peek=true 不标）；send 发纯文本邮件（要 to、subject、body，只发一个收件人）。",
   "每个动作都能带 account（账号键/provider/label），不写用默认账号。",
   "读直接做；发邮件先出请示卡等人同意。凭据读 ~/.allbot/dot/email.json，读写分开设；没配就说未配置。",
+  "公司邮箱（work@example.com）读邮件只走这只手（IMAP），不要开浏览器进网页版；",
+  "邮箱一时超时就等一等再重试一次（它是亿邮，短时间反复登录会被限流卡死），不要换语法连续重试。",
+  "网页版只作人工兜底：https://mail.company.example.com:32035（必须带 :32035 端口；不带端口的 mail.company.example.com 在本机 443 不通）。",
 ].join("");
 
 export const EMAIL_TOOL_PARAMETERS = parametersFor(
@@ -75,8 +81,22 @@ export const WECHAT_TOOL_DESCRIPTION = [
   "chats/history 走解密历史库，需要已解锁的密钥，没解锁会如实报错误；读的动作直接做；发消息会先出请示卡等人点同意。",
 ].join("");
 
-/** 三只手共用的参数表骨架；动作枚举各自不同。 */
-function parametersFor(actions: readonly string[], actionHint: string): Record<string, unknown> {
+export const WECOM_TOOL_DESCRIPTION = [
+  "读这台电脑上的企业微信消息（只读，数据来自本地解密副本，不是官方 API）：",
+  "status 先用它确认库在哪、有多少条、覆盖到什么时候；chats 列会话（按最近活跃排序）；",
+  "read 读某个会话最近的消息（要 name 或 conversation_id；可选 limit/since/until）；",
+  "history 按时间范围读某个会话的历史（先跑 chats 拿名字；limit 默认 200）；",
+  "search 在最近 N 天（默认 30）消息里按关键词找（要 keyword；可选 name/conversation_id、days、limit）。",
+  "库是解密快照：status 说「源库比解密库新」时，意思是客户端之后又收过消息，要重新解密才能看到最新。",
+  "全部是读操作，直接做，不用审批。",
+].join("");
+
+/** 三只手共用的参数表骨架；动作枚举各自不同。extra 追加各自的可选字段（如浏览器的 why）。 */
+function parametersFor(
+  actions: readonly string[],
+  actionHint: string,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
   return {
     type: "object",
     additionalProperties: false,
@@ -92,6 +112,7 @@ function parametersFor(actions: readonly string[], actionHint: string): Record<s
         description: "该动作的具体参数（例如 click 的 x/y，type 的 text，navigate 的 url），原样交给这只手",
         additionalProperties: true,
       },
+      ...(extra ?? {}),
     },
   };
 }
@@ -139,6 +160,10 @@ export const WECHAT_TOOL_PARAMETERS = parametersFor(
   ["status", "list", "chats", "messages", "read", "history", "open", "send", "commit", "screenshot"],
   "status/list/chats/messages/read/history/screenshot 只读；chats 不用参数，history 必填 name（可选 since/until/limit）；open 打开会话；send/commit 会发消息（要人点）",
 );
+export const WECOM_TOOL_PARAMETERS = parametersFor(
+  ["status", "chats", "read", "history", "search"],
+  "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
+);
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
   ["calendars", "events", "chats", "messages", "create", "cancel"],
   "calendars/events/chats/messages 只读；messages 必填 chat_id；create 建日程、cancel 取消日程（都要人点）",
@@ -146,6 +171,15 @@ export const FEISHU_TOOL_PARAMETERS = parametersFor(
 export const BROWSER_TOOL_PARAMETERS = parametersFor(
   BROWSER_ACTIONS,
   "navigate/back/click/type/fill_form/press_key/select_option/tabs/snapshot/screenshot/wait_for/handle_dialog/evaluate",
+  {
+    // 说人话（2026-12-09 用户：卡片事由贴参数原文看不懂）：会请示的动作带一句「这步干什么」，
+    // 审批卡事由第一行就是这句（browser.ts 的 approvalCard 渲染），参数原文只作核对。
+    why: {
+      type: "string",
+      description:
+        "这步干什么，一句中文（例如「在邮箱页搜索今天的邮件」）。会请示的动作（点击/输入/evaluate 等）建议填：审批卡事由第一行就是这句，参数原文只作核对。",
+    },
+  },
 );
 
 /** 一只手的工具化描述（注册成插件工具、或交给本机工人当 tool 都行）。 */

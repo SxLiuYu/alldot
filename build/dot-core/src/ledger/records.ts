@@ -1290,6 +1290,11 @@ export function recordSpend(
       const task = db
         .prepare("SELECT state, budget_tokens, spent_tokens, run_epoch FROM tasks WHERE id = ?")
         .get(input.task_id) as { state: string; budget_tokens: number | null; spent_tokens: number; run_epoch: number } | undefined;
+      // 预算不再停工（2026-12-09 用户拍板「不设置预算」）：只记钱、只发提醒事件。
+      // 原来 ratio>=1 会就地 paused + bump epoch，把正事掐掉——真机上「读历史邮件建日程」
+      // 每读一封都重读一遍上下文，预算从 15 万手动抬到 100 万还是被这道闸掐死
+      // （task_c8b90563ff629f052ca6c07e，1009707/1000000）。停手交给同错连击、
+      // ProgressTracker 和收工守门这三道「是否在做事」的审查。
       if (task !== undefined && task.budget_tokens !== null && task.budget_tokens > 0) {
         const ratio = Number(task.spent_tokens) / Number(task.budget_tokens);
         if (ratio >= 0.8) {
@@ -1304,25 +1309,22 @@ export function recordSpend(
             });
           }
         }
-        if (ratio >= 1 && !["done", "failed", "cancelled", "paused"].includes(task.state)) {
-          // 预算到顶就地停任务并 bump epoch：旧工人带着旧 epoch 写的步骤会被
-          // stale_writer 拒收；不能只置 paused 而不 fencing，否则循环还会继续烧钱。
-          // 注意：这里不调 releaseLocksOfTask——那是调度器收尾的职责。
-          const nextEpoch = Number(task.run_epoch) + 1;
-          db.prepare(
-            `UPDATE tasks SET state = 'paused', state_reason = 'budget_exhausted',
-               blocked_on_json = NULL, run_epoch = ?, updated_at = ? WHERE id = ?`,
-          ).run(nextEpoch, nowIso(), input.task_id);
-          appendEvent(db, {
-            task_id: input.task_id,
-            type: "budget_exhausted",
-            payload: {
-              spent_tokens: task.spent_tokens,
-              budget_tokens: task.budget_tokens,
-              ratio,
-              run_epoch: nextEpoch,
-            },
-          });
+        if (ratio >= 1) {
+          const crossed = db
+            .prepare("SELECT 1 AS hit FROM events WHERE task_id = ? AND type = 'budget_over_100_noted' LIMIT 1")
+            .get(input.task_id) as { hit?: number } | undefined;
+          if (crossed === undefined) {
+            appendEvent(db, {
+              task_id: input.task_id,
+              type: "budget_over_100_noted",
+              payload: {
+                spent_tokens: task.spent_tokens,
+                budget_tokens: task.budget_tokens,
+                ratio,
+                note: "只记一笔，不暂停任务",
+              },
+            });
+          }
         }
       }
     }

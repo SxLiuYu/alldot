@@ -83,6 +83,29 @@ export {
 } from "./wechat.ts";
 
 export {
+  createWecomHand,
+  filterWecomParams,
+  isWecomReadOnly,
+  normalizeWecomAction,
+  resolveWecomPaths,
+  validateWecomRequest,
+  wecomStatus,
+  wecomTypeLabel,
+  timeOf as wecomTimeOf,
+  WECOM_ACTION_HELP,
+  WECOM_ACTIONS,
+  WECOM_READONLY_ACTIONS,
+  WECOM_SELF_ID,
+  WECOM_TOOL_NAME,
+  type WecomAction,
+  type WecomHand,
+  type WecomHandOptions,
+  type WecomPaths,
+  type WecomPathsInput,
+  type WecomStatus,
+} from "./wecom.ts";
+
+export {
   createFeishuHand,
   readFeishuCreds,
   readFeishuCredsFromFile,
@@ -223,6 +246,7 @@ const IDENTITY_TRACKED_TOOLS = new Set<string>([
   "logged_browser",
   "clean_browser",
   "wechat",
+  "wecom",
   "feishu",
   "email",
   "dot_recall",

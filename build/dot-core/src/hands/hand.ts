@@ -38,6 +38,7 @@ import {
   getApproval,
   getArtifact,
   getTask,
+  listSteps,
   markApprovalExecuted,
   markApprovalExecuting,
   parseBlockedOn,
@@ -82,6 +83,7 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "logged_browser",
   "clean_browser",
   "wechat",
+  "wecom",
   "feishu",
   "email",
   "exec",
@@ -104,8 +106,11 @@ const PRIOR_TEXT_CHARS = 8000;
 
 /**
  * 上一步的结果正文（给「同一步之前已经成功过」那条提示用）。
- * 结果 artifact 是 JSON（{ok, action, data:{path/cmd/stdout…}}），这里挑对模型有用的几个字段；
- * 不是 JSON 就当纯文本截一段。
+ * 结果 artifact 是 JSON（{ok, action, data:{path/cmd/stdout…}}），这里挑对模型有用的字段；
+ * 不是 JSON 就当纯文本截一段。挑不出任何真实内容时返回空串——调用方按
+ * 「上步结果不可恢复，需重做」处理，不许拿占位句冒充结果（2026-12-09 真机：
+ * email list 的 artifact 只有 count，summary 是「明细见上式字段」，工人换着参数
+ * 连问 3 遍拿到的都是这句占位）。
  */
 function priorResultText(db: LedgerDb, ref: string | null): string {
   if (ref === null) return "";
@@ -113,31 +118,76 @@ function priorResultText(db: LedgerDb, ref: string | null): string {
     const art = getArtifact(db, ref);
     if (!art.found || art.content == null) return "";
     const raw = String(art.content);
+    let parsed: Record<string, unknown> | null = null;
     try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      // 优先用 summary：那是模型当时看到的正文（结果 artifact 里现在会存一份）。
-      const summary = parsed["summary"];
-      if (typeof summary === "string" && summary.trim() !== "") return summary.slice(0, PRIOR_TEXT_CHARS);
-      const data = parsed["data"];
-      if (data !== null && typeof data === "object" && !Array.isArray(data)) {
-        const d = data as Record<string, unknown>;
-        const bits: string[] = [];
-        for (const key of ["path", "cmd", "action"]) {
-          const v = d[key];
-          if (typeof v === "string" && v.trim() !== "") bits.push(`${key}: ${v}`);
-        }
-        for (const key of ["stdout", "text"]) {
-          const v = d[key];
-          if (typeof v === "string" && v.trim() !== "") bits.push(v);
-        }
-        if (bits.length > 0) return bits.join("\n").slice(0, PRIOR_TEXT_CHARS);
-      }
+      parsed = JSON.parse(raw) as Record<string, unknown>;
     } catch {
       // 不是 JSON：下面按原文给
+    }
+    if (parsed !== null) {
+      const data = parsed["data"];
+      const d =
+        data !== null && typeof data === "object" && !Array.isArray(data)
+          ? (data as Record<string, unknown>)
+          : {};
+      // recall_text 是「模型当时看到的正文」的留存（email read 为续跑/去重专门存的），
+      // 优先于 summary：email 的 summary 是占位句，正文只在这里（2026-12-09 真机踩坑）。
+      const recall = typeof d["recall_text"] === "string" ? (d["recall_text"] as string) : "";
+      if (recall.trim() !== "") return recall.slice(0, PRIOR_TEXT_CHARS);
+      const summary = parsed["summary"];
+      // 占位 summary（「…（明细见上式字段）」这类）不是真实结果，继续往下挑字段。
+      if (typeof summary === "string" && summary.trim() !== "" && !summary.includes("明细见上式字段")) {
+        return summary.slice(0, PRIOR_TEXT_CHARS);
+      }
+      // 真实内容才算「上次的结果」（2026-12-09 审查）：正文/清单类字段；只有
+      // account/folder/count/uid/subject/body_chars 这类元数据时按「上步结果不可恢复」
+      // 处理（返回空串）——回元数据等于换了种假占位（旧 email list/read artifact 正是
+      // 这种形状：data 只有 count 或 uid/subject，summary 是占位句）。
+      const contentBits: string[] = [];
+      for (const key of ["stdout", "text", "content", "recall_text"]) {
+        const v = d[key];
+        if (typeof v === "string" && v.trim() !== "") contentBits.push(v);
+      }
+      for (const key of ["messages", "rows", "items", "lines", "list", "entries", "records"]) {
+        const v = d[key];
+        if (typeof v === "string" && v.trim() !== "") contentBits.push(v);
+        else if (Array.isArray(v) && v.length > 0) contentBits.push(`${key}: ${JSON.stringify(v)}`);
+      }
+      if (contentBits.length === 0) return "";
+      const labels: string[] = [];
+      for (const key of ["path", "cmd", "action"]) {
+        const v = d[key];
+        if (typeof v === "string" && v.trim() !== "") labels.push(`${key}: ${v}`);
+      }
+      return [...labels, ...contentBits].join("\n").slice(0, PRIOR_TEXT_CHARS);
     }
     return raw.slice(0, PRIOR_TEXT_CHARS);
   } catch {
     return "";
+  }
+}
+
+/**
+ * 上步结果不可恢复（artifact 被回收/读不出）时的回话。必须让工人看见这句实话并重做，
+ * 不能回「结果同上一次，不用再查」那种假占位。
+ */
+const UNRECOVERABLE_RESULT_TEXT = "上步结果不可恢复，需重做。";
+
+/**
+ * 这个 subject_key 上有没有已经喊过一次「上步结果不可恢复」的跳过标记（在 afterSeq 之后）。
+ * 有＝工人已经收到过「需重做」，它的重新调用要放行真执行，否则永远撞同一堵墙。
+ */
+function hasUnrecoverableRedoMarker(db: LedgerDb, taskId: string, subjectKey: string, afterSeq: number): boolean {
+  try {
+    return listSteps(db, taskId).some(
+      (s) =>
+        s.seq > afterSeq &&
+        s.subject_key === subjectKey &&
+        s.status === "skipped" &&
+        (s.error ?? "").includes("上步结果不可恢复"),
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -331,7 +381,7 @@ export interface HandSpec<C = unknown> {
   /** 快照目标；null = 不拍（例如只读）。抛错按 snapshot_failed 处理。 */
   snapshotTarget(action: string, req: HandRequest, ctx: C): { abs: string; label: string } | null;
   /** 动作前置校验；返回非 null 就拒，不记账（批量上限等）。 */
-  validate?(action: string, req: HandRequest, ctx: C): { code: HandCode; text: string } | null;
+  validate?(action: string, req: HandRequest, ctx: C): { code: HandCode; text: string } | null | Promise<{ code: HandCode; text: string } | null>;
   /** 落地动作。抛出的异常由壳标 failed 步骤。 */
   act(action: string, req: HandRequest, ctx: C): HandActResult | Promise<HandActResult>;
   /** 动作失败时进 artifact/error 的业务 code；默认 "unexpected"。 */
@@ -676,8 +726,9 @@ export async function runHandShell<C>(
   if (!prepared.ok) return refusal(prepared.code, prepared.text, { taskId: task.id });
   const ctx = prepared.ctx;
 
-  // 可选：动作前置校验（批量上限等）。拒了不记账，和 bad_action 同口径。
-  const invalid = spec.validate?.(action, req, ctx) ?? null;
+  // 可选：动作前置校验（批量上限、浏览器可达性探测等）。拒了不记账，和 bad_action 同口径。
+  // 可异步：浏览器手要先做 TCP 探测（2026-12-09：不通当场拒，不开浏览器挂满 20 秒）。
+  const invalid = (await spec.validate?.(action, req, ctx)) ?? null;
   if (invalid !== null) return refusal(invalid.code, invalid.text, { taskId: task.id });
 
   // ── 3) 闸门 ──────────────────────────────────────────────────────────────
@@ -721,7 +772,14 @@ export async function runHandShell<C>(
   // beginStep fencing 拦成 stale_run，动作不会执行。
   if (task.run_epoch > 0) {
     const prior = findSucceededStepBySubjectKey(deps.db, task.id, subjectKey);
-    if (prior !== null) {
+    const priorText = prior === null ? "" : priorResultText(deps.db, prior.result_ref);
+    // 上步结果不可恢复（artifact 被回收/读不出）且已经喊过一次「需重做」：
+    // 工人的重新调用放行真执行，它就是重做本身（否则永远撞同一堵墙）。
+    const redoPending =
+      prior !== null &&
+      priorText === "" &&
+      hasUnrecoverableRedoMarker(deps.db, task.id, subjectKey, prior.seq);
+    if (prior !== null && !redoPending) {
       const why = requeueNoteFor(deps.db, task.id);
       const note =
         why === "重新排队"
@@ -729,8 +787,9 @@ export async function runHandShell<C>(
           : `崩溃恢复：同一步之前已经成功过（seq ${prior.seq}），没有重做`;
       // 只回一句「结果同上一次」模型是接不上的：它要的是内容，拿不到就换个写法再问一遍
       // （2026-11-27 真机上同一条任务在 epoch 3 里连着重试 cat / ls / rg --files 十几步）。
-      // 所以把上次的结果正文带上。
-      const priorText = priorResultText(deps.db, prior.result_ref);
+      // 所以把上次的结果正文带上（2026-12-09 起：拿不出真实内容就明说需重做，不给假占位）。
+      const unrecoverable = priorText === "";
+      const skipError = unrecoverable ? UNRECOVERABLE_RESULT_TEXT : note;
       let stepId: string | null = null;
       try {
         const step = beginStep(deps.db, {
@@ -745,21 +804,21 @@ export async function runHandShell<C>(
           args_ref: null,
           session_key: identity?.sessionKey ?? null,
         });
-        endStep(deps.db, step.id, { status: "skipped", error: note });
+        endStep(deps.db, step.id, { status: "skipped", error: skipError });
         stepId = step.id;
       } catch (err) {
         // 记不上账也不影响「不重做」这个结论：宁可少一条记录，也不要重做一遍。
         log("warn", `${spec.toolName}/${action} 跳过记账失败：${(err as Error).message}`);
       }
-      log("info", `${spec.toolName}/${action} ${note}`);
+      log(unrecoverable ? "warn" : "info", `${spec.toolName}/${action} ${note}${unrecoverable ? `；${UNRECOVERABLE_RESULT_TEXT}` : ""}`);
       return {
         ok: true,
         code: "ok",
         text:
           `${note}。` +
-          (priorText === ""
-            ? "结果同上一次，不用再查。"
-            : `上次的结果（不用再查）：\n${priorText}`),
+          (unrecoverable
+            ? `${UNRECOVERABLE_RESULT_TEXT}请重新发起同样的操作，这次会真正执行。`
+            : `上次的结果（不用再查；明细哈希 ${prior.result_ref ?? ""}，可用 dot_recall 取全文）：\n${priorText}`),
         taskId: task.id,
         stepId,
         approvalId: null,

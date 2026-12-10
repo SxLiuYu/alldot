@@ -20,6 +20,7 @@ import {
   dispatchAndWait,
   parseJsonOutput,
   residentDispatcherOf,
+  claimServeLock,
 } from "./run-dispatcher.mjs";
 // 用 TS 的 ledger 读临时账本；run-dispatcher.mjs 的 import 不会打开真账本。
 const { openLedger } = await import("../dot-core/src/ledger/db.ts");
@@ -249,6 +250,50 @@ test("死锁不挡网关认领：残留死 pid 锁可覆盖，认领后 CLI 认�
     });
     assert.equal(after.status, 0, `网关锁应让 dispatch 正常建任务；stderr=${after.stderr}`);
     assert.match(after.stdout, /已创建任务/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("claimServeLock：别人的活锁不许认领且带回 holder；死锁照常认领（2026-12-09 重复派发器）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claim-serve-lock-"));
+  try {
+    const lock = join(dir, "dispatcher.lock");
+    writeFileSync(lock, JSON.stringify({ pid: 4242, owner: "gateway", startedAt: "2026-12-09T00:00:00Z" }));
+    const refused = claimServeLock(lock, { selfPid: 999, isAlive: (pid) => pid === 4242 });
+    assert.equal(refused.claimed, false, "活派发器持锁时不能认领");
+    assert.equal(refused.holder?.pid, 4242);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).owner, "gateway", "别人的活锁不许覆盖");
+
+    const taken = claimServeLock(lock, { selfPid: 999, isAlive: () => false });
+    assert.equal(taken.claimed, true, "死锁照常认领");
+    assert.equal(taken.holder, null);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).pid, 999);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).owner, "serve");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("serve 不起第二份：锁被活派发器持有时进程直接退出并打印原因", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dispatcher-dupe-serve-"));
+  const home = join(dir, "home");
+  mkdirSync(home, { recursive: true });
+  const ledgerPath = join(home, ".allbot", "dot", "ledger", "dot.db");
+  mkdirSync(dirname(ledgerPath), { recursive: true });
+  const lock = join(dirname(ledgerPath), "dispatcher.lock");
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  try {
+    // 网关持锁且活着（测试进程的 pid 真实存活）：serve 必须拒绝起第二份并退出。
+    writeFileSync(lock, JSON.stringify({
+      pid: process.pid, owner: "gateway", ledgerPath, startedAt: new Date().toISOString(),
+    }));
+    const out = spawnSync(process.execPath, [CLI, "serve"], {
+      cwd: ROOT, env, encoding: "utf8", timeout: 60_000,
+    });
+    const text = `${out.stdout}${out.stderr}`;
+    assert.equal(out.status, 1, `活锁时 serve 该退出 1；输出：${text}`);
+    assert.match(text, /已有活的常驻派发器/, "要打印原因，不许安静挂着");
+    assert.match(text, /不重复派发/);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).owner, "gateway", "退出时不许抢锁");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

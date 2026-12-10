@@ -132,6 +132,8 @@ body {
   flex: 1;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  overflow-y: auto;
 }
 
 .chat-header {
@@ -159,9 +161,9 @@ body {
 .chat-header .badge.badge-error { background: #f4433622; color: var(--error); }
 
 .messages {
-  flex: 1;
   overflow-y: auto;
-  padding: 20px;
+  max-height: 46vh;
+  padding: 14px 2px 2px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -322,9 +324,7 @@ body {
 
 /* ── Input ── */
 .input-area {
-  padding: 16px 20px;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
+  padding: 0;
 }
 
 .input-box {
@@ -368,6 +368,22 @@ body {
 
 .send-btn:hover { background: var(--accent2); }
 .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* 「让它去做」按钮：用当前工作区/认真度把输入派成任务 */
+.promote-btn {
+  height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: var(--radius);
+  font-size: 13px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s, color 0.15s;
+}
+.promote-btn:hover { background: var(--accent); color: white; }
+.promote-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* 语音按钮（手机上是主要输入方式） */
 .mic-btn {
@@ -602,12 +618,9 @@ body {
 .approval-stack { display: none; }
 .approval-stack.has-items {
   display: block;
-  padding: 12px 20px 0;
-  max-height: 42vh;
-  overflow-y: auto;
-  border-bottom: 1px solid var(--border);
 }
-.approval-stack .approval-card { margin: 0 0 10px; }
+.approval-stack .approval-card { margin: 0 0 12px; }
+.approval-stack .approval-card:last-child { margin-bottom: 0; }
 .approval-card h4 { font-size: 13px; }
 .approval-summary { font-size: 13px; line-height: 1.5; margin-bottom: 8px; }
 .approval-meta {
@@ -673,6 +686,206 @@ body {
 .detail-empty { font-size: 12px; color: var(--text2); margin-top: 8px; }
 .detail-error { font-size: 12px; color: var(--error); margin-top: 8px; }
 
+/* ── 设置抽屉（工作区/认真度/审批/模型/记忆/待部署） ── */
+.chat-header .header-right { display: flex; align-items: center; gap: 8px; }
+.settings-btn {
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 15px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+.settings-btn:hover { border-color: var(--accent); color: var(--accent); }
+.settings-panel {
+  position: fixed;
+  top: 52px;
+  right: 12px;
+  width: min(460px, calc(100vw - 24px));
+  max-height: min(82vh, 760px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55);
+  padding: 12px 14px 18px;
+  z-index: 42;
+}
+.settings-panel[hidden] { display: none; }
+.set-section { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+.set-section:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+.set-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--accent); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.set-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.set-row label { font-size: 12px; color: var(--text2); min-width: 56px; }
+.set-row input[type=text], .set-row select, .set-tier-row select {
+  flex: 1;
+  min-width: 120px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 13px;
+  outline: none;
+}
+.set-row input[type=text]:focus, .set-row select:focus, .set-tier-row select:focus { border-color: var(--accent); }
+.set-note { font-size: 11px; color: var(--text2); margin: -2px 0 8px; }
+.set-btn {
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.set-btn:hover { background: var(--accent); color: white; }
+.set-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.set-btn-danger { border-color: var(--error); color: var(--error); }
+.set-btn-danger:hover { background: var(--error); color: white; }
+.set-list { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.set-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 12px;
+}
+.set-item .text { flex: 1; min-width: 0; word-break: break-word; }
+.set-item .meta { color: var(--text2); font-size: 11px; margin-top: 3px; }
+.set-tier-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.set-tier-row label { min-width: 64px; font-size: 12px; color: var(--text2); }
+.set-empty { font-size: 12px; color: var(--text2); padding: 4px 0; }
+.set-error { font-size: 12px; color: var(--error); margin-top: 8px; }
+
+/* ── G4 主页：四块卡片 + 快捷入口 + 骨架/失败态 ───────────────── */
+.home {
+  padding: 14px 18px 28px;
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+}
+.home-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+.home-card h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cost-chip {
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text2);
+  background: var(--surface2);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-weight: 400;
+}
+.cost-chip-bad { color: var(--warning); }
+.quick-entries {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 18px 0;
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+}
+.entry-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 10px;
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.entry-btn:hover { border-color: var(--accent); color: var(--accent); }
+.card-list { display: flex; flex-direction: column; gap: 10px; }
+.run-card, .done-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface2);
+  cursor: pointer;
+}
+.run-card:hover, .done-card:hover { border-color: var(--accent); }
+.run-title, .done-title { font-size: 14px; line-height: 1.5; }
+.run-dot {
+  display: inline-block;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 8px;
+  animation: pulse 2s infinite;
+}
+.run-meta { font-size: 13px; color: var(--text2); margin-top: 6px; font-family: var(--mono); }
+.done-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.state-chip {
+  font-size: 12px;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+.state-chip.ok { background: #4caf5022; color: var(--success); }
+.state-chip.bad { background: #f4433622; color: var(--error); }
+.done-when { font-size: 12px; color: var(--text2); }
+.token-chip { font-size: 12px; color: var(--text2); font-family: var(--mono); margin-left: auto; }
+.done-summary { font-size: 14px; color: var(--text2); margin-top: 6px; line-height: 1.6; }
+.block-empty { font-size: 14px; color: var(--text2); }
+.block-error { font-size: 14px; color: var(--error); line-height: 1.6; }
+.skeleton-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface2);
+}
+.sk-line {
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #242424 25%, #2e2e2e 37%, #242424 63%);
+  background-size: 400% 100%;
+  animation: sk-shimmer 1.4s ease infinite;
+  margin-bottom: 8px;
+}
+.sk-line.short { width: 55%; margin-bottom: 0; }
+@keyframes sk-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+/* 审批大按钮（同意/拒绝），手机上更大 */
+.approval-card .btn-approve, .approval-card .btn-reject {
+  min-height: 48px;
+  flex: 1;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: 10px;
+}
+.set-flash { outline: 2px solid var(--accent); }
+/* 中文正文不小于 14px */
+.task-item .title, .approval-summary, .detail-lines, .set-item, .set-empty { font-size: 14px; }
+
+/* 手机窄屏（<=640px）：四块竖排、审批按钮够大 */
+@media (max-width: 640px) {
+  .home { padding: 10px 10px 24px; }
+  .home-card { padding: 14px 12px; }
+  .quick-entries { padding: 8px 10px 0; }
+  .entry-btn { flex: 1 1 30%; min-height: 44px; }
+  .approval-card .actions { flex-direction: column; }
+  .approval-card .btn-approve, .approval-card .btn-reject { width: 100%; min-height: 52px; font-size: 16px; }
+  .messages { max-height: 38vh; }
+}
+
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -693,19 +906,52 @@ body {
 
 <div class="main">
   <div class="chat-header">
-    <h2 id="chatTitle">新对话</h2>
-    <div class="badge" id="statusBadge" title="点开看体检面板">就绪</div>
-  </div>
-  <div class="approval-stack" id="approvalStack"></div>
-  <div class="doctor-panel" id="doctorPanel" hidden></div>
-  <div class="messages" id="messages"></div>
-  <div class="input-area">
-    <div class="input-box">
-      <textarea id="input" placeholder="问一句，或让它动手… 例如：帮我看看下载文件夹有多少个 PDF" rows="1" onkeydown="handleKey(event)"></textarea>
-      <button class="mic-btn" id="micBtn" onclick="toggleVoice()" title="按住说话" disabled>🎤</button>
-      <button class="send-btn" id="sendBtn" onclick="send()">↑</button>
+    <h2 id="chatTitle">alldot 主页</h2>
+    <div class="header-right">
+      <div class="badge" id="statusBadge" title="点开看体检面板">就绪</div>
+      <button class="settings-btn" id="settingsBtn" onclick="toggleSettings()" title="设置">⚙</button>
     </div>
-    <div class="input-hint" id="inputHint">Enter 发送 · Shift+Enter 换行 · 默认只回答，想让它动手点「让它去做」</div>
+  </div>
+  <div class="doctor-panel" id="doctorPanel" hidden></div>
+  <div class="settings-panel" id="settingsPanel" hidden></div>
+  <nav class="quick-entries" id="quickEntries" aria-label="快捷入口">
+    <button class="entry-btn" data-entry="workspace">工作区</button>
+    <button class="entry-btn" data-entry="profile">认真度</button>
+    <button class="entry-btn" data-entry="approval">智能审批</button>
+    <button class="entry-btn" data-entry="memory">记忆</button>
+    <button class="entry-btn" data-entry="deploy">部署</button>
+  </nav>
+  <div class="home">
+    <section class="home-card" id="blockInput">
+      <h2>下个任务</h2>
+      <div class="input-area">
+        <div class="input-box">
+          <textarea id="input" placeholder="问一句，或让它动手… 例如：帮我看看下载文件夹有多少个 PDF" rows="1" onkeydown="handleKey(event)"></textarea>
+          <button class="mic-btn" id="micBtn" onclick="toggleVoice()" title="按住说话" disabled>🎤</button>
+          <button class="promote-btn" id="promoteBtn" onclick="promoteCurrent()" title="用当前工作区/认真度派成任务">去做</button>
+          <button class="send-btn" id="sendBtn" onclick="send()">↑</button>
+        </div>
+        <div class="input-hint" id="inputHint">Enter 发送 · Shift+Enter 换行 · 默认只回答，想让它动手点「让它去做」</div>
+      </div>
+      <div class="messages" id="messages"></div>
+    </section>
+    <section class="home-card" id="blockRunning">
+      <h2>正在干的事</h2>
+      <div class="card-list" id="runningList">
+        <div class="skeleton-card"><div class="sk-line"></div><div class="sk-line short"></div></div>
+      </div>
+    </section>
+    <section class="home-card" id="blockApprovals">
+      <h2>等你批</h2>
+      <div class="approval-stack" id="approvalStack"></div>
+      <div class="block-empty" id="approvalEmpty">正在看有没有要你批的事…</div>
+    </section>
+    <section class="home-card" id="blockDone">
+      <h2>最近做完 <span class="cost-chip" id="costChip">正在算最近 7 天的成本…</span></h2>
+      <div class="card-list" id="doneList">
+        <div class="skeleton-card"><div class="sk-line"></div><div class="sk-line short"></div></div>
+      </div>
+    </section>
   </div>
 </div>
 
@@ -990,8 +1236,13 @@ function dotChatState() {
     return { name: 'brain_reply', arguments: args };
   }
 
-  function promoteTool(intent) {
-    return { name: 'brain_task', arguments: { intent: String(intent == null ? '' : intent), declared: {} } };
+  function promoteTool(intent, opts) {
+    const o = opts || {};
+    const declared = {};
+    if (o.workspace) declared.workspace = String(o.workspace);
+    const args = { intent: String(intent == null ? '' : intent), declared: declared };
+    if (o.profile === 'cheap' || o.profile === 'balanced' || o.profile === 'strong') args.profile = o.profile;
+    return { name: 'brain_task', arguments: args };
   }
 
   function buildContext(history, maxChars) {
@@ -1320,6 +1571,86 @@ function dotChatState() {
     return out.join('');
   }
 
+  /* ── G4 主页卡片（纯字符串计算，不碰 DOM） ────────────────── */
+
+  // token 数用千分位；拿不到就显示「—」，不硬编 0。
+  function formatTokens(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '—';
+    return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function agoText(iso, nowMs) {
+    const t = Date.parse(String(iso == null ? '' : iso));
+    if (!isFinite(t)) return '';
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const min = Math.floor((now - t) / 60000);
+    if (min < 1) return '刚刚';
+    if (min < 60) return min + ' 分钟前';
+    const h = Math.floor(min / 60);
+    if (h < 24) return h + ' 小时前';
+    return Math.floor(h / 24) + ' 天前';
+  }
+
+  // 「最近做完」的摘要行（兜底用）。G3 成本接口已带脱敏后的 conclusion 字段，
+  // 前端优先用它（见 refreshDone）；老网关没带这个字段时，才退回账本卡里的非工具行：
+  // 「做过什么」是工具原文，绝不显示。兜底只给状态说明，不拿步数复述当结论。
+  function conclusionOf(cardText) {
+    const d = parseTaskDetail(cardText);
+    if (d.state === 'failed') {
+      const why = d.blockedBy && d.blockedBy !== '没卡' ? d.blockedBy : '';
+      return why ? '没做完：' + why : '没做完。';
+    }
+    if (d.state === 'done') return '做完了。';
+    return d.stateLabel ? '停了（' + d.stateLabel + '）。' : '停了。';
+  }
+
+  // 正在干的卡：意图、当前步、已花 token。不贴工具原文。
+  function runningCardsHtml(items, tokensById) {
+    const list = Array.isArray(items) ? items : [];
+    const tok = tokensById || {};
+    return list.map(function (it) {
+      const step = String(it.progress == null ? '' : it.progress).replace(/^到哪了：/, '');
+      const known = Object.prototype.hasOwnProperty.call(tok, it.taskId);
+      const spent = known ? '已花 ' + formatTokens(tok[it.taskId]) + ' token' : '已花 —';
+      return '<div class="run-card" data-task-id="' + escHtml(it.taskId || '') + '" title="点开看详情">' +
+        '<div class="run-title"><span class="run-dot"></span>' +
+        escHtml((it.intent || '任务').slice(0, 60)) + '</div>' +
+        '<div class="run-meta">当前步：' + escHtml(step || '还没开始动手') + ' · ' + spent + '</div>' +
+        '</div>';
+    }).join('');
+  }
+
+  // 最近做完的卡：结论摘要 + token；工具原文不出现。
+  function doneCardsHtml(items, nowMs) {
+    const list = Array.isArray(items) ? items : [];
+    return list.map(function (it) {
+      const label = it.state === 'done' ? '完成' : it.state === 'cancelled' ? '取消' : '终止';
+      const cls = it.state === 'done' ? 'ok' : 'bad';
+      return '<div class="done-card" data-task-id="' + escHtml(it.id || '') + '">' +
+        '<div class="done-head"><span class="state-chip ' + cls + '">' + label + '</span>' +
+        '<span class="done-when">' + escHtml(agoText(it.updatedAt, nowMs)) + '</span>' +
+        '<span class="token-chip">已花 ' + escHtml(formatTokens(it.tokens)) + ' token</span></div>' +
+        '<div class="done-title">' + escHtml((it.intent || '（没写任务说明）').slice(0, 80)) + '</div>' +
+        (it.summary ? '<div class="done-summary">' + escHtml(it.summary) + '</div>' : '') +
+        '</div>';
+    }).join('');
+  }
+
+  // 成本条：G3 的成本接口（网关 /dot/bridge/v1/cost/summary，桥上转发 /bridge/cost/summary；
+  // 施工单里写的 /api/cost/summary 在代码里没有这个名字，以实际路由为准）。
+  // daily.tokens 只含任务花费（task_id 带号的），纯问答（只回答）的花费不在这份数里，
+  // 所以文案写「任务花费」，别让用户当成全部开销。
+  function costLineHtml(data) {
+    const d = data || {};
+    const days = Number(d.days) > 0 ? Number(d.days) : 7;
+    const daily = Array.isArray(d.daily) ? d.daily : [];
+    let total = 0;
+    for (let i = 0; i < daily.length; i += 1) total += Number(daily[i] && daily[i].tokens) || 0;
+    const tasks = Number(d.total_tasks) || 0;
+    return '最近 ' + days + ' 天任务花费 ' + formatTokens(total) + ' token · ' + tasks + ' 单（不含纯问答）';
+  }
+
   return {
     escHtml: escHtml,
     bubbleHtml: bubbleHtml,
@@ -1343,6 +1674,12 @@ function dotChatState() {
     parseTaskDetail: parseTaskDetail,
     ledgerStateText: ledgerStateText,
     taskDetailHtml: taskDetailHtml,
+    formatTokens: formatTokens,
+    agoText: agoText,
+    conclusionOf: conclusionOf,
+    runningCardsHtml: runningCardsHtml,
+    doneCardsHtml: doneCardsHtml,
+    costLineHtml: costLineHtml,
   };
 }
 /* dot:chat-state (end) */
@@ -1446,7 +1783,10 @@ let sendBlockedHint = false;
 function applySendAllowed() {
   const btn = document.getElementById('sendBtn');
   const blocked = doctorBadge !== null && doctorBadge.sendAllowed === false;
-  if (btn) btn.disabled = isProcessing || !(serviceState && serviceState.sendAllowed !== false) || blocked;
+  const disabled = isProcessing || !(serviceState && serviceState.sendAllowed !== false) || blocked;
+  if (btn) btn.disabled = disabled;
+  const pbtn = document.getElementById('promoteBtn');
+  if (pbtn) pbtn.disabled = disabled;
   const hint = document.getElementById('inputHint');
   if (!hint) return;
   if (blocked) {
@@ -1514,6 +1854,20 @@ async function init() {
   refreshApprovals();
   approvalTimer = setInterval(refreshApprovals, 15000);
 
+  // 主页三块数据：成本 60 秒一轮、在跑的 30 秒一轮、最近做完 60 秒一轮。
+  // 失败只写原因，靠这些轮询自动再试，不放「手动载入」按钮。
+  // 「最近做完」首屏跟着成本数据一起画（refreshCost 拿到数会接着调 refreshDone），
+  // 不等 60 秒定时器，免得骨架一摆一分钟。
+  void refreshCost().then(() => refreshDone());
+  costTimer = setInterval(refreshCost, 60000);
+  homeListTimer = setInterval(loadTaskList, 30000);
+  doneTimer = setInterval(refreshDone, 60000);
+
+  // 手机端 5 项入口（工作区/认真度/智能审批/记忆/部署）：点开设置抽屉并定位到对应分区。
+  document.querySelectorAll('#quickEntries .entry-btn').forEach(function (b) {
+    b.addEventListener('click', function () { openSettingsTo(b.getAttribute('data-entry')); });
+  });
+
   // 任务列表等服务就绪后再拉（probeService 里会调），这里不再直接拉。
 }
 
@@ -1527,6 +1881,291 @@ function newTask() {
       <div class="bubble">你好！我是 alldot。先问一句，我直接回答；要我去电脑上动手，你说完点「让它去做」。<br><br>比如：<br>• 下载文件夹里有多少个 PDF？<br>• 把下载文件夹的 PDF 按月份归档<br>• 整理桌面文件<br>• 监控某个网页的变化</div>
     </div>
   `;
+}
+
+/* ══ 设置抽屉：工作区/认真度/智能审批/模型/记忆/待部署 ═══════════════ */
+
+const SET_WORKSPACE_KEY = 'alldot.workspace';
+const SET_PROFILE_KEY = 'alldot.profile';
+let settingsOpen = false;
+let settingsBusy = false;
+let settingsErr = '';
+let settingsData = { autoTier: 0, models: null, memory: [], patches: [] };
+
+function taskDefaults() {
+  return {
+    workspace: (localStorage.getItem(SET_WORKSPACE_KEY) || '').trim(),
+    profile: localStorage.getItem(SET_PROFILE_KEY) || 'balanced',
+  };
+}
+
+function bridgeFetch(path, opts) {
+  const o = opts || {};
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
+  if (bridgeToken) headers['x-dot-bridge-token'] = bridgeToken;
+  return fetch(BASE + path, Object.assign({ credentials: 'same-origin', headers: headers }, o));
+}
+
+async function readJsonSafe(resp) {
+  try { return await resp.json(); } catch (e) { return null; }
+}
+
+function toggleSettings() {
+  settingsOpen = !settingsOpen;
+  const panel = document.getElementById('settingsPanel');
+  if (!panel) return;
+  panel.hidden = !settingsOpen;
+  if (settingsOpen) { settingsErr = ''; refreshSettings(); }
+}
+
+async function refreshSettings() {
+  const errs = [];
+  settingsData.autoTier = 0;
+  settingsData.models = null;
+  settingsData.memory = [];
+  settingsData.patches = [];
+  try {
+    const r = await bridgeFetch('/bridge/settings');
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) settingsData.autoTier = Number(b.auto_approve_max_tier) || 0;
+    else errs.push('审批档位没读到');
+  } catch (e) { errs.push('审批档位没读到'); }
+  try {
+    const r = await bridgeFetch('/bridge/models');
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) settingsData.models = b;
+    else errs.push('模型清单没读到');
+  } catch (e) { errs.push('模型清单没读到'); }
+  try {
+    const r = await bridgeFetch('/bridge/memory');
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) settingsData.memory = Array.isArray(b.memories) ? b.memories : [];
+    else errs.push('记忆没读到');
+  } catch (e) { errs.push('记忆没读到'); }
+  try {
+    const r = await bridgeFetch('/bridge/patches');
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) settingsData.patches = Array.isArray(b.patches) ? b.patches : [];
+    else errs.push('待部署补丁没读到');
+  } catch (e) { errs.push('待部署补丁没读到'); }
+  settingsErr = errs.join('；');
+  renderSettings();
+}
+
+function renderSettings() {
+  const panel = document.getElementById('settingsPanel');
+  if (!panel) return;
+  const def = taskDefaults();
+  const models = settingsData.models || {};
+  const tiers = models.tiers || {};
+  const avail = Array.isArray(models.available_models) ? models.available_models : [];
+  const out = [];
+  out.push('<div class="panel-head"><span>设置</span><button class="panel-close" onclick="toggleSettings()" title="关掉">✕</button></div>');
+
+  out.push('<div class="set-section"><div class="set-title">任务默认</div>');
+  out.push('<div class="set-row"><label>工作区</label><input type="text" id="setWorkspace" placeholder="例如 D:/项目/t0，空=纯问答" value="' + CS.escHtml(def.workspace) + '"></div>');
+  out.push('<div class="set-note">不给工作区时，要落盘的活会失败；填了它，工人才能改文件。</div>');
+  out.push('<div class="set-row"><label>认真度</label><select id="setProfile">' +
+    [['cheap', 'cheap 省着用'], ['balanced', 'balanced 默认'], ['strong', 'strong 全力']].map(function (p) {
+      return '<option value="' + p[0] + '"' + (def.profile === p[0] ? ' selected' : '') + '>' + p[1] + '</option>';
+    }).join('') + '</select></div>');
+  out.push('</div>');
+
+  out.push('<div class="set-section" id="set-sec-approval"><div class="set-title">智能审批</div>');
+  out.push('<div class="set-row"><label>自动同意</label><select id="setAutoTier">' +
+    [0, 1, 2, 3, 4].map(function (n) {
+      return '<option value="' + n + '"' + (Number(settingsData.autoTier) === n ? ' selected' : '') + '>' + n + (n === 0 ? '（全要人点）' : ' 档及以下不用点') + '</option>';
+    }).join('') + '</select></div>');
+  out.push('<div class="set-note">5 档（身份/钱）和 6 档（危险）永远要你点。</div>');
+  out.push('</div>');
+
+  out.push('<div class="set-section"><div class="set-title">安全</div>');
+  out.push('<div class="set-note">换一把钥匙会让其它设备下线，要用新钥匙重新进；这台设备会自动换好。</div>');
+  out.push('<div class="set-row"><button class="set-btn set-btn-danger" id="setRotateToken">换一把钥匙</button></div>');
+  out.push('</div>');
+
+  out.push('<div class="set-section"><div class="set-title">模型三档 <button class="set-btn" id="setModelSave">保存</button> <button class="set-btn set-btn-danger" id="setModelRollback">回滚</button></div>');
+  if (avail.length === 0) {
+    out.push('<div class="set-empty">没读到 allbot.json 里的模型清单。</div>');
+  } else {
+    ['cheap', 'balanced', 'strong'].forEach(function (t) {
+      const cur = tiers[t] || '';
+      out.push('<div class="set-tier-row"><label>' + t + '</label><select data-tier="' + t + '">' +
+        avail.map(function (m) {
+          return '<option value="' + CS.escHtml(m.id) + '"' + (cur === m.id ? ' selected' : '') + '>' + CS.escHtml(m.id) + '（' + CS.escHtml(m.provider) + '）</option>';
+        }).join('') + '</select></div>');
+    });
+    out.push('<div class="set-note">只列 allbot.json 里声明过的模型；改完 20 秒内生效。</div>');
+  }
+  out.push('</div>');
+
+  out.push('<div class="set-section" id="set-sec-memory"><div class="set-title">记忆（' + settingsData.memory.length + ' 条） <button class="set-btn" id="setMemRefresh">刷新</button></div>');
+  if (settingsData.memory.length === 0) {
+    out.push('<div class="set-empty">还没有记忆。</div>');
+  } else {
+    out.push('<ul class="set-list">');
+    settingsData.memory.slice(0, 30).forEach(function (m) {
+      out.push('<li class="set-item"><div class="text">' + CS.escHtml(m.content || '') +
+        '<div class="meta">' + CS.escHtml((m.kind || '') + ' · ' + (m.created_at || '')) + '</div></div>' +
+        '<button class="set-btn set-btn-danger" data-memory-del="' + CS.escHtml(m.id) + '">删</button></li>');
+    });
+    out.push('</ul>');
+    if (settingsData.memory.length > 30) out.push('<div class="set-note">只显示前 30 条。</div>');
+  }
+  out.push('</div>');
+
+  out.push('<div class="set-section" id="set-sec-deploy"><div class="set-title">待部署补丁（' + settingsData.patches.length + '） <button class="set-btn" id="setPatchRefresh">刷新</button></div>');
+  if (settingsData.patches.length === 0) {
+    out.push('<div class="set-empty">没有待部署的补丁。</div>');
+  } else {
+    out.push('<ul class="set-list">');
+    settingsData.patches.forEach(function (p) {
+      const name = String(p);
+      const id = name.replace(/\.patch$/, '');
+      out.push('<li class="set-item"><div class="text">' + CS.escHtml(name) + '</div>' +
+        '<button class="set-btn" data-patch-deploy="' + CS.escHtml(id) + '">部署</button></li>');
+    });
+    out.push('</ul>');
+    out.push('<div class="set-note">部署会备份→打补丁→跑全量测试，失败自动回滚。</div>');
+  }
+  out.push('</div>');
+
+  if (settingsErr) out.push('<div class="set-error">' + CS.escHtml(settingsErr) + '</div>');
+  panel.innerHTML = out.join('');
+  bindSettings();
+  applySettingsAnchor();
+}
+
+function bindSettings() {
+  const w = document.getElementById('setWorkspace');
+  if (w) w.addEventListener('change', function () { localStorage.setItem(SET_WORKSPACE_KEY, w.value.trim()); });
+  const p = document.getElementById('setProfile');
+  if (p) p.addEventListener('change', function () { localStorage.setItem(SET_PROFILE_KEY, p.value); });
+  const t = document.getElementById('setAutoTier');
+  if (t) t.addEventListener('change', function () { saveAutoTier(Number(t.value)); });
+  const ms = document.getElementById('setModelSave');
+  if (ms) ms.addEventListener('click', saveTiers);
+  const mr = document.getElementById('setModelRollback');
+  if (mr) mr.addEventListener('click', rollbackTiers);
+  const rt = document.getElementById('setRotateToken');
+  if (rt) rt.addEventListener('click', rotateToken);
+  const memr = document.getElementById('setMemRefresh');
+  if (memr) memr.addEventListener('click', refreshSettings);
+  const pr = document.getElementById('setPatchRefresh');
+  if (pr) pr.addEventListener('click', refreshSettings);
+  Array.prototype.forEach.call(document.querySelectorAll('[data-memory-del]'), function (b) {
+    b.addEventListener('click', function () { deleteMemory(b.getAttribute('data-memory-del')); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-patch-deploy]'), function (b) {
+    b.addEventListener('click', function () { deployPatch(b.getAttribute('data-patch-deploy')); });
+  });
+}
+
+async function saveAutoTier(n) {
+  if (settingsBusy) return;
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/bridge/settings', { method: 'POST', body: JSON.stringify({ auto_approve_max_tier: n }) });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) { settingsData.autoTier = Number(b.auto_approve_max_tier); settingsErr = ''; }
+    else settingsErr = '审批档位没保存：' + ((b && b.message) || ('HTTP ' + r.status));
+  } catch (e) { settingsErr = '审批档位没保存：没连上电脑'; }
+  settingsBusy = false;
+  renderSettings();
+}
+
+async function saveTiers() {
+  if (settingsBusy) return;
+  const tiers = {};
+  Array.prototype.forEach.call(document.querySelectorAll('[data-tier]'), function (sel) {
+    tiers[sel.getAttribute('data-tier')] = sel.value;
+  });
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/bridge/models', { method: 'POST', body: JSON.stringify({ tiers: tiers }) });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) {
+      settingsErr = '';
+      if (settingsData.models) settingsData.models.tiers = b.tiers;
+    } else {
+      settingsErr = '模型三档没保存：' + ((b && b.message) || ('HTTP ' + r.status));
+    }
+  } catch (e) { settingsErr = '模型三档没保存：没连上电脑'; }
+  settingsBusy = false;
+  renderSettings();
+}
+
+async function rollbackTiers() {
+  if (settingsBusy) return;
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/bridge/models/rollback', { method: 'POST', body: '{}' });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) {
+      settingsErr = '';
+      if (settingsData.models) settingsData.models.tiers = b.tiers;
+    } else {
+      settingsErr = '回滚没成：' + ((b && b.message) || ('HTTP ' + r.status));
+    }
+  } catch (e) { settingsErr = '回滚没成：没连上电脑'; }
+  settingsBusy = false;
+  renderSettings();
+}
+
+async function rotateToken() {
+  if (settingsBusy) return;
+  if (!window.confirm('换一把新钥匙？其它已登录的设备会被踢下线，要用新钥匙重新进。这台设备会自动换好。')) return;
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/api/token/rotate', { method: 'POST', body: '{}' });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false && b.token) {
+      bridgeToken = b.token;
+      try { localStorage.setItem('dot-bridge-token', b.token); } catch (e) {}
+      settingsErr = '';
+      window.alert('已换好，新钥匙在这台设备上已生效。');
+    } else {
+      settingsErr = '换钥匙没成：' + ((b && b.message) || ('HTTP ' + r.status));
+    }
+  } catch (e) { settingsErr = '换钥匙没成：没连上电脑'; }
+  settingsBusy = false;
+  renderSettings();
+}
+
+async function deleteMemory(id) {
+  if (!id || settingsBusy) return;
+  if (typeof confirm === 'function' && !confirm('删除这条记忆？')) return;
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/bridge/memory/' + encodeURIComponent(id), { method: 'DELETE' });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) {
+      settingsErr = '';
+      settingsData.memory = settingsData.memory.filter(function (m) { return m.id !== id; });
+    } else {
+      settingsErr = '删除没成：' + ((b && b.message) || ('HTTP ' + r.status));
+    }
+  } catch (e) { settingsErr = '删除没成：没连上电脑'; }
+  settingsBusy = false;
+  renderSettings();
+}
+
+async function deployPatch(id) {
+  if (!id || settingsBusy) return;
+  if (typeof confirm === 'function' && !confirm('部署补丁 ' + id + '？会备份→打补丁→跑全量测试，失败自动回滚。')) return;
+  settingsBusy = true;
+  try {
+    const r = await bridgeFetch('/bridge/deploy', { method: 'POST', body: JSON.stringify({ patch_id: id }) });
+    const b = await readJsonSafe(r);
+    if (r.ok && b && b.ok !== false) {
+      settingsErr = '';
+      settingsData.patches = settingsData.patches.filter(function (p) { return String(p).replace(/\.patch$/, '') !== id; });
+    } else {
+      settingsErr = '部署没成：' + ((b && (b.message || b.reason)) || ('HTTP ' + r.status));
+    }
+  } catch (e) { settingsErr = '部署没成：没连上电脑'; }
+  settingsBusy = false;
+  refreshSettings();
 }
 
 /* ── 语音：上游优先，浏览器 Web Speech 兜底 ── */
@@ -1678,6 +2317,18 @@ function send() {
   sendText(text);
 }
 
+/** 「让它去做」：用当前保存的工作区/认真度，把输入直接派成任务。 */
+function promoteCurrent() {
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text || isProcessing) return;
+  input.value = '';
+  lastIntent = text;
+  appendMessage('user', text);
+  chatHistory.push({ role: 'user', text: text });
+  promoteToTask(text);
+}
+
 /** 默认通道：只回答，不建任务。用户点「让它去做」才走 promoteToTask。 */
 async function sendText(text) {
   if (!text || isProcessing) return;
@@ -1757,7 +2408,7 @@ async function promoteToTask(intent) {
   const progressEl = appendProgress('active', '正在派任务…');
 
   try {
-    const tool = CS.promoteTool(intent);
+    const tool = CS.promoteTool(intent, taskDefaults());
     const { resp, body } = await mcpCall(tool.name, tool.arguments, 30000);
     if (!resp.ok) {
       noteServiceFailure(resp.status, body);
@@ -2063,6 +2714,13 @@ function renderApprovals() {
   }
   stack.innerHTML = parts.join('');
   stack.classList.toggle('has-items', parts.length > 0);
+  const emptyEl = document.getElementById('approvalEmpty');
+  if (emptyEl) {
+    emptyEl.hidden = parts.length > 0;
+    // 列表拉不到就把原因写在这里；15 秒一轮自动再试，不放「手动载入」按钮。
+    emptyEl.textContent = approvalListError ? approvalListError + '（会自己再试）' : '没有要你批的事。';
+    emptyEl.className = approvalListError ? 'block-error' : 'block-empty';
+  }
   stack.querySelectorAll('button[data-answer]').forEach(function (b) {
     b.addEventListener('click', function () { answerApproval(b.dataset.approval, b.dataset.answer); });
   });
@@ -2232,17 +2890,35 @@ function scheduleDetailPoll() {
 async function loadTaskList() {
   try {
     const { resp, body } = await mcpCall('brain_status', {}, 8000);
-    if (!resp.ok || !body || !body.result) return;
+    if (!resp.ok || !body || !body.result) {
+      if (serviceReady === true) {
+        homeError.list = '在跑的任务没读到（HTTP ' + resp.status + '），会自己再试';
+        homeLoaded.list = true;
+      }
+      renderRunning();
+      return;
+    }
     const text = body.result.content && body.result.content[0] ? body.result.content[0].text : '';
     const list = document.getElementById('taskList');
-    if (!list) return;
-    list.innerHTML = '';
-    if (!text.includes('task_')) return;
+    if (list) list.innerHTML = '';
+    homeError.list = '';
+    homeLoaded.list = true;
+    runningCards = [];
+    if (!text.includes('task_')) {
+      renderRunning();
+      return;
+    }
     // 每张卡以【任务 开头；整段切块后按「状态：」行取状态，不对全文做关键词猜测。
     const chunks = text.split(/(?=【任务 )/).filter(function (s) { return s.indexOf('【任务 ') === 0; });
-    for (const chunk of chunks.slice(0, 10)) {
+    for (const chunk of chunks) {
       const card = CS.parseCard(chunk);
       if (!card.taskId) continue;
+      // 「正在干的事」：只收账本在跑/排队的卡，取「到哪了」当当前步。
+      if (card.state === 'running') runningCards.push(CS.parseTaskDetail(chunk));
+    }
+    for (const chunk of chunks.slice(0, 10)) {
+      const card = CS.parseCard(chunk);
+      if (!card.taskId || !list) continue;
       const statusClass = card.state === 'done' ? 'status-done'
         : card.state === 'failed' ? 'status-failed'
         : card.state === 'running' ? 'status-running'
@@ -2261,9 +2937,200 @@ async function loadTaskList() {
       if (detailTaskId === card.taskId) item.classList.add('active');
       list.appendChild(item);
     }
+    renderRunning();
   } catch (e) {
-    // 静默失败
+    if (serviceReady === true) {
+      homeError.list = '在跑的任务没读到：没连上电脑，会自己再试';
+      homeLoaded.list = true;
+    }
+    renderRunning();
   }
+}
+
+/* ══ G4 主页：正在干的事 / 最近做完 / 成本账单 ═══════════════════
+ * 数据源都是已有只读接口：
+ *   在跑的卡  → /mcp brain_status（账本模板卡，取「到哪了」当当前步）
+ *   成本/最近做完 → GET /bridge/cost/summary?days=7（G3 的只读成本账本，
+ *     网关路由 /dot/bridge/v1/cost/summary；施工单里写的 /api/cost/summary
+ *     在代码里没有这个名字，以实际路由为准）。
+ * 每块失败只写原因并靠轮询自动再试，不放「手动载入」按钮。
+ * ============================================================ */
+
+let costSummary = null;
+let costError = '';
+let costTokensById = {};
+let doneItems = [];
+let runningCards = [];
+let homeLoaded = { list: false, done: false };
+let homeError = { list: '', done: '' };
+let costTimer = null;
+let homeListTimer = null;
+let doneTimer = null;
+// 已做完任务的摘要按任务号缓存一条：结论落账后不会再变，不重复打 brain_status。
+const doneSummaryCache = {};
+let settingsAnchor = '';
+
+function skeletonHtml() {
+  return '<div class="skeleton-card"><div class="sk-line"></div><div class="sk-line short"></div></div>';
+}
+
+function renderRunning() {
+  const el = document.getElementById('runningList');
+  if (!el) return;
+  if (runningCards.length > 0) {
+    el.innerHTML = CS.runningCardsHtml(runningCards, costTokensById);
+    el.querySelectorAll('.run-card').forEach(function (c) {
+      c.addEventListener('click', function () { openTaskDetail(c.getAttribute('data-task-id')); });
+    });
+    return;
+  }
+  if (homeError.list) {
+    el.innerHTML = '<div class="block-error">' + CS.escHtml(homeError.list) + '</div>';
+    return;
+  }
+  el.innerHTML = homeLoaded.list ? '<div class="block-empty">现在没有在跑的任务。</div>' : skeletonHtml();
+}
+
+function renderDone() {
+  const el = document.getElementById('doneList');
+  if (!el) return;
+  if (doneItems.length > 0) {
+    el.innerHTML = CS.doneCardsHtml(doneItems);
+    el.querySelectorAll('.done-card').forEach(function (c) {
+      c.addEventListener('click', function () { openTaskDetail(c.getAttribute('data-task-id')); });
+    });
+    return;
+  }
+  if (homeError.done) {
+    el.innerHTML = '<div class="block-error">' + CS.escHtml(homeError.done) + '</div>';
+    return;
+  }
+  el.innerHTML = homeLoaded.done
+    ? '<div class="block-empty">这段时间还没有收尾的任务。</div>'
+    : skeletonHtml();
+}
+
+function renderCost() {
+  const el = document.getElementById('costChip');
+  if (!el) return;
+  if (costSummary) {
+    el.textContent = CS.costLineHtml(costSummary);
+    el.className = 'cost-chip';
+    return;
+  }
+  el.textContent = costError || '正在算最近 7 天的成本…';
+  el.className = costError ? 'cost-chip cost-chip-bad' : 'cost-chip';
+}
+
+async function refreshCost() {
+  try {
+    const r = await bridgeFetch('/bridge/cost/summary?days=7');
+    const b = await readJsonSafe(r);
+    if (r.status === 404 || r.status === 405) {
+      // 成本接口还没上（G3 不在时的占位）：不硬编数字，说明欠着，轮询到了自动补。
+      costSummary = null;
+      costError = '成本账单接口还没接上，数字先欠着（会自己再试）';
+    } else if (!r.ok || !b || b.ok === false) {
+      costSummary = null;
+      costError = '成本账单没读到：' + ((b && b.message) || ('HTTP ' + r.status)) + '（会自己再试）';
+    } else {
+      costSummary = b;
+      costError = '';
+      costTokensById = {};
+      const rows = Array.isArray(b.tasks) ? b.tasks : [];
+      for (const t of rows) {
+        if (t && t.id) costTokensById[t.id] = Number(t.tokens) || 0;
+      }
+    }
+  } catch (e) {
+    costSummary = null;
+    costError = '成本账单没读到：没连上电脑（会自己再试）';
+  }
+  renderCost();
+  renderRunning();
+  // 「最近做完」的数据源就是这份成本汇总：拿到数（或拿到失败原因）就立刻重建它，
+  // 不然要干等 60 秒的 doneTimer，首屏骨架一摆一分钟（复核 B1）。
+  refreshDone();
+}
+
+async function refreshDone() {
+  if (costSummary && Array.isArray(costSummary.tasks)) {
+    doneItems = costSummary.tasks
+      // 「最近做完」不收取消（和推送口径一致），按完成时间倒序取 6 条——
+      // 接口明细是按 token 降序给的，直接 slice(0,6) 会变成「最烧钱的 6 单」（复核 N3）。
+      .filter(function (t) { return t && (t.state === 'done' || t.state === 'failed'); })
+      .sort(function (a, b) { return (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0); })
+      .slice(0, 6)
+      .map(function (t) {
+        return {
+          id: t.id,
+          intent: t.intent,
+          state: t.state,
+          tokens: t.tokens,
+          steps: t.steps,
+          updatedAt: t.updated_at,
+          // 优先用 G3 带出来的脱敏 conclusion；老网关没这字段再走下面的账本卡兜底。
+          summary: t.conclusion || doneSummaryCache[t.id] || '',
+        };
+      });
+    homeError.done = '';
+    homeLoaded.done = true;
+  } else if (costSummary) {
+    doneItems = [];
+    homeError.done = '';
+    homeLoaded.done = true;
+  } else if (costError) {
+    // 成本接口没读到时「最近做完」也缺数据源：写同一个原因，不摆空列表骗人。
+    doneItems = [];
+    homeError.done = costError;
+    homeLoaded.done = true;
+  }
+  renderDone();
+  if (doneItems.length === 0) return;
+  // 摘要兜底：接口没给 conclusion 时才从账本卡取非工具行（conclusionOf）。
+  await Promise.all(doneItems.map(async function (it) {
+    if (it.summary) return;
+    if (doneSummaryCache[it.id]) {
+      it.summary = doneSummaryCache[it.id];
+      return;
+    }
+    try {
+      const { resp, body } = await mcpCall('brain_status', { task_id: it.id }, 8000);
+      const text = resp.ok && body && body.result && body.result.content && body.result.content[0]
+        ? body.result.content[0].text : '';
+      if (text) {
+        doneSummaryCache[it.id] = CS.conclusionOf(text);
+        it.summary = doneSummaryCache[it.id];
+      }
+    } catch (e) { /* 摘要拿不到就先空着，不编 */ }
+  }));
+  renderDone();
+}
+
+/* ══ 手机端 5 项入口：工作区/认真度/智能审批/记忆/部署 ═══════════ */
+
+function openSettingsTo(entry) {
+  settingsAnchor = entry || '';
+  if (!settingsOpen) toggleSettings();
+  else refreshSettings();
+}
+
+function applySettingsAnchor() {
+  if (!settingsAnchor) return;
+  const map = {
+    workspace: 'setWorkspace',
+    profile: 'setProfile',
+    approval: 'set-sec-approval',
+    memory: 'set-sec-memory',
+    deploy: 'set-sec-deploy',
+  };
+  const id = map[settingsAnchor];
+  settingsAnchor = '';
+  const el = id ? document.getElementById(id) : null;
+  if (!el) return;
+  el.scrollIntoView({ block: 'center' });
+  el.classList.add('set-flash');
+  setTimeout(function () { el.classList.remove('set-flash'); }, 1200);
 }
 
 function handleKey(e) {

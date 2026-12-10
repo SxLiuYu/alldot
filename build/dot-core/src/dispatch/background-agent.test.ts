@@ -98,6 +98,15 @@ test("explore 提示词带只读红线", () => {
 
 // ── runLoop 集成 ─────────────────────────────────────────────────────────────
 
+// 记忆库指到临时文件（2026-12-10）：getMemoryStore() 默认落在真实 ~/.allbot/dot/memory.jsonl，
+// runLoop 收工时 autoExtract 会把「成功完成：派个后台活…」写进真实记忆，下一轮测试的系统
+// 提示词又把它们读回来——test 121 曾因记忆文本带 [系统通知] 误命中系统提示词（隔离跑假红）。
+const memoryDir = mkdtempSync(join(tmpdir(), "dot-bg-mem-"));
+process.env.DOT_MEMORY_PATH = join(memoryDir, "memory.jsonl");
+test.after(() => {
+  rmSync(memoryDir, { recursive: true, force: true });
+});
+
 function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; practiceRoot: string; cleanup: () => void } {
   const t = makeTempDb();
   migrate(t.db);
@@ -164,13 +173,15 @@ test("后台 delegate：立刻返回派出，完成通知注入下一轮，账�
     assert.match(delegateResult, /已派出/);
     assert.match(delegateResult, /subagent_send/);
     assert.deepEqual(childStateAtStart, ["running"], "后台子任务起跑时账本必须是 running，不能停在 queued");
-    // 第 2 轮父调用前，完成通知已注入
+    // 第 2 轮父调用前，完成通知已注入。只在对话消息里找：系统提示词可能带记忆文本，
+    // 记忆里恰好有「[系统通知…]」时 find 会误命中系统提示词（2026-12-10 隔离跑实测假红）。
     const secondTurnMessages = parentCalls[1]!.messages;
+    const inDialog = (m: WorkerMessage) => m.role !== "system";
     assert.ok(
-      secondTurnMessages.some((m) => m.content.includes("[系统通知 - 非用户输入]") && m.content.includes("已完成")),
+      secondTurnMessages.some((m) => inDialog(m) && m.content.includes("[系统通知 - 非用户输入]") && m.content.includes("已完成")),
       "完成通知必须注入父对话",
     );
-    assert.match(secondTurnMessages.find((m) => m.content.includes("[系统通知"))?.content ?? "", /子任务做完了/);
+    assert.match(secondTurnMessages.find((m) => inDialog(m) && m.content.includes("[系统通知"))?.content ?? "", /子任务做完了/);
     // 账本事件
     const events = f.db.db.prepare("SELECT type FROM events WHERE task_id = ?").all(taskId) as Array<{ type: string }>;
     assert.ok(events.some((row) => row.type === "local_subagent_started"));
@@ -185,11 +196,17 @@ test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态�
   try {
     const taskId = createTask(f.db.db, { intent: "派个慢后台活" });
     let parentTurn = 0;
+    // 子任务的模型回合卡在闸上，父 run 落定后才放行：父收工窗口结束时子任务必定还在跑，
+    // 丢弃分支必进。以前靠 400ms 睡眠赌子任务比窗口慢——2026-12-09 收工守门给零动手打回
+    // 加了 intentExpectsDeliverable 门槛后，「慢慢查」这类回复型子任务一次就完（约 0.5s），
+    // 总能赶上并入收尾，全量 3 轮 + 隔离 5 轮连挂。现在不赌真实耗时，用闸门钉死顺序。
+    let releaseChild!: () => void;
+    const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
     const realNow = Date.now;
     let jumped = false;
     let clock = realNow();
-    // 把 15 分钟窗口在子任务起跑后快进跳过，避免测试真等 15 分钟。
-    // 每次调用跳 3 分钟：deadline 在收工块开头按当时的钟算，下一轮循环判断必定超时。
+    // 把 15 分钟窗口快进跳过，避免测试真等 15 分钟：每次取钟跳 3 分钟，
+    // 五六次取钟后必超时（约 1-1.5 秒真实时间），到点子任务还卡在闸上，走丢弃分支。
     Date.now = () => jumped ? (clock += 3 * 60_000) : realNow();
     const complete: ModelComplete = async ({ tools }) => {
       if (isParentCall(tools)) {
@@ -197,10 +214,11 @@ test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态�
         if (parentTurn === 1) {
           return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "慢慢查", background: true }) }] };
         }
+        jumped = true;
         return { text: "收工", toolCalls: [] };
       }
       jumped = true;
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await childGate;
       return { text: "查完了", toolCalls: [] };
     };
     let childId = "";
@@ -226,7 +244,8 @@ test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态�
     } finally {
       Date.now = realNow;
     }
-    // 子 promise 随后落定：run.promise 的 finally 必须自己写终态。
+    // 放行子任务：孤儿子任务随后自己落终态。run.promise 的 finally 必须自己写终态。
+    releaseChild();
     // 机器忙时固定等 700ms 会假红，改成轮询最多 5 秒，到终态立即往下走。
     const deadline = Date.now() + 5_000;
     let finalState = String(getTask(f.db.db, childId)?.state);
@@ -237,6 +256,62 @@ test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态�
     assert.ok(finalState === "done" || finalState === "failed", `孤儿子任务要落终态，实际 ${finalState}`);
     assert.notEqual(finalState, "queued");
     assert.notEqual(finalState, "running");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("15 分钟收工窗口内子任务完成：结论并入收尾文本，不留孤儿", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "派个快后台活" });
+    let parentTurn = 0;
+    // 子任务同样卡在闸上，但父第 2 轮（宣布收工）那一刻放行：任务落定只可能被收工块
+    // 看到并并入收尾文本（通知注入只发生在模型回合之间的治理段，收工后没有下一回合）。
+    let releaseChild!: () => void;
+    const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const realNow = Date.now;
+    let jumped = false;
+    let clock = realNow();
+    // 假钟每次取钟只跳 1 分钟：窗口要十几次取钟才到期（≥4 秒真实时间），
+    // 子任务放行后毫秒级落定，必在窗口内并入；万一没落定也是到期假红，不会真等 15 分钟。
+    Date.now = () => jumped ? (clock += 60_000) : realNow();
+    const complete: ModelComplete = async ({ tools }) => {
+      if (isParentCall(tools)) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "马上查", background: true }) }] };
+        }
+        jumped = true;
+        releaseChild();
+        return { text: "收工", toolCalls: [] };
+      }
+      await childGate;
+      return { text: "查完了", toolCalls: [] };
+    };
+    try {
+      const rt = createLocalWorkerRuntime({
+        db: f.db.db,
+        config: f.config,
+        complete,
+        handDeps: { judge: ALLOW_JUDGE },
+        extraHands: [],
+        maxSteps: 6,
+        backgroundNotifyWaitMs: 0,
+      });
+      const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "开始" });
+      const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+      assert.equal(result.status, "ok", String(result.error ?? ""));
+      const parentText = (result as unknown as { text?: string }).text ?? "";
+      assert.match(parentText, /已完成/, "子任务在窗口内落定要并入收尾文本");
+      assert.match(parentText, /查完了/);
+      assert.doesNotMatch(parentText, /仍在跑，本次先收工/);
+      const child = f.db.db.prepare("SELECT id, state FROM tasks WHERE parent_id = ?").get(taskId) as { id: string; state: string } | undefined;
+      assert.ok(child);
+      assert.equal(child!.state, "done", "并入收尾时子任务已收口为终态");
+    } finally {
+      Date.now = realNow;
+    }
   } finally {
     f.cleanup();
   }

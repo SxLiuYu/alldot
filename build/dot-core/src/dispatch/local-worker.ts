@@ -19,6 +19,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  DEFAULT_MODEL,
+  DEFAULT_MODEL_ENDPOINT,
+  DEFAULT_PROFILE_MODELS,
+  resolveProfileModel,
+} from "./profile-models.ts";
+export { DEFAULT_MODEL, DEFAULT_MODEL_ENDPOINT } from "./profile-models.ts";
 import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
 import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, appendEvent, listSteps } from "../ledger/index.ts";
 import {
@@ -341,8 +348,6 @@ export const SUBAGENT_STOP_TOOL_DECL = {
   },
 } as const;
 
-export const DEFAULT_MODEL_ENDPOINT = "http://127.0.0.1:3065/v1";
-export const DEFAULT_MODEL = "deepseek-v4.1-flash";
 /**
  * 一个任务最多几步工具调用。到顶就收，不无限转。
  * 2026-11-27 从 12 提到 40：真机账本里 4 个任务全是「到 12 步还没收工」判失败，
@@ -359,11 +364,7 @@ export const DEFAULT_MODEL = "deepseek-v4.1-flash";
  * 401 invalid_api_key（token 失效），所以暂时回落到本地池里唯一另一个模型。
  * 阿里云 key 换新之后，把 strong 那一行改成 qwen3-coder-plus 即可。
  */
-export const PROFILE_MODELS: Record<string, string> = {
-  cheap: DEFAULT_MODEL,
-  balanced: DEFAULT_MODEL,
-  strong: "glm-5.3-flash",
-};
+export const PROFILE_MODELS: Record<string, string> = DEFAULT_PROFILE_MODELS;
 export const DEFAULT_MAX_STEPS = 40;
 /** 同一个调用重复到第几次就判定「原地打转」并停下。 */
 export const REPEAT_LIMIT = 4;
@@ -393,6 +394,20 @@ export const TOOL_ALIASES: Record<string, string> = {
 };
 
 
+/** 意图里显式写了产物扩展名（.md/.py/…）＝要交付文件的结构证据之一。 */
+const FILE_EXT_RE = /\.(md|txt|mjs|cjs|js|ts|tsx|jsx|py|json|csv|html|htm|yaml|yml|bat|ps1)\b/i;
+
+/**
+ * 显式禁止写文件的否定式。闭集虚词（不需要|不要|不用|不必|不许|…|别|无需），不用开放间隔：
+ * 「别忘了写文件」「不要忘了写文件」是要写，开放间隔会把它们误伤成禁止（2026-12-09 审查）。
+ * 覆盖：不写 / 不要写 / 不用写 / 不需要写 / 不必写 / 不许写 / 别写 / 别再写 / 无需写…文件。
+ */
+const NO_WRITE_RE =
+  /不(?:需要|要|用|得|需|必|许|该|能)?(?:写|产出|生成|创建)[^。\n]{0,6}(?:文件|文档|报告)|别(?:再|又|还)?(?:写|产出|生成|创建)[^。\n]{0,6}(?:文件|文档|报告)|无需(?:写|产出|生成|创建)[^。\n]{0,6}(?:文件|文档|报告)|勿(?:写|产出|生成|创建)[^。\n]{0,6}(?:文件|文档|报告)|无需写入/;
+
+/** 纯回复型：只要答复当产物，不要文件。 */
+const REPLY_ONLY_RE = /直接回复|仅回复/;
+
 /**
  * 意图是否明说要产出文件。给「全读不写收工」守门用：
  * 显式写了扩展名（.md/.py/…）或「写/建/生成…＋文件类词」都算；
@@ -405,7 +420,16 @@ export function intentExpectsDeliverable(intent: string): boolean {
   // 误判成要交付物，步数过半时催它 write 文件，与用户要求相反。
   const analysisOnly = /只读|只分析|仅分析|只看|只用文字|不用写|不要写|不要改|没有文件产出/.test(intent);
   if (analysisOnly && !/(写|生成|创建|保存|产出)[^。\n]{0,20}(文件|文档|报告)/.test(intent)) return false;
-  if (/\.(md|txt|mjs|cjs|js|ts|tsx|jsx|py|json|csv|html|htm|yaml|yml|bat|ps1)\b/i.test(intent)) return true;
+  // 显式禁止写文件的，一律不算要交付物。2026-12-09 真机 task_44f5b0f1…：「…直接回复，
+  // 不写文件」被下面「写+文件」正则把「不写文件」自己匹配成「写+文件」，60% 催笔的
+  // 「先落盘」和交付检查逼着工人自辩；同日审查又补出「不需要写文件/无需写文件/
+  // 不必写文件/别写文件」四个漏网句式，虚词改闭集全接住。
+  if (NO_WRITE_RE.test(intent)) return false;
+  // 显式带产物扩展名＝真有交付文件，「直接回复」只指回报方式（2026-12-09 审查：
+  // 「把结果写到 docs/report.md 后直接回复我路径」曾被孤立的「直接回复」翻成回复型）。
+  if (FILE_EXT_RE.test(intent)) return true;
+  // 纯回复型（上面没有文件证据）：答复就是产物。
+  if (REPLY_ONLY_RE.test(intent)) return false;
   return /(写|建|生成|保存|导出|创建|新建|输出|整理|归档|补充|更新|修复)[^。\n]{0,30}(文件|文档|报告|清单|说明|指南|表格|页面|脚本|手册|笔记)/.test(
     intent,
   );
@@ -737,7 +761,8 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
   }
   const recallHint =
     toolNames.includes(RECALL_TOOL_NAME)
-      ? "7) 看到步骤号（step_…）、明细哈希、或快照 id（snap_…）想看全文，用 dot_recall 按编号取；别自己猜内容。"
+      ? "7) 看到步骤号、明细哈希、或快照 id（snap_…）想看全文，用 dot_recall 按编号取；别自己猜内容。" +
+        "上面的「最近几步」行首是序号（16、17…），直接把这个序号传给 dot_recall 的 step_id 就行，不要自己拼 step_16。"
       : "";
   // 技能库：584 条做法说明。只在真需要「怎么做」时提示，别让模型每步都先去查。
   const skillHint = toolNames.includes(SKILLBOOK_TOOL_NAME)
@@ -985,7 +1010,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   const modelFor = (profile: string | null | undefined): string => {
     const fallback = deps.model ?? DEFAULT_MODEL;
     if (deps.complete !== undefined) return fallback;
-    return PROFILE_MODELS[profile ?? "balanced"] ?? fallback;
+    // 三档映射优先读 ~/.allbot/dot/models.json（20 秒缓存），读不到回退出厂常量。
+    return resolveProfileModel(profile ?? "balanced", { fallback });
   };
   const completeFor = (profile: string | null | undefined): ModelComplete => {
     if (deps.complete !== undefined) return deps.complete;
@@ -1089,6 +1115,18 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     "stale_run",
   ]);
 
+  /**
+   * 「同一个错误码连击」不适用的码：这些不是模型做法错，是外部状态没就绪
+   * （等人在界面点审批、电脑被别人占着）。连到 5 次就把任务停掉，等于把请求丢掉。
+   */
+  const STREAK_EXEMPT = new Set([
+    "awaiting_approval",
+    "approval_pending",
+    "approval_expired",
+    "user_control",
+    "control_unavailable",
+  ]);
+
   // 「原地打转」的两张表（seenCalls / lastResults）在 runLoop 里按**每一次 run** 建。
   // 绝不能提到这里：这里是整个运行时实例一份，网关是长驻进程，表会跨任务累积。
   // 2026-11-26 真机（gateway-concurrency-1126-060316）就是这个漏法：六个任务同时要
@@ -1176,7 +1214,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
 
   /** dot_recall：只读账本，不落步骤（它不是一只「手」，没有副作用，所以不走七步壳）。 */
   function executeRecall(taskId: string, call: ToolCallRequest): HandOutcome {
-    const result = executeRecallTool(deps.db, { taskId, args: argsOf(call) });
+    // 2026-12-09 真机：模型照着 recentWorkText 的行首序号喊 dot_recall("step_16")，
+    // 而账本里的步骤 id 是 step_<hash>，于是连踩 5 次「没有这一步：step_16」。
+    // 这里把「纯序号」的写法（16 / step_16 / step-16 / #16）解析成本任务的第 N 步。
+    const args = argsOf(call);
+    const raw = typeof args["step_id"] === "string" ? args["step_id"].trim() : "";
+    const seqMatch = /^(?:step[_-]?|#)?(\d{1,6})$/i.exec(raw);
+    if (seqMatch !== null) {
+      const wanted = Number(seqMatch[1]);
+      try {
+        const hit = listSteps(deps.db, taskId).find((s) => s.seq === wanted);
+        if (hit !== undefined) args["step_id"] = hit.id;
+      } catch { /* 读不到步骤就按原样交给 recall，让它回可读错误 */ }
+    }
+    const result = executeRecallTool(deps.db, { taskId, args });
     return {
       ok: result.ok,
       code: result.ok ? "ok" : "failed",
@@ -1291,36 +1342,6 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   }
 
   /**
-   * 预算闸：超预算就不再发模型请求、不再执行工具。
-   * 每次查都重读账本——recordSpend 在越过 100% 时会把任务置 paused 并 bump epoch，
-   * 循环里缓存的 task 对象看不到这个变化，必须以账本为准。
-   *
-   * 任务自己没声明预算（budget_tokens 为空）时用 config.budget.tokens 兜底。
-   * 2026-12-08：账本 269 个任务的 budget_tokens 全是 NULL，这道闸从未触发过，
-   * 最贵那条烧到 2,126,007 token 才被用户手动取消（task_063312d5dc12c76236930）。
-   * 兜底值取配置里的 budget.tokens（默认 200 万），显式声明过预算的任务不受影响。
-   */
-  function budgetGate(taskId: string): { status: "error"; error: string } | null {
-    let fresh: TaskRow | null;
-    try {
-      fresh = getTask(deps.db, taskId) ?? null;
-    } catch {
-      return null; // 账本读不到不挡干活
-    }
-    if (fresh === null) return null;
-    const declared = Number(fresh.budget_tokens);
-    const limit = declared > 0 ? declared : Number(deps.config.budget.tokens);
-    const spent = Number(fresh.spent_tokens);
-    if (limit > 0 && spent >= limit) {
-      const source = declared > 0 ? "任务声明" : "配置兜底";
-      const error = `任务已超预算（${spent}/${limit} tokens，${source}），停止本轮`;
-      log("warn", `工人（${taskId}）${error}`);
-      return { status: "error", error };
-    }
-    return null;
-  }
-
-  /**
    * 状态闸：暂停/终态的任务立刻停当前循环。
    * awaiting_approval 不拦——审批中的模型还要按既有语义收工。
    */
@@ -1339,9 +1360,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     return null;
   }
 
-  /** 状态闸 + 预算闸合并，循环头与入口处共用。 */
+  /**
+   * 预算闸已取消（2026-12-09 用户拍板「不设置预算」）。
+   *
+   * 原来这里超预算就停手。真机上它挡住的是正事：一单「读历史邮件建日程」每读一封
+   * 邮件都要重读一遍上下文，23 封就是 23 次全量重读，预算从 15 万一路手动抬到 100 万
+   * 还是烧穿（task_c8b90563ff629f052ca6c07e，1009707/1000000）。钱照记在 spend_ledger
+   * 和 tasks.spent_tokens 里，只是不再因此停工。
+   *
+   * 停手改由三道「是否在做事」的审查负责：
+   * 同错连击（3 次提醒 / 5 次停手）、ProgressTracker（每 5 步看有没有新产物）、
+   * 收工守门（全读不写打回）。人要看花销，去账本或界面看，不靠停工。
+   */
   function taskGate(taskId: string): { status: "error"; error: string } | null {
-    return stateGate(taskId) ?? budgetGate(taskId);
+    return stateGate(taskId);
   }
 
   /**
@@ -1942,6 +1974,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const seenCalls = new Map<string, number>();
     /** 每个调用上一次的正文；重复时原样再喂一遍（同一任务自己的上一次）。 */
     const lastResults = new Map<string, string>();
+    /**
+     * 同一类错误连击（2026-12-09）。seenCalls 只认「工具名+参数完全一样」的重复，
+     * 换着参数踩同一个坑它看不见。账本实测 task_42790111e8abc3b4d76f0890：exec
+     * 访问工作区外被判 outside_root 13 次、files 传绝对路径被判 bad_path 10 次，
+     * 每次都要一轮模型往返（58 次调用 / 35 万 input token），最后是人手动取消的。
+     * 所以按错误码单独记连击：到 3 次在回执里要它换做法，到 5 次停下问人，不再烧预算。
+     */
+    let errStreakCode: string | null = null;
+    let errStreakCount = 0;
     // ── 跨 run 的已读清单（2026-11-30 适配 deepseek 的重读惯性）─────────────
     // 真机账本实测：同一个文件在 4 个 run_epoch 里被成功读了 48 次。任务每推进一步
     // 里程碑就重排（epoch+1），而上面两张表按 run 建、重排即清空——模型于是把整套
@@ -2149,6 +2190,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         // 步数过半催笔（2026-11-30 第十二轮真机）：deepseek 探索欲强，74 步全在读、一次没写，
         // 到上限才失败，产物根本没有。已有的「全读不写守门」只在模型宣布收工时触发，
         // 它一直不收工就帮不上。这里在 60% 步数处插一条提醒，只一次，不强制不打断。
+        // 「催写落盘」只给真要交付物的任务：intentExpectsDeliverable 含显式禁止判定，
+        // 「直接回复/不写文件」类任务走下面的「给结论」分支，不插「落盘」逼工人自辩（2026-12-09）。
         if (
           !midRunNudgeDone &&
           sub.isSub !== true &&
@@ -2407,10 +2450,14 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           // 收工守门（2026-11-29）：一句「做完了」但全程没真正动过手 → 打回重做。
           // 2026-11-29 真机复盘：deepseek-v4.1-flash 有时不调工具就宣布完成，
           // 账本里 no_steps 任务却是 ok。打回有上限，纯问答任务最终放行，不无限转。
+          // 零动手收工守门只管交付型任务（2026-12-09 审查）：回复型/纯问答任务凭已有
+          // 知识直接作答是正常收工，以前会被催两次「请现在真正去做：写文件用 files…」，
+          // 与「不写文件」的原任务冲突，也算打断自辩。交付型不变：没动手就打回，上限 2 次。
           if (
             deps.config.dispatch.pushback_no_action &&
             realActionCalls === 0 &&
-            noActionPushbacks < NO_ACTION_PUSHBACK_LIMIT
+            noActionPushbacks < NO_ACTION_PUSHBACK_LIMIT &&
+            intentExpectsDeliverable(task.intent)
           ) {
             noActionPushbacks += 1;
             const lastChance = noActionPushbacks >= NO_ACTION_PUSHBACK_LIMIT;
@@ -2442,13 +2489,17 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           // 都没写，然后一句「做完了」收工——结算按「写类步骤都成功或跳过」判，
           // 零写入天然满足，任务被判 done 但交付物根本不存在（task_0696 实测 148 步
           // 全是 files 读）。任务意图明说要产出文件时打回让它真写；纯分析任务不拦。
+          // 结构条件（2026-12-09）：还要 declared_json 有工作区/路径或意图带扩展名，
+          // 交付物有处可落才允许打回；「直接回复/不写文件」类回复型任务（intentExpectsDeliverable
+          // 已按显式禁止判 false）直接跳过，不再逼工人自辩「成品在哪」。
           if (
             deps.config.dispatch.pushback_no_action &&
             realActionCalls > 0 &&
             writeActionCalls === 0 &&
             !delegated &&
             noWritePushbacks < NO_ACTION_PUSHBACK_LIMIT &&
-            intentExpectsDeliverable(task.intent)
+            intentExpectsDeliverable(task.intent) &&
+            (workspaceFromDeclared(task) !== null || FILE_EXT_RE.test(task.intent))
           ) {
             noWritePushbacks += 1;
             log(
@@ -2474,8 +2525,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
                 `（交付检查）你宣布完成，但到现在为止没有产生任何一次真实写入——${realActionCalls} 步动手全是读。` +
                 `任务要的交付物是写出来的文件：${task.intent.slice(0, 80)}。` +
                 "**不要再读任何文件了**，你已有的信息够写。现在就用 files 的 write 把整篇内容一次写全到声明的路径" +
-                "（传 overwrite=true 覆盖之前的骨架），每一节都要是真实内容，不许出现「待补」「占位」。写完再收工。" +
-                "如果交付物确实不是文件（比如只是回答一个问题），请明确说明成品在哪，我会放行。",
+                "（传 overwrite=true 覆盖之前的骨架），每一节都要是真实内容，不许出现「待补」「占位」。写完再收工。",
             });
             continue;
           }
@@ -2657,40 +2707,46 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             if ((readAction === "read" || readAction === "list") && readPath !== "" && !executedThisRun.has(dedupeKey)) {
               const prior = priorReads.get(`${readAction}|${readPath}`);
               if (prior !== undefined) {
-                executedThisRun.add(dedupeKey);
+                // 上次的正文取不出来就别短路：把这次当没读过，让工人真读一遍（2026-12-09：
+                // 回「（上次读到的内容已被回收）」还要求「不要再读它」，等于给假占位又堵死重做）。
                 const priorBody = (() => {
                   try {
                     const art = getArtifact(deps.db, prior.resultRef);
-                    return art.found && art.content !== null ? art.content : "（上次读到的内容已被回收）";
+                    return art.found && art.content !== null ? art.content : null;
                   } catch {
-                    return "（上次读到的内容读不出来）";
+                    return null;
                   }
                 })();
-                // 短路内容取自 artifacts 原文，和真正执行 files 手一样按不可信数据边界处理。
-                // 注入侦测只记账不拦截。
-                const wrappedPrior = wrapUntrusted(call.name, priorBody);
-                const injectionHit = scanUntrusted(call.name, priorBody);
-                if (injectionHit !== null) {
-                  try {
-                    appendEvent(deps.db, {
-                      task_id: task.id,
-                      type: "injection_suspected",
-                      payload: { step, tool: call.name, pattern: injectionHit, preview: priorBody.slice(0, 200), cross_run: true },
-                    });
-                  } catch { /* 账本失败不影响对话 */ }
-                  log("warn", `工人（${task.id}）第 ${step} 步 files ${readAction} 跨轮已读内容命中注入话术（${injectionHit}），已按数据边界处理`);
+                if (priorBody === null) {
+                  log("warn", `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：上步结果不可恢复，需重做，这次真执行`);
+                } else {
+                  executedThisRun.add(dedupeKey);
+                  // 短路内容取自 artifacts 原文，和真正执行 files 手一样按不可信数据边界处理。
+                  // 注入侦测只记账不拦截。
+                  const wrappedPrior = wrapUntrusted(call.name, priorBody);
+                  const injectionHit = scanUntrusted(call.name, priorBody);
+                  if (injectionHit !== null) {
+                    try {
+                      appendEvent(deps.db, {
+                        task_id: task.id,
+                        type: "injection_suspected",
+                        payload: { step, tool: call.name, pattern: injectionHit, preview: priorBody.slice(0, 200), cross_run: true },
+                      });
+                    } catch { /* 账本失败不影响对话 */ }
+                    log("warn", `工人（${task.id}）第 ${step} 步 files ${readAction} 跨轮已读内容命中注入话术（${injectionHit}），已按数据边界处理`);
+                  }
+                  const notice =
+                    `（${prior.label} 在这个任务的之前轮次已经读过 ${prior.count} 次——里程碑推进后任务重排，` +
+                    `你又从头读了一遍。这次不再重复执行，直接给你上次读到的内容）\n\n${wrappedPrior}\n\n` +
+                    "这些内容你已经掌握了。**现在动笔写交付物**，不要再读它，也不要再读别的文件来「再确认一遍」。";
+                  lastResults.set(`${call.name}|${call.arguments}`, notice);
+                  messages.push({ role: "tool", tool_call_id: call.id, content: notice });
+                  log(
+                    "info",
+                    `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：跨轮已读（历史 ${prior.count} 次），跳过不再执行`,
+                  );
+                  continue;
                 }
-                const notice =
-                  `（${prior.label} 在这个任务的之前轮次已经读过 ${prior.count} 次——里程碑推进后任务重排，` +
-                  `你又从头读了一遍。这次不再重复执行，直接给你上次读到的内容）\n\n${wrappedPrior}\n\n` +
-                  "这些内容你已经掌握了。**现在动笔写交付物**，不要再读它，也不要再读别的文件来「再确认一遍」。";
-                lastResults.set(`${call.name}|${call.arguments}`, notice);
-                messages.push({ role: "tool", tool_call_id: call.id, content: notice });
-                log(
-                  "info",
-                  `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：跨轮已读（历史 ${prior.count} 次），跳过不再执行`,
-                );
-                continue;
               }
             }
           }
@@ -2715,15 +2771,21 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           }
           if (repeat >= 2) {
             const before = lastResults.get(digest) ?? "（上一步没有正文）";
-            messages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content:
-                `（这一步没有重复执行：同样的调用已经做过 ${repeat - 1} 次，结果没变）\n${before}\n` +
-                `如果目标已经达到，就不要再调工具，直接用一句话说结果；否则换个做法。`,
-            });
-            log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 重复，没再执行`);
-            continue;
+            // 上一步回的是「上步结果不可恢复，需重做」且承诺过重新调用会真执行：
+            // 这次放行去执行（手侧 redoPending 会真做），否则重复拦截把重做堵死，
+            // 工人照做也永远撞「结果没变」（2026-12-09 审查：hand.ts 的重做分支端到端不可达）。
+            if (!before.includes("上步结果不可恢复")) {
+              messages.push({
+                role: "tool",
+                tool_call_id: call.id,
+                content:
+                  `（这一步没有重复执行：同样的调用已经做过 ${repeat - 1} 次，结果没变）\n${before}\n` +
+                  `如果目标已经达到，就不要再调工具，直接用一句话说结果；否则换个做法。`,
+              });
+              log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 重复，没再执行`);
+              continue;
+            }
+            log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 上步结果不可恢复，重复调用放行重做`);
           }
           // Sentinel 权限检查：按服务粒度拦截不允许的操作（在闸门六档之前）
           try {
@@ -2775,7 +2837,25 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             outcome.stepId !== null || isRecall || isSkillbook
               ? outcome.stepId
               : recordCallStep(task, call, outcome, step);
-          const body = outcome.ok ? outcome.text : `失败（${outcome.code}）：${outcome.text}`;
+          // 同一个错误码连击：到 3 次把话说明白（换做法或收工），到 5 次由下面直接停下。
+          const rawStreak = outcome.ok ? null : (outcome.errorCode ?? outcome.code);
+          const streakCode = rawStreak !== null && STREAK_EXEMPT.has(rawStreak) ? null : rawStreak;
+          if (streakCode === null) {
+            errStreakCode = null;
+            errStreakCount = 0;
+          } else if (streakCode === errStreakCode) {
+            errStreakCount += 1;
+          } else {
+            errStreakCode = streakCode;
+            errStreakCount = 1;
+          }
+          const streakNote =
+            streakCode !== null && errStreakCount >= 3
+              ? `\n\n（同一个错误「${streakCode}」已经连续 ${errStreakCount} 次。这不是运气问题：` +
+                "同样的做法再试一次还是这个结果。换一种不触发它的做法；如果换不了，" +
+                "就直接用一句话说清为什么做不到，就此收工，别再换参数重试。）"
+              : "";
+          const body = (outcome.ok ? outcome.text : `失败（${outcome.code}）：${outcome.text}`) + streakNote;
           // 外部世界的手：结果包数据边界 + 注入话术侦测。
           // skillbook 是本地技能库，可信内容保持豁免；recall 取回的是账本里的 artifacts 原文
           // （外部内容，可能夹带注入话术），和普通手一样必须包边界并扫描。
@@ -2830,6 +2910,14 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               };
             }
             return { status: "error", error: `这一步做不了（${hardCode}）：${outcome.text}`.slice(0, 500) };
+          }
+          // 连击到 5 次：换做法也换不出来（前 3 次已经提醒过），停下问人，别把预算烧在这一步。
+          if (streakCode !== null && errStreakCount >= 5) {
+            log("warn", `工人（${task.id}）同一个错误连续 ${errStreakCount} 次（${streakCode}），停手问人`);
+            return {
+              status: "error",
+              error: `${NEEDS_INPUT_PREFIX} 同一个错误连续 ${errStreakCount} 次（${streakCode}）：${outcome.text}`.slice(0, 500),
+            };
           }
         }
       }

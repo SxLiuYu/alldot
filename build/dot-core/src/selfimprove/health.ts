@@ -204,7 +204,11 @@ export function runHealthCheck(
 
   let current: { doneRate: number; avgSteps: number };
   try {
-    const metrics = collectMetrics(db);
+    // 指标窗口要和到期判定同一个「现在」（opts.now）：不传 now 时两处都用墙钟，没毛病；
+    // 但给定时刻（测试/回填）时不能一边按给定时刻判到期、一边按墙钟算 7 天窗口——
+    // 墙钟越过测试数据 +7 天后数据被窗口甩出去、doneRate 归 0，「没退步」被误判成退步
+    // （2026-12-09 20:00 后 health.test.ts 按日期引爆，全量挂 1）。
+    const metrics = collectMetrics(db, opts.now !== undefined ? { now: opts.now } : {});
     current = { doneRate: metrics.doneRate, avgSteps: metrics.avgSteps };
   } catch (err) {
     warn(log, `取当前指标失败：${(err as Error).message}`);

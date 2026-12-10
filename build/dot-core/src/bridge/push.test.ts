@@ -18,7 +18,7 @@ import {
   type PushEvent,
   type PushSend,
 } from "./push.ts";
-import { appendEvent, migrate } from "../ledger/index.ts";
+import { appendEvent, createApproval, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 
 /** 假时钟：startPushLoop 只能通过注入的 now() 感知时间。 */
@@ -92,6 +92,130 @@ test("飞书 webhook：非 0 code 与网络错都算失败，并把原因带出�
 test("pickPushEvents：账本不存在时返回空数组，不抛", () => {
   const out = pickPushEvents("C:/tmp/definitely-not-here/ledger.db", new Date());
   assert.deepEqual(out, []);
+});
+
+test("pickPushEvents：配了公网入口就在审批推文里给同意/拒绝两条签名链接（2026-12-09）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "建日程", state: "awaiting_approval" });
+    const { approval } = createApproval(t.db, {
+      task_id: taskId,
+      tier: 4,
+      detail: "test 审批",
+      title: "建日程需要批准：报送大讨论成果材料",
+      subject_key: "push-link-test",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+
+    const withLink = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, {
+      base: "https://relay.example.com/dot/",
+      secret: "bridge-token-abc",
+    });
+    const hit = withLink.find((e) => e.key === `approval:${approval.id}`);
+    assert.ok(hit, "待批单要进候选");
+    assert.match(hit.text, /点一下就批/);
+    const agree = /同意 (\S+)/.exec(hit.text)?.[1] ?? "";
+    const reject = /拒绝 (\S+)/.exec(hit.text)?.[1] ?? "";
+    assert.ok(agree.startsWith(`https://relay.example.com/dot/a/${approval.id}?`), agree);
+    assert.ok(reject.startsWith(`https://relay.example.com/dot/a/${approval.id}?`), reject);
+    // 两条链接的决定必须真的不同：一个是同意、一个是拒绝。
+    assert.match(agree, /d=agree/);
+    assert.match(reject, /d=reject/);
+    // 推文里不许出现桥 token 本身。
+    assert.equal(hit.text.includes("bridge-token-abc"), false, "签名不等于把 token 写进推文");
+
+    // 没配入口就还是老样子：告诉人去界面批，不给假按钮。
+    const noLink = pickPushEvents(t.path, FIXED_NOW);
+    const plain = noLink.find((e) => e.key === `approval:${approval.id}`);
+    assert.ok(plain);
+    assert.match(plain.text, /审批」抽屉/);
+    assert.equal(plain.text.includes("/a/"), false);
+
+    // 配了入口但没有密钥（桥 token 没配）也不给链接。
+    const noSecret = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, {
+      base: "https://relay.example.com/dot",
+      secret: null,
+    });
+    assert.equal((noSecret.find((e) => e.key === `approval:${approval.id}`)?.text ?? "").includes("/a/"), false);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 approvalId 和 decision（2026-12-09）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "建日程", state: "awaiting_approval" });
+    const { approval } = createApproval(t.db, {
+      task_id: taskId,
+      tier: 2,
+      detail: "test 审批",
+      title: "建日程需要批准：报送材料",
+      subject_key: "push-card-test",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, {
+      base: "https://relay.example.com/dot",
+      secret: "bridge-token-abc",
+    });
+    const hit = out.find((e) => e.key === `approval:${approval.id}`);
+    assert.ok(hit, "待批单要进候选");
+    assert.ok(hit.card, "审批事件必须带卡片");
+    const json = JSON.stringify(hit.card);
+    // 标题写清第几档和事由
+    assert.match(json, /第 2 档/);
+    assert.match(json, /报送材料/);
+    // 两个按钮的 value 各带 approvalId + decision
+    assert.ok(json.includes(`"approvalId":"${approval.id}"`), `卡片要带批单号：${json.slice(0, 300)}`);
+    assert.ok(json.includes('"decision":"agree"'), "同意按钮带 decision=agree");
+    assert.ok(json.includes('"decision":"reject"'), "拒绝按钮带 decision=reject");
+    // text 通道（webhook 兜底）保持原文案不变
+    assert.match(hit.text, /要你批一下（第 2 档）/);
+
+    // result/progress 事件不带卡片，非审批推送保持文本
+    const done = createTask(t.db, { intent: "普通任务", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    const out2 = pickPushEvents(t.path, FIXED_NOW);
+    for (const e of out2.filter((x) => x.kind !== "approval")) {
+      assert.equal(e.card, undefined, `${e.key} 不该带卡片`);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("startPushLoop：审批卡的 card 参数原样交给 sender（2026-12-09）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-card-"));
+  const src = eventSource();
+  const got: Array<{ text: string; card?: unknown }> = [];
+  const sender: PushSend = async (text, card) => {
+    got.push({ text, card });
+    return { ok: true, detail: "已发" };
+  };
+  const stop = startPushLoop({
+    ledgerPath: join(dir, "unused.db"),
+    sender,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    pollSec: 1,
+    tickMs: 10,
+    log: () => {},
+    pickEvents: src.pick,
+  });
+  try {
+    src.set([
+      { key: "approval:apv_c1", kind: "approval", text: "要你批一下", card: { header: { title: { content: "卡" } } } },
+    ]);
+    await oneTick();
+    assert.equal(got.length, 1);
+    assert.deepEqual(got[0]?.card, { header: { title: { content: "卡" } } }, "card 要透传给 sender");
+  } finally {
+    teardown(dir, stop);
+  }
 });
 
 /** 固定 now = 2026-12-03T12:00:00Z，窗口 15 分钟。 */
@@ -171,6 +295,97 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
     );
     assert.match(out[0]?.text ?? "", /^【alldot】做完了：查一下昨天的归档/);
     assert.match(out[0]?.text ?? "", /结论：最新是 auction_2026-12-07\.json/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：多条结论挑交付物那条，催写应答段（自辩）不作结论（2026-12-09 真机）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "读邮箱列邮件清单", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    // 第一轮收工：交付物 v1（后来被补全的版本取代）。
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "清单 v1（29 封）：1. 邮件A 2. 邮件B" } });
+    // 第二轮：交付检查打回两次（worker_pushback_no_write）后收工，结论是「为什么不写文件」的自辩。
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_pushback_no_write",
+      payload: { step: 5, pushback: 1, limit: 2, real_actions: 9, preview: "做完了" },
+    });
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_pushback_no_write",
+      payload: { step: 6, pushback: 2, limit: 2, real_actions: 9, preview: "交付物不是文件" },
+    });
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "这里不能执行写入，任务明确禁止写文件。请放行。" } });
+    // 第三轮收工：补全后的交付物 v2（最新版）。
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "清单 v2（最新 30 封）：1. 邮件A 2. 邮件B 3. 邮件C" } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${done}`);
+    assert.ok(hit, "完成的任务要进候选");
+    assert.match(hit.text, /清单 v2（最新 30 封）/, "要推最新那条交付物");
+    assert.equal(/请放行/.test(hit.text), false, "催写应答段（自辩）不该被当结论推");
+    assert.equal(/清单 v1/.test(hit.text), false, "旧一轮的交付物被新一轮取代");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：结论全是催写应答段时退回最长的一条（信息最密）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "纯问答任务", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    // 两条结论前面都跟着催写打回（都被守门误伤），只剩自辩可选：取最长的那条。
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_pushback_no_write",
+      payload: { step: 3, pushback: 1, limit: 2, real_actions: 2, preview: "做完了" },
+    });
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "短自辩：不写文件。" } });
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_pushback_no_write",
+      payload: { step: 5, pushback: 2, limit: 2, real_actions: 2, preview: "又做完了" },
+    });
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "长自辩：原任务写明直接回复不写文件，理由一二三，写文件反而违反指令，所以按原约束收工。" },
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${done}`);
+    assert.ok(hit);
+    assert.match(hit.text, /长自辩/, "全是应答段时取最长（信息最密）的一条");
+    assert.equal(/短自辩/.test(hit.text), false);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：结论被截断时收在条目边界，不切半条（2026-12-09）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "列清单", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    // 每条 15 字 + 换行的清单，长度远超 260 的结论预算；条目边界与 260 硬切点不对齐，
+    // 硬切会切在半条里，按边界切才对。
+    const item = (n: number): string => `${String(n).padStart(2, "0")}. 邮件标题｜发件人${String(n).padStart(2, "0")}\n`;
+    const long = "已读完，清单如下。\n" + Array.from({ length: 20 }, (_, k) => item(k + 1)).join("");
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: long } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${done}`);
+    assert.ok(hit);
+    const tail = /结论：([\s\S]*)/.exec(hit.text)?.[1] ?? "";
+    assert.ok(tail.length <= 261, `截断后不该超过预算太多：${tail.length}`);
+    assert.match(tail, /发件人\d\d…$/, "截断点要落在条目末尾（发件人NN…），不能切在条目中间");
   } finally {
     t.cleanup();
   }
@@ -460,5 +675,340 @@ test("startPushLoop：成功写 seen、不写死信", async () => {
     assert.equal(existsSync(deadPath), false, "成功不写死信");
   } finally {
     teardown(dir, stop);
+  }
+});
+
+// ── G2：长任务进度推送 ────────────────────────────────────────────────────
+const TEN_MIN = 600_000;
+const bucketOf = (d: Date): number => Math.floor(d.getTime() / TEN_MIN);
+
+/** 合成一步：文案只从 steps 表数 seq / status。「已跑多久」按最早一条 step 的 started_at 算，
+ *  所以 startedAt 默认放在 6 分钟前（和「跑超 5 分钟」的门槛同侧）。 */
+function addStep(
+  db: ReturnType<typeof makeTempDb>["db"],
+  taskId: string,
+  seq: number,
+  status: string,
+  startedAt = isoAgo(6 * 60_000),
+): void {
+  db.prepare(
+    `INSERT INTO steps (id, task_id, seq, plan_version, run_epoch, kind, subject_key, side_effect, status, started_at)
+     VALUES (?, ?, ?, 1, 0, 'tool', ?, 'safe', ?, ?)`,
+  ).run(`step_${taskId}_${seq}`, taskId, seq, `subj_${taskId}_${seq}`, status, startedAt);
+}
+
+/** 合成一条花费，走 spend_ledger；sumSpend 从这张表汇总。 */
+function addSpend(db: ReturnType<typeof makeTempDb>["db"], taskId: string, input: number, output: number): void {
+  db.prepare(
+    `INSERT INTO spend_ledger (id, task_id, input_tokens, output_tokens, created_at) VALUES (?, ?, ?, ?, ?)`,
+  ).run(`spend_${taskId}_${input}_${output}`, taskId, input, output, isoAgo(60_000));
+}
+
+test("pickPushEvents：运行 6 分钟的顶层任务产出 progress，文案含步数和 token", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "整理季度报表", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    addStep(t.db, id, 2, "succeeded");
+    addStep(t.db, id, 3, "started");
+    addSpend(t.db, id, 1200, 300);
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const p = out.find((e) => e.kind === "progress");
+    assert.ok(p, "运行 6 分钟的任务要产出 progress");
+    assert.equal(p.key, `progress:${id}:${bucketOf(FIXED_NOW)}`);
+    assert.match(p.text, /整理季度报表/);
+    assert.match(p.text, /第 3\/3 步/);
+    assert.match(p.text, /1500 token/);
+    assert.match(p.text, /已跑 6 分钟/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：progress 的 key 按 10 分钟桶去重，同一桶相同、跨桶不同", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "长时间任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(11 * 60_000), isoAgo(60_000));
+
+    const keyOf = (at: Date): string | undefined =>
+      pickPushEvents(t.path, at).find((e) => e.kind === "progress")?.key;
+
+    const k1 = keyOf(FIXED_NOW);
+    const kSame = keyOf(new Date(FIXED_NOW.getTime() + 60_000));
+    const kNext = keyOf(new Date(FIXED_NOW.getTime() + TEN_MIN));
+    assert.equal(k1, `progress:${id}:${bucketOf(FIXED_NOW)}`);
+    assert.equal(kSame, k1, "同一 10 分钟桶内 key 不变");
+    assert.equal(kNext, `progress:${id}:${bucketOf(FIXED_NOW) + 1}`);
+    assert.notEqual(kNext, k1, "跨桶 key 必须不同");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：done/failed/cancelled 终态任务不产出 progress", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    for (const state of ["done", "failed", "cancelled"] as const) {
+      const id = createTask(t.db, { intent: `终态-${state}`, state });
+      setTimestamps(t.db, id, isoAgo(20 * 60_000), isoAgo(300_000));
+    }
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.kind === "progress").length, 0, "终态任务不该报进度");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：子任务不产出 progress，顶层父任务照常产出", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层长任务", state: "running" });
+    setTimestamps(t.db, parent, isoAgo(8 * 60_000), isoAgo(60_000));
+    const child = createTask(t.db, { intent: "子任务", state: "running", source: "delegate" });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
+    setTimestamps(t.db, child, isoAgo(8 * 60_000), isoAgo(60_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW).filter((e) => e.kind === "progress");
+    assert.deepEqual(out.map((e) => e.key), [`progress:${parent}:${bucketOf(FIXED_NOW)}`]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：跑不满 5 分钟不产出 progress", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "刚启动", state: "running" });
+    setTimestamps(t.db, id, isoAgo(4 * 60_000), isoAgo(10_000));
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.kind === "progress").length, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：还没落一步的长任务不显示步数字样、不出现 /0，只报 token 和时长（复核 N1）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "刚起手的任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addSpend(t.db, id, 900, 100);
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p, "跑超 5 分钟、还没落步的任务照报进度");
+    assert.equal(p.text.includes("/0"), false, `0 步任务不该出现 /0：${p.text}`);
+    assert.equal(/第 \d+\/\d+ 步/.test(p.text), false, `不该出现「第 x/y 步」：${p.text}`);
+    assert.equal(/步/.test(p.text), false, `0 步任务不该出现步数字样：${p.text}`);
+    assert.match(p.text, /已花 1000 token/);
+    assert.match(p.text, /已跑 6 分钟/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：「已跑」从第一条 step 的 started_at 算，排队久才开跑不报排队时长（复核 N2）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 排队 2 小时才开跑，7 分钟前落了第一步
+    const id = createTask(t.db, { intent: "排队很久的任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(120 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "started", isoAgo(7 * 60_000));
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p);
+    assert.match(p.text, /已跑 7 分钟/);
+    assert.equal(p.text.includes("120"), false, `不该按 created_at 报排队时长：${p.text}`);
+
+    // 同样排队 2 小时，但 2 分钟前才开跑：门槛也从开跑算，不推
+    const t2 = makeTempDb();
+    try {
+      migrate(t2.db);
+      const id2 = createTask(t2.db, { intent: "刚开跑", state: "running" });
+      setTimestamps(t2.db, id2, isoAgo(120 * 60_000), isoAgo(60_000));
+      addStep(t2.db, id2, 1, "started", isoAgo(2 * 60_000));
+      assert.deepEqual(
+        pickPushEvents(t2.path, FIXED_NOW).filter((e) => e.kind === "progress"),
+        [],
+        "开跑才 2 分钟，不到 5 分钟门槛，不推",
+      );
+    } finally {
+      t2.cleanup();
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：等人批的 running 任务不推「还在跑」，审批推文照发", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "等批的长任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(8 * 60_000), isoAgo(60_000));
+    createApproval(t.db, {
+      task_id: id,
+      tier: 4,
+      detail: "test 审批",
+      title: "要动文件",
+      subject_key: "progress-await-test",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.kind === "progress").length, 0, "等人批就不是「还在跑」");
+    assert.equal(out.filter((e) => e.kind === "approval").length, 1, "审批推文照发");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨桶换 key 再推（复核 N8 补口）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-progress-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const sent: string[] = [];
+  const sender: PushSend = async (text) => {
+    sent.push(text);
+    return { ok: true, detail: "已发" };
+  };
+  const seenPath = join(dir, "state", "push-seen.jsonl");
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "长任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath,
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+    });
+    try {
+      // 启动那一下只登记不发：当前桶的 key 落进 seen
+      await oneTick();
+      assert.equal(sent.length, 0, "启动只登记，不许发送");
+
+      clock.advance(TEN_MIN); // 换桶 → 新 key
+      await oneTick();
+      assert.equal(sent.length, 1, "跨桶后发一条");
+      assert.match(sent[0] ?? "", /还在跑：长任务/);
+      assert.equal(lines(seenPath).length, 1, "progress key 落进 seen");
+
+      await oneTick();
+      await oneTick();
+      assert.equal(sent.length, 1, "同一个桶只推一次");
+
+      clock.advance(TEN_MIN);
+      await oneTick();
+      assert.equal(sent.length, 2, "再跨桶再推一条（key 换桶号）");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── 巡检静默（2026-12-10）：[push:silent] 空轮不推、有新增推、失败推 ─────────
+
+test("pickPushEvents：[push:silent] 空轮（结论「本轮无新增」）不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "企微+邮箱工作巡检 [push:silent]", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "【无新增】企微、邮箱都没有新东西" },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(
+      out.filter((e) => e.key === `result:${done}`).length,
+      0,
+      `空轮不该推：${JSON.stringify(out.map((e) => e.key))}`,
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：[push:silent] 有新增照推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "企微+邮箱工作巡检 [push:silent]", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "【有新增】企微 1 条：审计材料｜范久霜｜催办演示环境｜要动" },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${done}`);
+    assert.ok(hit, `有新增必须推：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(hit.text, /催办演示环境/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：[push:silent] 失败永远推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const failed = createTask(t.db, { intent: "企微+邮箱工作巡检 [push:silent]", state: "failed" });
+    setTimestamps(t.db, failed, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: failed,
+      type: "worker_conclusion",
+      payload: { text: "【无新增】" },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${failed}`);
+    assert.ok(hit, `失败必须推：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(hit.text, /没做成/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：终态结论缩水成【无新增】，前序结论有新增清单时照推清单那条（2026-12-10 审查兜底）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "企微+邮箱工作巡检 [push:silent]", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "【有新增】企微 1 条：审计材料｜范久霜｜催办演示环境｜要动" },
+    });
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: { text: "【无新增】企业微信最新消息 11:27，未超过游标 11:30" },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${done}`);
+    assert.ok(hit, `前序结论有新增，终态不许按空轮静默：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(hit.text, /范久霜/);
+    assert.equal(/【无新增】/.test(hit.text), false, "缩水的终态结论不该顶掉新增清单");
+  } finally {
+    t.cleanup();
   }
 });

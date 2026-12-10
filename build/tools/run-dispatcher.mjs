@@ -385,6 +385,23 @@ export function residentDispatcherOf(
   return residentDispatcherOfLock(lockPath, isAlive, readLock);
 }
 
+/**
+ * serve() 的锁判定（2026-12-09）：已有活派发器（网关或另一个 serve）持锁时，
+ * 不许再起第二份安静挂着抢任务——真机上两份派发器日志互相看不见，排查白花半天。
+ * 返回 { claimed, holder }：claimed=false 时 serve() 打印原因并直接退出。
+ * isAlive 可注入便于单测；判活口径与网关、CLI 共用 dispatcher-lock.ts。
+ */
+export function claimServeLock(lockPath, opts = {}) {
+  const selfPid = opts.selfPid ?? process.pid;
+  const isAlive = opts.isAlive ?? defaultIsAlive;
+  const claimed = claimDispatcherLock(
+    lockPath,
+    { pid: selfPid, owner: "serve", ...(opts.ledgerPath === undefined ? {} : { ledgerPath: opts.ledgerPath }) },
+    isAlive,
+  );
+  return { claimed, holder: claimed ? null : residentDispatcherOfLock(lockPath, isAlive) };
+}
+
 function dispatch(db, runtime, lockPath, intent, workspace, contract, profile) {
   const effectiveIntent = contract === null ? intent : `${intent}\n${CONTRACT_WORK_RULES}`;
   const declared = { ...(workspace === undefined ? {} : { workspace }) };
@@ -493,7 +510,18 @@ function serve(runtime) {
     lockKey: ledgerPath,
   });
   // 写锁前按与网关一致口径判活：别的活派发器的锁不覆盖，死锁照常覆盖。
-  claimDispatcherLock(lockPath, { pid: process.pid, owner: "serve", ledgerPath });
+  // 2026-12-09：claim 失败 = 已有别的活派发器（网关或另一个 serve）持锁在跑。
+  // 本进程直接退出并打印原因，不许再起一份安静挂着抢任务（真机：网关持锁、
+  // pid 2344 的 serve 照样跑，两份派发器日志互相看不见，排查白花半天）。
+  const { claimed, holder } = claimServeLock(lockPath, { selfPid: process.pid, ledgerPath });
+  if (!claimed) {
+    const who = holder === null
+      ? "另一个活进程"
+      : `pid=${holder.pid}${holder.startedAt ? `（${holder.startedAt} 起）` : ""}`;
+    log("error", `已有活的常驻派发器在跑（${who}，lock=${lockPath}）：本进程不重复派发，退出。`);
+    log("error", "要接管派发：先停掉上面那个进程（网关持锁时就停网关），再重新启动本命令。");
+    process.exit(1);
+  }
   dispatch.start();
   // 网关环境里进程有别的句柄撑着；独立运行必须自己保活，否则事件循环排空就退出。
   const keepAlive = setInterval(() => {}, 3_600_000);

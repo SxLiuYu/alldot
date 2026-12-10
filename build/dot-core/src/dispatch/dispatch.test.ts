@@ -371,7 +371,7 @@ test("派发：会话返回 error → failed", async () => {
   }
 });
 
-test("派发：runtime 报错但任务已被 recordSpend 置 paused → outcome 为 left、state 仍 paused", async () => {
+test("派发：工人花钱越过预算也不再被暂停，任务照常收口（2026-12-09 不设预算）", async () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -388,14 +388,14 @@ test("派发：runtime 报错但任务已被 recordSpend 置 paused → outcome 
         });
         return { runId: "run_budget" };
       },
-      wait: async () => ({ status: "error", error: "任务已paused（budget_exhausted），停止本轮" }),
+      wait: async () => ({ status: "ok" }),
     });
-    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+    await makeDispatcher(t.db, testConfig(), fake).tickOnce();
 
-    assert.equal(report.results[0]?.outcome, "left");
     const task = getTask(t.db, taskId);
-    assert.equal(task?.state, "paused");
-    assert.equal(task?.state_reason, "budget_exhausted");
+    assert.notEqual(task?.state, "paused", "越过预算不许暂停");
+    assert.notEqual(task?.state_reason, "budget_exhausted");
+    assert.equal(task?.spent_tokens, 100, "钱照记");
   } finally {
     t.cleanup();
   }
@@ -780,6 +780,63 @@ test("settle：致命失败 reason 带第一步错误原文与计数，不带模
   }
 });
 
+test("settle：首个致命是 mcp_error 兜底动作时，reason 先写最早「读不到数据」的只读失败", () => {
+  // 2026-12-09 真机 task_c8b90563：邮箱只读 6 步 timeout/imap_fetch_failed（良性），
+  // 模型转头开浏览器兜底，mcp_error 成了唯一致命步，state_reason 只剩浏览器超时。
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "读公司邮箱历史邮件" });
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+    const read = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "email", subject_key: "k_read", side_effect: "safe",
+    });
+    endStep(t.db, read.id, { status: "failed", error: "timeout: 邮箱 helper 超过 20000 毫秒没结束，已中止" });
+    const read2 = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "email", subject_key: "k_read2", side_effect: "safe",
+    });
+    endStep(t.db, read2.id, { status: "failed", error: "imap_fetch_failed: IMAP 取邮件失败（uid 1051）" });
+    const fallback = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "logged_browser", subject_key: "k_nav", side_effect: "replayable",
+    });
+    endStep(t.db, fallback.id, { status: "failed", error: "mcp_error: browser_navigate 调用失败：MCP 请求超时" });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "failed");
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /^timeout: 邮箱 helper 超过 20000 毫秒没结束/, "根因写最早那条只读失败的原文");
+    assert.match(reason, /兜底动作也失败：mcp_error: browser_navigate/, "兜底动作附在后面，不丢");
+    assert.match(reason, /另有 2 步只读探测失败不算致命/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：致命是 mcp_error 但没有读不到数据的只读失败时，reason 仍写 mcp_error 原文", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "开网页查个东西" });
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+    const probe = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "files", subject_key: "k_probe2", side_effect: "safe",
+    });
+    endStep(t.db, probe.id, { status: "failed", error: "bad_path: 父目录在工作区外" });
+    const nav = beginStep(t.db, {
+      task_id: taskId, run_epoch: 0, kind: "tool", tool: "logged_browser", subject_key: "k_nav2", side_effect: "replayable",
+    });
+    endStep(t.db, nav.id, { status: "failed", error: "mcp_error: browser_navigate 调用失败：MCP 请求超时" });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "failed");
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /^mcp_error: browser_navigate/, "bad_path 不是读不到数据，不当根因");
+    assert.doesNotMatch(reason, /兜底动作也失败/);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("settle：no_steps reason 带任务意图与声明的 workspace，不用 errorReason", () => {
   const t = makeTempDb();
   try {
@@ -797,6 +854,24 @@ test("settle：no_steps reason 带任务意图与声明的 workspace，不用 er
     assert.match(reason, /D:\/tmp\/report-ws/);
     assert.match(reason, /no_steps/);
     assert.doesNotMatch(reason, /^会话结束但一步都没做/, "不保留模板头");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：no_steps 的说明可行动（纯问答 / 没工作区各有下一步）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const qa = createTask(t.db, { intent: "今天星期几？" });
+    setTaskState(t.db, qa, "running", { expect: ["queued"] });
+    settleTask(t.db, qa);
+    assert.match(getTask(t.db, qa)?.state_reason ?? "", /纯问答/);
+
+    const noWs = createTask(t.db, { intent: "把报告整理成 PDF" });
+    setTaskState(t.db, noWs, "running", { expect: ["queued"] });
+    settleTask(t.db, noWs);
+    assert.match(getTask(t.db, noWs)?.state_reason ?? "", /先在设置里填工作区/);
   } finally {
     t.cleanup();
   }
@@ -1345,6 +1420,29 @@ test("派发：工人报 [user_control]（人在用电脑）→ paused 等人，
     assert.equal(task?.state, "paused", "人在用电脑不是任务的错，不该判 failed");
     assert.match(task?.state_reason ?? "", /在用电脑/);
     assert.doesNotMatch(task?.state_reason ?? "", /\[user_control\]/, "前缀是内部标记，别给用户看");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("派发：工人报 [needs-input]（等人补一句）→ paused，不是 failed（2026-12-09）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "读历史邮件建日程" });
+    const fake = fakeRuntime({
+      wait: async () => ({
+        status: "error",
+        error: "[needs-input] 同一个错误连续 5 次（bad_action）：read 要 uid（先 list 拿到 uid，例如 1057；数字或字符串都行）",
+      }),
+    });
+    const report = await makeDispatcher(t.db, testConfig(), fake).tickOnce();
+
+    assert.equal(report.results[0]?.outcome, "paused");
+    const task = getTask(t.db, taskId);
+    assert.equal(task?.state, "paused", "等人补一句话的要能 resume，判 failed 就没法继续了");
+    assert.match(task?.state_reason ?? "", /同一个错误连续 5 次/);
+    assert.doesNotMatch(task?.state_reason ?? "", /\[needs-input\]/, "前缀是内部标记，别给用户看");
   } finally {
     t.cleanup();
   }

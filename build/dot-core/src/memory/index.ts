@@ -58,7 +58,10 @@ export class MemoryStore {
   private entries: MemoryEntry[] = [];
 
   constructor(path?: string) {
-    this.path = path ?? join(homedir(), ".allbot", "dot", "memory.jsonl");
+    // DOT_MEMORY_PATH：测试把记忆库指到临时文件。不隔离的话，测试收工时 autoExtract
+    // 会把「成功完成：派个后台活…」这类假任务写进真实 ~/.allbot/dot/memory.jsonl，
+    // 下一轮测试的系统提示词又把它们读回来（2026-12-10 background-agent 曾因此假红）。
+    this.path = path ?? process.env.DOT_MEMORY_PATH ?? join(homedir(), ".allbot", "dot", "memory.jsonl");
     this.load();
   }
 
@@ -136,11 +139,42 @@ export class MemoryStore {
     return this.entries.filter((e) => e.kind === kind);
   }
 
-  /** 检索记忆。query 是当前任务描述/上下文。已被取代（superseded）的条目不参与。 */
+  /** 用户档案：稳定的人物信息（profile），按置信度排，过滤失效/被取代。 */
+  profileEntries(): MemoryEntry[] {
+    const now = new Date().toISOString();
+    return this.entries
+      .filter((e) => e.kind === "profile")
+      .filter((e) => (e.status ?? "active") === "active")
+      .filter((e) => e.valid_until === undefined || e.valid_until > now)
+      .sort((a, b) => b.confidence - a.confidence);
+  }
+
+  /**
+   * 把历史里「其实是人物档案」的 user 条目升级成 profile（幂等）。
+   * 只认明确的自我介绍 / 长期环境 / 长期习惯；来源是某次任务的（task:*、llm:task_*）不动。
+   * `dryRun` 只返回会改的条目，不落盘。
+   */
+  promoteProfileCandidates(opts: { dryRun?: boolean } = {}): MemoryEntry[] {
+    if (opts.dryRun === true) return this.entries.filter(isProfileCandidate);
+    this.reload(); // 写前对齐磁盘，别把别的实例后来的增删冲掉
+    const hits: MemoryEntry[] = [];
+    for (const entry of this.entries) {
+      if (!isProfileCandidate(entry)) continue;
+      hits.push(entry);
+      entry.kind = "profile";
+    }
+    if (hits.length > 0) this.save();
+    return hits;
+  }
+
+  /** 检索记忆。query 是当前任务描述/上下文。已被取代（superseded）或已过期的条目不参与。 */
   search(query: string, topK = 5): MemorySearchResult[] {
     const q = query.toLowerCase();
+    if (q.trim() === "") return []; // 空查询不该靠 scope/关键词蒙中
+    const now = new Date().toISOString();
     const scored = this.entries
       .filter((entry) => (entry.status ?? "active") === "active")
+      .filter((entry) => entry.valid_until === undefined || entry.valid_until > now)
       .map((entry) => ({
         entry,
         score: this.relevanceScore(q, entry),
@@ -155,12 +189,17 @@ export class MemoryStore {
     // scope 匹配加分
     let score = 0;
     for (const scope of entry.scope) {
-      if (query.includes(scope)) score += 0.5;
+      if (scope !== "" && query.includes(scope.toLowerCase())) score += 0.5;
     }
-    // content 关键词匹配（简单分词）
-    const words = entry.content.toLowerCase().split(/[\s,.;:!?，。；：！？、]+/).filter((w) => w.length >= 2);
-    for (const w of words) {
-      if (query.includes(w)) score += 0.15;
+    // content 词重叠：中文按二元组切（原来整句当一个词，导致「股票」搜不到任何中文记忆）
+    const qTokens = tokenSet(query);
+    if (qTokens.size > 0) {
+      const contentTokens = tokenSet(entry.content.toLowerCase());
+      let overlap = 0;
+      for (const token of qTokens) {
+        if (contentTokens.has(token)) overlap++;
+      }
+      if (overlap > 0) score += 0.6 * (overlap / qTokens.size);
     }
     // 置信度作为权重
     score *= entry.confidence;
@@ -239,11 +278,69 @@ export class MemoryStore {
 /** 「成功完成：<意图>。结果：任务成功完成」——只说了做完了，没说什么做成了，注入就是占字数。 */
 const EMPTY_TASK_RESULT = /^成功完成：[\s\S]*结果：任务成功完成\s*$/;
 
+/** 检索切词：中文按二元组（「股票短线」→ 股票/票短/短线），英文/数字按词。
+ *  旧做法把整句当一个词，query 里只要不是整句相同就一分不得，「股票」搜不到任何中文记忆。 */
+const CJK_RUN = /[\u4e00-\u9fff]+/g;
+const ALNUM_TOKEN = /[a-z0-9][a-z0-9_.+#-]*/g;
+
+function tokenSet(text: string, limit = 400): Set<string> {
+  const out = new Set<string>();
+  for (const run of text.match(CJK_RUN) ?? []) {
+    // 单字不切（「的」会把一切都算命中）；二元组足够覆盖中文关键词。
+    for (let i = 0; i + 1 < run.length; i++) {
+      out.add(run.slice(i, i + 2));
+      if (out.size >= limit) return out;
+    }
+  }
+  for (const word of text.match(ALNUM_TOKEN) ?? []) {
+    if (word.length >= 2) out.add(word);
+    if (out.size >= limit) break;
+  }
+  return out;
+}
+
+/** 按字数预算取前 N 条，不再用固定条数硬截断。 */
+function takeWithin<T>(
+  items: readonly T[],
+  textOf: (item: T) => string,
+  maxChars: number,
+  maxItems: number,
+): T[] {
+  const out: T[] = [];
+  let used = 0;
+  for (const item of items) {
+    if (out.length >= maxItems) break;
+    const cost = textOf(item).length + 3;
+    if (out.length > 0 && used + cost > maxChars) break;
+    out.push(item);
+    used += cost;
+  }
+  return out;
+}
+
 /** 当「相关经验」注入没有信息量的条目。 */
 function isUselessExperience(content: string): boolean {
   const text = content.trim();
   if (text.startsWith("[禁止]")) return true;
   return EMPTY_TASK_RESULT.test(text);
+}
+
+/** 明确的人物档案句式：自我介绍、长期所在地/工作、长期设备/习惯。 */
+const PROFILE_PATTERNS: readonly RegExp[] = [
+  /^我(?:叫|是|姓|住|在.{1,20}(?:工作|上班|生活))/,
+  /^我的(?:名字|工作|职业|公司|设备|电脑|手机|常用|习惯|偏好)/,
+  /^我(?:平时|一般|通常|每天|习惯|主要)/,
+  /^我(?:用|在做|做的是)/,
+];
+
+/** user 条目是否其实是稳定的人物信息（用于把历史记忆迁移成 profile）。
+ *  来源是单次任务的（task:*、llm:task_*）不动——那是做法，不是人物档案。 */
+export function isProfileCandidate(entry: MemoryEntry): boolean {
+  if (entry.kind !== "user") return false;
+  if ((entry.status ?? "active") !== "active") return false;
+  if (/^task:/.test(entry.source) || /^llm:task_/.test(entry.source)) return false;
+  const text = entry.content.replace(/^\[[^\]]*\]\s*/, "").trim();
+  return PROFILE_PATTERNS.some((re) => re.test(text));
 }
 
 // ── 全局单例 ──────────────────────────────────────────────────────────────────
@@ -262,17 +359,27 @@ export function getMemoryStore(path?: string): MemoryStore {
 export function buildMemoryContext(store: MemoryStore, taskIntent: string): string {
   const parts: string[] = [];
 
-  // 用户偏好（取前 5 条按分数排好的；单次任务约束不进这里）
-  const prefs = store.userPreferences({ excludeOneOff: true });
+  // 用户档案（稳定信息：身份/环境/长期习惯）。按字数预算取，不按固定条数截。
+  const profiles = takeWithin(store.profileEntries(), (e) => e.content, 600, 4);
+  if (profiles.length > 0) {
+    parts.push("## 用户档案（稳定信息）");
+    for (const p of profiles) {
+      parts.push(`- ${p.content}`);
+    }
+  }
+
+  // 用户偏好（按分数排好的；单次任务约束不进这里）。最多 8 条/900 字，
+  // 原来 slice(0,5) 会让真正靠后但更值钱的长期偏好永远进不来。
+  const prefs = takeWithin(store.userPreferences({ excludeOneOff: true }), (e) => e.content, 900, 8);
   if (prefs.length > 0) {
     parts.push("## 用户偏好（记住这些）");
-    for (const p of prefs.slice(0, 5)) {
+    for (const p of prefs) {
       parts.push(`- ${p.content}`);
     }
   }
 
   // 相关任务经验
-  const experience = store.taskExperience(taskIntent);
+  const experience = takeWithin(store.taskExperience(taskIntent), (e) => e.content, 600, 3);
   if (experience.length > 0) {
     parts.push("## 相关经验（之前做过类似的事）");
     for (const e of experience) {

@@ -302,6 +302,58 @@ test("批过之后再调同一个建日程：直接执行，不再开新单", as
   }
 });
 
+test("重复建：日历上已有同标题同开始时间，不再建第二条（2026-12-09）", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "明天下午三点和查理开会" });
+    let posted = 0;
+    const { impl } = fakeFetch((url, init) => {
+      if (url.includes("tenant_access_token")) return OK_TOKEN;
+      if (url.includes("/events?") && (init.method ?? "GET") === "GET") {
+        const u = new URL(url);
+        const st = Number(u.searchParams.get("start_time")) + 60;
+        return {
+          code: 0,
+          data: {
+            items: [
+              {
+                event_id: "fs_dup",
+                summary: "和查理开会",
+                start_time: { timestamp: String(st) },
+                end_time: { timestamp: String(st + 3600) },
+              },
+            ],
+          },
+        };
+      }
+      if (url.includes("/events") && init.method === "POST") {
+        posted += 1;
+        return { code: 0, data: { event: { event_id: "fs_new" } } };
+      }
+      return { code: 0, data: { calendar_id: "cal_primary" } };
+    });
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const args = {
+      taskId,
+      action: "create",
+      params: { summary: "和查理开会", start: "2026-11-26 15:00", end: "2026-11-26 16:00" },
+    };
+
+    const first = await hand.run(args);
+    assert.equal(first.code, "awaiting_approval");
+    decideApproval(f.deps.db, String(first.approvalId), { decision: "approved", decidedBy: "cli", note: "自检" });
+    setTaskState(f.deps.db, taskId, "running", { blocked_on: null, reason: "自检：放回执行" });
+
+    const second = await hand.run(args);
+    assert.equal(second.ok, true, `${second.code}：${second.text}`);
+    assert.match(second.text, /已存在/);
+    assert.match(second.text, /fs_dup/);
+    assert.equal(posted, 0, "已有同标题同开始时间的日程，不许再 POST 一条");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("换结束时间或日历算另一张单：批过的 create 不能复用", async () => {
   const f = makeFixture();
   try {

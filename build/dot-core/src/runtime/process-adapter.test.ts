@@ -79,7 +79,8 @@ test("process-adapter：非法 timeoutMs 回退到实例配置（字符串/NaN/I
 });
 
 test("process-adapter：非法 maxOutputBytes 回退到实例配置（字符串/NaN/Infinity/负数/0/对象）", async () => {
-  const configured = new ProcessExecutionAdapter({ timeoutMs: 5_000, maxOutputBytes: 1000 });
+  // 超时 30s 只是兜底：本例验的是输出上限回退，node 慢启动不该被 timeout 抢先（同 :120 的坑）。
+  const configured = new ProcessExecutionAdapter({ timeoutMs: 30_000, maxOutputBytes: 1000 });
   for (const value of INVALID_VALUES) {
     const result = await configured.execute(requestFor(NOISE, { maxOutputBytes: value }));
     assert.equal(result.error, "output_too_large", `非法值 ${String(value)} 应回退到实例上限`);
@@ -92,14 +93,14 @@ test("process-adapter：请求不得放大上限，timeout 与 maxOutputBytes �
   const timed = await capped.execute(requestFor(HANG, { timeoutMs: 5_000 }));
   assert.equal(timed.error, "timeout");
   assert.match(timed.text, /80ms/, "请求 5000ms 不得把上限抬到实例配置 80ms 之上");
-  const largeCap = new ProcessExecutionAdapter({ timeoutMs: 5_000, maxOutputBytes: 1000 });
+  const largeCap = new ProcessExecutionAdapter({ timeoutMs: 30_000, maxOutputBytes: 1000 });
   const large = await largeCap.execute(requestFor(NOISE, { maxOutputBytes: 1_000_000_000 }));
   assert.equal(large.error, "output_too_large");
   assert.match(large.text, /1000 字节/, "请求放大不得把上限抬到实例配置 1000 字节之上");
 });
 
 test("process-adapter：请求可以调小上限，调小值生效", async () => {
-  const roomy = new ProcessExecutionAdapter({ timeoutMs: 5_000, maxOutputBytes: 100_000 });
+  const roomy = new ProcessExecutionAdapter({ timeoutMs: 30_000, maxOutputBytes: 100_000 });
   const timed = await roomy.execute(requestFor(HANG, { timeoutMs: 80 }));
   assert.equal(timed.error, "timeout");
   assert.match(timed.text, /80ms/, "合法的调小值应生效");
@@ -118,16 +119,19 @@ test("process-adapter：实例配置非法时回退默认值，非法请求值�
 });
 
 test("process-adapter：累计 stdout+stderr 超限和 timeout 仍终止子进程", async () => {
-  const capped = new ProcessExecutionAdapter({ timeoutMs: 2_000, maxOutputBytes: 100 });
-  const started = Date.now();
+  // 超时给足 30s：限超的终止靠「先累计到 100 字节」，不靠 2s 抢跑。
+  // 机器忙时 node 冷启动能超 2s——2026-12-10 全量把关实测 2014ms 被 timeout 抢先，误报。
+  const capped = new ProcessExecutionAdapter({ timeoutMs: 30_000, maxOutputBytes: 100 });
+  const largeStarted = Date.now();
   const tooLarge = await capped.execute(requestFor(NOISE));
   assert.equal(tooLarge.error, "output_too_large");
   assert.equal((tooLarge.data as any).reason_code, "output_too_large");
   assert.ok((tooLarge.data as any).bytes <= 100, "累计 stdout+stderr 不得超过上限");
-  assert.ok(Date.now() - started < 2_000, "超限后应尽快终止，不等超时");
+  assert.ok(Date.now() - largeStarted < 15_000, "超限后应尽快终止，不等超时");
 
+  const timedStarted = Date.now();
   const timed = await capped.execute(requestFor(HANG, { timeoutMs: 80 }));
   assert.equal(timed.error, "timeout");
   assert.equal((timed.data as any).reason_code, "timeout");
-  assert.ok(Date.now() - started < 3_000, "超时后应尽快终止");
+  assert.ok(Date.now() - timedStarted < 3_000, "超时后应尽快终止");
 });

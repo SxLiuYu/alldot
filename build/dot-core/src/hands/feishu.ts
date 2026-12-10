@@ -545,6 +545,35 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       };
     }
 
+    // 重试、断点续跑、或人先在别处建过，都会走到这里；同标题同开始时间已经在日历上就不再建第二条。
+    if (ctx.params.start !== undefined && ctx.params.end !== undefined) {
+      try {
+        const qs = new URLSearchParams({
+          start_time: String(ctx.params.start - 60),
+          end_time: String(ctx.params.end + 60),
+          page_size: "50",
+        });
+        const nearby = await api<{ items?: Array<Record<string, unknown>> }>(
+          `/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events?${qs.toString()}`,
+        );
+        const startSec = String(ctx.params.start);
+        const dup = (nearby?.items ?? []).find((e) => {
+          if (String(e["summary"] ?? "").trim() !== String(ctx.params.summary ?? "").trim()) return false;
+          const st = e["start_time"];
+          const ts = typeof st === "object" && st !== null ? (st as { timestamp?: unknown }).timestamp : undefined;
+          return String(ts ?? "") === startSec;
+        });
+        if (dup !== undefined) {
+          return {
+            summary: `日程已存在，没有重复建：${String(dup["summary"] ?? "")}（event_id ${String(dup["event_id"] ?? "?")}）。这件事算做完了，直接收工。`,
+            data: { calendar_id: calendarId, event: dup, created: false, duplicated: true },
+          };
+        }
+      } catch {
+        // 查不到就照旧建，不让去重查询挡住正事
+      }
+    }
+
     const created = await api<{ event?: Record<string, unknown> }>(
       `/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events`,
       {
@@ -644,7 +673,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       }
     },
 
-    approvalCard(action, req, ctx, task, verdict) {
+    approvalCard(action, req, ctx, task, _verdict) {
       const supplied = req.approval_detail;
       const extra = Array.isArray(supplied?.fields) && supplied.fields.length > 0
         ? supplied.fields
@@ -652,14 +681,41 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
             .map((f) => `· ${f.label}：${f.value}`)
             .join("\n")
         : "";
+      // 2026-12-09 真机：请示卡原来拿 verdict.reason 当问句，推给用户的是一句
+      // 「写动作的第 2 档放行要能确认工作区：请传 inWorkspace=true…」——那是给模型的
+      // 内部指令，人看不懂。这里改成按动作自己拼人类可读的标题和问句。
+      const p = ctx.params;
+      const when = (sec: number | undefined): string =>
+        sec === undefined
+          ? "?"
+          : new Date(sec * 1000).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
+      const autoTitle =
+        action === "create"
+          ? `建日程需要批准：${p.summary ?? "(无标题)"}`
+          : action === "cancel"
+            ? `取消日程需要批准：${p.event_id ?? "?"}`
+            : `飞书日历需要批准：${action}`;
+      const autoQuestion =
+        action === "create"
+          ? `允许把「${p.summary ?? "(无标题)"}」加到你的日历吗？（${when(p.start)} → ${when(p.end)}）`
+          : action === "cancel"
+            ? `允许取消日程 ${p.event_id ?? "?"} 吗？`
+            : `允许这一步吗：feishu/${action}`;
+      const autoDetail =
+        action === "create"
+          ? `${task.intent}\n动作：feishu/create\n标题：${p.summary ?? "(无标题)"}\n` +
+            `开始：${when(p.start)}\n结束：${when(p.end)}\n说明：${p.description ?? "(无)"}`
+          : action === "cancel"
+            ? `${task.intent}\n动作：feishu/cancel\n日程：${p.event_id ?? "?"}`
+            : `${task.intent}\n动作：feishu/${action}`;
       return {
         args: { action, params: ctx.params },
-        title: supplied?.title ?? `飞书日历需要批准：${action}`,
+        title: supplied?.title ?? autoTitle,
         detail: {
-          question: supplied?.question ?? `允许这一步吗：${verdict.reason}`,
+          question: supplied?.question ?? autoQuestion,
           options: supplied?.options ?? ["同意", "拒绝"],
           detail:
-            (supplied?.detail ?? `${task.intent}\n动作：feishu/${action}`) +
+            (supplied?.detail ?? autoDetail) +
             (extra === "" ? "" : `\n${extra}`) +
             `\n参数：${JSON.stringify(ctx.params).slice(0, 800)}`,
         },

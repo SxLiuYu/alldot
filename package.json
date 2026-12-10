@@ -12,7 +12,10 @@
     "typecheck": "node build/tools/run-tests.mjs --tsc"
   },
   "devDependencies": {
-    "typescript": "^6.0.2",
-    "@types/node": "^24.0.0"
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.2"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0"
   }
 }

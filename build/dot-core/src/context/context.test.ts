@@ -36,7 +36,7 @@ test("锚点从账本拼出来：任务号、目标、工作区、规则都在",
     assert.match(text, /把桌面截图按月份归档/);
     assert.match(text, /复述：把 2026 年的截图按月份归档到/);
     assert.match(text, /工作区：C:\/Users\/user\/Desktop\/截图/);
-    assert.match(text, /预算：已用 1200 \/ 100000 token/);
+    assert.match(text, /花销：已用 1200 \/ 100000 token（不设上限/);
     assert.match(text, /规则：事实以账本为准/);
     assert.match(text, /里程碑：还没拆/);
   } finally {

@@ -65,6 +65,38 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         },
       },
     },
+    wecom: {
+      type: "object",
+      additionalProperties: false,
+      description: "企业微信那只只读手：读 D:/项目/IM/wxwork_export 的解密副本（不是官方 API）。库是快照，读到最新要重新解密",
+      properties: {
+        enabled: {
+          type: "boolean",
+          default: D.wecom.enabled,
+          description: "企业微信只读手默认开；库不存在时调了就是「干不了」，不影响别的工具",
+        },
+        db_path: {
+          type: "string",
+          default: D.wecom.db_path,
+          description: "解密后的消息库（base.db）绝对路径",
+        },
+        session_db_path: {
+          type: "string",
+          default: D.wecom.session_db_path,
+          description: "解密后的会话库（session.db）绝对路径；缺了只能按 conversation_id 读",
+        },
+        user_db_path: {
+          type: "string",
+          default: D.wecom.user_db_path,
+          description: "解密后的用户库（user.db）绝对路径；给发送者显示名，缺了显示用户号",
+        },
+        source_db_path: {
+          type: "string",
+          default: D.wecom.source_db_path,
+          description: "加密源库路径，只用来比较新旧；空串=不比较",
+        },
+      },
+    },
     browser: {
       type: "object",
       additionalProperties: false,
@@ -242,6 +274,16 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           type: "number",
           default: D.notify.poll_sec,
           description: "轮询账本的间隔秒数；只推审批与任务结果，不推进度",
+        },
+        approval_link_base: {
+          type: "string",
+          default: D.notify.approval_link_base,
+          description: "公网入口前缀（如 https://relay.example.com/dot）；配了才在审批推送里附一键批准链接",
+        },
+        feishu_app_chat_id: {
+          type: "string",
+          default: D.notify.feishu_app_chat_id,
+          description: "应用机器人发推送的目标会话 chat_id（oc_ 开头）；配了推送优先走应用机器人，失败回落 webhook。凭据复用 allbot.json 的 channels.feishu",
         },
       },
     },

@@ -20,6 +20,13 @@
     "enabled": true,
     "mcp_url": "http://127.0.0.1:8933/mcp"
   },
+  "wecom": {
+    "enabled": true,
+    "db_path": "D:/项目/IM/wxwork_export/live/base.db",
+    "session_db_path": "D:/项目/IM/wxwork_export/live/session.db",
+    "user_db_path": "D:/项目/IM/wxwork_export/live/user.db",
+    "source_db_path": "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db"
+  },
   "browser": {
     "captcha": {
       "keywords": [
@@ -80,7 +87,9 @@
     "wechat_python": "",
     "wechat_script": "",
     "wechat_marker": "alldot",
-    "poll_sec": 10
+    "poll_sec": 10,
+    "approval_link_base": "",
+    "feishu_app_chat_id": ""
   },
   "self_improve": {
     "enabled": true,

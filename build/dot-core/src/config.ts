@@ -76,6 +76,21 @@ export interface DotCoreConfig {
     enabled: boolean;
     mcp_url: string;
   };
+  /**
+   * 企业微信（只读）。数据来源是 D:/项目/IM/wxwork_export 的解密副本，不是官方 API。
+   * 和微信不同，库是快照：读到最新要重新解密（见 wecom.ts 头部说明）。
+   */
+  wecom: {
+    enabled: boolean;
+    /** 解密后的消息库（base.db）。 */
+    db_path: string;
+    /** 解密后的会话库（session.db）。 */
+    session_db_path: string;
+    /** 解密后的用户库（user.db），给发送者显示名。 */
+    user_db_path: string;
+    /** 加密源库，只用来比较新旧（空串 = 不比较）。 */
+    source_db_path: string;
+  };
   browser: {
     /** 验证码/人机验证关键词：snapshot/截图里命中就停手交还人手。 */
     captcha: { keywords: string[] };
@@ -181,6 +196,14 @@ export interface DotCoreConfig {
     wechat_script: string;
     wechat_marker: string;
     poll_sec: number;
+    /** 公网入口前缀（例如 https://relay.example.com/dot）；配了才在推送里给一键批准链接，留空不给。 */
+    approval_link_base: string;
+    /**
+     * 应用机器人（charlie）发推送的目标会话 chat_id；配了推送优先走应用机器人（im.v1.message），
+     * 失败回落 feishu_webhook。chat_id 在和机器人单聊后从 feishu-ws 日志里取（oc_ 开头）。
+     * 应用凭据不在这里填，复用 ~/.allbot/allbot.json 的 channels.feishu。
+     */
+    feishu_app_chat_id: string;
   };
   /**
    * 自我优化（体检 → 提改动建议）。默认关。
@@ -249,6 +272,15 @@ export function defaultConfig(): DotCoreConfig {
     // 微信：wechat_mcp.py 原本只跑 stdio，8933 是它的 HTTP 入口
     // （D:/项目/wechat-mcp/wechat_mcp_http.py）。服务没起时这只手调了就是「干不了」。
     wechat: { enabled: true, mcp_url: "http://127.0.0.1:8933/mcp" },
+    // 企业微信：没有官方 API 通道，读的是 D:/项目/IM/wxwork_export 的解密副本。
+    // 路径是这台机器的实际位置；换机器在 config.json 里改这四项即可。
+    wecom: {
+      enabled: true,
+      db_path: "D:/项目/IM/wxwork_export/live/base.db",
+      session_db_path: "D:/项目/IM/wxwork_export/live/session.db",
+      user_db_path: "D:/项目/IM/wxwork_export/live/user.db",
+      source_db_path: "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db",
+    },
     browser: {
       captcha: { keywords: ["验证码", "captcha", "滑块", "人机验证"] },
       logged_mcp_url: "http://localhost:8931/mcp",
@@ -302,6 +334,8 @@ export function defaultConfig(): DotCoreConfig {
       wechat_script: "",
       wechat_marker: "alldot",
       poll_sec: 10,
+      approval_link_base: "",
+      feishu_app_chat_id: "",
     },
     self_improve: { enabled: true, max_proposals_per_day: 2 },
     proactive: {
@@ -429,6 +463,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "approvals",
     "desktop",
     "wechat",
+    "wecom",
     "browser",
     "budget",
     "keepalive",
@@ -504,6 +539,29 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     if (w["enabled"] !== undefined) out.wechat.enabled = boolAt(`${path}.wechat.enabled`, w["enabled"]);
     if (w["mcp_url"] !== undefined) {
       out.wechat.mcp_url = nonEmptyStringAt(`${path}.wechat.mcp_url`, w["mcp_url"]);
+    }
+  }
+
+  if (root["wecom"] !== undefined) {
+    const w = objectAt(`${path}.wecom`, root["wecom"], [
+      "enabled",
+      "db_path",
+      "session_db_path",
+      "user_db_path",
+      "source_db_path",
+    ]);
+    if (w["enabled"] !== undefined) out.wecom.enabled = boolAt(`${path}.wecom.enabled`, w["enabled"]);
+    if (w["db_path"] !== undefined) {
+      out.wecom.db_path = nonEmptyStringAt(`${path}.wecom.db_path`, w["db_path"]);
+    }
+    if (w["session_db_path"] !== undefined) {
+      out.wecom.session_db_path = nonEmptyStringAt(`${path}.wecom.session_db_path`, w["session_db_path"]);
+    }
+    if (w["user_db_path"] !== undefined) {
+      out.wecom.user_db_path = nonEmptyStringAt(`${path}.wecom.user_db_path`, w["user_db_path"]);
+    }
+    if (w["source_db_path"] !== undefined) {
+      out.wecom.source_db_path = stringAt(`${path}.wecom.source_db_path`, w["source_db_path"]);
     }
   }
 
@@ -699,6 +757,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "wechat_script",
       "wechat_marker",
       "poll_sec",
+      "approval_link_base",
+      "feishu_app_chat_id",
     ]);
     if (n["enabled"] !== undefined) out.notify.enabled = boolAt(`${path}.notify.enabled`, n["enabled"]);
     if (n["feishu_webhook"] !== undefined) {
@@ -715,6 +775,12 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (n["poll_sec"] !== undefined) {
       out.notify.poll_sec = numberAt(`${path}.notify.poll_sec`, n["poll_sec"], 5, 600);
+    }
+    if (n["approval_link_base"] !== undefined) {
+      out.notify.approval_link_base = stringAt(`${path}.notify.approval_link_base`, n["approval_link_base"]).replace(/\/+$/, "");
+    }
+    if (n["feishu_app_chat_id"] !== undefined) {
+      out.notify.feishu_app_chat_id = stringAt(`${path}.notify.feishu_app_chat_id`, n["feishu_app_chat_id"]).trim();
     }
   }
 
@@ -929,6 +995,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
       human_only_apps: [...config.desktop.human_only_apps],
     },
     wechat: { ...config.wechat },
+    wecom: { ...config.wecom },
     browser: {
       captcha: { keywords: [...config.browser.captcha.keywords] },
       logged_mcp_url: config.browser.logged_mcp_url,
@@ -973,6 +1040,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     approvals: { ...base.approvals, ...override.approvals },
     desktop: { ...base.desktop, ...override.desktop },
     wechat: { ...base.wechat, ...override.wechat },
+    wecom: { ...base.wecom, ...override.wecom },
     browser: {
       ...base.browser,
       ...override.browser,

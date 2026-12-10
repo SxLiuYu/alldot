@@ -23,6 +23,7 @@ import {
   filterWechatParams,
   isWechatReadOnly,
   normalizeWechatAction,
+  parseWechatDriverOutcome,
   validateWechatRequest,
   WECHAT_TIMEOUT_MS,
 } from "./wechat.ts";
@@ -129,7 +130,64 @@ test("缺参数在动手前拒：send 没 text、read/history/open 没名字", (
   assert.match(validateWechatRequest("history", {})?.text ?? "", /chats/);
   assert.equal(validateWechatRequest("history", { name: "文件传输助手" }), null);
   assert.equal(validateWechatRequest("open", {})?.code, "missing_name");
-  assert.equal(validateWechatRequest("send", { text: "在" }), null);
+  // 发送走驱动后，to 也成了必填（驱动按会话名导航）
+  assert.equal(validateWechatRequest("send", { text: "在" })?.code, "missing_to");
+  assert.equal(validateWechatRequest("send", { to: "文件传输助手", text: "在" }), null);
+});
+
+test("缺参数：send 不支持多行（驱动按回车发送）", () => {
+  assert.equal(validateWechatRequest("send", { to: "文件传输助手", text: "a\nb" })?.code, "multiline_text");
+});
+
+test("驱动输出解析：成功拿 sent/标题，失败抛错误码", () => {
+  const ok = parseWechatDriverOutcome({
+    exitCode: 0,
+    stdout: 'noise\n{"ok":true,"sent":true,"verified_title":"文 件 传 输 助 手"}',
+    stderr: "",
+  });
+  assert.equal(ok["sent"], true);
+  assert.equal(ok["verified_title"], "文 件 传 输 助 手");
+
+  assert.throws(
+    () =>
+      parseWechatDriverOutcome({
+        exitCode: 1,
+        stdout: '{"ok":false,"error":"TITLE_MISMATCH:want=群A got=群B"}',
+        stderr: "",
+      }),
+    /TITLE_MISMATCH/,
+  );
+  assert.throws(
+    () => parseWechatDriverOutcome({ exitCode: 1, stdout: "", stderr: "boom" }),
+    /没有输出/,
+  );
+});
+
+test("发消息：注入驱动后也只是先出请示卡，批准前一次都不许调驱动", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "给文件传输助手发一句测试" });
+    let driverCalls = 0;
+    const hand = createWechatHand(f.deps, {
+      driverRunner: () => {
+        driverCalls += 1;
+        return { exitCode: 0, stdout: '{"ok":true,"sent":true,"verified_title":"文件传输助手"}', stderr: "" };
+      },
+    });
+
+    const out = await hand.run({
+      taskId,
+      action: "send",
+      params: { to: "文件传输助手", text: "alldot 驱动单测" },
+    });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "awaiting_approval", out.text);
+    assert.notEqual(out.approvalId, null);
+    assert.equal(driverCalls, 0, "等待批准时不许碰驱动");
+    assert.equal(listApprovals(f.deps.db).length, 1);
+  } finally {
+    f.cleanup();
+  }
 });
 
 test("副作用分类：只读 safe（含 chats/history），send/open 不算只读", () => {

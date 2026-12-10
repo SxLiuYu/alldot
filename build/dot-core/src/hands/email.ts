@@ -11,6 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -33,13 +34,48 @@ export const EMAIL_ACTION_HELP =
   "read（按 uid 读正文；默认标已读，peek=true 不标）、" +
   "send（发纯文本，要 to、subject、body）。" +
   "每个动作都能带 account（账号键、provider 或 label）；不写用默认账号。" +
-  "读直接做；发邮件会先出请示卡等人同意。没配 ~/.allbot/dot/email.json 时会说未配置。";
+  "读直接做；发邮件会先出请示卡等人同意。没配 ~/.allbot/dot/email.json 时会说未配置。" +
+  "公司邮箱（亿邮）只走这只手的 IMAP，不要开浏览器进网页版；万一要人工兜底，" +
+  "网页版是 https://mail.company.example.com:32035（必须带 :32035 端口，不带端口的地址本机连不上）。";
 
 /** build/dot-core/src/hands → build/tools */
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "tools", "email.py");
-const DEFAULT_TIMEOUT_MS = 20_000;
+/**
+ * helper 总超时。必须明显大于 email.json 的 imap.timeout（12-20 秒）：以前两边都是
+ * 20 秒，邮箱一卡就先被这边砍掉，账本拿不到 IMAP 真实报错，只剩「helper 超时」
+ * （2026-12-09 真机 6 连超时）。30 秒保证 helper 先把 imap_timeout/imap_* 报回来。
+ */
+const DEFAULT_TIMEOUT_MS = 30_000;
+/** 只读动作失败后的退避重试间隔（毫秒）；0 表示不等待（测试用）。 */
+const DEFAULT_RETRY_BACKOFF_MS = 3_000;
+/**
+ * 只读动作（list/read）失败后值得重试一次的错误码：连接被卡/被砍的瞬时故障。
+ * 不含 imap_fetch_failed / unknown_account / not_configured——那是服务端明确拒绝
+ * 或配置问题，重试只是再打一次登录（亿邮防暴力限流会被打得更死，见
+ * eyou-regulatory-mailroom/references/eyou-server-quirks.md）。最多重试 1 次，
+ * 再失败就如实报错（怪癖文档：连续失败还重试是在自己打限流）。
+ */
+const RETRYABLE_ERRORS: ReadonlySet<string> = new Set([
+  "timeout",
+  "imap_timeout",
+  "imap_connect_failed",
+  "imap_io_error",
+  "imap_busy",
+]);
 const MAX_HELPER_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_LIST_LIMIT = 50;
+/**
+ * 结果 artifact 里 recall_text 的上限（字符）。
+ * 正文进产物只为「续跑/去重命中时能把内容还给模型」，不是留档；
+ * 超过这个长度就截断，摘要仍由 body_chars 给出真实字数。
+ */
+const RECALL_TEXT_CHARS = 6000;
+/**
+ * 结果 artifact 里 list 清单的条数上限（uid/主题/发件人/日期/已读 五字段）。
+ * 2026-12-09：list 清单要能在去重/崩溃恢复命中时原样还给工人，裁 30 条够用
+ * （任务普遍要求 ≤30 封）；再长的让工人换 limit 重新查。
+ */
+const LIST_ARTIFACT_MAX = 30;
 
 export interface EmailParams {
   /** 账号键、provider 或 label；不写用配置里的 default。 */
@@ -122,9 +158,15 @@ export function filterEmailParams(action: EmailAction, raw: Record<string, unkno
     };
   }
   if (action === "read") {
+    // 模型常把 uid 写成 JSON 数字（1057）。以前只收字符串，于是被判 missing_uid，
+    // 而报错又说「uid 是数字」，它就一直传数字 —— 2026-12-09 真机连踩 5 次。
+    const uidRaw = p["uid"];
+    const uid =
+      textOf(uidRaw) ??
+      (typeof uidRaw === "number" && Number.isFinite(uidRaw) ? String(Math.trunc(uidRaw)) : undefined);
     return {
       account,
-      uid: textOf(p["uid"]) ?? undefined,
+      uid,
       folder: textOf(p["folder"]) ?? undefined,
       peek: p["peek"] === true || p["peek"] === "true",
     };
@@ -142,7 +184,7 @@ export function validateEmailRequest(
   params: EmailParams,
 ): { code: string; text: string } | null {
   if (action === "read" && params.uid === undefined) {
-    return { code: "missing_uid", text: "read 要 uid（先 list 拿到 uid），uid 是数字" };
+    return { code: "missing_uid", text: "read 要 uid（先 list 拿到 uid，例如 1057；数字或字符串都行）" };
   }
   if (action === "send") {
     if (params.to === undefined || !params.to.includes("@")) {
@@ -165,6 +207,57 @@ export const EMAIL_CREDENTIALS_PATH = join(homedir(), ".allbot", "dot", "email.j
 /** send 的审批主题键要含正文指纹：改一个字就是另一张单，批准不能跨内容复用。 */
 function bodyFingerprint(body: string | undefined): string {
   return createHash("sha256").update(body ?? "").digest("hex").slice(0, 16);
+}
+
+/**
+ * 把用户/模型嘴里的账号说法归一成 email.json 里的账号键。
+ *
+ * 为什么需要：2026-12-09 真机一单任务里，同一封邮件（uid 1051）被读了两遍——
+ * 第一轮写 `work@example.com`，第二轮写 `公司邮箱`。两种说法都指向同一个账号，
+ * 但 subject_key 不同，去重认不出来，45 次成功 read 只有 24 个不同 uid。
+ * 归一后 subject_key 相同，第二遍直接走去重、把上次的正文还回去。
+ *
+ * 只读 email.json 的账号键和别名（provider/label/address、imap/smtp 里的 user/from/address），
+ * 不碰密码；文件读不到或匹配不上就原样返回，交给 helper 报 unknown_account。
+ */
+export function canonicalEmailAccount(requested: string | undefined, configPath: string = EMAIL_CREDENTIALS_PATH): string | null {
+  const wanted = (requested ?? "").trim();
+  if (wanted === "") return null;
+  try {
+    if (!existsSync(configPath)) return wanted;
+    const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+    if (raw === null || typeof raw !== "object") return wanted;
+    const accounts = (raw as { accounts?: unknown }).accounts;
+    if (accounts === null || typeof accounts !== "object" || Array.isArray(accounts)) return wanted;
+    const folded = wanted.toLowerCase();
+    const names = Object.keys(accounts as Record<string, unknown>);
+    const exact = names.find((n) => n.toLowerCase() === folded);
+    if (exact !== undefined) return exact;
+    for (const name of names) {
+      const account = (accounts as Record<string, unknown>)[name];
+      if (account === null || typeof account !== "object") continue;
+      const aliases = new Set<string>([name]);
+      const bag = account as Record<string, unknown>;
+      for (const key of ["provider", "label", "address"]) {
+        const v = bag[key];
+        if (typeof v === "string" && v.trim() !== "") aliases.add(v.trim());
+      }
+      for (const section of ["imap", "smtp"]) {
+        const sec = bag[section];
+        if (sec === null || typeof sec !== "object") continue;
+        for (const field of ["user", "from", "address"]) {
+          const v = (sec as Record<string, unknown>)[field];
+          if (typeof v === "string" && v.trim() !== "") aliases.add(v.trim());
+        }
+      }
+      for (const alias of aliases) {
+        if (alias.toLowerCase() === folded) return name;
+      }
+    }
+    return wanted;
+  } catch {
+    return wanted;
+  }
 }
 
 /** 把 POST 正文渲染进请示卡：给人看一段预览，完整正文写在账本 detail_json 里。 */
@@ -193,6 +286,8 @@ export interface HelperOutcome {
 export interface EmailRunnerOptions extends EmailConfigLike {
   /** 测试用：替掉整个 helper 调用，走不到 Python。 */
   runHelper?: (args: string[]) => Promise<HelperOutcome>;
+  /** 只读动作失败重试前的退避（毫秒）；测试传 0。默认 3 秒。 */
+  retryBackoffMs?: number;
 }
 
 /**
@@ -280,6 +375,14 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
     } else if (action === "send") {
       args.push("--to", String(params.to ?? ""), "--subject", String(params.subject ?? ""), "--body", String(params.body ?? ""));
     }
+    const first = await run(args);
+    // 只读动作的瞬时故障（超时/连接类）退避重试一次；send 永不重试（重发=重复邮件），
+    // 服务端明确拒绝（imap_fetch_failed 等）也不重试，见 RETRYABLE_ERRORS。
+    if (first.ok === true || !isEmailReadOnly(action)) return first;
+    const code = typeof first.error === "string" ? first.error : "";
+    if (!RETRYABLE_ERRORS.has(code)) return first;
+    const backoffMs = opts.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
+    if (backoffMs > 0) await new Promise((resolve) => setTimeout(resolve, backoffMs));
     return run(args);
   };
 }
@@ -427,7 +530,9 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
     },
 
     subjectParams(action, _req, ctx) {
-      const account = ctx.params.account ?? null;
+      // 账号说法归一成 email.json 里的账号键，否则「公司邮箱」和
+      // 「work@example.com」算出两个主题键，同一封邮件被读两遍（2026-12-09 真机）。
+      const account = canonicalEmailAccount(ctx.params.account);
       if (action === "accounts") return { action };
       if (action === "read") return { action, account, uid: ctx.params.uid ?? null };
       if (action === "send") {
@@ -436,7 +541,17 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
         // 用指纹而不是全文，避免把正文塞进 subject_key 的账本字段。
         return { action, account, to: ctx.params.to ?? null, subject: ctx.params.subject ?? null, body_sha: bodyFingerprint(ctx.params.body) };
       }
-      return { action, account, folder: ctx.params.folder ?? null, limit: ctx.params.limit ?? 20 };
+      // since/before/unreadOnly 必须进主题键（2026-12-09 真机：seq 54/55/58/60 窗口参数
+      // 不同却共用一个主题键，「2026-11-01 以来」的清单被另一窗口的 2 封去重短路顶掉）。
+      return {
+        action,
+        account,
+        folder: ctx.params.folder ?? null,
+        limit: ctx.params.limit ?? 20,
+        since: ctx.params.since ?? null,
+        before: ctx.params.before ?? null,
+        unread_only: ctx.params.unreadOnly === true,
+      };
     },
 
     snapshotTarget() {
@@ -478,6 +593,15 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
         args.to = ctx.params.to ?? null;
         args.subject = ctx.params.subject ?? null;
       }
+      if (ctx.action === "list") {
+        // 窗口参数也记（2026-12-09）：不记的话不同窗口的 list 在账本里共用同一个
+        // args_ref，事后无法复核（seq 54/55/58/60 全是 f285c790…，count 却 20/19/2/2）。
+        args.folder = ctx.params.folder ?? null;
+        args.limit = ctx.params.limit ?? 20;
+        args.since = ctx.params.since ?? null;
+        args.before = ctx.params.before ?? null;
+        args.unread_only = ctx.params.unreadOnly === true;
+      }
       return args;
     },
 
@@ -491,6 +615,39 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
       // 关键：不能把 actResult.summary 写进结果 artifact——read 的 summary 含全文，
       // send 的 summary 也带主题；壳会把 actResult.summary 合并进结果 artifact，
       // 所以这里返回自己的安全摘要，并让壳对这只手跳过 summary 合并。
+      // 例外是 recall_text：只给 read 用，是模型自己已经看过的正文，
+      // 崩溃恢复/去重命中时手要靠它把内容还回去（2026-12-09 真机：只存 body_chars
+      // 时重读被去重拦住、又没有内容可给，工人连踩 5 次「没有这一步」死掉）。
+      const body = typeof data["body"] === "string" ? data["body"] : "";
+      if (ctx.action === "list") {
+        // list 的清单不是凭据：裁到 30 条（uid/主题/发件人/日期/已读）存进 artifact，
+        // summary 存渲染清单。2026-12-09 真机：以前只存 count、summary 写死
+        // 「明细见上式字段」，去重回给工人的只有那句占位（seq 56/57/59 连问 3 遍拿不到清单）。
+        const messages = Array.isArray(data["messages"]) ? (data["messages"] as unknown[]) : [];
+        const trimmed = messages.slice(0, LIST_ARTIFACT_MAX).map((m) => {
+          const row = m !== null && typeof m === "object" ? (m as Record<string, unknown>) : {};
+          const from = Array.isArray(row["from"]) ? (row["from"] as unknown[]).join("、") : String(row["from"] ?? "");
+          return { uid: row["uid"] ?? null, subject: row["subject"] ?? null, from, date: row["date"] ?? null, seen: row["seen"] === true };
+        });
+        const lines = trimmed.map(
+          (t) =>
+            `· uid ${String(t.uid ?? "?")}｜${String(t.subject ?? "(无主题)")}｜${t.from === "" ? "?" : t.from}｜${String(t.date ?? "?")}｜${t.seen ? "已读" : "未读"}`,
+        );
+        const label = String(data["account_label"] ?? data["account"] ?? "").trim() || "默认账号";
+        const folder = String(data["folder"] ?? "INBOX");
+        const count = typeof data["count"] === "number" ? data["count"] : messages.length;
+        const summary =
+          lines.length === 0
+            ? `${label} 的 ${folder} 里没有邮件`
+            : `${label} 的 ${folder} 有 ${count} 封${trimmed.length < messages.length ? `（明细只留前 ${trimmed.length} 封）` : ""}：\n${lines.join("\n")}`;
+        return {
+          ok: true,
+          tool: EMAIL_TOOL_NAME,
+          action,
+          data: { account: data["account"] ?? null, folder: data["folder"] ?? null, count, messages: trimmed },
+          summary,
+        };
+      }
       const safe =
         ctx.action === "accounts"
           ? { accounts: data["accounts"] ?? [], count: data["count"] ?? 0 }
@@ -499,12 +656,13 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
                 account: data["account"] ?? null,
                 uid: data["uid"] ?? null,
                 subject: data["subject"] ?? null,
-                body_chars: String(data["body"] ?? "").length,
+                from: data["from"] ?? null,
+                date: data["date"] ?? null,
+                body_chars: body.length,
+                ...(body === "" ? {} : { recall_text: body.slice(0, RECALL_TEXT_CHARS) }),
                 attachments: data["attachments"] ?? [],
               }
-            : ctx.action === "send"
-              ? { account: data["account"] ?? null, to: data["to"] ?? null, subject: data["subject"] ?? null, sent: true }
-              : { account: data["account"] ?? null, folder: data["folder"] ?? null, count: data["count"] ?? 0 };
+            : { account: data["account"] ?? null, to: data["to"] ?? null, subject: data["subject"] ?? null, sent: true };
       return { ok: true, tool: EMAIL_TOOL_NAME, action, data: safe, summary: `邮箱 ${ctx.action} 已完成（明细见上式字段）` };
     },
 

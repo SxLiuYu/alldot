@@ -257,6 +257,26 @@ test("改 dot 自己（配置/账本/db）→ 6 档直接拒，不落 2 档快�
   assert.equal(allbotJson.tier, 6);
 });
 
+test("dot 自己的记忆/账本只读也不许通过工具读（6 档拒），config 只读仍放行", () => {
+  for (const command of [
+    "cat C:/Users/user/.allbot/dot/memory.jsonl",
+    "head -n 50 C:/Users/user/.allbot/dot/memory.jsonl",
+    "rg 微信 C:/Users/user/.allbot/dot/ledger/dot.db",
+    "cat C:/Users/user/.allbot/dot/state/push-dead-letter.jsonl",
+  ]) {
+    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });
+    assert.equal(verdict.tier, 6, command);
+    assert.equal(verdict.rule, "dot_user_data", command);
+  }
+  const configRead = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "cat C:/Users/user/.allbot/dot/config.json" },
+    inWorkspace: true,
+  });
+  assert.equal(configRead.tier, 1, "dot config.json 只读仍放行（诊断用）");
+});
+
 test("exec 正文里的危险/身份词先于命令白名单生效：rm -rf、del /f → 6；密码 → 5", () => {
   for (const command of ["rm -rf build", "del /f /q data.db"]) {
     const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });

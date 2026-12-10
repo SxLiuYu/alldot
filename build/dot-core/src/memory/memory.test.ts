@@ -224,6 +224,63 @@ test("memory：相关经验不注入 [禁止] 单次约束与零信息流水，�
   }
 });
 
+test("memory：中文片段检索——「股票」能命中长句里的股票记忆", () => {
+  const f = fixture();
+  try {
+    f.store.add("user", "用户主要做股票短线，每天收盘后复盘涨停板和量能", { confidence: 0.9 });
+    f.store.add("task", "之前帮他整理过桌面截图，按月份归档", { confidence: 0.8 });
+
+    const hits = f.store.search("股票");
+    assert.ok(hits.length > 0, "「股票」不该一条都搜不到");
+    assert.match(hits[0].entry.content, /股票短线/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：注入按字数预算取更多条，profile 进用户档案", () => {
+  const f = fixture();
+  try {
+    f.store.add("profile", "用户叫老刘，在上海，用 Windows 电脑", { confidence: 0.95, source: "user-said" });
+    for (let i = 0; i < 8; i++) {
+      f.store.add("user", `长期偏好第${i}条：回复要短`, { confidence: 0.9 - i * 0.05, source: "user-said" });
+    }
+
+    const ctx = buildMemoryContext(f.store, "随便聊聊");
+    assert.ok(ctx.includes("用户档案"));
+    assert.ok(ctx.includes("老刘"));
+    const bullets = ctx.split("\n").filter((l) => l.startsWith("- ") && l.includes("长期偏好第"));
+    assert.equal(bullets.length, 8, "8 条短偏好都在预算内，不该只取 5 条");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory：把历史里的人物信息升级成 profile，幂等且不动单次任务来源", () => {
+  const f = fixture();
+  try {
+    const a = f.store.add("user", "我叫老刘，在上海工作", { source: "user-said" });
+    const b = f.store.add("user", "回复要短一点", { source: "user-said" });
+    const c = f.store.add("user", "我在做股票短线", { source: "task:t-1" });
+
+    const dry = f.store.promoteProfileCandidates({ dryRun: true });
+    assert.deepEqual(dry.map((e) => e.id), [a.id]);
+    assert.equal(f.store.profileEntries().length, 0, "dryRun 不能落盘");
+
+    const hits = f.store.promoteProfileCandidates();
+    assert.deepEqual(hits.map((e) => e.id), [a.id]);
+    assert.equal(f.store.profileEntries().length, 1);
+    assert.equal(f.store.promoteProfileCandidates().length, 0, "第二次跑应无事可做（幂等）");
+    assert.equal(f.store.all().find((e) => e.id === b.id)?.kind, "user");
+    assert.equal(f.store.all().find((e) => e.id === c.id)?.kind, "user", "单次任务来源不动");
+
+    const reopened = new MemoryStore((f.store as unknown as { "path": string })["path"]);
+    assert.equal(reopened.profileEntries().length, 1, "迁移结果要落盘");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("memory：界面删条目后工人整理 replaceAll 不复活已删记忆（R2/M1）", () => {
   const dir = mkdtempSync(join(tmpdir(), "mem-replaceall-"));
   try {

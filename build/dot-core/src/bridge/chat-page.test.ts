@@ -39,7 +39,7 @@ interface ChatState {
     action?: { kind: string; label: string };
   };
   submitTool(intent: string, context?: string): { name: string; arguments: Record<string, unknown> };
-  promoteTool(intent: string): { name: string; arguments: Record<string, unknown> };
+  promoteTool(intent: string, opts?: { workspace?: string; profile?: string }): { name: string; arguments: Record<string, unknown> };
   buildContext(history: Array<{ role?: string; text?: string }>, maxChars?: number): string;
   blockedItemsOf(doctor: Record<string, unknown>): Array<Record<string, unknown>>;
   doctorBadgeOf(doctor: Record<string, unknown>): {
@@ -72,6 +72,12 @@ interface ChatState {
   };
   ledgerStateText(label: string | null): string;
   taskDetailHtml(detail: Record<string, unknown>, opts?: Record<string, unknown>): string;
+  formatTokens(n: unknown): string;
+  agoText(iso: unknown, nowMs?: number): string;
+  conclusionOf(cardText: string): string;
+  runningCardsHtml(items: Array<Record<string, unknown>> | null, tokensById?: Record<string, number>): string;
+  doneCardsHtml(items: Array<Record<string, unknown>> | null, nowMs?: number): string;
+  costLineHtml(data: Record<string, unknown> | null): string;
 }
 
 const BEGIN = "/* dot:chat-state (begin) */";
@@ -303,6 +309,19 @@ test("发送默认只回答，不自动派活", () => {
   assert.ok(sendBody.includes("mcpCall(tool.name"), "发送路径只调 MCP");
   assert.ok(!sendBody.includes("brain_task"), "发送路径不自动建任务");
   assert.ok(html.includes("CS.promoteTool"), "建任务只从用户按钮的 promoteToTask 进入");
+});
+
+test("promoteTool 带上工作区与认真度，非法档位不传", () => {
+  const t = CS.promoteTool("归档 PDF", { workspace: "D:/tmp", profile: "strong" });
+  assert.deepEqual(t, {
+    name: "brain_task",
+    arguments: { intent: "归档 PDF", declared: { workspace: "D:/tmp" }, profile: "strong" },
+  });
+  const plain = CS.promoteTool("随便聊聊");
+  assert.deepEqual(plain.arguments, { intent: "随便聊聊", declared: {} });
+  const bad = CS.promoteTool("x", { profile: "turbo" });
+  assert.equal("profile" in bad.arguments, false, "非三档的 profile 不传");
+  assert.ok(html.includes("taskDefaults"), "promoteToTask 要读本机保存的工作区/认真度");
 });
 
 test("buildContext：只带最近几轮，超长从前面截断", () => {
@@ -571,4 +590,82 @@ test("页面按契约接上新接口，且不引外链资源", () => {
   assert.ok(!html.includes("<script src"), "不许引外链脚本");
   assert.ok(!/<link[^>]+rel="stylesheet"/.test(html), "不许引外部样式表");
   assert.ok(html.includes('id="doctorPanel"') && html.includes('id="approvalStack"') && html.includes('id="detailPane"'));
+});
+
+/* ── G4：主页卡片纯函数（复核 N8 补口） ────────────────────────── */
+
+test("costLineHtml：只报任务花费（不含纯问答），千分位照实算", () => {
+  const line = CS.costLineHtml({
+    days: 7,
+    daily: [{ date: "2026-12-08", tokens: 300, tasks: 1 }, { date: "2026-12-09", tokens: 1200, tasks: 1 }],
+    total_tasks: 2,
+  });
+  assert.match(line, /最近 7 天任务花费/);
+  assert.match(line, /1,500 token/);
+  assert.match(line, /2 单/);
+  assert.match(line, /不含纯问答/);
+  assert.equal(
+    CS.costLineHtml({ days: 3, daily: [], total_tasks: 0 }),
+    "最近 3 天任务花费 0 token · 0 单（不含纯问答）",
+  );
+});
+
+test("formatTokens/agoText：千分位与相对时间，坏值回「—」/空串", () => {
+  assert.equal(CS.formatTokens(1500), "1,500");
+  assert.equal(CS.formatTokens(0), "0");
+  assert.equal(CS.formatTokens(-1), "—");
+  assert.equal(CS.formatTokens("x"), "—");
+  const now = Date.parse("2026-12-09T12:00:00.000Z");
+  assert.equal(CS.agoText("2026-12-09T11:59:30.000Z", now), "刚刚");
+  assert.equal(CS.agoText("2026-12-09T11:30:00.000Z", now), "30 分钟前");
+  assert.equal(CS.agoText("2026-12-09T09:00:00.000Z", now), "3 小时前");
+  assert.equal(CS.agoText("2026-12-08T12:00:00.000Z", now), "1 天前");
+  assert.equal(CS.agoText("bad", now), "");
+});
+
+test("conclusionOf：兜底只给状态说明，不拿步数复述当结论；failed 说卡在谁，没数字不编", () => {
+  const done = ["【任务 task_d1】整理报表", "状态：完成（第 2 个里程碑）", "到哪了：5/5 步已结束"].join("\n");
+  assert.equal(CS.conclusionOf(done), "做完了。");
+  assert.ok(!CS.conclusionOf(done).includes("步"), "不许把「一共 5 步」当结论");
+  const failed = [
+    "【任务 task_f1】跑体检",
+    "状态：终止（第 1 个里程碑）",
+    "到哪了：1/3 步已结束",
+    "卡在谁：工作区不存在",
+  ].join("\n");
+  assert.equal(CS.conclusionOf(failed), "没做完：工作区不存在");
+  assert.equal(CS.conclusionOf("【任务 task_x】q\n状态：完成"), "做完了。");
+});
+
+test("doneCardsHtml/runningCardsHtml：空列表回空串，intent 与结论摘要都转义", () => {
+  assert.equal(CS.doneCardsHtml([]), "");
+  assert.equal(CS.doneCardsHtml(null), "");
+  assert.equal(CS.runningCardsHtml([]), "");
+  const card = CS.doneCardsHtml(
+    [
+      {
+        id: "task_d1",
+        intent: "<b>周报</b>",
+        state: "done",
+        tokens: 1500,
+        updatedAt: "2026-12-09T11:00:00.000Z",
+        summary: "写好了 <img onerror=1>",
+      },
+    ],
+    Date.parse("2026-12-09T12:00:00.000Z"),
+  );
+  assert.match(card, /&lt;b&gt;周报&lt;\/b&gt;/);
+  assert.ok(!card.includes("<b>周报</b>"), "intent 不许原样进 DOM");
+  assert.match(card, /已花 1,500 token/);
+  assert.match(card, /1 小时前/);
+  assert.match(card, /写好了 &lt;img onerror=1&gt;/);
+  assert.ok(!card.includes("<img"), "结论摘要不许原样进 DOM");
+
+  const run = CS.runningCardsHtml(
+    [{ taskId: "task_r1", intent: "长任务", progress: "到哪了：2/4 步已结束" }],
+    { task_r1: 1234 },
+  );
+  assert.match(run, /当前步：2\/4 步已结束/);
+  assert.match(run, /已花 1,234 token/);
+  assert.match(CS.runningCardsHtml([{ taskId: "task_r2", intent: "x" }], {}), /已花 —/);
 });

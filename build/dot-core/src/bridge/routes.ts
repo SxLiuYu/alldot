@@ -18,6 +18,7 @@
  *   POST /dot/bridge/v1/notify（转交给桥，再转 8797 send_to_bot）
  *   POST /dot/bridge/v1/reply（只回答：brain_reply 的大脑一侧，不建任务）
  *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
+ *   GET  /dot/bridge/v1/cost/summary?days=N（只读成本账本汇总，N 默认 7、最大 90）
  *   GET  /dot/bridge/v1/health
  *   GET|POST /dot/bridge/v1/settings（自动同意档位；5/6 档永远要人点）
  *   GET|POST /dot/bridge/v1/data-classes（四类敏感数据开关；写回后同进程立即生效）
@@ -41,10 +42,19 @@ import {
   sendJson,
 } from "./http.ts";
 import { diskAdmission, readKeepState } from "./keep.ts";
+import { redactDiagnostics } from "./diagnostics.ts";
 import { BridgeNotifyClient } from "./notify.ts";
+import { lastConclusion } from "./push.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
 import { setDataClasses, type DataClassMode } from "../gate/types.ts";
+import {
+  readAvailableModels,
+  readTierMap,
+  rollbackTierMap,
+  validateTierInput,
+  writeTierMap,
+} from "../dispatch/profile-models.ts";
 import { MemoryStore } from "../memory/index.ts";
 import { TokenCache, tokenFromRequest, tokensEqual, type TokenState } from "./token.ts";
 import {
@@ -97,6 +107,15 @@ import type { SelfImproveConfigSlice } from "../selfimprove/types.ts";
 
 export const BRIDGE_ROUTE_BASE = "/dot/bridge/v1";
 
+/** 成本汇总的硬边界：明细最多 200 行，窗口最多 90 天，intent 摘要最多 80 字，结论最多 260 字。
+ *  结论给全部返回行算：events 已有 (task_id, type) 索引，200 行回查实测 48ms（10 万事件），
+ *  不再按前 20 行截断——页面按更新时间取最近 6 条，按 token 排序的「前 20」和它对不上，
+ *  会导致卡片拿不到真实结论（2026-12-09 第 3 轮复核 blocking）。 */
+const COST_SUMMARY_MAX_TASKS = 200;
+const COST_SUMMARY_MAX_DAYS = 90;
+const COST_SUMMARY_INTENT_CHARS = 80;
+const COST_SUMMARY_CONCLUSION_CHARS = 260;
+
 export interface BridgeRouteDeps {
   /** dot-core 的账本连接；传函数时每次请求现取。 */
   db: LedgerDb | (() => LedgerDb);
@@ -135,6 +154,10 @@ export interface BridgeRouteDeps {
   deployFn?: typeof deployPendingPatch;
   /** dot 自己的 config.json 路径；/settings 与 /data-classes 读写它。默认 <dot>/config.json。 */
   configPath?: string;
+  /** allbot.json 路径：/models 只读它拿可选模型清单。默认 ~/.allbot/allbot.json（绝不回写）。 */
+  allbotConfigPath?: string;
+  /** 三档映射文件路径：/models 读写它。默认 <dot>/models.json。 */
+  modelTiersPath?: string;
   /** 记忆文件路径；/memory 读写它。默认 ~/.allbot/dot/memory.jsonl（测试要换临时文件）。 */
   memoryPath?: string;
   /**
@@ -271,6 +294,9 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const repoRoot = deps.repoRoot ?? fileURLToPath(new URL("../../../../", import.meta.url)).replace(/[\/]+$/, "");
   const reloadRequestPath = deps.reloadRequestPath ?? join(resolveDotPaths().dotDir, "state", "reload-request.json");
   const settingsConfigPath = deps.configPath ?? join(resolveDotPaths().dotDir, "config.json");
+  // 可选模型清单在 allbot.json（只读）；三档映射在 dot 自己的 models.json（可写）。
+  const allbotConfigPath = deps.allbotConfigPath ?? resolveDotPaths().configPath;
+  const modelTiersPath = deps.modelTiersPath ?? join(resolveDotPaths().dotDir, "models.json");
   const say = deps.say;
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
   // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。
@@ -308,6 +334,129 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       payload.card = summary.card;
     }
     sendJson(res, 200, payload);
+  }
+
+  /**
+   * GET /cost/summary：只读成本账本。所有 SQL 都是 SELECT，一笔账都不写。
+   * - 窗口以 now() 为右端点，往前 days 天；任务按 updated_at 落在窗口内算，
+   *   token 按 spend_ledger.created_at 落在窗口内算，两边各自按 UTC 日期归到某一天。
+   * - 「任务」只算顶层（parent_id IS NULL，和推送「子任务不推」一个口径）；
+   *   token 是真花的钱，delegate 子任务的花费照算。
+   * - 明细最多 200 行，按窗口内 token 降序；total_tasks 是截断前的命中数。
+   * - intent/conclusion 先过已有的脱敏函数再截（80/260 字）；步数只数 steps 行数，不读结果/正文/凭据。
+   * - conclusion 是最后一条 worker_conclusion 正文（与推送同口径），给「最近做完」上结论用；
+   *   只给前 20 行算（每行一次 events 查询，页面只画 6 条），20 行以外是空串。
+   */
+  async function handleCostSummary(res: ServerResponse, url: URL, db: LedgerDb): Promise<void> {
+    const rawDays = url.searchParams.get("days");
+    let days = 7;
+    if (rawDays !== null && rawDays !== "") {
+      if (!/^\d+$/.test(rawDays)) {
+        sendJson(res, 400, { ok: false, error: "bad_days", message: "days 要是 1~90 的整数" });
+        return;
+      }
+      const parsed = Number(rawDays);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        sendJson(res, 400, { ok: false, error: "bad_days", message: "days 要是 1~90 的整数" });
+        return;
+      }
+      days = Math.min(parsed, COST_SUMMARY_MAX_DAYS);
+    }
+
+    const to = now();
+    const from = new Date(to.getTime() - days * 86_400_000);
+    const fromIso = from.toISOString();
+    const toIso = to.toISOString();
+
+    // token 是真花的钱：delegate 子任务的花费照算（task_id IS NULL 的纯问答花费不算任务账）。
+    const spendByDay = new Map<string, { tokens: number; tasks: number }>();
+    const spendRows = db
+      .prepare(
+        `SELECT substr(created_at, 1, 10) AS day,
+                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
+                COUNT(DISTINCT task_id) AS tasks
+         FROM spend_ledger
+         WHERE task_id IS NOT NULL AND created_at >= ? AND created_at <= ?
+         GROUP BY day`,
+      )
+      .all(fromIso, toIso) as Array<{ day: string; tokens: number | null; tasks: number | null }>;
+    for (const row of spendRows) {
+      spendByDay.set(row.day, { tokens: Number(row.tokens ?? 0), tasks: Number(row.tasks ?? 0) });
+    }
+
+    const tasksByDay = new Map<string, number>();
+    const taskDayRows = db
+      .prepare(
+        `SELECT substr(updated_at, 1, 10) AS day, COUNT(*) AS n
+         FROM tasks WHERE updated_at >= ? AND updated_at <= ?
+           AND (parent_id IS NULL OR parent_id = '')
+         GROUP BY day`,
+      )
+      .all(fromIso, toIso) as Array<{ day: string; n: number | null }>;
+    for (const row of taskDayRows) tasksByDay.set(row.day, Number(row.n ?? 0));
+
+    const daily = [...new Set([...spendByDay.keys(), ...tasksByDay.keys()])]
+      .sort()
+      .map((date) => ({
+        date,
+        tokens: spendByDay.get(date)?.tokens ?? 0,
+        tasks: tasksByDay.get(date) ?? spendByDay.get(date)?.tasks ?? 0,
+      }));
+
+    const totalRow = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM tasks WHERE updated_at >= ? AND updated_at <= ? AND (parent_id IS NULL OR parent_id = '')",
+      )
+      .get(fromIso, toIso) as { n?: number } | undefined;
+    const totalTasks = Number(totalRow?.n ?? 0);
+
+    const taskRows = db
+      .prepare(
+        `SELECT t.id, t.intent, t.state, t.created_at AS started_at, t.updated_at,
+                COALESCE(s.tokens, 0) AS tokens,
+                (SELECT COUNT(*) FROM steps st WHERE st.task_id = t.id) AS steps
+         FROM tasks t
+         LEFT JOIN (
+           SELECT task_id, SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
+           FROM spend_ledger
+           WHERE task_id IS NOT NULL AND created_at >= ? AND created_at <= ?
+           GROUP BY task_id
+         ) s ON s.task_id = t.id
+         WHERE t.updated_at >= ? AND t.updated_at <= ?
+           AND (t.parent_id IS NULL OR t.parent_id = '')
+         ORDER BY tokens DESC, t.updated_at DESC, t.id ASC
+         LIMIT ?`,
+      )
+      .all(fromIso, toIso, fromIso, toIso, COST_SUMMARY_MAX_TASKS) as Array<{
+        id: string;
+        intent: string;
+        state: string;
+        started_at: string;
+        updated_at: string;
+        tokens: number | null;
+        steps: number | null;
+      }>;
+
+    sendJson(res, 200, {
+      ok: true,
+      days,
+      from: fromIso,
+      to: toIso,
+      daily,
+      total_tasks: totalTasks,
+      truncated: totalTasks > taskRows.length,
+      tasks: taskRows.map((row) => ({
+        id: row.id,
+        intent: redactDiagnostics(row.intent).slice(0, COST_SUMMARY_INTENT_CHARS),
+        state: row.state,
+        tokens: Number(row.tokens ?? 0),
+        steps: Number(row.steps ?? 0),
+        started_at: row.started_at,
+        updated_at: row.updated_at,
+        // 结论给每一行算：页面从这 200 行里按更新时间取最近 6 条，只给 token 前 20 行算会让卡片拿不到结论。
+        conclusion: redactDiagnostics(lastConclusion(db, row.id)).slice(0, COST_SUMMARY_CONCLUSION_CHARS),
+      })),
+    });
   }
 
   async function handleCreateTask(req: IncomingMessage, res: ServerResponse, db: LedgerDb): Promise<void> {
@@ -440,7 +589,19 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       isAgendaCreate = bag["tool"] === "feishu" || bag["action"] === "create" || detailBag["action"] === "feishu.create";
       if (isAgendaCreate) picked = pickedCalendarOf(existing);
     } catch { /* 非 agenda 或旧形状审批不限制日历 */ }
-    if (isAgendaCreate && picked === null) {
+    // 「必须写明 calendar_id」只对 agenda 提案成立：用户在提案里挑过日历，不能猜。
+    // 工人建日程（工具调用类审批）本来就让手走 primary，approval 行里也没存 params，
+    // 原来不分来源一律拦 → 工人建的日程永远批不了（2026-12-09 真机：三张卡点同意都回
+    // calendar_unspecified）。这里按任务来源收口：agenda 任务仍然严格要求。
+    let agendaTask = false;
+    try {
+      const taskRow = existing.task_id === null
+        ? null
+        : db.prepare("SELECT declared_json FROM tasks WHERE id = ?").get(existing.task_id) as { declared_json?: string } | undefined;
+      const decl = taskRow?.declared_json === undefined ? null : JSON.parse(taskRow.declared_json) as unknown;
+      agendaTask = decl !== null && typeof decl === "object" && (decl as Record<string, unknown>)["kind"] === "agenda";
+    } catch { agendaTask = false; }
+    if (isAgendaCreate && agendaTask && picked === null) {
       sendJson(res, 409, {
         ok: false,
         error: "calendar_unspecified",
@@ -540,6 +701,92 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
    * 真正动手在 src/selfimprove/deploy.ts：备份 → 打补丁 → 真实仓库上跑全量测试 →
    * 不过就回滚，过了就写一张重启请求交给看门狗。
    */
+  /**
+   * GET  /models → 三档映射 + allbot.json 里声明的可选模型（不含任何 key）
+   * POST /models → { cheap?, balanced?, strong? }（也接受 { tiers: {...} }）写回 models.json
+   * POST /models/rollback → 恢复到最近一次备份
+   *
+   * 只改「档位 → 模型 id」的映射，不碰 allbot.json，也不碰任何 key。
+   * 值必须是 allbot.json 里声明过的模型 id（防拼错）；写前备份，可回滚；20 秒内生效。
+   */
+  async function handleModels(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const available = readAvailableModels(allbotConfigPath);
+    if (req.method === "GET") {
+      const cur = readTierMap({ path: modelTiersPath });
+      sendJson(res, 200, {
+        ok: true,
+        tiers: cur.tiers,
+        tiers_source: cur.source,
+        available_models: available.models,
+        providers: available.providers,
+        config_path: modelTiersPath,
+        allbot_path: allbotConfigPath,
+        note: "三档映射 cheap/balanced/strong → 模型 id；只列 allbot.json 里声明过的模型；改完 20 秒内生效。",
+      });
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "GET, POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const body = bodyRecord(await readJsonBody(req));
+    const tiersInput = body["tiers"] ?? body;
+    const current = readTierMap({ path: modelTiersPath }).tiers;
+    const availableIds = new Set(available.models.map((m) => m.id));
+    const check = validateTierInput(tiersInput, availableIds, current);
+    if (!check.ok) {
+      sendJson(res, 400, { ok: false, error: "bad_tier", message: check.errors.join("；"), errors: check.errors });
+      return;
+    }
+    const written = writeTierMap(check.tiers, { path: modelTiersPath });
+    if (!written.ok) {
+      sendJson(res, 500, {
+        ok: false,
+        error: "write_failed",
+        message: `写不进 ${modelTiersPath}：${written.error ?? "未知错误"}`,
+      });
+      return;
+    }
+    appendEvent(dbOf(), {
+      type: "models_changed",
+      task_id: null,
+      payload: { tiers: check.tiers, via: "bridge" },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      tiers: check.tiers,
+      backup_path: written.backupPath ?? null,
+      config_path: modelTiersPath,
+      message: "三档已保存，20 秒内生效。",
+    });
+  }
+
+  async function handleModelsRollback(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const r = rollbackTierMap({ path: modelTiersPath });
+    if (!r.ok) {
+      sendJson(res, 404, { ok: false, error: "no_backup", message: r.error ?? "没有可回滚的备份" });
+      return;
+    }
+    const tiers = readTierMap({ path: modelTiersPath }).tiers;
+    appendEvent(dbOf(), {
+      type: "models_rolled_back",
+      task_id: null,
+      payload: { tiers, from: r.restoredFrom ?? null, via: "bridge" },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      tiers,
+      restored_from: r.restoredFrom ?? null,
+      config_path: modelTiersPath,
+    });
+  }
+
   /**
    * GET /settings  → 当前自动同意档位 + 说明
    * POST /settings → { auto_approve_max_tier: 0..4 } 写回 config.json
@@ -1305,6 +1552,14 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         await handleDataClasses(req, res);
         return true;
       }
+      if (rest === "/models") {
+        await handleModels(req, res);
+        return true;
+      }
+      if (rest === "/models/rollback") {
+        await handleModelsRollback(req, res);
+        return true;
+      }
       // 记忆列表：读全部（可看），删一条（可删）；不在账本里，读写 memory.jsonl。
       if (rest === "/memory") {
         if (method !== "GET") {
@@ -1325,6 +1580,16 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           return true;
         }
         handleMemoryDelete(req, res, id);
+        return true;
+      }
+      // 成本账本：只读汇总，不写账、不读邮件正文/凭据；走的是上面同一层桥 token 鉴权。
+      if (rest === "/cost/summary") {
+        if (method !== "GET") {
+          res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        await handleCostSummary(res, url, db);
         return true;
       }
       // 只读：自我优化状态（开关/上限/今日处置/最近提案）。之前被 cancel 的任务

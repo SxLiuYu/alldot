@@ -846,6 +846,18 @@ export class Dispatcher {
           reason.slice(USER_CONTROL_PREFIX.length).trim() || "你正在用电脑，任务先停下等你说继续",
         );
       }
+      // 工人按契约说 [needs-input]（缺信息、连错同坑等）是「等人补一句话」，不是任务死了：
+      // 同样转 paused，人才能用 /tasks/<id>/resume 接着跑。判 failed 会让 resume 拒绝（409 not_paused）。
+      if (reason.startsWith(NEEDS_INPUT_PREFIX)) {
+        return this.finish(
+          task.id,
+          workerId,
+          sessionKey,
+          runId,
+          "paused",
+          reason.slice(NEEDS_INPUT_PREFIX.length).trim() || "任务需要你补一句话才能继续",
+        );
+      }
       return this.finish(
         task.id,
         workerId,

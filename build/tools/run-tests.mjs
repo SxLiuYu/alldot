@@ -21,12 +21,22 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 
 const ROOT = process.cwd();
-// tsc 只从两处找：TSC 环境变量显式指定，或仓库内 node_modules。
+// tsc/@types 优先用 TSC/TYPE_ROOTS 或仓库根 node_modules；都没有时从脚本位置向上找，
+// 兼容没有自己 node_modules 的 git worktree。不写死本机绝对路径。
 // 以前有一串本机全局路径兜底，对外发布时都是死路径，已去掉。
+const requireFromScript = createRequire(import.meta.url);
+function resolveFromScript(id) {
+  try {
+    return requireFromScript.resolve(id);
+  } catch {
+    return null;
+  }
+}
 const SCAN_DIRS = ["build/dot-core", "build/dot-bridge", "build/tools", "build/_canary"];
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "out"]);
 
@@ -57,14 +67,15 @@ function findTsc() {
   if (process.env.TSC && existsSync(process.env.TSC)) return process.env.TSC;
   const local = join(ROOT, "node_modules", "typescript", "bin", "tsc");
   if (existsSync(local)) return local;
-  return null;
+  return resolveFromScript("typescript/bin/tsc");
 }
 
 function findTypeRoots() {
   if (process.env.TYPE_ROOTS) return process.env.TYPE_ROOTS;
   const local = join(ROOT, "node_modules", "@types");
   if (existsSync(join(local, "node", "package.json"))) return local;
-  return null;
+  const fromScript = resolveFromScript("@types/node/package.json");
+  return fromScript ? dirname(dirname(fromScript)) : null;
 }
 
 function walk(dir, acc) {

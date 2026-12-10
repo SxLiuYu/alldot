@@ -1,6 +1,6 @@
 /** 受控命令执行适配器：只执行已经由闸门放行的验收/开发命令。 */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { AdapterRequest, AdapterResult, ExecutionAdapter } from "./execution.ts";
 
 export const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
@@ -22,8 +22,12 @@ function finitePositive(value: unknown): number | null {
 function killTree(child: ReturnType<typeof spawn>): void {
   if (child.pid === undefined) return;
   if (process.platform === "win32") {
-    try { spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch { /* gone */ }
-    return;
+    // 同步杀（2026-12-10）：fire-and-forget 的 taskkill 还没跑完 execute 就 resolve，
+    // 杀失败时泄漏的子进程还会把 node --test 的事件循环钉死（全量测试整轮卡死的根因）。
+    try {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      return;
+    } catch { /* taskkill 起不来，落到下面兜底 */ }
   }
   try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } }
 }
@@ -71,6 +75,9 @@ export class ProcessExecutionAdapter implements ExecutionAdapter {
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
+        // 子进程可能没死透（杀失败/杀慢了）：放开事件循环引用，别让残留子进程
+        // 把 node --test 钉住出不去（2026-12-10 全量测试卡死的根因）。
+        try { child.stdout?.destroy(); child.stderr?.destroy(); child.unref(); } catch { /* gone */ }
         resolvePromise(result);
       };
       const stop = (reason: "timeout" | "output_too_large") => {

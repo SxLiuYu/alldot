@@ -405,6 +405,8 @@ function runHelper(helper, config, home, ...args) {
         HOME: home,
         USERPROFILE: home,
         PYTHONPATH: "",
+        // 登录间隔是给亿邮防限流的；假 IMAP 不限流，测试里关掉免得每次登录白等 3 秒。
+        ALLDOT_EMAIL_MIN_LOGIN_GAP: "0",
       },
     });
     let stdout = "";

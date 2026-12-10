@@ -418,7 +418,7 @@ test("spend_ledger：记账同时累加 tasks.spent_tokens", () => {
   }
 });
 
-test("spend_ledger：预算到顶一次暂停、bump epoch、事件带新 epoch，重放与后续 spend 不重复", () => {
+test("spend_ledger：预算到顶不再暂停（2026-12-09 用户拍板不设预算），只记一次提醒事件", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -431,51 +431,36 @@ test("spend_ledger：预算到顶一次暂停、bump epoch、事件带新 epoch�
     }).id;
     const epoch0 = getTask(t.db, taskId)?.run_epoch;
 
-    // 记 80：只触发 80% 通知，state 与 epoch 不变。
+    // 记 80：触发 80% 通知，state 与 epoch 不变。
     recordSpend(t.db, { task_id: taskId, id: "spend-80", input_tokens: 80, output_tokens: 0 });
     assert.equal(getTask(t.db, taskId)?.state, "running");
     assert.equal(getTask(t.db, taskId)?.run_epoch, epoch0);
     assert.equal(queryEvents(t.db, { type: "budget_80_notified", taskId }).length, 1);
-    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 0);
-    const beforeCross = getTask(t.db, taskId)?.run_epoch;
 
-    // 再记 60 越线：恰好一次 paused + epoch+1 + 一条带新 epoch 的事件。
+    // 再记 60 越线：任务照旧 running、epoch 不动，只多一条 budget_over_100_noted。
     recordSpend(t.db, { task_id: taskId, id: "spend-cross", input_tokens: 60, output_tokens: 0 });
     const afterCross = getTask(t.db, taskId);
-    assert.equal(afterCross?.state, "paused");
-    assert.equal(afterCross?.state_reason, "budget_exhausted");
-    assert.equal(afterCross?.run_epoch, (beforeCross ?? 0) + 1);
-    const exhausted = queryEvents(t.db, { type: "budget_exhausted", taskId });
-    assert.equal(exhausted.length, 1);
-    const payload = JSON.parse(String(exhausted[0].payload_json)) as Record<string, unknown>;
-    assert.equal(payload["run_epoch"], afterCross?.run_epoch);
+    assert.equal(afterCross?.state, "running", "预算到顶不许再掐停任务");
+    assert.equal(afterCross?.run_epoch, epoch0, "不 bump epoch，旧工人的步骤照旧能写");
+    assert.equal(afterCross?.spent_tokens, 140);
+    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 0, "不再有 budget_exhausted");
+    const noted = queryEvents(t.db, { type: "budget_over_100_noted", taskId });
+    assert.equal(noted.length, 1);
+    const payload = JSON.parse(String(noted[0].payload_json)) as Record<string, unknown>;
     assert.equal(payload["spent_tokens"], 140);
     assert.equal(payload["budget_tokens"], 100);
 
-    // 同一确定性 id 重放：INSERT OR IGNORE changes=0 直接 return，epoch 与事件不变。
+    // 同一确定性 id 重放：INSERT OR IGNORE changes=0 直接 return，什么都不变。
     recordSpend(t.db, { task_id: taskId, id: "spend-cross", input_tokens: 60, output_tokens: 0 });
-    assert.equal(getTask(t.db, taskId)?.run_epoch, afterCross?.run_epoch);
-    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 1);
+    assert.equal(getTask(t.db, taskId)?.run_epoch, epoch0);
     assert.equal(getTask(t.db, taskId)?.spent_tokens, 140);
 
-    // paused 之后新来的 spend 仍然记账，但不再 bump、不再追加事件。
+    // 越线后继续记账，事件不重复。
     recordSpend(t.db, { task_id: taskId, id: "spend-after", input_tokens: 7, output_tokens: 0 });
     assert.equal(getTask(t.db, taskId)?.spent_tokens, 147);
-    assert.equal(getTask(t.db, taskId)?.run_epoch, afterCross?.run_epoch);
-    assert.equal(queryEvents(t.db, { type: "budget_exhausted", taskId }).length, 1);
-
-    // 旧 epoch 的工人再写步骤会被 stale_writer 拒收。
-    assert.throws(
-      () =>
-        beginStep(t.db, {
-          task_id: taskId,
-          kind: "tool",
-          subject_key: "stale-key",
-          side_effect: "safe",
-          run_epoch: epoch0 ?? 0,
-        }),
-      (err: unknown) => err instanceof LedgerError && err.code === "stale_writer",
-    );
+    assert.equal(getTask(t.db, taskId)?.state, "running");
+    assert.equal(getTask(t.db, taskId)?.run_epoch, epoch0);
+    assert.equal(queryEvents(t.db, { type: "budget_over_100_noted", taskId }).length, 1);
   } finally {
     t.cleanup();
   }

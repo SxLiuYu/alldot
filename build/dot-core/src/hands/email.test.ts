@@ -7,6 +7,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { listApprovals, listSteps, migrate, getArtifact, decideApproval, getApproval } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
@@ -14,7 +17,9 @@ import { judgeTier } from "../gate/judge.ts";
 import type { HandDeps } from "./hand.ts";
 import { defaultConfig } from "../config.ts";
 import {
+  canonicalEmailAccount,
   createEmailHand,
+  createEmailRunner,
   filterEmailParams,
   isEmailReadOnly,
   normalizeEmailAction,
@@ -62,6 +67,10 @@ test("参数白名单：list 限数；read 留 uid/peek；send 只留三个字�
   assert.deepEqual(Object.keys(read).sort(), ["account", "folder", "peek", "uid"]);
   assert.equal(read.peek, true);
   assert.equal(read.account, "163");
+  // 2026-12-09 真机：模型把 uid 写成 JSON 数字，手只收字符串 → 判 missing_uid，
+  // 连踩 5 次同一个错。数字必须也认，并且转成字符串往下递。
+  assert.equal(filterEmailParams("read", { uid: 1057 }).uid, "1057", "数字 uid 也认");
+  assert.equal(validateEmailRequest("read", filterEmailParams("read", { uid: 1057 })), null);
   const noPeek = filterEmailParams("read", { uid: "42" });
   assert.equal(noPeek.peek, false, "普通 read 默认标已读");
   const send = filterEmailParams("send", { to: "a@b.com", subject: "s", body: "b", account: "company", evil: 1 });
@@ -412,7 +421,7 @@ test("信息不全：send 请示卡的 question/detail 都带正文，人能看�
   }
 });
 
-test("凭据泄露：read 的正文全文不进结果 artifact，也不进 dot_recall 回带链", async () => {
+test("凭据泄露：read 的正文不进 summary 和参数 artifact；结果 artifact 只留一份给续跑用的 recall_text", async () => {
   const f = makeFixture(async () => ({ ok: true }));
   try {
     const taskId = createTask(f.deps.db, { intent: "读私密邮件" });
@@ -429,19 +438,63 @@ test("凭据泄露：read 的正文全文不进结果 artifact，也不进 dot_r
     });
     const out = await hand.run({ taskId, action: "read", params: { uid: "9" } });
     assert.equal(out.ok, true, out.text);
-    // 即时回话给模型看全文（这是手的目的），但账本里的 artifact 不带。
+    // 即时回话给模型看全文（这是手的目的）。
     assert.match(out.text, /SECRET_BODY_MARKER_12345/);
     assert.ok(out.resultRef);
     const art = getArtifact(f.deps.db, out.resultRef ?? "");
     assert.equal(art.found, true);
     const raw = String(art.found ? art.content ?? "" : "");
-    assert.equal(raw.includes("SECRET_BODY_MARKER_12345"), false, "结果 artifact 不许含正文");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     assert.equal(typeof parsed["summary"], "string");
-    assert.equal(String(parsed["summary"] ?? "").includes("SECRET_BODY"), false, "安全摘要也不许含正文");
-    assert.equal((parsed["data"] as Record<string, unknown>)?.["body_chars"], "SECRET_BODY_MARKER_12345".length);
+    assert.equal(String(parsed["summary"] ?? "").includes("SECRET_BODY"), false, "安全摘要不许含正文");
+    const data = parsed["data"] as Record<string, unknown>;
+    assert.equal(data?.["body_chars"], "SECRET_BODY_MARKER_12345".length);
+    // 2026-12-09：正文要留一份给续跑/去重用（否则重读被拦、又没有内容可给，工人死掉）。
+    assert.equal(data?.["recall_text"], "SECRET_BODY_MARKER_12345");
+    // 参数 artifact 仍然不许带正文。
+    const steps = listSteps(f.deps.db, taskId);
+    const argsRef = steps[0]?.args_ref ?? null;
+    if (argsRef !== null) {
+      const argsArt = getArtifact(f.deps.db, argsRef);
+      assert.equal(
+        String(argsArt.found ? argsArt.content ?? "" : "").includes("SECRET_BODY"),
+        false,
+        "参数 artifact 不许含正文",
+      );
+    }
   } finally {
     f.cleanup();
+  }
+});
+
+test("账号说法归一：公司邮箱 / 地址 / 账号键算出同一个主题键（2026-12-09 真机读了两遍）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-email-canon-"));
+  try {
+    const configPath = join(dir, "email.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        default: "owner@example.com",
+        accounts: {
+          "work@example.com": {
+            label: "公司邮箱",
+            imap: { host: "h", user: "work@example.com", password: "x" },
+          },
+          "owner@example.com": { label: "163 邮箱", imap: { host: "h", user: "owner@example.com", password: "y" } },
+        },
+      }),
+      "utf8",
+    );
+    assert.equal(canonicalEmailAccount("公司邮箱", configPath), "work@example.com");
+    assert.equal(canonicalEmailAccount("work@example.com", configPath), "work@example.com");
+    assert.equal(canonicalEmailAccount("work@example.com", configPath), "work@example.com");
+    assert.equal(canonicalEmailAccount("163 邮箱", configPath), "owner@example.com");
+    assert.equal(canonicalEmailAccount(undefined, configPath), null);
+    // 认不出来就原样返回，交给 helper 报 unknown_account。
+    assert.equal(canonicalEmailAccount("不存在的邮箱", configPath), "不存在的邮箱");
+    assert.equal(canonicalEmailAccount("公司邮箱", join(dir, "没有这个文件.json")), "公司邮箱");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -486,4 +539,274 @@ test("凭据泄露：只读工具读 email.json 明文凭据 → 6 档直接拒"
   });
   assert.equal(filesRead.tier, 6, `files read 凭据 → ${filesRead.tier}/${filesRead.rule}`);
   assert.equal(filesRead.handling, "deny");
+});
+
+// ── 2026-12-09 亿邮限流事故：瞬时故障退避重试一次 ─────────────────────────────
+
+test("只读瞬时故障退避重试一次：第一次 timeout/imap_*，第二次成功（2026-12-09 真机 6 连超时）", async () => {
+  const seen: string[][] = [];
+  const runner = createEmailRunner({
+    retryBackoffMs: 0,
+    runHelper: async (args) => {
+      seen.push(args);
+      if (seen.length === 1) return { ok: false, error: "timeout", message: "邮箱 helper 超过 30000 毫秒没结束，已中止" };
+      return { ok: true, action: "list", folder: "INBOX", count: 0, messages: [] };
+    },
+  });
+  const out = await runner("list", { limit: 5 });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(seen.length, 2, "瞬时故障重试一次");
+  assert.deepEqual(seen[0], seen[1], "重试用同一组参数，不换语法");
+  // 连接类错误码都重试。
+  for (const code of ["imap_timeout", "imap_connect_failed", "imap_io_error", "imap_busy"]) {
+    let calls = 0;
+    const r = createEmailRunner({
+      retryBackoffMs: 0,
+      runHelper: async () => {
+        calls += 1;
+        return calls === 1 ? { ok: false, error: code, message: "x" } : { ok: true, action: "read", uid: "1", body: "" };
+      },
+    });
+    assert.equal((await r("read", { uid: "1" })).ok, true, `${code} 该重试`);
+    assert.equal(calls, 2);
+  }
+});
+
+test("重试最多一次：两次都超时就如实报错，不许循环打登录", async () => {
+  let calls = 0;
+  const runner = createEmailRunner({
+    retryBackoffMs: 0,
+    runHelper: async () => {
+      calls += 1;
+      return { ok: false, error: "timeout", message: "邮箱 helper 超过 30000 毫秒没结束，已中止" };
+    },
+  });
+  const out = await runner("list", {});
+  assert.equal(out.ok, false);
+  assert.equal(out.error, "timeout");
+  assert.equal(calls, 2, "失败退避重试只许一次（eyou 怪癖：连续重试是在自己打限流）");
+});
+
+test("服务端明确拒绝不重试：imap_fetch_failed / unknown_account 只调一次", async () => {
+  for (const code of ["imap_fetch_failed", "unknown_account", "not_configured"]) {
+    let calls = 0;
+    const runner = createEmailRunner({
+      retryBackoffMs: 0,
+      runHelper: async () => {
+        calls += 1;
+        return { ok: false, error: code, message: "x" };
+      },
+    });
+    assert.equal((await runner("read", { uid: "1" })).ok, false);
+    assert.equal(calls, 1, `${code} 是服务端/配置的明确拒绝，不重试`);
+  }
+});
+
+test("send 永不重试：重发等于重复邮件", async () => {
+  let calls = 0;
+  const runner = createEmailRunner({
+    retryBackoffMs: 0,
+    runHelper: async () => {
+      calls += 1;
+      return { ok: false, error: "timeout", message: "x" };
+    },
+  });
+  const out = await runner("send", { to: "a@b.com", subject: "s", body: "b" });
+  assert.equal(out.ok, false);
+  assert.equal(calls, 1, "send 失败不自动重发");
+});
+
+test("list 结果 artifact 存真清单：去重回带给工人的是清单不是「明细见上式字段」（2026-12-09 真机 seq 56/57/59）", async () => {
+  const f = makeFixture(async () => ({ ok: true }));
+  try {
+    const taskId = createTask(f.deps.db, { intent: "列邮件清单直接回复" });
+    const listOut = (): HelperOutcome => ({
+      ok: true,
+      account: "a@x.com",
+      account_label: "测试邮箱",
+      folder: "INBOX",
+      messages: [
+        { uid: "101", subject: "第一封主题", from: ["a@b.com"], date: "2026-12-01", seen: true },
+        { uid: "102", subject: "第二封主题", from: ["c@d.com"], date: "2026-12-02", seen: false },
+      ],
+    });
+    const hand = createEmailHand(f.deps, { runHelper: async () => listOut() });
+    const first = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20 } });
+    assert.equal(first.ok, true, first.text);
+    assert.ok(first.resultRef);
+    // artifact：messages 裁剪成 uid/主题/发件人/日期/已读 五字段，summary 存渲染清单
+    const art = getArtifact(f.deps.db, first.resultRef ?? "");
+    assert.equal(art.found, true);
+    const parsed = JSON.parse(String(art.content)) as Record<string, unknown>;
+    assert.ok(!String(parsed["summary"]).includes("明细见上式字段"), "list 的 summary 不许是占位句");
+    assert.match(String(parsed["summary"]), /第一封主题/);
+    const data = parsed["data"] as Record<string, unknown>;
+    const messages = data["messages"] as Array<Record<string, unknown>>;
+    assert.equal(messages.length, 2);
+    assert.deepEqual(Object.keys(messages[0]!).sort(), ["date", "from", "seen", "subject", "uid"]);
+    // 正文不许混进清单 artifact
+    assert.ok(!String(art.content).includes("body"), "list artifact 不带正文字段");
+
+    // 重排后同参再查 → 去重命中，回带真清单 + 明细哈希，不是占位
+    f.deps.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const second = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20 } });
+    assert.equal(second.ok, true, second.text);
+    assert.match(second.text, /没有重做/);
+    assert.match(second.text, /第一封主题/, "上次的真实清单要带回来");
+    assert.match(second.text, /明细哈希/, "要带 hash 引用，工人可按需 dot_recall 取全文");
+    assert.doesNotMatch(second.text, /明细见上式字段/, "不许拿占位句冒充结果");
+    assert.doesNotMatch(second.text, /结果同上一次/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("list 主题键带窗口参数：since 不同不去重短路，stepArgs 也记（2026-12-09 真机 args_ref 全是 f285c790…）", async () => {
+  const f = makeFixture(async () => ({ ok: true }));
+  try {
+    const taskId = createTask(f.deps.db, { intent: "按窗口列邮件" });
+    const outputs: HelperOutcome[] = [
+      {
+        ok: true,
+        account: "a@x.com",
+        account_label: "测试邮箱",
+        folder: "INBOX",
+        messages: Array.from({ length: 20 }, (_, i) => ({
+          uid: String(i),
+          subject: `旧窗口第${i}封`,
+          from: ["a@b.com"],
+          date: "2026-11-02",
+          seen: true,
+        })),
+      },
+      {
+        ok: true,
+        account: "a@x.com",
+        account_label: "测试邮箱",
+        folder: "INBOX",
+        messages: [{ uid: "9", subject: "新窗口独有主题", from: ["a@b.com"], date: "2026-12-05", seen: false }],
+      },
+    ];
+    let calls = 0;
+    const hand = createEmailHand(f.deps, {
+      runHelper: async () => outputs[Math.min(calls++, outputs.length - 1)]!,
+    });
+    const first = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20, since: "2026-11-01" } });
+    assert.equal(first.ok, true, first.text);
+    assert.match(first.text, /有 20 封/);
+
+    // 重排后换窗口再查：不能被上一窗口的清单去重短路顶掉
+    f.deps.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const second = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20, since: "2026-12-01" } });
+    assert.equal(second.ok, true, second.text);
+    assert.equal(calls, 2, "不同窗口必须真执行，不能短路");
+    assert.match(second.text, /新窗口独有主题/);
+    // stepArgs 记全窗口参数，账本里两个窗口可复核
+    const steps = listSteps(f.deps.db, taskId);
+    assert.ok(steps.length >= 2, `两次执行两条步骤：实际 ${steps.length}`);
+    const argsArt = getArtifact(f.deps.db, steps[steps.length - 1]?.args_ref ?? "");
+    assert.equal(argsArt.found, true);
+    assert.match(String(argsArt.content), /2026-12-01/, "stepArgs 要记 since");
+    assert.match(String(argsArt.content), /unread_only/, "stepArgs 要记 unread_only");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("旧形状 list artifact（只有元数据+占位 summary）不冒充真实结果：明说需重做，重调真执行（2026-12-09 审查）", async () => {
+  const f = makeFixture(async () => ({ ok: true }));
+  try {
+    const taskId = createTask(f.deps.db, { intent: "列邮件清单直接回复" });
+    let calls = 0;
+    const hand = createEmailHand(f.deps, {
+      runHelper: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          account: "a@x.com",
+          account_label: "测试邮箱",
+          folder: "INBOX",
+          messages: [{ uid: "101", subject: "第一封主题", from: ["a@b.com"], date: "2026-12-01", seen: true }],
+        };
+      },
+    });
+    const first = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20 } });
+    assert.equal(first.ok, true, first.text);
+    assert.ok(first.resultRef);
+    // 把结果 artifact 换成 2026-12-09 真机旧形状：data 只有元数据，summary 是占位句
+    f.deps.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(first.resultRef ?? "");
+    f.deps.db
+      .prepare("INSERT INTO artifacts (hash, content, created_at) VALUES (?, ?, ?)")
+      .run(
+        first.resultRef ?? "",
+        JSON.stringify({
+          ok: true,
+          tool: "email",
+          action: "list",
+          data: { account: "a@x.com", folder: "INBOX", count: 2 },
+          summary: "邮箱 list 已完成（明细见上式字段）",
+        }),
+        Date.now(),
+      );
+    f.deps.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const second = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20 } });
+    assert.equal(second.ok, true, second.text);
+    assert.match(second.text, /上步结果不可恢复，需重做/, "元数据挑不出正文就明说需重做");
+    assert.doesNotMatch(second.text, /明细见上式字段/, "旧占位 summary 不许当结果回传");
+    assert.doesNotMatch(second.text, /不用再查/);
+    assert.doesNotMatch(second.text, /"count"/, "只有元数据不算真实结果，不许序列化冒充");
+    // 工人照做重调：放行真执行，拿回真清单
+    const third = await hand.run({ taskId, action: "list", params: { folder: "INBOX", limit: 20 } });
+    assert.equal(third.ok, true, third.text);
+    assert.match(third.text, /第一封主题/);
+    assert.equal(calls, 2, "重做那次真执行，不是又跳过");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("旧形状 read artifact（uid/subject 元数据、无 recall_text）也不冒充真实结果（2026-12-09 审查）", async () => {
+  const f = makeFixture(async () => ({ ok: true }));
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读一封邮件" });
+    const hand = createEmailHand(f.deps, {
+      runHelper: async () => ({
+        ok: true,
+        action: "read",
+        uid: "42",
+        subject: "私密主题",
+        from: ["a@b.com"],
+        date: "Mon",
+        body: "正文秘密内容",
+        truncated: false,
+      }),
+    });
+    const first = await hand.run({ taskId, action: "read", params: { uid: "42" } });
+    assert.equal(first.ok, true, first.text);
+    assert.ok(first.resultRef);
+    // 旧形状：data 只有 uid/subject/body_chars，没有 recall_text，summary 是占位句
+    f.deps.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(first.resultRef ?? "");
+    f.deps.db
+      .prepare("INSERT INTO artifacts (hash, content, created_at) VALUES (?, ?, ?)")
+      .run(
+        first.resultRef ?? "",
+        JSON.stringify({
+          ok: true,
+          tool: "email",
+          action: "read",
+          data: { uid: "42", subject: "私密主题", body_chars: 5 },
+          summary: "邮箱 read 已完成（明细见上式字段）",
+        }),
+        Date.now(),
+      );
+    f.deps.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const second = await hand.run({ taskId, action: "read", params: { uid: "42" } });
+    assert.equal(second.ok, true, second.text);
+    assert.match(second.text, /上步结果不可恢复，需重做/);
+    assert.doesNotMatch(second.text, /明细见上式字段/);
+    assert.doesNotMatch(second.text, /私密主题/, "元数据里的 subject 不许当结果回传");
+    assert.doesNotMatch(second.text, /body_chars/, "不许把元数据序列化冒充正文");
+  } finally {
+    f.cleanup();
+  }
 });

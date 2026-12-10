@@ -237,3 +237,161 @@ test("autoPlan：无契约任务照旧交给模型拆 3-5 个", async () => {
     f.cleanup();
   }
 });
+
+test("autoPlan：只读一句话任务只建 1 个里程碑、不问模型（G1 2026-12-09）", async () => {
+  const f = fixture();
+  try {
+    // 12-08 真账本原句（task_8281a8590，当时被拆 4 个里程碑）
+    const taskId = createTask(f.db, {
+      intent: "读 C:/Users/user/Documents/研究/dot/package.json 的第一行，只回复那一行内容，不要改任何文件。",
+    });
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"},{"title":"e","done_when":"f"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, false, "只读一句话不该再问模型拆解");
+    assert.equal(result.milestones.length, 1, "只允许 1 个里程碑");
+    assert.equal(listMilestones(f.db, taskId).length, 1, "账本里真的建了 1 个");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：简单查询问句也只建 1 个里程碑（G1）", async () => {
+  const f = fixture();
+  try {
+    // 12-08 真账本句式（task_ba9b42fc，当时被拆 4 个里程碑）
+    const taskId = createTask(f.db, {
+      intent: "用 exec 的 ls 列出工作区根目录第一层，只回一行字：一共有几个文件夹。不要列文件名，不要改任何文件，不要发消息。",
+    });
+    const result = await autoPlan(f.db, taskId, async () =>
+      '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"}]',
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 1);
+    assert.match(result.reason, /只读问答\/简单查询/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：多交付物任务照旧拆多个（G1 不拦）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "写 docs/a.md 和 docs/b.md 两份文档" });
+    f.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({
+        workspace: "/tmp/ws",
+        contract: {
+          version: 1,
+          goal: "两份文档",
+          constraints: [],
+          deliverables: [
+            { id: "d1", description: "a 文档", type: "file", path: "docs/a.md", done_when: "a 写完" },
+            { id: "d2", description: "b 文档", type: "file", path: "docs/b.md", done_when: "b 写完" },
+          ],
+        },
+      }),
+      taskId,
+    );
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"},{"title":"e","done_when":"f"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, true, "多交付物照旧交给模型拆");
+    assert.equal(result.milestones.length, 3);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：只读但显式多阶段仍允许拆（G1）", async () => {
+  const f = fixture();
+  try {
+    // 12-08 真账本句式（task_165edbd6，①②③ 分步体检，当时拆 4-5 个是合理的）
+    const taskId = createTask(f.db, {
+      intent: "每日体检（自动触发，只做只读检查）：①用 ls -1t 列出最新 5 个文件名，报出最新那个文件里的日期；②用 ls -la 报出目录大小。",
+    });
+    const result = await autoPlan(f.db, taskId, async () =>
+      '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"}]',
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 2, "明确多阶段照旧拆");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：单交付物契约（非文件）也只建 1 个里程碑（G1 扩到 text/step/check）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "回答这个问题" });
+    f.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({
+        workspace: "/tmp/ws",
+        contract: {
+          version: 1,
+          goal: "给答案",
+          constraints: [],
+          deliverables: [
+            { id: "d1", description: "答案", type: "text", done_when: "给出答案" },
+          ],
+        },
+      }),
+      taskId,
+    );
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, false);
+    assert.equal(result.milestones.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：「里写的」「写的是」不算动手，只读问句照旧 1 个里程碑（G1 漏判回归）", async () => {
+  const f = fixture();
+  try {
+    // 复核实测漏判的两句：裸「写」/「构建」的「建」命中动词表，被拆 3-5 个
+    for (const intent of [
+      "读一下 README 里写的构建命令，把命令告诉我",
+      "看看 package.json 里 scripts 字段写的是什么",
+    ]) {
+      const taskId = createTask(f.db, { intent });
+      let planCalled = false;
+      const result = await autoPlan(f.db, taskId, async () => {
+        planCalled = true;
+        return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"d"},{"title":"e","done_when":"f"}]';
+      });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(planCalled, false, `不该问模型：${intent}`);
+      assert.equal(result.milestones.length, 1, `只建 1 个里程碑：${intent}`);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：真动手的「写一份周报」照旧交给模型拆（G1 负向）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "写一份周报" });
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"b"},{"title":"c","done_when":"c 完成"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, true, "真写活照旧让模型拆");
+  } finally {
+    f.cleanup();
+  }
+});

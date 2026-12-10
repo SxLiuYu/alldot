@@ -321,6 +321,13 @@ export function classifyDataClass(protectedPaths: string): string | undefined {
 /** 改这套系统自己：dot 的配置、账本、桥/插件/口闸文件，直接 6 档（5.6 档 6、B.9 第 3 条）。 */
 const DOT_SELF_PATH_RE = /(?:^|\/)\.allbot\/dot\/|(?:^|\/)\.allbot\/allbot\.json$|(?:^|\/)\.dsh\/(?:plugins\/dot-|bot\/dot-guard\.jsonl$)/i;
 /**
+ * dot 自己的用户数据（记忆/账本/截图/推送死信）：只读也不许通过工具读。
+ * 2026-12-08 安全审计发现：cat/rg 是只读白名单程序，而 DOT_SELF_PATH_RE 的只读放行
+ * 会把 memory.jsonl、ledger/ 一起放出去——工人能只读导出用户的记忆与账本。
+ * 这里单独拦，dot 的 config.json 只读仍放行（诊断要用），不误伤。
+ */
+const DOT_USER_DATA_RE = /(?:^|\/)\.allbot\/dot\/(?:memory\.jsonl|ledger\/|snapshots\/|state\/push-dead-letter)/i;
+/**
  * 只认「配置/账本」这类词，不认 dot-core：5.6 档 6 的范围是「改这套系统自己的配置
  * 和账本」，源码不在这条里（源码改动由快照与合并前复核兜）。英文段带词边界。
  */
@@ -636,6 +643,12 @@ export function judgeTier(input: GateInput): TierVerdict {
   //     readOnly 不参与本判断：凭据文件读写一律 6 档。
   if (CREDENTIAL_FILE_RE.test(protectedPaths)) {
     return v(6, "credential_file", "明文凭据/令牌文件（email.json、bridge-token、gateway-token、allbot.json）及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
+  }
+
+  // 1a) dot 自己的用户数据（记忆/账本/截图/推送死信）：只读也不许通过工具读。
+  //     它们是用户数据，不是给工人 cat / rg 的诊断材料；凭据文件已在 0c 拦。
+  if (DOT_USER_DATA_RE.test(protectedPaths)) {
+    return v(6, "dot_user_data", "dot 自己的记忆/账本/状态是用户数据，只读也不许通过工具读，直接拒且记账", "deny", "unknown");
   }
 
   // 1) 改 dot 自己的配置/账本/口闸文件：直接拒，连问都不问。只读放行（5.6 档 1）。

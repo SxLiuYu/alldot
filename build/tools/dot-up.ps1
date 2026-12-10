@@ -5,13 +5,14 @@
 # 现在起法只有一个：命令都从 ~/.allbot/dot/keeper-start.json 读，缺哪条用内置默认，
 # 谁红就起谁，已经在跑的一个都不动。
 #
-# 六个服务（顺序即启动顺序，互不依赖，但网关最慢，先起它）：
+# 七个服务（顺序即启动顺序，互不依赖，但网关最慢，先起它）：
 #   18789  网关（allbot gateway，dot-core 插件、桥路由 /dot/bridge/v1 都在里面）
 #    8799  dot-bridge（独立入口，ds-bot / exe 走这条）
 #    8000  电脑手（Windows-MCP）
 #    8931  已登录浏览器（Playwright MCP，带登录态）
 #    8932  干净浏览器（Playwright MCP，--isolated）
 #    8933  微信手（wechat-mcp 的 streamable-HTTP 入口）
+#   18796  企微库刷新小工（wecom_refresh.py --serve，读企微前自动刷快照用）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File dot-up.ps1            # 缺哪个起哪个
@@ -93,7 +94,9 @@ $services = @(
     @{ port = 8932;  name = '干净浏览器（clean_browser）'; kind = 'tcp'; log = 'pw-8932.log'
        cmd = (Get-StartCmd 'clean_browser_cmd' ''); waitSec = 60 },
     @{ port = 8933;  name = '微信手（wechat-mcp）'; kind = 'tcp'; log = 'wechat-mcp.log'
-       cmd = (Get-StartCmd 'wechat_cmd' ''); waitSec = 90 }
+       cmd = (Get-StartCmd 'wechat_cmd' ''); waitSec = 90 },
+    @{ port = 18796; name = '企微库刷新小工（wecom-refresh）'; kind = 'tcp'; log = 'wecom-refresh.log'
+       cmd = (Get-StartCmd 'wecom_refresh_cmd' ''); waitSec = 60 }
 )
 
 if ($SkipGateway) {

@@ -28,6 +28,7 @@ import {
   setTaskState,
   type TaskRow,
 } from "../ledger/index.ts";
+import { Socket } from "node:net";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
 import {
   runHandShell,
@@ -186,6 +187,75 @@ function extractUrl(text: string): string | null {
   return match === null ? null : match[0];
 }
 
+/** navigate 前 TCP 探测的超时（毫秒）。不通就当场拒，不开浏览器挂满 20 秒 MCP 超时。 */
+export const NAVIGATE_PROBE_TIMEOUT_MS = 3_000;
+
+/** 目标 host:port 的 TCP 探测：握手成功就算可达。DNS 失败/拒绝/超时都算不可达。 */
+export function tcpReachable(
+  host: string,
+  port: number,
+  timeoutMs: number = NAVIGATE_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      done(false);
+    }
+  });
+}
+
+export type TcpProbe = (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+
+/**
+ * navigate 前的可达性检查：http(s) 地址先探目标 host 的 TCP 口（默认 https 443、
+ * http 80、显式端口优先），不通就直接拒并说清，不开浏览器。
+ * 2026-12-09 真机：公司邮箱网页版不带端口（:443）在本机不通，模型开浏览器
+ * 挂满 20 秒 MCP 超时，这唯一被判 fatal 的一步把整条任务判死。
+ */
+export async function navigateReachabilityRefusal(
+  rawUrl: string,
+  opts: { probe?: TcpProbe; timeoutMs?: number } = {},
+): Promise<{ code: "bad_action"; text: string } | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null; // URL 都解析不了就交给 MCP 报错，这里不拦
+  }
+  const host = parsed.hostname;
+  if (host === "") return null;
+  const port =
+    parsed.port !== "" ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : parsed.protocol === "http:" ? 80 : 0;
+  if (!Number.isInteger(port) || port <= 0) return null;
+  const timeoutMs = opts.timeoutMs ?? NAVIGATE_PROBE_TIMEOUT_MS;
+  const probe = opts.probe ?? tcpReachable;
+  if (await probe(host, port, timeoutMs)) return null;
+
+  const webmailHint =
+    host === "mail.company.example.com" && port !== 32035
+      ? "公司邮箱网页版要带端口：https://mail.company.example.com:32035（不带端口的 443 在本机不通）。读邮件请走 email 手（IMAP），网页版只作兜底。"
+      : "要拿邮件数据走 email 手（IMAP），不要用浏览器开网页版。";
+  return {
+    code: "bad_action",
+    text:
+      `这个地址从本机连不上（TCP ${host}:${port} ${timeoutMs} 毫秒内没连通），不开浏览器——` +
+      `开了会挂满 20 秒才超时。确认网址和网络再试。${webmailHint}`,
+  };
+}
+
 class BrowserMcpError extends Error {
   readonly code = "mcp_error";
   constructor(message: string) {
@@ -213,6 +283,8 @@ export interface BrowserHandOptions {
   /** clean 手的 profile；null=--isolated。logged 手忽略这个字段。 */
   profile?: string | null;
   timeoutMs?: number;
+  /** 测试用：替掉 navigate 前的 TCP 探测（默认真连）。 */
+  tcpProbe?: TcpProbe;
 }
 
 export interface BrowserHand {
@@ -333,19 +405,25 @@ export function createBrowserHand(
      * `file://...` / 盘符路径，MCP 报错又被算成写类失败（致命），一个用错的手把整个任务判死
      * （waihu 任务 task_2197… 实测两次，34 步跑完仍 failed）。
      * 这里直接拒，并且不记账——和 bad_action 同口径，模型能换个手重试。
+     *
+     * 2026-12-09：http(s) 再加 TCP 可达性探测。公司邮箱网页版不带端口（:443）本机不通，
+     * 开浏览器挂满 20 秒 MCP 超时，唯一被判 fatal 的一步把整条任务判死（task_c8b90563）。
+     * 不通当场拒、说清正确地址，同样不记账。
      */
-    validate(action, req) {
+    async validate(action, req) {
       if (action !== "navigate") return null;
       const raw = asRecord(req.params)["url"];
       if (typeof raw !== "string" || raw.trim() === "") return null;
       const url = raw.trim();
-      if (/^https?:\/\//i.test(url)) return null;
-      return {
-        code: "bad_action",
-        text:
-          `浏览器的 navigate 只开 http(s) 网址，打不开「${url.slice(0, 80)}」。` +
-          "本地文件用 files 手的 read（工作区相对路径）或 glob/grep 找，不要用浏览器打开 file:// 或盘符路径。",
-      };
+      if (!/^https?:\/\//i.test(url)) {
+        return {
+          code: "bad_action",
+          text:
+            `浏览器的 navigate 只开 http(s) 网址，打不开「${url.slice(0, 80)}」。` +
+            "本地文件用 files 手的 read（工作区相对路径）或 glob/grep 找，不要用浏览器打开 file:// 或盘符路径。",
+        };
+      }
+      return navigateReachabilityRefusal(url, opts.tcpProbe === undefined ? {} : { probe: opts.tcpProbe });
     },
 
     subjectParams(action, req, ctx) {
@@ -467,15 +545,22 @@ export function createBrowserHand(
 
     approvalCard(action, req, _ctx, task, verdict) {
       const params = filterBrowserParams(action as BrowserAction, req.params);
+      const raw = (req.params ?? {}) as Record<string, unknown>;
+      const why = typeof raw["why"] === "string" ? raw["why"].trim() : "";
+      // 事由第一行说人话（工人调用里带的 why；没带就退回任务意图），
+      // 操作原文放后面截 200 字做核对（2026-12-09 用户：卡片事由贴参数原文看不懂）。
+      const human = why !== "" ? why : `任务：${String(task.intent ?? "").replace(/\s+/g, " ").trim()}`;
+      const opShow = `${action} ${JSON.stringify(params)}`;
+      const op200 = opShow.length > 200 ? `${opShow.slice(0, 200)}…` : opShow;
       return {
         args: { action, params },
-        title: `浏览器操作需要批准：${action}`,
+        title: `浏览器操作：${human.slice(0, 60)}`,
         detail: {
-          question: `允许这一步吗：${verdict.reason}`,
+          question: `${human}\n操作：${op200}`,
           options: ["同意", "拒绝"],
           detail:
             `${task.intent}\n工具：${kind}/${action}（Playwright MCP ${BROWSER_TOOL_MAP[action as BrowserAction]}）` +
-            `\n地址：${url}\n参数：${JSON.stringify(params).slice(0, 800)}`,
+            `\n地址：${url}\n参数：${JSON.stringify(params).slice(0, 800)}\n允许这一步吗：${verdict.reason}`,
         },
       };
     },

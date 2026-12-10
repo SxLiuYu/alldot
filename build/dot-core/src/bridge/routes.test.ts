@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  appendEvent,
   createApproval,
   createTask,
   getApproval,
@@ -74,6 +75,8 @@ async function startHarness(
     replyFactory?: (db: LedgerDb) => BridgeRouteDeps["reply"];
     /** 仅测试用：替换部署实现，验证 /deploy 的崩溃边界。 */
     deployFn?: BridgeRouteDeps["deployFn"];
+    /** 固定时钟：成本汇总按窗口过滤，测试要把 now 钉住。 */
+    now?: () => Date;
   } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-bridge-routes-"));
@@ -115,6 +118,7 @@ async function startHarness(
     ...(opts.reply === undefined ? {} : { reply: opts.reply }),
     ...(opts.replyFactory === undefined ? {} : { reply: opts.replyFactory(db) }),
     ...(opts.deployFn === undefined ? {} : { deployFn: opts.deployFn }),
+    ...(opts.now === undefined ? {} : { now: opts.now }),
   };
   const handler = createBridgeRouteHandler(deps);
   const server: Server = createServer((req, res) => {
@@ -1064,6 +1068,263 @@ test("GET|POST /data-classes：GET 回读四键、POST 写回校验 + 同进程 
   } finally {
     setDataClasses(undefined);
     rmSync(dir, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+// ── G3：GET /cost/summary（只读成本账本） ─────────────────────────────────
+
+const COST_NOW = new Date("2026-12-09T12:00:00.000Z");
+
+/** 合成本地账本行；时间戳直接写 SQL，不用 recordSpend（它按真实 nowIso 记时间）。 */
+function costTask(
+  db: LedgerDb,
+  input: { intent: string; updated: string; tokens: number; steps: number; spendDay?: string },
+): string {
+  const task = createTask(db, { intent: input.intent, declared: {}, source: "manual", state: "done" });
+  db.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(input.updated, input.updated, task.id);
+  for (let i = 0; i < input.steps; i += 1) {
+    db.prepare(
+      `INSERT INTO steps (id, task_id, seq, plan_version, run_epoch, kind, subject_key, side_effect, status, started_at)
+       VALUES (?, ?, ?, 1, 0, 'tool', ?, 'safe', 'succeeded', ?)`,
+    ).run(`step_${task.id}_${i}`, task.id, i + 1, `subj_${task.id}_${i}`, input.updated);
+  }
+  if (input.tokens > 0) {
+    db.prepare(
+      `INSERT INTO spend_ledger (id, task_id, input_tokens, output_tokens, created_at)
+       VALUES (?, ?, ?, 1, ?)`,
+    ).run(`spend_${task.id}`, task.id, input.tokens - 1, input.spendDay ?? input.updated);
+  }
+  return task.id;
+}
+
+/** harness 默认塞了一单真时间的任务；成本测试里把它挪到窗口外，免得干扰数字。 */
+function parkSeedTask(h: Harness): void {
+  h.db.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(
+    "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", h.taskId,
+  );
+}
+
+test("GET /cost/summary：days 过滤、按天汇总、token/steps 数字、只读不写账", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    const a = costTask(h.db, {
+      intent: "整理季度报表，Bearer abcdefghijklmnop 不要外泄",
+      updated: "2026-12-09T11:00:00Z", tokens: 1200, steps: 3,
+    });
+    const b = costTask(h.db, {
+      intent: "归档截图", updated: "2026-12-08T09:00:00Z", tokens: 300, steps: 1,
+    });
+    costTask(h.db, {
+      intent: "老账", updated: "2026-11-20T09:00:00Z", tokens: 9000, steps: 5,
+    });
+    // 只回答通道的花费（task_id 为 NULL）不能混进任务账本。
+    h.db.prepare(
+      `INSERT INTO spend_ledger (id, task_id, input_tokens, output_tokens, created_at)
+       VALUES ('spend_reply', NULL, 500, 0, '2026-12-09T10:00:00Z')`,
+    ).run();
+
+    const eventsBefore = (h.db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n;
+    const spendsBefore = (h.db.prepare("SELECT COUNT(*) AS n FROM spend_ledger").get() as { n: number }).n;
+
+    const week = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(week.status, 200, JSON.stringify(week.json));
+    assert.equal(week.json.ok, true);
+    assert.equal(week.json.days, 7);
+    assert.equal(week.json.from, "2026-12-02T12:00:00.000Z");
+    assert.equal(week.json.to, "2026-12-09T12:00:00.000Z");
+    assert.equal(week.json.total_tasks, 2);
+    assert.equal(week.json.truncated, false);
+    assert.deepEqual(week.json.daily, [
+      { date: "2026-12-08", tokens: 300, tasks: 1 },
+      { date: "2026-12-09", tokens: 1200, tasks: 1 },
+    ]);
+    assert.deepEqual(
+      (week.json.tasks as Array<Record<string, any>>).map((t) => [t.id, t.tokens, t.steps]),
+      [[a, 1200, 3], [b, 300, 1]],
+      "token 降序，token 从 spend_ledger、步数从 steps 数",
+    );
+    const rowA = (week.json.tasks as Array<Record<string, any>>).find((t) => t.id === a);
+    assert.ok(rowA, "7 天窗口应包含任务 a");
+    assert.equal(rowA.state, "done");
+    assert.equal(rowA.started_at, "2026-12-09T11:00:00Z");
+    assert.equal(rowA.updated_at, "2026-12-09T11:00:00Z");
+    assert.ok(rowA.intent.includes("整理季度报表"));
+    assert.equal(rowA.intent.includes("abcdefghijklmnop"), false, "intent 摘要不带凭据");
+    assert.equal(week.json.tasks.some((t: { id: string }) => t.id === "spend_reply"), false);
+
+    const day = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=1`);
+    assert.equal(day.status, 200);
+    assert.equal(day.json.total_tasks, 1, "1 天窗口把 12-08 的任务挡在外面");
+    assert.deepEqual(day.json.daily, [{ date: "2026-12-09", tokens: 1200, tasks: 1 }]);
+
+    const quarter = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=90`);
+    assert.equal(quarter.status, 200);
+    assert.equal(quarter.json.total_tasks, 3, "90 天窗口要包含 11-20 的旧账");
+    assert.ok(
+      (quarter.json.daily as Array<{ date: string; tokens: number }>).some(
+        (d) => d.date === "2026-11-20" && d.tokens === 9000,
+      ),
+    );
+    assert.equal(
+      (quarter.json.tasks as Array<Record<string, any>>).some((t) => t.tokens === 500),
+      false,
+      "task_id 为 NULL 的 reply 花费不进汇总",
+    );
+
+    assert.equal((h.db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n, eventsBefore);
+    assert.equal((h.db.prepare("SELECT COUNT(*) AS n FROM spend_ledger").get() as { n: number }).n, spendsBefore);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /cost/summary：按 token 降序、最多 200 行、total_tasks 报截断前总数", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    for (let i = 1; i <= 205; i += 1) {
+      costTask(h.db, {
+        intent: `任务${i}`, updated: "2026-12-09T10:00:00Z", tokens: i, steps: 1,
+      });
+    }
+    const res = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary`);
+    assert.equal(res.status, 200);
+    assert.equal(res.json.days, 7, "不带 days 默认 7");
+    assert.equal(res.json.total_tasks, 205);
+    assert.equal(res.json.truncated, true);
+    assert.equal((res.json.tasks as unknown[]).length, 200);
+    const tokens = (res.json.tasks as Array<{ tokens: number }>).map((t) => t.tokens);
+    assert.equal(tokens[0], 205);
+    assert.equal(tokens[199], 6);
+    assert.equal(tokens.every((n, i) => i === 0 || tokens[i - 1] >= n), true, "必须按 token 降序");
+
+    const clamped = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=91`);
+    assert.equal(clamped.status, 200);
+    assert.equal(clamped.json.days, 90, "days 超过 90 夹到 90");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /cost/summary：未带 token 401；POST 405；intent 截 80 字", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    const noToken = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`, undefined, null);
+    assert.equal(noToken.status, 401);
+    assert.equal(noToken.json.error, "unauthorized");
+
+    const wrongToken = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary`, undefined, "wrong");
+    assert.equal(wrongToken.status, 401);
+
+    const post = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/cost/summary`, {}, TOKEN);
+    assert.equal(post.status, 405);
+
+    const badDays = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=abc`);
+    assert.equal(badDays.status, 400);
+    assert.equal(badDays.json.error, "bad_days");
+    const zeroDays = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=0`);
+    assert.equal(zeroDays.status, 400);
+
+    costTask(h.db, {
+      intent: `邮件正文很长很长：${"内容".repeat(100)}`,
+      updated: "2026-12-09T11:00:00Z", tokens: 10, steps: 2,
+    });
+    const ok = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(ok.status, 200);
+    const intent = (ok.json.tasks as Array<{ intent: string }>)[0]?.intent ?? "";
+    assert.equal(intent.length, 80, "intent 摘要只留 80 字");
+    assert.equal(intent.includes("内容".repeat(100)), false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /cost/summary：明细带脱敏后的 conclusion；没有结论就空串（G4「结论上卡」的数据源）", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    const withCon = costTask(h.db, { intent: "出一份周报", updated: "2026-12-09T11:00:00Z", tokens: 10, steps: 1 });
+    appendEvent(h.db, {
+      task_id: withCon,
+      type: "worker_conclusion",
+      payload: { text: `周报写好了，过程里用过 Bearer abcdefghijklmnop。${"结论正文".repeat(80)}` },
+    });
+    const without = costTask(h.db, { intent: "没写结论的任务", updated: "2026-12-09T10:00:00Z", tokens: 5, steps: 1 });
+
+    const ok = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(ok.status, 200);
+    const rows = ok.json.tasks as Array<Record<string, any>>;
+    const a = rows.find((t) => t.id === withCon);
+    const b = rows.find((t) => t.id === without);
+    assert.ok(a && b);
+    assert.ok(String(a.conclusion).startsWith("周报写好了"), String(a.conclusion).slice(0, 40));
+    assert.equal(String(a.conclusion).includes("abcdefghijklmnop"), false, "结论过脱敏");
+    assert.ok(String(a.conclusion).length <= 260, `结论截 260 字，实际 ${String(a.conclusion).length}`);
+    assert.equal(b.conclusion, "", "没结论回空串，不编");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /cost/summary：每一行都算结论（不再只给前 20 行，2026-12-09 第 3 轮复核 blocking）", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    for (let i = 1; i <= 25; i += 1) {
+      const id = costTask(h.db, {
+        intent: `任务${i}`, updated: "2026-12-09T10:00:00Z", tokens: i, steps: 1,
+      });
+      appendEvent(h.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论${i}` } });
+    }
+    const ok = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(ok.status, 200);
+    const rows = ok.json.tasks as Array<Record<string, any>>;
+    assert.equal(rows.length, 25);
+    assert.deepEqual(
+      rows.map((t) => t.tokens),
+      Array.from({ length: 25 }, (_, i) => 25 - i),
+      "token 降序不变",
+    );
+    // 页面按 updated_at 从这 200 行里取最近 6 条，所以「排在第 21 行以后」的任务也必须有结论。
+    assert.equal(
+      rows.filter((t) => String(t.conclusion) !== "").length,
+      25,
+      "25 行全部带 conclusion",
+    );
+    for (let i = 0; i < 25; i += 1) {
+      assert.equal(rows[i].conclusion, `结论${25 - i}`, `第 ${i + 1} 行要有结论`);
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("GET /cost/summary：子任务不进单数与明细，花费照算进 token（复核 N4）", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    const parent = costTask(h.db, { intent: "父任务", updated: "2026-12-09T10:00:00Z", tokens: 100, steps: 1 });
+    const child = costTask(h.db, { intent: "delegate 子任务", updated: "2026-12-09T10:30:00Z", tokens: 900, steps: 1 });
+    h.db.prepare("UPDATE tasks SET parent_id = ?, source = 'delegate' WHERE id = ?").run(parent, child);
+
+    const ok = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.total_tasks, 1, "单数只算顶层任务");
+    assert.deepEqual(
+      (ok.json.tasks as Array<{ id: string }>).map((t) => t.id),
+      [parent],
+      "明细里不冒子任务",
+    );
+    const day = (ok.json.daily as Array<{ date: string; tokens: number; tasks: number }>).find(
+      (d) => d.date === "2026-12-09",
+    );
+    assert.ok(day);
+    assert.equal(day.tokens, 1000, "token 是真花的钱，含子任务");
+    assert.equal(day.tasks, 1, "daily.tasks 也只算顶层");
+  } finally {
     await h.cleanup();
   }
 });

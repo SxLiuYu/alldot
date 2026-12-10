@@ -468,6 +468,64 @@ test("打转分类：list 与 mkdir 两种动作都能停下，第 2 次起不�
   }
 });
 
+test("同错连击：同一个错误码连续 5 次 → 停下问人，不烧满步数（2026-12-09）", async () => {
+  // 账本 task_42790111e8abc3b4d76f0890：outside_root 连踩 13 次、bad_path 10 次，
+  // 58 次模型调用 / 35 万 input token 后由人取消。seenCalls 只认参数完全一样，
+  // 换着路径重试挡不住，所以按错误码记连击。
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "怎么试都越界", state: "running" });
+    let calls = 0;
+    const fakeHand = {
+      name: "desktop",
+      description: "假电脑手（永远报越界）",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" } } },
+      async run() {
+        calls += 1;
+        return {
+          ok: false,
+          code: "failed" as const,
+          text: `路径在工作区外：D:/x${calls}`,
+          errorCode: "outside_root",
+          taskId,
+          stepId: null,
+          approvalId: null,
+          tier: 1,
+          rule: "test.outside",
+          sideEffect: null,
+          resultRef: null,
+        } as never;
+      },
+    };
+    const turns = Array.from({ length: 8 }, (_, i) => ({
+      text: `第 ${i + 1} 次`,
+      toolCalls: [
+        { id: `c${i + 1}`, name: "desktop", arguments: JSON.stringify({ action: "status", params: { path: `D:/x${i + 1}` } }) },
+      ],
+    }));
+    const { complete, seen } = scripted(turns);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeHand as never],
+      maxSteps: 20,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "试" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "error");
+    assert.match(result.error ?? "", /\[needs-input\]/, "落 [needs-input] → settle 判 paused 等人，不判 failed");
+    assert.match(result.error ?? "", /同一个错误连续 5 次/);
+    assert.match(result.error ?? "", /outside_root/, "原因里要带码名，人一眼知道是什么错");
+    assert.equal(calls, 5, "第 5 次失败后直接停手，第 6 次不再执行");
+    assert.equal(seen.length, 5, "也只问了 5 轮模型（maxSteps 给的是 20）");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("打转分类：一次工具都没调过的自述打转单独命名，跟严格打转不混", async () => {
   // 账本 7 条自述打转里 3 条明说「一次工具都没调用过」（2026-12-07 逐条核对原话）。
   // 这类跟「同一个动作重复 REPEAT_LIMIT 次」是两种病，文案必须能分开。
@@ -711,13 +769,14 @@ test("本机工人：每轮 usage 经 onUsage 交出去（预算八成的分子�
   }
 });
 
-test("本机工人：预算闸——第一轮 usage 把 spent 推过预算后只调一次 complete、工具 0 次", async () => {
+test("本机工人：越过预算不再停手——照旧发模型请求、照旧执行工具（2026-12-09 不设预算）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db.db, { intent: "列一下", state: "running", budget_tokens: 100 });
     let calls = 0;
     const complete: ModelComplete = async () => {
       calls += 1;
+      if (calls >= 2) return { text: "做完了", toolCalls: [] };
       return {
         text: "",
         toolCalls: [{ id: `c${calls}`, name: "practice", arguments: JSON.stringify({ action: "list", path: "" }) }],
@@ -740,11 +799,10 @@ test("本机工人：预算闸——第一轮 usage 把 spent 推过预算后只
     });
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
-    assert.equal(result.status, "error");
-    assert.match(String(result.error), /停止本轮/);
-    assert.equal(calls, 1, "越过预算后不再发第二轮模型请求");
-    assert.equal(listSteps(f.db.db, taskId).length, 0, "工具一次都不执行");
-    assert.equal(getTask(f.db.db, taskId)?.state, "paused");
+    assert.notEqual(result.status, "error", `越过预算不该停手：${result.error ?? ""}`);
+    assert.ok(calls >= 2, `模型请求要继续发，实际 ${calls} 次`);
+    assert.equal(listSteps(f.db.db, taskId).length, 1, "工具照旧执行");
+    assert.equal(getTask(f.db.db, taskId)?.state, "running", "任务不许被预算暂停");
   } finally {
     f.cleanup();
   }
@@ -780,7 +838,7 @@ test("本机工人：状态闸——fake complete 第一轮把任务置 paused �
   }
 });
 
-test("本机工人：进入循环前 spent_tokens 已 >= budget（resume 重排）→ complete 0 次", async () => {
+test("本机工人：进入循环前 spent 已 >= budget（resume 重排）→ 照样跑（2026-12-09 不设预算）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db.db, { intent: "列一下", state: "running", budget_tokens: 10 });
@@ -799,15 +857,14 @@ test("本机工人：进入循环前 spent_tokens 已 >= budget（resume 重排�
     });
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
-    assert.equal(result.status, "error");
-    assert.match(String(result.error), /停止本轮/);
-    assert.equal(calls, 0, "预算闸在循环头就拦住，一次模型请求都不发");
+    assert.notEqual(result.status, "error", `超预算不该拦住 resume：${result.error ?? ""}`);
+    assert.ok(calls >= 1, "循环头不拦，模型请求照发");
   } finally {
     f.cleanup();
   }
 });
 
-test("本机工人：compactHistoryOnce 与 wrapUp 入口在超预算时不发模型请求", async () => {
+test("本机工人：compactHistoryOnce 与 wrapUp 入口在超预算时照样发模型请求（2026-12-09）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db.db, { intent: "列一下", state: "running", budget_tokens: 10 });
@@ -824,26 +881,20 @@ test("本机工人：compactHistoryOnce 与 wrapUp 入口在超预算时不发�
       handDeps: { judge: ALLOW_JUDGE },
       maxSteps: 5,
     });
-    // compact/wrapUp 都只在 runLoop 内被调用，而循环头已拦住；
-    // 这里直接验证整轮下来模型一次都没被调用，覆盖两个入口的闸。
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
-    assert.equal(result.status, "error");
-    assert.equal(calls, 0, "compact 与 wrapUp 的入口闸都不发模型请求");
+    assert.notEqual(result.status, "error", `超预算不该拦住收尾：${result.error ?? ""}`);
+    assert.ok(calls >= 1, "compact 与 wrapUp 的入口都不再被预算拦");
   } finally {
     f.cleanup();
   }
 });
 
-test("本机工人：任务没声明预算时用 config.budget.tokens 兜底，超了照样停（2026-12-08）", async () => {
+test("本机工人：任务没声明预算时不再用 config.budget.tokens 兜底停手（2026-12-09）", async () => {
   const f = fixture();
   try {
-    // 账本 269 个任务 budget_tokens 全是 NULL，这道闸以前从没触发过。
-    // 现在没声明预算的任务按 config.budget.tokens 兜底。
     f.config.budget.tokens = 500;
     const taskId = createTask(f.db.db, { intent: "列一下", state: "running" });
-    // 测试替身 createTask 用 `?? 2_000_000` 兜底，传 null 也会被填成 200 万；
-    // 真账本里没声明预算的任务是 NULL（269 个全 NULL），这里直接改回去。
     f.db.db.prepare("UPDATE tasks SET budget_tokens = NULL WHERE id = ?").run(taskId);
     recordSpend(f.db.db, { task_id: taskId, id: "fallback-spend", input_tokens: 600, output_tokens: 0 });
     let calls = 0;
@@ -860,10 +911,8 @@ test("本机工人：任务没声明预算时用 config.budget.tokens 兜底，�
     });
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
-    assert.equal(result.status, "error");
-    assert.match(String(result.error), /停止本轮/);
-    assert.match(String(result.error), /配置兜底/, "报错要说清是兜底值，不是任务自己声明的");
-    assert.equal(calls, 0, "兜底闸在循环头就拦住，一次模型请求都不发");
+    assert.notEqual(result.status, "error", `兜底预算也不该拦：${result.error ?? ""}`);
+    assert.ok(calls >= 1, "模型请求照发");
   } finally {
     f.cleanup();
   }
@@ -891,8 +940,9 @@ test("本机工人：显式声明预算的任务不受兜底值影响（声明 1
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
     // 声明 1000、已花 600，没超；兜底 500 更小但不该拿来判这个任务。
     assert.notEqual(result.status, "error", `声明预算的任务不该被兜底值拦：${result.error ?? ""}`);
-    // 模型说「做完了」不调工具 → 收工守门打回 2 次 → 第 3 次放行，所以是 3 次不是 1 次。
-    assert.equal(calls, 3, "模型被调了 3 次（收工守门打回 2 次后放行）");
+    // 模型说「做完了」不调工具：「列一下」没声明交付物，零动手守门不再打回
+    //（2026-12-09 审查：打回要接 intentExpectsDeliverable），一次收工过，所以是 1 次不是 3 次。
+    assert.equal(calls, 1, "回复型任务零动手一次收工过，不打回");
   } finally {
     f.cleanup();
   }
@@ -1299,14 +1349,12 @@ test("零动手收工守门：一句「做完了」但没动手 → 打回，真
   }
 });
 
-test("零动手收工守门：纯问答任务打回两次后放行，不无限转", async () => {
+test("零动手收工守门：纯问答/回复型任务零动手直接放行，不催写（2026-12-09 审查）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db.db, { intent: "1+1 等于几", state: "running" });
     const { complete, seen } = scripted([
       { text: "答案是 2。", toolCalls: [] },
-      { text: "确实是纯问答，无需动手：答案是 2。", toolCalls: [] },
-      { text: "无需动手，最终答案：2。", toolCalls: [] },
     ]);
     const rt = createLocalWorkerRuntime({
       db: f.db.db,
@@ -1316,6 +1364,38 @@ test("零动手收工守门：纯问答任务打回两次后放行，不无限�
       maxSteps: 6,
     });
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "1+1 等于几" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    // 回复型任务凭已有知识作答是正常收工：以前会被催两次「写文件用 files…」，
+    // 与「不写文件」冲突，也算打断（2026-12-09 审查）。
+    assert.equal(seen.length, 1, `零动手一次收工直接放行，实际 ${seen.length} 次`);
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_action'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "回复型任务不该有零动手打回");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("零动手收工守门：交付型任务打回两次后放行，不无限转", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "在练习夹写一个说明文件", state: "running" });
+    const { complete, seen } = scripted([
+      { text: "做完了。", toolCalls: [] },
+      { text: "还是不需要动手：做完了。", toolCalls: [] },
+      { text: "最终：做完了。", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "写一个说明文件" });
     const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
 
     assert.equal(result.status, "ok", String(result.error ?? ""));
@@ -1532,6 +1612,210 @@ test("全读不写守门：纯分析意图零写入照旧放行，不打回", as
       .prepare("SELECT type FROM events WHERE task_id = ? AND type LIKE 'worker_pushback%'")
       .all(taskId) as Array<{ type: string }>;
     assert.equal(events.length, 0, "不该有任何打回事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("进度提醒不催写：「直接回复，不写文件」的任务全程不收到落盘/交付检查（2026-12-09 真机 task_44f5b0f1…）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, {
+      intent: "只列主题、日期、发件人汇总成一段中文清单直接回复，不写文件",
+      state: "running",
+    });
+    const fakeHand = {
+      name: "files",
+      description: "只读假手",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run() {
+        return {
+          ok: true, code: "ok" as const, text: "（读到的邮件行…）", taskId, stepId: null, approvalId: null,
+          tier: 1, rule: "test.allow", sideEffect: "safe", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    // 3 步只读 + 收工：第 3 步（60%）过提醒点，全程零写入。
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "m1" }) }] },
+      { text: "", toolCalls: [{ id: "r2", name: "files", arguments: JSON.stringify({ action: "read", path: "m2" }) }] },
+      { text: "", toolCalls: [{ id: "r3", name: "files", arguments: JSON.stringify({ action: "read", path: "m3" }) }] },
+      { text: "清单：……直接回复如下", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeHand as never],
+      maxSteps: 5,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列清单" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 4, `3 读 + 收工共 4 次模型调用，不被提醒/打回打断：实际 ${seen.length}`);
+    const nudge = String(seen[2]?.lastUser ?? "");
+    assert.match(nudge, /进度提醒/, "60% 处应有提醒");
+    assert.match(nudge, /结论/, "回复型任务的提醒是「够了就给结论」");
+    assert.doesNotMatch(nudge, /落盘/, "声明「不写文件」的任务不许出现催写落盘");
+    assert.doesNotMatch(nudge, /files 的 write/);
+    for (const s of seen) {
+      assert.doesNotMatch(String(s.lastUser ?? ""), /交付检查/, "全程不许有交付检查打回");
+    }
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type LIKE 'worker_pushback%'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "「直接回复不写文件」的任务不许有打回事件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("交付检查结构条件：没声明工作区/路径、意图不带扩展名的清单类任务零写入不打回（2026-12-09）", async () => {
+  const f = fixture();
+  try {
+    // intentExpectsDeliverable 为真（整理+清单），但 declared 为空、意图无扩展名：
+    // 交付物没处可落，打回只会逼工人乱写/自辩，跳过。
+    const taskId = createTask(f.db.db, { intent: "整理一份本周要点清单说明现状", state: "running" });
+    const fakeFiles = {
+      name: "files",
+      description: "只读假手",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run() {
+        return {
+          ok: true, code: "ok" as const, text: "（读到的内容…）", taskId, stepId: null, approvalId: null,
+          tier: 1, rule: "test.allow", sideEffect: "safe", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "a.txt" }) }] },
+      { text: "清单：一、二、三", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeFiles as never],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "整理清单" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 2, `结构证据不足不打回，一次收工过：实际 ${seen.length} 次`);
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'worker_pushback_no_write'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "没声明落点/扩展名就不许打回");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("进度提醒不催写：「不需要写文件」变体也不收落盘提醒（2026-12-09 审查真函数实跑四句式）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "不需要写文件，汇总成清单回复", state: "running" });
+    const fakeHand = {
+      name: "files",
+      description: "只读假手",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run() {
+        return {
+          ok: true, code: "ok" as const, text: "（读到的行…）", taskId, stepId: null, approvalId: null,
+          tier: 1, rule: "test.allow", sideEffect: "safe", resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "files", arguments: JSON.stringify({ action: "read", path: "m1" }) }] },
+      { text: "", toolCalls: [{ id: "r2", name: "files", arguments: JSON.stringify({ action: "read", path: "m2" }) }] },
+      { text: "清单：一、二", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeHand as never],
+      maxSteps: 5,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "汇总清单" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 3, `2 读 + 收工不被打断：实际 ${seen.length} 次`);
+    const nudge = String(seen[2]?.lastUser ?? "");
+    assert.match(nudge, /进度提醒/);
+    assert.doesNotMatch(nudge, /落盘/, "「不需要写文件」不许出现催写落盘");
+    assert.doesNotMatch(nudge, /files 的 write/);
+    const events = f.db.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type LIKE 'worker_pushback%'")
+      .all(taskId) as Array<{ type: string }>;
+    assert.equal(events.length, 0, "否定式变体任务也不许有打回");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("上步结果不可恢复的重做在工人链路里可达：需重做 → 同参再调真执行（2026-12-09 审查）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "读资料后直接回复，不写文件", state: "running" });
+    writeFileSync(join(f.practiceRoot, "src0.txt"), "重做内容行", "utf8");
+
+    // 第 1 轮（epoch 0）：正常读一次，账本留 succeeded 步骤 + 结果 artifact
+    const rt1 = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: scripted([
+        { text: "", toolCalls: [{ id: "r1", name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }] },
+        { text: "答复", toolCalls: [] },
+      ]).complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 5,
+    });
+    const run1 = await rt1.run({ sessionKey: `task:${taskId}`, message: "读资料" });
+    assert.equal((await rt1.waitForRun({ runId: run1.runId, timeoutMs: 5000 })).status, "ok");
+    const steps = listSteps(f.db.db, taskId).filter((s) => s.status === "succeeded" && s.result_ref !== null);
+    assert.ok(steps.length >= 1, "第 1 轮要留下带结果的步骤");
+    // 结果 artifact 被回收：上步结果不可恢复
+    f.db.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(steps[0]!.result_ref ?? "");
+    f.db.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+
+    // 第 2 轮（epoch 1）：同参第一次回「需重做」，第二次必须真执行——
+    // 审查实测的坑：重复拦截（repeat>=2）会把重做吃成「这一步没有重复执行…结果没变」。
+    const toolTexts: string[] = [];
+    let turn = 0;
+    const complete: ModelComplete = async ({ messages }) => {
+      turn += 1;
+      const lastTool = [...messages].reverse().find((m) => m.role === "tool");
+      if (lastTool !== undefined) toolTexts.push(String(lastTool.content ?? ""));
+      if (turn <= 2) {
+        return {
+          text: "",
+          toolCalls: [{ id: `t${turn}`, name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }],
+        };
+      }
+      return { text: "答复：看到了", toolCalls: [] };
+    };
+    const rt2 = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 5,
+    });
+    const run2 = await rt2.run({ sessionKey: `task:${taskId}`, message: "继续" });
+    const res2 = await rt2.waitForRun({ runId: run2.runId, timeoutMs: 5000 });
+    assert.equal(res2.status, "ok", String(res2.error ?? ""));
+    assert.match(toolTexts[0] ?? "", /上步结果不可恢复，需重做/, "第一次同参：明说需重做");
+    assert.doesNotMatch(toolTexts[0] ?? "", /结果没变/);
+    assert.match(toolTexts[1] ?? "", /重做内容行/, "第二次同参：工人照做，真执行拿回正文");
+    assert.doesNotMatch(toolTexts[1] ?? "", /这一步没有重复执行/, "重复拦截不许吃掉重做");
   } finally {
     f.cleanup();
   }
@@ -1794,6 +2078,20 @@ test("意图判定：纯分析提到 .ts 不算要交付物，写文档才算（
   assert.equal(intentExpectsDeliverable("不要写代码，只分析 src/a.py"), false);
   assert.equal(intentExpectsDeliverable("写一份 docs/report.md"), true);
   assert.equal(intentExpectsDeliverable("分析 judge.ts 并写一份 docs/report.md"), true);
+  // 2026-12-09 真机 task_44f5b0f1…：「不写文件」曾被「写+文件」正则自己匹配成要交付物。
+  assert.equal(intentExpectsDeliverable("只列主题、日期、发件人汇总成一段中文清单直接回复，不写文件"), false);
+  assert.equal(intentExpectsDeliverable("不要写文件，只回答问题"), false);
+  assert.equal(intentExpectsDeliverable("检查日历后直接回复结果，不写文件"), false);
+  // 2026-12-09 审查：否定式虚词变体必须全接住（真函数实跑原句）。
+  assert.equal(intentExpectsDeliverable("不需要写文件，汇总成清单回复"), false);
+  assert.equal(intentExpectsDeliverable("无需写文件，只在回复里给结果"), false);
+  assert.equal(intentExpectsDeliverable("不必写文件，直接给答案"), false);
+  assert.equal(intentExpectsDeliverable("别写文件，只回答"), false);
+  // 2026-12-09 审查：「直接回复」不许翻掉真写文件任务（方向反了会拿「没让你写文件」催它）。
+  assert.equal(intentExpectsDeliverable("把结果写到 docs/report.md 后直接回复我路径"), true);
+  // 否定式不许误伤「别忘了写/不要忘了写」——那是要写。
+  assert.equal(intentExpectsDeliverable("别忘了写文件"), true);
+  assert.equal(intentExpectsDeliverable("不要忘了写文件"), true);
 });
 
 test("步数过半催收工：纯分析任务一直只读 → 提醒够用就给结论，不催写文件", async () => {
@@ -2955,7 +3253,21 @@ test("本机工人：取消退出时不把 timeout 检查点改成 failed 或删
       resumeCount: 3,
     });
 
-    const { complete } = scripted([{ text: "正在做", toolCalls: [] }]);
+    // 先用一个工具调用把循环撑到第 2 轮再收工：取消只在每轮循环开头被观测
+    //（local-worker.ts:2181），纯文字单轮的 run 会在 cancel 落地前就 ok 收口并清掉检查点
+    //（2026-12-09 审查后零动手守门不再打回，单轮就能收）。「没有这个工具」的调用
+    // 不动手、不落真步骤结果，只把循环推进到下一轮的取消检查点，测试不再依赖打回撑轮次。
+    let releaseFirst: () => void = () => {};
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let modelTurn = 0;
+    const complete: ModelComplete = async () => {
+      modelTurn += 1;
+      if (modelTurn === 1) {
+        await firstGate;
+        return { text: "", toolCalls: [{ id: "x1", name: "no_such_tool", arguments: "{}" }] };
+      }
+      return { text: "正在做", toolCalls: [] };
+    };
     const rt = createLocalWorkerRuntime({
       db: f.db.db,
       config: f.config,
@@ -2965,6 +3277,7 @@ test("本机工人：取消退出时不把 timeout 检查点改成 failed 或删
     });
     const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "做" });
     rt.cancel({ runId });
+    releaseFirst();
     await rt.waitForRun({ runId, timeoutMs: 5000 });
 
     const path = join(cpDir, `${taskId}.json`);
@@ -3033,13 +3346,26 @@ test("长程任务断点续跑：超时写盘→注入恢复提示词→用户�
     ltMgr.checkpoint(taskId, {
       status: "timeout", stage: "等用户", lastError: "工人会话超时", resumeCount: 3,
     });
-    const { complete: failComplete } = scripted([{ text: "正在做", toolCalls: [] }]);
+    // 同 test 81：工具调用撑到第 2 轮的取消检查点（local-worker.ts:2181），
+    // 不再靠零动手打回撑轮次，cancel 落地确定性生效。
+    let releaseFail: () => void = () => {};
+    const failGate = new Promise<void>((resolve) => { releaseFail = resolve; });
+    let failTurn = 0;
+    const failComplete: ModelComplete = async () => {
+      failTurn += 1;
+      if (failTurn === 1) {
+        await failGate;
+        return { text: "", toolCalls: [{ id: "x2", name: "no_such_tool", arguments: "{}" }] };
+      }
+      return { text: "正在做", toolCalls: [] };
+    };
     const rt2 = createLocalWorkerRuntime({
       db: f.db.db, config: f.config, complete: failComplete,
       handDeps: { judge: ALLOW_JUDGE }, maxSteps: 5,
     });
     const { runId: runId2 } = await rt2.run({ sessionKey: `task:${taskId}`, message: "做" });
     rt2.cancel({ runId: runId2 });
+    releaseFail();
     await rt2.waitForRun({ runId: runId2, timeoutMs: 5000 });
 
     cp = JSON.parse(readFileSync(path, "utf8")) as TaskCheckpoint;

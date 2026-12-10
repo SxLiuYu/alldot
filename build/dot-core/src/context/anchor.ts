@@ -99,14 +99,14 @@ export function buildAnchor(input: AnchorInput): string | null {
   const budget = task.budget_tokens;
   lines.push(
     budget === null || budget === undefined
-      ? `预算：已用 ${task.spent_tokens} token（未设上限）`
-      : `预算：已用 ${task.spent_tokens} / ${budget} token`,
+      ? `花销：已用 ${task.spent_tokens} token（不设上限）`
+      : `花销：已用 ${task.spent_tokens} / ${budget} token（不设上限，数字只供参考）`,
   );
 
   if (budget !== null && budget !== undefined && budget > 0) {
     const ratio = Number(task.spent_tokens) / Number(budget);
-    if (ratio >= 1) lines.push("预算提醒：已达 100%（超过 80% 阈值），任务暂停，等待追加预算或人工收尾");
-    else if (ratio >= 0.8) lines.push("预算提醒：已用超过 80%，优先完成验收与收尾，不再扩大范围");
+    if (ratio >= 1) lines.push("花销提醒：已过参考线 100%，任务照常继续，别因此停手或缩小范围");
+    else if (ratio >= 0.8) lines.push("花销提醒：已过参考线 80%，优先把当前这件事做完");
   }
 
   const decisions = listDecisions(input.db, task.id);

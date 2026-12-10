@@ -497,6 +497,44 @@ test("崩溃恢复跳过重做时，把上次读到的正文带回去（否则�
   }
 });
 
+test("上步结果不可恢复：明说「需重做」，重新调用真执行，不给假占位（2026-12-09）", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    writeFileSync(join(f.workspace, "内容.txt"), "第一行内容", "utf8");
+
+    const first = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "read", path: "内容.txt" },
+    );
+    assert.equal(first.ok, true, first.text);
+    assert.ok(first.resultRef);
+    // 结果 artifact 被回收：上步结果不可恢复
+    f.db.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(first.resultRef ?? "");
+
+    f.db.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const again = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "read", path: "内容.txt" },
+    );
+    assert.equal(again.ok, true);
+    assert.match(again.text, /上步结果不可恢复，需重做/, "要明说实话让工人重做，不能给假占位");
+    assert.doesNotMatch(again.text, /结果同上一次/);
+    assert.doesNotMatch(again.text, /不用再查/);
+
+    // 工人照「需重做」重新调用：这次真执行，拿回真实正文
+    const third = await runFilesHand(
+      { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot },
+      { taskId, action: "read", path: "内容.txt" },
+    );
+    assert.equal(third.ok, true, third.text);
+    assert.match(third.text, /第一行内容/, "重做要真执行，不是再喊一遍需重做");
+    assert.doesNotMatch(third.text, /没有重做/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("工作区文件手：工作区根就是 .allbot/dot 时任何操作都拒（DOT_TREE_RE 根检查）", async () => {
   const f = fixture();
   try {
@@ -511,6 +549,88 @@ test("工作区文件手：工作区根就是 .allbot/dot 时任何操作都拒�
     assert.equal(out.ok, false);
     assert.equal(out.code, "bad_action");
     assert.match(out.text, /不许通过 files 读改 dot 自己的凭据\/配置目录/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ── 游标写回的两道约束（2026-12-10 审查）──────────────────────────────────
+
+test("游标写回（watch-cursor.json）只许在最后一个里程碑：中途里程碑写直接拒", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    const db = f.db.db;
+    for (const [id, seq] of [["ms_a", 1], ["ms_b", 2]] as const) {
+      db.prepare(
+        "INSERT INTO milestones (id, task_id, seq, title, done_when, summary, state, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      ).run(id, taskId, seq, `里程碑${seq}`, "", "", seq === 1 ? "active" : "pending", new Date().toISOString());
+    }
+    db.prepare("UPDATE tasks SET milestone_id = ? WHERE id = ?").run("ms_a", taskId);
+
+    const deps = { db, config: f.config, snapshotsRoot: f.snapshotsRoot };
+    const mid = await runFilesHand(deps, {
+      taskId,
+      action: "write",
+      path: "watch-cursor.json",
+      content: '{"wecom_last_time":"2026-12-10T03:30:00.000Z"}',
+      overwrite: true,
+    });
+    assert.equal(mid.ok, false);
+    assert.match(mid.text, /最后一个里程碑/);
+
+    db.prepare("UPDATE tasks SET milestone_id = ? WHERE id = ?").run("ms_b", taskId);
+    const last = await runFilesHand(deps, {
+      taskId,
+      action: "write",
+      path: "watch-cursor.json",
+      content: '{"wecom_last_time":"2026-12-10T03:30:00.000Z"}',
+      overwrite: true,
+    });
+    assert.equal(last.ok, true, last.text);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("崩溃恢复（run_epoch>0）：改内容后的纠正写不算同一步，照常执行；同内容仍不重做", async () => {
+  const f = fixture();
+  try {
+    const taskId = taskWithWorkspace(f, f.workspace);
+    f.db.db.prepare("UPDATE tasks SET run_epoch = 1 WHERE id = ?").run(taskId);
+    const deps = { db: f.db.db, config: f.config, snapshotsRoot: f.snapshotsRoot };
+
+    const first = await runFilesHand(deps, {
+      taskId,
+      action: "write",
+      path: "watch-cursor.json",
+      content: '{"wecom_last_time":"2026-12-10T03:30:00.000Z"}',
+      overwrite: true,
+    });
+    assert.equal(first.ok, true, first.text);
+
+    const fix = await runFilesHand(deps, {
+      taskId,
+      action: "write",
+      path: "watch-cursor.json",
+      content: '{"wecom_last_time":"2026-12-10T02:45:00.000Z"}',
+      overwrite: true,
+    });
+    assert.equal(fix.ok, true, fix.text);
+    assert.doesNotMatch(fix.text, /没有重做/);
+
+    const same = await runFilesHand(deps, {
+      taskId,
+      action: "write",
+      path: "watch-cursor.json",
+      content: '{"wecom_last_time":"2026-12-10T02:45:00.000Z"}',
+      overwrite: true,
+    });
+    assert.match(same.text, /已经成功过|没有重做/);
+
+    const steps = listSteps(f.db.db, taskId);
+    assert.equal(steps.filter((s) => s.status === "succeeded").length, 2, "纠正写要真正执行");
+    assert.equal(steps.filter((s) => s.status === "skipped").length, 1, "同内容重发才记 skipped");
   } finally {
     f.cleanup();
   }

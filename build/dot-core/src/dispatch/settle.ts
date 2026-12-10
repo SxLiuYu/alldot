@@ -133,6 +133,36 @@ function failedCodeOf(error: string | null): string | null {
   return hit === null ? null : hit[1] ?? null;
 }
 
+/**
+ * 「读不到数据」的只读失败码：连接/取数超时或被拒，活没干成是因为没拿到数据。
+ * 典型是 email 手只读的 timeout / imap_*（2026-12-09 真机：亿邮限流后 helper 被
+ * 20 秒砍掉，6 步只读全挂）。它们按良性不判死任务，但见 firstReadDataFailureError。
+ */
+const READ_DATA_CODES = new Set([
+  "timeout",
+  "imap_connect_failed",
+  "imap_search_failed",
+  "imap_fetch_failed",
+  "imap_timeout",
+  "imap_io_error",
+  "imap_busy",
+]);
+
+/**
+ * 最早一条「读不到数据」的只读失败步的 error 原文（截断前）；没有返回 null。
+ * 只看 side_effect=safe 且错误码在 READ_DATA_CODES 里的失败步。
+ */
+function firstReadDataFailureError(db: LedgerDb, taskId: string): string | null {
+  for (const step of listSteps(db, taskId)) {
+    if (step.status !== "failed" || step.side_effect !== "safe") continue;
+    const code = failedCodeOf(step.error ?? null);
+    if (code === null || !READ_DATA_CODES.has(code)) continue;
+    const error = (step.error ?? "").trim();
+    if (error !== "") return error;
+  }
+  return null;
+}
+
 function countFatalFailures(db: LedgerDb, taskId: string): { fatal: number; benign: number } {
   let fatal = 0;
   let benign = 0;
@@ -194,6 +224,15 @@ function declaredWorkspaceOf(task: { declared_json: string }): string {
     }
   } catch { /* 读不出来就空 */ }
   return "";
+}
+
+/** 一句「像不像纯问答」：问句收尾或典型疑问词开头。
+ *  只用来把 no_steps 的失败说明写得可行动，不参与判定。 */
+function looksLikePureQuestion(intent: string): boolean {
+  const text = intent.trim();
+  if (text === "") return false;
+  if (/[?？]\s*$/.test(text)) return true;
+  return /^(?:什么|啥|怎么|怎样|为什么|为啥|是不是|有没有|能不能|可不可以|多少|谁|哪|何时|几点)/.test(text);
 }
 
 /** 读任务状态 + 步的统计，不改任何东西（状态页与测试用）。 */
@@ -295,9 +334,18 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
     const head = firstError !== null
       ? clipText(firstError, 120)
       : `第 ${fatal.fatal} 步致命失败，账本里没留下错误原文`;
+    // 2026-12-09 真机：首个致命常是 mcp_error（兜底动作，如模型转头开浏览器），
+    // 根因却在更早「读不到数据」的只读失败（timeout / imap_*，亿邮限流）。
+    // 那些步按良性不判死，但 state_reason 要写最早那条的原文，别把根因写成
+    // 最后的兜底动作，否则排查看到的永远是「浏览器超时」。
+    const readData =
+      firstError !== null && failedCodeOf(firstError) === "mcp_error"
+        ? firstReadDataFailureError(db, taskId)
+        : null;
+    const reasonHead = readData !== null ? `${clipText(readData, 120)}；兜底动作也失败：${head}` : head;
     const benignNote = fatal.benign > 0 ? `，另有 ${fatal.benign} 步只读探测失败不算致命` : "";
     const reason =
-      `${head}（计数：failed=${counts.failed}，interrupted=${counts.interrupted}，` +
+      `${reasonHead}（计数：failed=${counts.failed}，interrupted=${counts.interrupted}，` +
       `rolled_back=${counts.rolled_back}${benignNote}）`;
     const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
     return {
@@ -314,8 +362,14 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
     // B17：no_steps 分支拿不到 opts.errorReason（settle.ts 上面的 early return 之后它必为
     // undefined，见施工单 2.2 第 1 条），用任务自己的 intent 与 declared workspace 拼原因。
     const ws = declaredWorkspaceOf(task);
+    // 把「为什么一步都没做、下一步怎么办」写进 reason，别只留一个 no_steps 码。
+    const advice = looksLikePureQuestion(task.intent)
+      ? "这句像纯问答，不动手是正常形态；如果其实要它动手，把要做的事和产物说具体些再派一次"
+      : ws !== ""
+        ? "声明了工作区却一步都没落账：多半是模型没调工具就收工，重派一次或把任务拆小一点"
+        : "没声明工作区，要落盘的活做不了：先在设置里填工作区，或把任务改成不需要落盘的问答";
     const reason =
-      `${clipText(task.intent, 80)}：一步都没做（no_steps${ws !== "" ? `，声明的 workspace ${ws}` : ""}）`;
+      `${clipText(task.intent, 80)}：一步都没做（no_steps${ws !== "" ? `，声明的 workspace ${ws}` : ""}）。${advice}`;
     const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
     return {
       taskId,

@@ -17,6 +17,16 @@ import { inTransaction } from "./db.ts";
 
 export const SCHEMA_VERSION = 1;
 
+/**
+ * events 按 (task_id, type) 回查的索引：成本汇总/推送上结论都是
+ * 「WHERE task_id = ? AND type = 'worker_conclusion'」，没索引时每行一次全表扫描。
+ * 不进 LEDGER_DDL（那十二张表的 DDL 一字不改），照 AGENDA_TABLES_DDL 的做法
+ * 每次 migrate 都跑，IF NOT EXISTS 幂等，旧账本下次打开自动补。
+ */
+export const EVENTS_INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_events_task_type ON events (task_id, type);
+`;
+
 /** 十二张表（B.8）。顺序按方案原文。 */
 export const LEDGER_TABLES = [
   "tasks",
@@ -297,6 +307,7 @@ export function migrate(db: LedgerDb): MigrationResult {
   if (from >= SCHEMA_VERSION) {
     ensureRuntimeColumns(db);
     ensureAgendaTables(db);
+    db.exec(EVENTS_INDEX_DDL);
     return { from, to: from, applied: [] };
   }
 
@@ -304,6 +315,7 @@ export function migrate(db: LedgerDb): MigrationResult {
     db.exec(LEDGER_DDL);
     ensureRuntimeColumns(db);
     ensureAgendaTables(db);
+    db.exec(EVENTS_INDEX_DDL);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });
 

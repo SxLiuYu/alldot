@@ -261,6 +261,10 @@ export class ProactiveMonitor {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      // 每轮先重读磁盘（2026-12-10 审查修复）：triggers.json 是配置文件，人工改了要以磁盘为准。
+      // 旧实现只在构造时 load 一次，运行中每次 save 都把内存里的旧 taskTemplate 写回去，
+      // 把人工修改顶掉（真机 12:49 触发时把巡检模板改回了旧版）。
+      this.load();
       await this.tickEnabledTriggers();
     } finally {
       this.ticking = false;

@@ -293,8 +293,10 @@ export function openSteps(db: LedgerDb, taskId: string): StepRow[] {
 }
 
 /**
- * 这个任务里，同一个 subject_key 有没有已经成功过的步骤（崩溃恢复用）。
+ * 这个任务里，同一个 subject_key 最近一条已经成功过的步骤（崩溃恢复用）。
  * subject_key = sha256(taskId|tool|canonicalJson(subjectParams))，同一个动作重发会得到同一个键。
+ * 取最新一条：「上次的结果」要用最接近这次的那份（2026-12-09：结果不可恢复放行重做后，
+ * 重做那条 succeeded 的新鲜结果才是要回带的，取首条会永远撞回丢结果的旧条目）。
  */
 export function findSucceededStepBySubjectKey(
   db: LedgerDb,
@@ -304,7 +306,7 @@ export function findSucceededStepBySubjectKey(
   const row = db
     .prepare(
       `SELECT * FROM steps WHERE task_id = ? AND subject_key = ? AND status = 'succeeded'
-       ORDER BY seq ASC LIMIT 1`,
+       ORDER BY seq DESC LIMIT 1`,
     )
     .get(taskId, subjectKey) as unknown as StepRow | undefined;
   return row ?? null;

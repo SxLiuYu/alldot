@@ -47,11 +47,21 @@ import socket
 import ssl
 import stat
 import sys
+import tempfile
+import time
 
 DEFAULT_CONFIG = os.path.join(os.path.expanduser("~"), ".allbot", "dot", "email.json")
 MAX_BODY_CHARS = 20_000
 MAX_LIST = 50
 DEFAULT_TIMEOUT = 20
+
+# 亿邮(eYou) v8.15.2 防暴力限流（eyou-regulatory-mailroom/references/eyou-server-quirks.md）：
+# 短时间多次登录/并发开连接，后续 FETCH 会卡 30 秒甚至整体回 NO parser message-set failed。
+# 这里的对策照 eyou_mail.py：同一 host 的 IMAP 会话用文件锁串行（绝不并发开连接），
+# 两次登录之间至少间隔 MIN_LOGIN_GAP 秒；失败不循环重试（重试在 Node 手里，最多一次）。
+MIN_LOGIN_GAP = float(os.environ.get("ALLDOT_EMAIL_MIN_LOGIN_GAP", "3"))
+_LOCK_WAIT_SECONDS = 8.0
+_LOCK_STALE_SECONDS = 90.0
 
 
 class EmailError(Exception):
@@ -474,18 +484,133 @@ def _bodystructure_has_attachments(data):
     return _structure_has_attachment(structure)
 
 
+def _guard_paths(host):
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(host or "").strip() or "default")[:64]
+    base = os.path.join(tempfile.gettempdir(), "alldot-email-%s" % slug)
+    return base + ".lock", base + ".login.json"
+
+
+def _pid_alive(pid):
+    """锁持有者还活着吗。Windows 不许 os.kill(pid, 0)（那会直接杀进程），走 OpenProcess。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) == 0:
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+class _ImapSessionGuard:
+    """同一 host 的 IMAP 会话串行：拿不到锁就是别的邮箱操作还在连，绝不并发开连接。
+
+    Node 手超时会直接杀掉 helper 进程，锁可能留在磁盘上：持有者进程已死就当没人持锁，
+    立刻接管，不用等 _LOCK_STALE_SECONDS。
+    """
+
+    def __init__(self, host):
+        self.lock_path, self.login_path = _guard_paths(host)
+        self.acquired = False
+
+    def acquire(self):
+        deadline = time.time() + _LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8"))
+                os.close(fd)
+                self.acquired = True
+                return
+            except FileExistsError:
+                stale = False
+                try:
+                    age = time.time() - os.path.getmtime(self.lock_path)
+                    with open(self.lock_path, "r", encoding="utf-8") as f:
+                        raw = json.loads(f.read() or "{}")
+                    if age > _LOCK_STALE_SECONDS or not _pid_alive(raw.get("pid")):
+                        stale = True
+                except Exception:
+                    stale = True  # 坏锁当没锁
+                if stale:
+                    try:
+                        os.unlink(self.lock_path)
+                    except OSError:
+                        pass
+                    continue
+                if time.time() >= deadline:
+                    _err(
+                        "imap_busy",
+                        "别的邮箱操作还在连接同一邮箱（单连接串行保护）：稍等几秒再试，不要并发开连接",
+                    )
+                time.sleep(0.25)
+
+    def release(self):
+        if not self.acquired:
+            return
+        self.acquired = False
+        try:
+            os.unlink(self.lock_path)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def _throttle_login(login_path):
+    """两次登录之间至少 MIN_LOGIN_GAP 秒（实测 1 分钟约 12 次登录就触发亿邮限流）。"""
+    last = 0.0
+    try:
+        with open(login_path, "r", encoding="utf-8") as f:
+            raw = json.loads(f.read() or "{}")
+        last = float(raw.get("login_ts") or 0)
+    except Exception:
+        last = 0.0
+    wait = MIN_LOGIN_GAP - (time.time() - last)
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _mark_login(login_path):
+    try:
+        with open(login_path, "w", encoding="utf-8") as f:
+            json.dump({"login_ts": time.time()}, f)
+    except OSError:
+        pass
+
+
 def _connect_imap(section):
     host = str(section.get("host") or "").strip()
     port = _int(section.get("port"), 993 if section.get("ssl", True) else 143)
     user = str(section.get("user") or "").strip()
     password = str(section.get("password") or "")
     timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
+    _lock_path, login_path = _guard_paths(host)
+    _throttle_login(login_path)
     try:
         if section.get("ssl", True):
             client = imaplib.IMAP4_SSL(host, port, timeout=timeout)
         else:
             client = imaplib.IMAP4(host, port, timeout=timeout)
         client.login(user, password)
+        _mark_login(login_path)
         # 网易 163/126 要求登录后先发 IMAP ID，否则 SELECT INBOX 会失败。
         if host.lower().endswith((".163.com", ".126.com")):
             client.xatom(
@@ -510,7 +635,12 @@ def _fetch_message(client, uid, mark_read):
     spec = "(RFC822)" if mark_read else "(BODY.PEEK[])"
     typ, data = client.fetch(uid, spec)
     if typ != "OK" or not data or not isinstance(data[0], tuple) or data[0][1] is None:
-        _err("imap_fetch_failed", "IMAP 取邮件失败（uid %s）" % uid)
+        hint = ""
+        if "message-set" in str(data):
+            # 亿邮限流期的整体拒绝（连单封都回 NO parser message-set failed）：
+            # 不是命令拼错，别换语法重试，等 5-10 分钟（见 eyou-server-quirks.md）。
+            hint = "（单封也报这个错时，通常是账号处于限流状态，等 5-10 分钟再试，不要连续重试）"
+        _err("imap_fetch_failed", "IMAP 取邮件失败（uid %s）%s" % (uid, hint))
     return email.message_from_bytes(data[0][1], policy=email.policy.default)
 
 
@@ -564,28 +694,50 @@ def cmd_list(args, account_name, account, default_name):
         criteria.append("UNSEEN")
     criterion = " ".join(criteria) if criteria else "ALL"
     client = None
+    # 串行保护包住整个会话（连接→取数→关闭），同一 host 绝不并发两条 IMAP 连接。
+    guard = _ImapSessionGuard(str(section.get("host") or "").strip())
+    guard.acquire()
     try:
         client = _connect_imap(section)
-        typ, _data = client.select(folder, readonly=not args.unread_only)
+        typ, sel_data = client.select(folder, readonly=not args.unread_only)
         if typ != "OK":
             _err("imap_folder_failed", "打不开邮箱文件夹 %s" % folder)
+        # EXISTS 计数留着判「搜索回空」可不可信：ALL 条件下信箱有信就绝不该空。
+        exists = 0
+        try:
+            exists = int((sel_data[0] or b"0").decode("ascii", "ignore") or "0")
+        except (TypeError, ValueError, IndexError, AttributeError):
+            exists = 0
         uids = _fetch_uids(client, criterion)
+        # 搜索空但信箱明明有信（ALL 一定该有结果）：多半是限流把 SEARCH 也拒了，
+        # 不能当「没有邮件」报出去（2026-12-10 审查：09:53 亿邮 count=0 实际 1057 封）。
+        if not uids and criterion == "ALL" and exists > 0:
+            _err(
+                "imap_search_empty_suspect",
+                "IMAP 搜索回了空，但 %s 里有 %d 封信：这是取不到，不是没有邮件（可能在限流，等 5-10 分钟再试）" % (folder, exists),
+            )
         # 先按 UID 倒序（新邮件在前），逐封取主题/发件人；上限防刷屏。
         shown = []
+        fetch_failed = 0
         for uid in reversed(uids):
             if len(shown) >= limit:
+                break
+            # 一封都没取到、失败次数已够一轮的量：剩下的信箱没必要再翻（全败基本是限流）。
+            if not shown and fetch_failed >= limit:
                 break
             try:
                 # 只读头 + BODYSTRUCTURE，不下载完整正文；BODY.PEEK 不标已读。
                 # FLAGS 单独 FETCH，seen 只认服务器真实状态。
                 typ, data = client.fetch(uid, _LIST_FETCH)
                 if typ != "OK" or not data:
+                    fetch_failed += 1
                     continue
                 header_item = next(
                     (item for item in data if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
                     None,
                 )
                 if header_item is None:
+                    fetch_failed += 1
                     continue
                 attachments = _bodystructure_has_attachments(data)
                 if attachments is None:
@@ -593,12 +745,14 @@ def cmd_list(args, account_name, account, default_name):
                     # 用 _has_attachments 兜底，保证 has_attachments 不退化。
                     typ, full = client.fetch(uid, "(BODY.PEEK[])")
                     if typ != "OK" or not full:
+                        fetch_failed += 1
                         continue
                     full_item = next(
                         (item for item in full if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
                         None,
                     )
                     if full_item is None:
+                        fetch_failed += 1
                         continue
                     msg = email.message_from_bytes(full_item[1], policy=email.policy.default)
                     attachments = _has_attachments(msg)
@@ -608,17 +762,27 @@ def cmd_list(args, account_name, account, default_name):
                 uid_text = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
                 shown.append(_summary(msg, uid_text, folder, seen, has_attachments=attachments))
             except (EmailError, OSError, imaplib.IMAP4.error):
+                fetch_failed += 1
                 continue
+        # 取不到≠没有（2026-12-10 审查：FETCH 全被拒时旧代码吞异常回 ok:true count:0，
+        # 巡检把 0 当「无新增」静默漏报）。一封都没拿到就报错，别回假空。
+        if uids and not shown and fetch_failed > 0:
+            _err(
+                "imap_fetch_all_failed",
+                "IMAP 搜索到 %d 封但一封都没取到（FETCH 全失败，多半是限流）：这是取不到，不是没有新邮件；等 5-10 分钟再试，不要连续重试" % len(uids),
+            )
         return {
             "ok": True,
             "action": "list",
             **_account_fields(account_name, account, default_name),
             "folder": folder,
             "count": len(shown),
+            "fetch_failed": fetch_failed,
             "messages": shown,
         }
     finally:
         _close_imap(client)
+        guard.release()
 
 
 def cmd_read(args, account_name, account, default_name):
@@ -630,6 +794,9 @@ def cmd_read(args, account_name, account, default_name):
     # 普通 read 保持原语义：用户主动读邮件会标已读。
     peek = bool(getattr(args, "peek", False))
     client = None
+    # 串行保护包住整个会话（连接→取数→关闭），同一 host 绝不并发两条 IMAP 连接。
+    guard = _ImapSessionGuard(str(section.get("host") or "").strip())
+    guard.acquire()
     try:
         client = _connect_imap(section)
         typ, _data = client.select(folder, readonly=peek)
@@ -650,6 +817,7 @@ def cmd_read(args, account_name, account, default_name):
         }
     finally:
         _close_imap(client)
+        guard.release()
 
 
 def _close_imap(client):
@@ -779,6 +947,17 @@ def main():
                 out = cmd_send(args, account_name, account, default_name)
     except EmailError as exc:
         out = {"ok": False, "error": exc.code, "message": str(exc)}
+    except socket.timeout:
+        # 网络层超时（imap.timeout 到点）：结构化报回来，让手知道是卡住不是坏参数。
+        out = {
+            "ok": False,
+            "error": "imap_timeout",
+            "message": "IMAP 操作超时（服务器没响应，可能是登录限流）：等几分钟再试，别连续重试",
+        }
+    except (imaplib.IMAP4.abort, OSError) as exc:
+        out = {"ok": False, "error": "imap_io_error", "message": "IMAP 连接中断（%s）" % type(exc).__name__}
+    except imaplib.IMAP4.error as exc:
+        out = {"ok": False, "error": "imap_error", "message": "IMAP 报错（%s）" % type(exc).__name__}
     except Exception as exc:
         out = {"ok": False, "error": "unexpected", "message": "邮箱操作失败（%s）" % type(exc).__name__}
     print(json.dumps(out, ensure_ascii=True))

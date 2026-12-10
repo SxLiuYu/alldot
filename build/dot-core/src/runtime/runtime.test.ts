@@ -79,7 +79,7 @@ test("审批双击只条件更新一次，批准后同一调用执行一次", as
   } finally { f.cleanup(); }
 });
 
-test("预算 80% 提醒一次、100% 暂停且花费落账", () => {
+test("预算 80% 提醒一次、100% 只记一笔不再暂停（2026-12-09 不设预算），花费照落账", () => {
   const f = fixture(1000);
   try {
     recordSpend(f.db, { task_id: f.task.id, input_tokens: 300, output_tokens: 100 });
@@ -90,8 +90,10 @@ test("预算 80% 提醒一次、100% 暂停且花费落账", () => {
     assert.equal(sumSpend(f.db, f.task.id), 1000);
     const task = getTask(f.db, f.task.id);
     assert.ok(task);
-    assert.equal(task.state, "paused");
-    assert.equal(task.state_reason, "budget_exhausted");
+    assert.equal(task.state, "running", "预算到顶不许掐停任务");
+    assert.notEqual(task.state_reason, "budget_exhausted");
+    const noted = f.db.prepare("SELECT COUNT(*) n FROM events WHERE type='budget_over_100_noted'").get() as { n: number };
+    assert.equal(noted.n, 1);
   } finally { f.cleanup(); }
 });
 

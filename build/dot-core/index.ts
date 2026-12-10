@@ -66,6 +66,7 @@ import {
   readFeishuCredsFromFile,
   createEmailHand,
   createWechatHand,
+  createWecomHand,
   runFilesHand,
   runExecHand,
   EXEC_TOOL_NAME,
@@ -93,6 +94,9 @@ import {
   LOGGED_BROWSER_TOOL_NAME,
   WECHAT_TOOL_DESCRIPTION,
   WECHAT_TOOL_NAME,
+  WECOM_TOOL_DESCRIPTION,
+  WECOM_TOOL_NAME,
+  WECOM_TOOL_PARAMETERS,
   FEISHU_TOOL_DESCRIPTION,
   FEISHU_TOOL_NAME,
   FEISHU_TOOL_PARAMETERS,
@@ -470,6 +474,20 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         name: WECHAT_TOOL_NAME,
         description: WECHAT_TOOL_DESCRIPTION,
         parameters: WECHAT_TOOL_PARAMETERS,
+        run: (req, overrides) => hand.run(req, overrides),
+      };
+    });
+  }
+
+  // 企业微信（只读）：读 D:/项目/IM/wxwork_export 的解密副本。只读查询，判 1 档，
+  // 不进审批；库新旧由 status 如实说，不假装实时。
+  if (config.wecom.enabled) {
+    addHand(WECOM_TOOL_NAME, () => {
+      const hand = createWecomHand(handDeps);
+      return {
+        name: WECOM_TOOL_NAME,
+        description: WECOM_TOOL_DESCRIPTION,
+        parameters: WECOM_TOOL_PARAMETERS,
         run: (req, overrides) => hand.run(req, overrides),
       };
     });
