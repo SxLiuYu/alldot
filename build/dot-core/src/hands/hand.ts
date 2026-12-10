@@ -33,6 +33,7 @@ import {
   StaleWriterError,
   appendEvent,
   endStep,
+  findAskOnceApproval,
   findOpenApprovalBySubjectKey,
   findSucceededStepBySubjectKey,
   getApproval,
@@ -351,6 +352,13 @@ export type HandPrepareResult<C> =
   | { ok: true; ctx: C }
   | { ok: false; code: HandCode; text: string };
 
+/** 审批策略（见 HandSpec.approvalPolicy）。 */
+export interface ApprovalPolicy {
+  mode: "auto" | "ask_once" | "always";
+  /** 规则 3 的同类键；缺省 = 动作名。 */
+  onceKey?: string;
+}
+
 /**
  * 一只手的差异面。壳保证身份、任务、六档、审批、写前记账、endStep 的顺序不因手而异。
  */
@@ -374,8 +382,22 @@ export interface HandSpec<C = unknown> {
   gateInput(action: string, req: HandRequest, ctx: C): GateInput;
   /** 闸门判完后的最后修正；只用于补判档缺口（例如只读电脑动作）。 */
   adjustVerdict?(verdict: TierVerdict, action: string, req: HandRequest, ctx: C): TierVerdict;
-  /** 是否禁用自动同意（如飞书 create 必须真人点）。 */
+  /** 是否禁用自动同意（如飞书 create 必须真人点）。2026-12-10 起按 "always" 吃（见 approvalPolicy）。 */
   forceManualApproval?(action: string, req: HandRequest, ctx: C): boolean;
+  /**
+   * 审批策略（用户拍板 2026-12-10 三条规则）。**规则 3 只在手声明了这个钩子时启用**：
+   * 没声明的手维持 B.9「一次性消耗，再做要新单」（email 改正文/换账号另出卡、feishu 换参数
+   * 另出卡这些防绕过口径都钉在测试里，动作名粒度的「同类」会把它们豁免掉）。
+   * - "auto"（缺省）：tier ≤ auto_approve_max_tier 自动同意；同任务同类（onceKey）人工批过
+   *   一次后，后续同类不再出卡（规则 3「同类只问一次」）。
+   * - "ask_once"：不自动同意（第一回必须人批），但吃规则 3（浏览器写类 evaluate）。
+   * - "always"：每次都出卡，不自动同意也不吃规则 3（浏览器 handle_dialog：弹窗逐次确认新内容）。
+   * 调用方 req.forceManualApproval、既有 forceManualApproval（企微 send）与四类敏感数据
+   * （verdict.dataClass）恒按 "always"，不吃规则 3——那几类是「每次都要人点头」。
+   * onceKey：规则 3 的「同类」键，缺省 = 动作名；浏览器带验证码交接轮次（交接后重新出卡）。
+   * 跨任务不豁免：同类键只在同 task_id 里查（ledger.findAskOnceApproval）。
+   */
+  approvalPolicy?(action: string, req: HandRequest, ctx: C): ApprovalPolicy;
   /** 主题键参数（同一动作重发必须得到同一个 key）。 */
   subjectParams(action: string, req: HandRequest, ctx: C): unknown;
   /** 快照目标；null = 不拍（例如只读）。抛错按 snapshot_failed 处理。 */
@@ -589,6 +611,44 @@ function acquireApproval<C>(
     return { mode: "wait", approvalId: existing.id, created: false, row: existing };
   }
 
+  // ── 规则 3：同任务同类只问一次（2026-12-10 用户拍板三条规则）────────────────
+  // 同一任务里同一「同类键」只问一次：还有 pending 的同类卡就等它（不重复出卡）；
+  // 人工批过一次（approved/executing/executed）后续同类免卡直接放行。
+  // 只在手声明 approvalPolicy 时启用（见 HandSpec.approvalPolicy 注释：别的手维持
+  // B.9 一次性消耗，email/feishu 的防绕过口径钉在测试里，动作名粒度会把它们豁免掉）。
+  // 恒「每次出卡」不吃这条：调用方 forceManualApproval / 既有 forceManualApproval
+  // （企微 send）/ 四类敏感数据（dataClass）/ 手声明 "always"（浏览器 handle_dialog）。
+  // 跨任务不豁免（findAskOnceApproval 只查本 task_id）；自动同意（decided_by='system'）
+  // 不算「批过」；最近一次人工决定是拒绝/撤销就重新出卡（人说了不，就再问）。
+  const policy = spec.approvalPolicy?.(action, req, ctx) ?? null;
+  const forcedAlways =
+    req.forceManualApproval === true ||
+    spec.forceManualApproval?.(action, req, ctx) === true ||
+    verdict.dataClass !== undefined;
+  const policyMode = forcedAlways ? "always" : policy?.mode ?? "auto";
+  // 同类键带工具名：logged_browser 与 clean_browser 的 evaluate 不互相豁免。
+  const onceKey = `${spec.toolName}#${policy?.onceKey ?? action}`;
+  if (policy !== null && policyMode !== "always") {
+    const seen = findAskOnceApproval(deps.db, task.id, onceKey);
+    if (seen !== null && seen.status === "pending") {
+      return { mode: "wait", approvalId: seen.id, created: false, row: seen };
+    }
+    if (seen !== null) {
+      // 走到这里只剩「人工批过」的锚点（findAskOnceApproval 的口径）。
+      if (seen.status === "approved" && !markApprovalExecuting(deps.db, seen.id)) {
+        const after = getApproval(deps.db, seen.id);
+        return { mode: "wait", approvalId: seen.id, created: false, row: after ?? seen };
+      }
+      appendEvent(deps.db, {
+        type: "approval_ask_once_reused",
+        task_id: task.id,
+        payload: { approval_id: seen.id, tool: spec.toolName, action, once_key: onceKey },
+      });
+      deps.logger?.("info", `${spec.toolName}/${action} 同任务同类免卡（规则 3）：#${seen.id} 已批过，直接放行`);
+      return { mode: "execute", approvalId: seen.id, created: false, row: seen };
+    }
+  }
+
   const card: HandApprovalCard = spec.approvalCard?.(action, req, ctx, task, verdict) ?? {
     args: { action },
     title: `${spec.toolName} 动作需要批准：${action}`,
@@ -608,6 +668,7 @@ function acquireApproval<C>(
     detail: card.detail,
     ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
     subjectKey,
+    askOnceKey: onceKey,
   });
 
   const row = getApproval(deps.db, created.approval.id) ?? created.approval;
@@ -617,15 +678,16 @@ function acquireApproval<C>(
   //   · 上限最多到 4 档（配置里写 9 也只当 4）；
   //   · 5 档（身份/钱）与 6 档（危险/直接拒）永远不自动 —— 那两档本来就是「交还人手」；
   //   · 四类敏感数据即使自动同意开到 4 档也必须出卡（verdict.dataClass 是 A2 打的标记）；
+  //   · "always"/"ask_once" 策略不自动同意（见 approvalPolicy）：写类脚本、弹窗确认、
+  //     企微 send 这些要人点头的，auto_approve_max_tier 压不住；
   //   · 每一次自动同意都落一条 approval_auto_approved 事件，账本里查得到是谁放的。
-  const autoMax = req.forceManualApproval === true ||
-    spec.forceManualApproval?.(action, req, ctx) === true ||
-    verdict.dataClass !== undefined
-    ? 0
-    : Math.min(
-        4,
-        Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
-      );
+  const autoMax =
+    policyMode === "auto"
+      ? Math.min(
+          4,
+          Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
+        )
+      : 0;
   if (autoMax > 0 && row.status === "pending" && verdict.tier <= autoMax) {
     try {
       decideApproval(deps.db, row.id, {

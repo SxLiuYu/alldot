@@ -10,7 +10,11 @@
  * - navigate / fill / select / snapshot / 普通 click 等可逆动作 → 第 3 档放行记账；
  * - 提交类（args.submit=true，或 click 的目标文字像 submit/提交/发送）→ reversible=false
  *   → 第 4 档每次问；
- * - evaluate / handle_dialog 一律 reversible=false（绝不自动放行脚本执行与弹窗确认）。
+ * - evaluate / handle_dialog 分层（2026-12-10 用户拍板三条规则）：
+ *   evaluate 脚本没命中写黑名单（isReadOnlyScript）→ 按可逆放行（规则 1：只读不弹卡）；
+ *   命中或判不出 → 第 4 档出卡，auto_approve_max_tier 压不住（规则 A：fail-closed），
+ *   同任务同类批过一次后免卡（规则 3）；
+ *   handle_dialog 不分层，永远第 4 档每次问（弹窗逐次确认新内容，规则 C）。
  *
  * 验证码交接：snapshot/screenshot 的返回正文里命中 config.browser.captcha.keywords
  * （默认 验证码 / captcha / 滑块 / 人机验证）就立刻停手，返回 code="captcha_handoff"，
@@ -93,7 +97,11 @@ const BROWSER_ARG_KEYS: Readonly<Record<BrowserAction, readonly string[]>> = Obj
   evaluate: ["function", "expression", "script"],
 });
 
-/** 一律第 4 档的动作：脚本执行与弹窗确认不许自动放行。 */
+/**
+ * 要人工出卡的动作：脚本执行与弹窗确认不许静默放行。
+ * 2026-12-10 起 evaluate 分层（needsManualAsk / isReadOnlyScript）：判得出只读的脚本
+ * 出去；命中写黑名单或判不出的留在人工侧。handle_dialog 不分层，永远人工。
+ */
 const ALWAYS_ASK: readonly BrowserAction[] = Object.freeze(["evaluate", "handle_dialog"]);
 
 export const BROWSER_ACTION_HELP =
@@ -155,13 +163,76 @@ export function filterBrowserParams(action: BrowserAction, raw: Record<string, u
 }
 
 /**
+ * evaluate 脚本的写黑名单（fail-closed：命中任意一条就不算只读，宁可弹卡不可放行写操作）。
+ * 清单按用户拍板 2026-12-10 的口径：fetch/XHR 带写方法、localStorage/sessionStorage 写、
+ * innerHTML/outerHTML/insertAdjacentHTML 赋值、document.write、form.submit、.click()、
+ * location 跳转、eval、new Function、setTimeout/setInterval 字符串形式，外加同类紧邻面
+ * （cookie/剪贴板/弹窗/历史跳转）。每条带分类名，命中时说得清为什么不算只读。
+ * 第 1 条刻意不带 i 旗标（大小写敏感）：`function(`（函数声明）不能被 `Function(`（构造器）误伤。
+ */
+const SCRIPT_WRITE_BLACKLIST: readonly (readonly [string, RegExp])[] = [
+  [
+    "脚本执行（eval / Function 构造器 / 动态 import / 字符串定时器）",
+    /\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|(?:setTimeout|setInterval)\s*\(\s*["'`]/,
+  ],
+  [
+    "网络写（fetch/XHR 带写方法或请求体、sendBeacon、WebSocket）",
+    /\.open\s*\(\s*["'](?:post|put|patch|delete)\b|\bmethod\s*:\s*["']?(?:post|put|patch|delete)\b|\baxios\s*\.\s*(?:post|put|patch|delete)\b|(?:\$|jQuery)\s*\.\s*(?:post|ajax)\s*\(|\bfetch\s*\([^;]{0,400}\bbody\s*:|\bsendBeacon\s*\(|\bWebSocket\s*\(|(?:XMLHttpRequest|XDomainRequest)[\s\S]{0,400}\.\s*send\s*\(/i,
+  ],
+  [
+    "存储/凭据（localStorage / sessionStorage 写；cookie 是凭据，读写都不免卡）",
+    /\b(?:localStorage|sessionStorage)\s*(?:\.\s*(?:setItem|removeItem|clear)\s*\(|(?:\[[^\]]*\]|\.\w+)\s*=(?![=>]))|\bdocument\s*\.\s*cookie\b/i,
+  ],
+  [
+    "跳转/弹窗/系统面（location / history / window.open / alert / 剪贴板）",
+    /\blocation\s*\.\s*(?:assign|replace|reload)\s*\(|\blocation(?:\.[A-Za-z]+)?\s*=(?![=>])|\bhistory\s*\.\s*(?:pushState|replaceState|back|forward|go)\b|\bwindow\s*\.\s*open\s*\(|\b(?:alert|confirm|prompt)\s*\(|\bclipboard\s*\.\s*(?:write|writeText|readText)\s*\(/i,
+  ],
+  [
+    "DOM/表单写（innerHTML 等赋值 / insertAdjacentHTML / document.write / 提交 / 点按 / 属性赋值）",
+    /\.(?:innerHTML|outerHTML)\s*=(?![=>])|\binsertAdjacent(?:HTML|Text)\s*\(|\bdocument\s*\.\s*(?:write|writeln)\s*\(|\.\s*(?:submit|requestSubmit|click|appendChild|insertBefore|removeChild|replaceChild|setAttribute|removeAttribute|toggleAttribute|remove)\s*\(|\bdispatchEvent\s*\(|\.(?:textContent|innerText|value|src|href|className|id|title|disabled|checked|selected)\s*=(?![=>])/i,
+  ],
+];
+
+/** evaluate 的脚本正文：function / expression / script 三个参数名都认。 */
+export function evaluateScriptOf(params: Record<string, unknown>): string {
+  return firstString(params["function"], params["expression"], params["script"]) ?? "";
+}
+
+/** 命中的写特征分类名；没命中返回 null。 */
+export function scriptWriteHit(script: string): string | null {
+  for (const [name, pattern] of SCRIPT_WRITE_BLACKLIST) {
+    if (pattern.test(script)) return name;
+  }
+  return null;
+}
+
+/**
+ * evaluate 脚本是不是「判得出的只读」。fail-closed：空/拿不到脚本（判不出）
+ * 或命中写黑名单 → false（保持人工）。
+ */
+export function isReadOnlyScript(script: string): boolean {
+  return script.trim() !== "" && scriptWriteHit(script) === null;
+}
+
+/**
+ * 这次要不要人工出卡（ALWAYS_ASK 的分层口径，2026-12-10 用户拍板）：
+ * handle_dialog 不分层，永远人工——弹窗逐次确认新内容（规则 C）；
+ * evaluate 分层——判得出只读的脚本放行（规则 1），命中写黑名单或判不出保持人工（规则 A）。
+ */
+function needsManualAsk(action: BrowserAction, params: Record<string, unknown>): boolean {
+  if (!ALWAYS_ASK.includes(action)) return false;
+  if (action === "handle_dialog") return true;
+  return !isReadOnlyScript(evaluateScriptOf(params));
+}
+
+/**
  * 这次是不是提交类（不可逆）。三处证据：显式 submit=true、reversible=false，
- * 或 click 的目标文字像 submit/提交/发送。
+ * 或 click 的目标文字像 submit/提交/发送；evaluate/handle_dialog 按 needsManualAsk 分层。
  */
 export function looksLikeSubmit(action: BrowserAction, params: Record<string, unknown>): boolean {
   if (params["submit"] === true) return true;
   if (params["reversible"] === false) return true;
-  if (ALWAYS_ASK.includes(action)) return true;
+  if (needsManualAsk(action, params)) return true;
   if (action === "click") {
     const label = [params["element"], params["ref"], params["selector"]]
       .filter((x): x is string => typeof x === "string")
@@ -398,6 +469,21 @@ export function createBrowserHand(
         target,
         reversible,
       };
+    },
+
+    /**
+     * 审批策略（用户拍板 2026-12-10 三条规则）：
+     * 只读 evaluate 与可逆动作走 "auto"（tier 档位，≤4 自动批）；写类/判不出的 evaluate
+     * 走 "ask_once"（人批第一回，同任务同类后续免卡）；handle_dialog 走 "always"（每次出卡）。
+     * 同类键带验证码交接轮次：交接后同类重新出卡（「提交前若人工接过手再问一次」）。
+     */
+    approvalPolicy(action, req, ctx) {
+      const epoch = ctx.taskId === null ? 0 : (handoffEpochs.get(ctx.taskId) ?? 0);
+      const onceKey = `${action}#${epoch}`;
+      if (needsManualAsk(action as BrowserAction, asRecord(req.params))) {
+        return action === "handle_dialog" ? { mode: "always", onceKey } : { mode: "ask_once", onceKey };
+      }
+      return { mode: "auto", onceKey };
     },
 
     /**

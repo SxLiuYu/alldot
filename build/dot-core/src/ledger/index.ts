@@ -133,6 +133,7 @@ export {
   createApproval,
   getApproval,
   findOpenApprovalBySubjectKey,
+  findAskOnceApproval,
   listApprovals,
   listOpenApprovals,
   decideApproval,

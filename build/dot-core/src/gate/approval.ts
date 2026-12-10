@@ -36,6 +36,8 @@ export interface GateApprovalRequest {
   now?: Date;
   /** 调用方已有 subject_key 时直接传；否则用 tool+args 算。 */
   subjectKey?: string;
+  /** 规则 3「同任务同类只问一次」的同类键，随 detail_json 保存（hands/hand.ts 算好传入）。 */
+  askOnceKey?: string;
 }
 
 export interface GateApprovalResult {
@@ -55,6 +57,7 @@ export function createApproval(db: LedgerDb, req: GateApprovalRequest): GateAppr
     title: req.title,
     detail: req.detail ?? {},
     subject_key: subjectKey,
+    ask_once_key: req.askOnceKey,
     ttlMs: req.ttlMs,
     now: req.now,
   });

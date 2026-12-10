@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { listApprovals, listSteps, migrate } from "../ledger/index.ts";
+import { decideApproval, listApprovals, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import type { HandDeps } from "./hand.ts";
 import { defaultConfig } from "../config.ts";
@@ -580,6 +580,38 @@ test("send 必须出卡：自动同意开到 4 档也不自动放行（forceManu
       .prepare("SELECT count(*) AS n FROM events WHERE type = 'approval_auto_approved'")
       .get() as { n: number };
     assert.equal(Number(auto.n), 0, "不该有自动同意记录");
+  } finally {
+    lib.cleanup();
+    f.cleanup();
+  }
+});
+
+test("send 不吃「同任务同类只问一次」：批过、发过，下一条仍出卡（用户拍板：企微 send 强制人工）", async () => {
+  const f = makeFixture();
+  const lib = writeLibraries(Math.floor(Date.now() / 1000));
+  try {
+    f.deps.config.approvals.auto_approve_max_tier = 4;
+    f.deps.judge = askJudge();
+    const taskId = createTask(f.deps.db, { intent: "往群里连发两条" });
+    const hand = createWecomHand(f.deps, {
+      paths: lib.paths,
+      driverRunner: () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: "" }),
+    });
+
+    const first = await hand.run({ taskId, action: "send", params: { to: "项目群", text: "第一条", dry_run: true } });
+    assert.equal(first.code, "awaiting_approval", first.text);
+    assert.equal(decideApproval(f.deps.db, first.approvalId ?? "", { decision: "approved", decidedBy: "feishu" }), true);
+    // 同一条重发：沿用已批的那张单执行（subject_key 幂等），把它消耗掉。
+    const retry = await hand.run({ taskId, action: "send", params: { to: "项目群", text: "第一条", dry_run: true } });
+    assert.equal(retry.ok, true, retry.text);
+
+    const second = await hand.run({ taskId, action: "send", params: { to: "项目群", text: "第二条", dry_run: true } });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, "awaiting_approval", "企微 send 每条都要人点头，规则 3 不豁免");
+    assert.notEqual(second.approvalId, first.approvalId);
+    const rows = listApprovals(f.deps.db);
+    assert.equal(rows.length, 2, "第二条要出自己的卡");
+    assert.equal(rows.filter((r) => r.status === "pending").length, 1);
   } finally {
     lib.cleanup();
     f.cleanup();

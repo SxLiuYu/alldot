@@ -6,7 +6,9 @@
  * 2. 提交类（args.submit / reversible=false / click 目标像 submit）落第 4 档出单，不碰 MCP；
  * 3. snapshot 正文命中验证码关键词 → captcha_handoff，任务挂「等人」，之后不再调 click；
  * 4. logged 与 clean 用不同地址；clean 不许复用 logged 的地址；
- * 5. evaluate / handle_dialog 一律第 4 档。
+ * 5. evaluate 分层（2026-12-10 三条规则）：只读脚本放行不弹卡；写类/判不出弹卡，
+ *    auto_approve_max_tier=4 也压不住；同任务同类批过一次后免卡，跨任务不豁免；
+ *    handle_dialog 永远弹卡（不吃「同类只问一次」）。
  */
 
 import test from "node:test";
@@ -18,7 +20,7 @@ import { decideApproval, getTask, listApprovals, listSteps, migrate, setTaskStat
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig } from "../config.ts";
 import { toolResultText, type McpHttpResponse, type McpTransport } from "../mcp/client.ts";
-import { createBrowserHand, navigateReachabilityRefusal, NAVIGATE_PROBE_TIMEOUT_MS } from "./browser.ts";
+import { createBrowserHand, isReadOnlyScript, scriptWriteHit, navigateReachabilityRefusal, NAVIGATE_PROBE_TIMEOUT_MS } from "./browser.ts";
 import type { HandDeps } from "./hand.ts";
 import { peekHandLock } from "./singleton.ts";
 
@@ -145,14 +147,18 @@ test("提交类 click：reversible=false → 第 4 档出单，不碰 MCP", asyn
   }
 });
 
-test("evaluate / handle_dialog 一律第 4 档", async () => {
+test("handle_dialog 一律第 4 档；写类 evaluate 也第 4 档（只读 evaluate 见下一条）", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "跑脚本" });
     const { transport, calls } = makeBrowserTransport(() => textResult("{}"));
     const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
 
-    const evalOut = await hand.run({ action: "evaluate", params: { function: "() => 1" }, taskId });
+    const evalOut = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'x' }" },
+      taskId,
+    });
     assert.equal(evalOut.code, "awaiting_approval");
     assert.equal(evalOut.tier, 4);
 
@@ -167,6 +173,297 @@ test("evaluate / handle_dialog 一律第 4 档", async () => {
   }
 });
 
+test("只读 evaluate 不弹卡（规则 1）：判得出只读 → 第 3 档放行；黑名单口径 fail-closed", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读页面标题" });
+    const { transport, calls } = makeBrowserTransport(() => textResult('"My Title"'));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const out = await hand.run({ action: "evaluate", params: { function: "() => document.title" }, taskId });
+    assert.equal(out.ok, true, out.text);
+    assert.equal(out.tier, 3);
+    assert.equal(out.rule, "browser_reversible");
+    assert.equal(listApprovals(f.deps.db).length, 0, "只读不弹卡");
+    assert.equal(calls[0]?.name, "browser_evaluate");
+  } finally {
+    f.cleanup();
+  }
+
+  // 黑名单口径（用户拍板清单 + 同类紧邻面）；空脚本 = 判不出 → 保持人工。
+  for (const s of [
+    "() => 1",
+    "() => document.title",
+    "() => document.body.innerText",
+    "() => Array.from(document.querySelectorAll('a')).map((a) => a.href)",
+  ]) {
+    assert.equal(isReadOnlyScript(s), true, s);
+    assert.equal(scriptWriteHit(s), null, s);
+  }
+  const writeScripts: Array<[string, string]> = [
+    ["() => eval('1')", "脚本执行"],
+    ["() => new Function('return 1')()", "脚本执行"],
+    ["() => setTimeout('tick()', 10)", "脚本执行"],
+    ["() => fetch('/api/x', { method: 'POST' })", "网络写"],
+    ["async () => { await fetch('/api/x', { method: 'post', body: '{}' }) }", "网络写"],
+    ["() => { const x = new XMLHttpRequest(); x.open('DELETE', '/a'); x.send() }", "网络写"],
+    ["() => { localStorage.setItem('k', 'v') }", "存储"],
+    ["() => { sessionStorage.token = 'x' }", "存储"],
+    ["() => document.cookie", "凭据"],
+    ["() => { el.innerHTML = '<b>x</b>' }", "DOM"],
+    ["() => { el.outerHTML = '<b>x</b>' }", "DOM"],
+    ["() => { el.insertAdjacentHTML('beforeend', '<b>x</b>') }", "DOM"],
+    ["() => { document.write('x') }", "DOM"],
+    ["() => { document.forms[0].submit() }", "DOM"],
+    ["() => { el.click() }", "DOM"],
+    ["() => { location.href = '/next' }", "跳转"],
+    ["() => { location = '/next' }", "跳转"],
+  ];
+  for (const [s, kind] of writeScripts) {
+    assert.equal(isReadOnlyScript(s), false, s);
+    assert.ok((scriptWriteHit(s) ?? "").includes(kind), `${s} 应命中「${kind}」，实际 ${scriptWriteHit(s)}`);
+  }
+  assert.equal(isReadOnlyScript(""), false, "判不出（空脚本）→ 保持人工");
+  assert.equal(isReadOnlyScript("   "), false);
+});
+
+test("带写 evaluate / handle_dialog 弹卡：auto_approve_max_tier=4 也不自动放行（规则 A/C）", async () => {
+  const f = makeFixture();
+  try {
+    f.deps.config.approvals.auto_approve_max_tier = 4; // 生产口径：tier≤4 已自动批
+    const taskId = createTask(f.deps.db, { intent: "改页面再确认弹窗" });
+    const { transport, calls } = makeBrowserTransport(() => textResult("{}"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const evalOut = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'x' }" },
+      taskId,
+    });
+    assert.equal(evalOut.code, "awaiting_approval", "写类 evaluate：自动同意压不住");
+    assert.equal(evalOut.tier, 4);
+
+    const dialogOut = await hand.run({ action: "handle_dialog", params: { accept: true }, taskId });
+    assert.equal(dialogOut.code, "awaiting_approval", "handle_dialog 每次出卡");
+    assert.equal(dialogOut.tier, 4);
+
+    const rows = listApprovals(f.deps.db);
+    assert.equal(rows.length, 2);
+    assert.equal(
+      rows.every((r) => r.status === "pending"),
+      true,
+    );
+    assert.deepEqual(calls, [], "没批不碰 MCP");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 2：写操作吃 tier 档位——auto_approve_max_tier=4 时提交类 click 自动批不弹卡", async () => {
+  const f = makeFixture();
+  try {
+    f.deps.config.approvals.auto_approve_max_tier = 4;
+    const taskId = createTask(f.deps.db, { intent: "提交表单" });
+    const { transport, calls } = makeBrowserTransport(() => textResult("clicked"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const out = await hand.run({ action: "click", params: { ref: "submit-form" }, taskId });
+    assert.equal(out.ok, true, out.text);
+    assert.equal(out.tier, 4);
+    assert.equal(out.rule, "browser_submit");
+    const rows = listApprovals(f.deps.db);
+    assert.equal(rows.length, 1, "自动同意也留账，但不等人");
+    assert.equal(rows[0]?.decided_by, "system");
+    assert.equal(rows[0]?.status, "executed");
+    assert.equal(calls.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 3：同任务同类只问一次——批过后续同类免卡（不同参数也不再弹卡）", async () => {
+  const f = makeFixture();
+  try {
+    f.deps.config.approvals.auto_approve_max_tier = 4;
+    const taskId = createTask(f.deps.db, { intent: "连着改几处页面" });
+    const { transport, calls } = makeBrowserTransport(() => textResult("{}"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const first = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId,
+    });
+    assert.equal(first.code, "awaiting_approval");
+    const cardId = first.approvalId ?? "";
+    assert.equal(decideApproval(f.deps.db, cardId, { decision: "approved", decidedBy: "cli" }), true);
+
+    // 同类（同动作名）不同参数：批过一次就不再出卡，直接放行。
+    const second = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.textContent = 'b' }" },
+      taskId,
+    });
+    assert.equal(second.ok, true, second.text);
+    assert.equal(second.code, "ok");
+    assert.equal(second.approvalId, cardId, "免卡复用批过的那张");
+    assert.equal(listApprovals(f.deps.db).length, 1, "第二次不新建卡");
+    assert.equal(calls.length, 1, "第二次真执行了");
+
+    // 还在 pending 的同类也不重复出卡：等第一张。
+    const task2 = createTask(f.deps.db, { intent: "两个写脚本一起发" });
+    const a = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'c' }" },
+      taskId: task2,
+    });
+    assert.equal(a.code, "awaiting_approval");
+    const b = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'd' }" },
+      taskId: task2,
+    });
+    assert.equal(b.code, "awaiting_approval");
+    assert.equal(b.approvalId, a.approvalId, "同类只问一次：等第一张卡，不另出");
+    assert.equal(listApprovals(f.deps.db).length, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 3：跨任务不豁免——别的任务批过，本任务第一回仍出卡", async () => {
+  const f = makeFixture();
+  try {
+    f.deps.config.approvals.auto_approve_max_tier = 4;
+    const { transport, calls } = makeBrowserTransport(() => textResult("{}"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const taskA = createTask(f.deps.db, { intent: "任务甲" });
+    const a = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId: taskA,
+    });
+    assert.equal(a.code, "awaiting_approval");
+    assert.equal(decideApproval(f.deps.db, a.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
+    const retry = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId: taskA,
+    });
+    assert.equal(retry.ok, true, retry.text);
+
+    const taskB = createTask(f.deps.db, { intent: "任务乙" });
+    const b = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'b' }" },
+      taskId: taskB,
+    });
+    assert.equal(b.code, "awaiting_approval", "跨任务不豁免");
+    const rows = listApprovals(f.deps.db).filter((r) => r.task_id === taskB);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.status, "pending");
+    assert.equal(calls.length, 1, "只有任务甲那次真执行");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 3 fail-closed：人工拒绝后同类重新出卡", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "改页面但人拒了" });
+    const { transport } = makeBrowserTransport(() => textResult("{}"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const first = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId,
+    });
+    assert.equal(first.code, "awaiting_approval");
+    assert.equal(decideApproval(f.deps.db, first.approvalId ?? "", { decision: "rejected", decidedBy: "cli" }), true);
+
+    const second = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'b' }" },
+      taskId,
+    });
+    assert.equal(second.code, "awaiting_approval", "人说了不，就重新问");
+    assert.notEqual(second.approvalId, first.approvalId);
+    assert.equal(listApprovals(f.deps.db).length, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 C：handle_dialog 不吃「同类只问一次」——批过、执行过，下一次仍出卡", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "连续确认弹窗" });
+    const { transport, calls } = makeBrowserTransport(() => textResult("{}"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const first = await hand.run({ action: "handle_dialog", params: { accept: true }, taskId });
+    assert.equal(first.code, "awaiting_approval");
+    const cardId = first.approvalId ?? "";
+    assert.equal(decideApproval(f.deps.db, cardId, { decision: "approved", decidedBy: "cli" }), true);
+    // 同一动作重发：沿用已批的那张单执行（subject_key 幂等），把它消耗掉。
+    const retry = await hand.run({ action: "handle_dialog", params: { accept: true }, taskId });
+    assert.equal(retry.ok, true, retry.text);
+
+    const second = await hand.run({ action: "handle_dialog", params: { accept: true }, taskId });
+    assert.equal(second.code, "awaiting_approval", "弹窗每次都确认");
+    assert.notEqual(second.approvalId, cardId, "不复用旧卡");
+    assert.equal(listApprovals(f.deps.db).length, 2);
+    assert.equal(calls.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("规则 3：验证码交接后同类重新出卡（「人工接过手再问一次」）", async () => {
+  const f = makeFixture();
+  try {
+    let body = "页面标题：搜索";
+    const taskId = createTask(f.deps.db, { intent: "改页面时撞上验证码" });
+    const { transport } = makeBrowserTransport((name) => {
+      if (name === "browser_snapshot") return textResult(body);
+      return textResult("{}");
+    });
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+
+    const first = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId,
+    });
+    assert.equal(first.code, "awaiting_approval");
+    assert.equal(decideApproval(f.deps.db, first.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
+    const retry = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'a' }" },
+      taskId,
+    });
+    assert.equal(retry.ok, true, retry.text);
+
+    body = "请完成滑块验证码后人机验证";
+    const snap = await hand.run({ action: "snapshot", taskId });
+    assert.equal(snap.code, "captcha_handoff");
+    setTaskState(f.deps.db, taskId, "running", { reason: "人处理完验证码，继续" });
+
+    const second = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { el.innerHTML = 'b' }" },
+      taskId,
+    });
+    assert.equal(second.code, "awaiting_approval", "交接后同类重新出卡，不豁免");
+    assert.notEqual(second.approvalId, first.approvalId);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("审批卡事由说人话：why 第一行、操作原文截 200 字放后面；没填 why 退回任务意图（2026-12-09）", async () => {
   const f = makeFixture();
   try {
@@ -175,7 +472,8 @@ test("审批卡事由说人话：why 第一行、操作原文截 200 字放后�
     const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
 
     // 带 why：事由第一行是人话，操作原文只作核对且截到 200 字（why/参数原文都长）。
-    const longFn = `() => ${"x".repeat(300)}`;
+    // 脚本带写特征（innerHTML 赋值），保证走审批卡路径（只读脚本不弹卡）。
+    const longFn = `() => { el.innerHTML = '${"x".repeat(300)}' }`;
     const out = await hand.run({
       action: "evaluate",
       params: { function: longFn, why: "读一下当前页面标题" },
@@ -197,7 +495,11 @@ test("审批卡事由说人话：why 第一行、操作原文截 200 字放后�
 
     // 没填 why：退回任务意图，不编人话。
     const task2 = createTask(f.deps.db, { intent: "取页面价格" });
-    const out2 = await hand.run({ action: "evaluate", params: { function: "() => 1" }, taskId: task2 });
+    const out2 = await hand.run({
+      action: "evaluate",
+      params: { function: "() => { document.forms[0].submit() }" },
+      taskId: task2,
+    });
     assert.equal(out2.code, "awaiting_approval");
     const row2 = listApprovals(f.deps.db).find((r) => r.task_id === task2);
     assert.ok(row2);

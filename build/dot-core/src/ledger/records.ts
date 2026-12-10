@@ -524,6 +524,8 @@ export interface CreateApprovalInput {
   /** 建单时的工具与参数，随 detail_json 保存供审批页核对。 */
   tool?: string;
   args?: unknown;
+  /** 规则 3「同任务同类只问一次」的同类键，随 detail_json 保存（见 findAskOnceApproval）。 */
+  ask_once_key?: string;
   subject_key: string;
   ttlMs?: number;
   now?: Date;
@@ -544,6 +546,8 @@ export function createApproval(
       : { detail: input.detail ?? null };
     if (input.tool !== undefined) detail["tool"] = input.tool;
     if (input.args !== undefined) detail["args"] = input.args;
+    if (input.ask_once_key !== undefined) detail["ask_once_key"] = input.ask_once_key;
+    const hasExtras = input.tool !== undefined || input.args !== undefined || input.ask_once_key !== undefined;
 
     return inTransaction(db, () => {
     const open = db
@@ -568,7 +572,7 @@ export function createApproval(
       input.kind ?? "tool_call",
       input.tier,
       input.title,
-      typeof input.detail === "string" ? input.detail : canonicalJson(detail),
+      typeof input.detail === "string" && !hasExtras ? input.detail : canonicalJson(detail),
       input.subject_key,
       isoPlus(ttlMs, at),
       nowIso(at),
@@ -606,6 +610,49 @@ export function findOpenApprovalBySubjectKey(db: LedgerDb, subjectKey: string): 
     )
     .get(subjectKey) as unknown as ApprovalRow | undefined;
   return row ?? null;
+}
+
+/** detail_json 里的 ask_once_key（规则 3 的同类键）；没有就 null。 */
+function askOnceKeyOf(row: ApprovalRow): string | null {
+  const detail = parseJsonOrNull(row.detail_json);
+  if (detail === null || typeof detail !== "object" || Array.isArray(detail)) return null;
+  const key = (detail as Record<string, unknown>)["ask_once_key"];
+  return typeof key === "string" && key !== "" ? key : null;
+}
+
+/**
+ * 「同任务同类只问一次」（用户拍板 2026-12-10 规则 3）的取卡口径。同类键 ask_once_key
+ * 由调用方（hands/hand.ts）按「工具名#动作（+轮次）」算好存进 detail_json，跨任务、
+ * 跨手都不共享豁免（这里按 task_id 查）。kind='tool_call' 的工具卡才算：
+ * 验证码确认单（kind='question'）不参与。
+ *
+ * 返回三种情形里的那张单：
+ * - 还有 pending 的同类卡 → 返回它（同类第二步不重复出卡，等这张）；
+ * - 最近一次「人工决定」是批准（approved/executing/executed）→ 返回那张（同类免卡放行）；
+ * - 其余（没出过卡 / 最近一次人工决定是拒绝、撤销 / 只有 system 自动同意）→ null，重新出卡。
+ * 自动同意（decided_by='system'）不算「批过」：规则 3 说的是「批过后续同类不再问」，
+ * 要人批过才算。按 created_at 升序扫，「最近一次」取创建顺序里最后一个人工决定的行。
+ */
+export function findAskOnceApproval(db: LedgerDb, taskId: string, askOnceKey: string): ApprovalRow | null {
+  const rows = db
+    .prepare(
+      `SELECT * FROM approvals
+       WHERE task_id = ? AND kind = 'tool_call'
+       ORDER BY created_at ASC, id ASC`,
+    )
+    .all(taskId) as unknown as ApprovalRow[];
+  let latestHuman: ApprovalRow | null = null;
+  for (const row of rows) {
+    if (askOnceKeyOf(row) !== askOnceKey) continue;
+    if (row.status === "pending") return row;
+    if (row.decided_by !== null && row.decided_by !== "system") latestHuman = row;
+  }
+  if (latestHuman === null) return null;
+  return latestHuman.status === "approved" ||
+    latestHuman.status === "executing" ||
+    latestHuman.status === "executed"
+    ? latestHuman
+    : null;
 }
 
 export function listApprovals(
