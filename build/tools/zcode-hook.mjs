@@ -4,9 +4,12 @@
 const args = process.argv.slice(2);
 let url = process.env.ALLDOT_ZCODE_HOOK_URL || "";
 let token = process.env.ALLDOT_ZCODE_HOOK_TOKEN || "";
+// 与 runner.ts 的钩子 timeoutMs 同口径：必须大于桥的审批等待，否则审批没等到 fetch 先断。
+let timeoutMs = Number(process.env.ALLDOT_ZCODE_HOOK_TIMEOUT_MS || 120_000);
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === "--url") url = args[++i] || "";
   else if (args[i] === "--token") token = args[++i] || "";
+  else if (args[i] === "--timeout-ms") timeoutMs = Number(args[++i]) || timeoutMs;
 }
 
 function emit(value) {
@@ -35,7 +38,7 @@ try {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: raw,
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const result = await response.json();
   if (!response.ok) {
@@ -69,10 +72,23 @@ try {
     });
     process.exit(0);
   }
+  // 拒绝理由走 permissionDecisionReason 进模型上下文（hooks-runtime-contract.md:176-179）：
+  // exit 0 + JSON deny 才会被 ZCode 解析成 tool_result 正文；exit 2 不解析 stdout，
+  // 模型只会看到 `hook error: [command hidden]: <stderr>` 的壳，理由不走这条通道。
   const reason = String(result.reason || "dot-core 闸门拒绝");
   process.stderr.write(`${reason}\n`);
-  emit({ decision: "block", reason, hookSpecificOutput: { hookEventName: eventName, permissionDecision: "deny" } });
-  process.exit(2);
+  emit({
+    decision: "block",
+    reason,
+    permissionDecision: "deny",
+    permissionDecisionReason: reason,
+    hookSpecificOutput: {
+      hookEventName: eventName,
+      permissionDecision: "deny",
+      permissionDecisionReason: reason,
+    },
+  });
+  process.exit(0);
 } catch (error) {
   process.stderr.write(`dot-core 钩子桥不可用，按 fail-closed 拒绝：${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(2);

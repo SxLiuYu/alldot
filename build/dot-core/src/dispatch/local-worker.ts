@@ -70,7 +70,7 @@ import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { HandToolSpec } from "../hands/hand-tool.ts";
 import type { ZCodeForeman } from "./zcode-foreman.ts";
 import { StartQueue, DEFAULT_START_LIMIT, DEFAULT_MAX_WAITING } from "./background-queue.ts";
-import { NEEDS_INPUT_PREFIX } from "./settle.ts";
+import { NEEDS_INPUT_PREFIX, REPEAT_LIMIT } from "./settle.ts";
 import { ProgressTracker } from "../progress/index.ts";
 
 /** 与 scheduler.USER_CONTROL_PREFIX 同值；这里不反向 import scheduler 避免循环依赖。 */
@@ -366,8 +366,9 @@ export const SUBAGENT_STOP_TOOL_DECL = {
  */
 export const PROFILE_MODELS: Record<string, string> = DEFAULT_PROFILE_MODELS;
 export const DEFAULT_MAX_STEPS = 40;
-/** 同一个调用重复到第几次就判定「原地打转」并停下。 */
-export const REPEAT_LIMIT = 4;
+// REPEAT_LIMIT 从 settle.ts 同源 import 在此 re-export（2026-12-10 组 3）：
+// 打转阈值只许有一处定义，桥的钩子计数与 settle 的账本兜底都从 settle 取。
+export { REPEAT_LIMIT };
 /**
  * 零动手收工的打回上限：全程没执行过任何动手操作就宣布完成时，打回这么多次后放行。
  * 纯问答/纯分析任务靠它兜底，不会无限转；dispatch.pushback_no_action=false 可整体关掉。
@@ -2998,7 +2999,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         const { getLongTaskManager } = await import("../longtask/index.ts");
         const ltMgr = getLongTaskManager();
         if (ltMgr.canResume(task.id)) {
-          const prompt = ltMgr.buildResumePrompt(task.id);
+          // 传 db：恢复提示词从账本 artifacts 回补真实内容/文件路径（2026-12-10 决策包必修项）。
+          const prompt = ltMgr.buildResumePrompt(task.id, { db: deps.db });
           if (prompt) {
             resumePrompt = `\n\n${prompt}`;
             ltMgr.resume(task.id);

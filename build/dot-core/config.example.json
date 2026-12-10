@@ -72,6 +72,8 @@
     "max_concurrent": 1,
     "lock_ttl_ms": 900000,
     "zcode_foreman": false,
+    "zcode_worker": false,
+    "zcode_worker_max_tier": 2,
     "pushback_no_action": true,
     "default_workspace": null
   },

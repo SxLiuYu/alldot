@@ -37,13 +37,22 @@ export interface ZCodeRunConfig {
   mcp: { servers: Record<string, { type: "http"; url: string; headers: Record<string, string> }> };
 }
 
-export function buildZCodeRunConfig(registered: RegisteredRun, hookScript: string): ZCodeRunConfig {
+export function buildZCodeRunConfig(
+  registered: RegisteredRun,
+  hookScript: string,
+  /** 钩子桥同步等审批的毫秒（config.approvals.inline_wait_ms，默认 90000）。 */
+  approvalWaitMs = 90_000,
+): ZCodeRunConfig {
+  // 钩子必须比审批等待活得久（施工单 §5）：桥在 approvalWaitMs 到点才回 pending→deny，
+  // 钩子先死会被 onError:"deny" 收成「钩子失败」而不是「等批超时」。转发脚本的 fetch
+  // 超时同口径传下去，三层（桥等待 < 钩子 timeoutMs = 转发 fetch 上限）保持同一条线。
+  const hookTimeoutMs = Math.max(120_000, approvalWaitMs + 30_000);
   const hookEntry = () => ({
     hooks: [{
       type: "process" as const,
       command: process.execPath,
-      args: [hookScript, "--url", registered.hookUrl, "--token", registered.token],
-      timeoutMs: 120_000,
+      args: [hookScript, "--url", registered.hookUrl, "--token", registered.token, "--timeout-ms", String(hookTimeoutMs)],
+      timeoutMs: hookTimeoutMs,
       onError: "deny" as const,
     }],
   });
@@ -51,7 +60,7 @@ export function buildZCodeRunConfig(registered: RegisteredRun, hookScript: strin
   for (const name of HOOK_EVENTS) events[name] = [hookEntry()];
   // 顶层 mcpServers 只在 fallbackPaths 里被兼容读取；自生成的配置必须写 mcp.servers。
   return {
-    hooks: { enabled: true, timeoutMs: 120_000, maxOutputBytes: 32_768, events },
+    hooks: { enabled: true, timeoutMs: hookTimeoutMs, maxOutputBytes: 32_768, events },
     mcp: { servers: { alldot: { type: "http", url: registered.mcpUrl, headers: registered.headers } } },
   };
 }
@@ -95,6 +104,8 @@ export interface ZCodeRunOptions {
   realHome?: string;
   resumeSessionId?: string | null;
   timeoutMs?: number;
+  /** 钩子桥等审批的毫秒；与 ZCodeBridge 的 approvalWaitMs 同口径（config.approvals.inline_wait_ms）。 */
+  approvalWaitMs?: number;
   env?: NodeJS.ProcessEnv;
   fixtureStatePath?: string | null;
   fixtureScenario?: string | null;
@@ -262,7 +273,7 @@ export class ZCodeProcessManager {
     });
     writeFileSync(join(home.dir, "owner.json"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
     const configPath = join(home.home, ".zcode", "cli", "config.json");
-    const config = buildZCodeRunConfig(registered, options.hookScript);
+    const config = buildZCodeRunConfig(registered, options.hookScript, options.approvalWaitMs);
     options.onConfig?.(config);
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 
@@ -324,6 +335,11 @@ export class ZCodeProcessManager {
     let timedOut = false;
     let homeRemoved = false;
 
+    // 会话归因（组 3·审查 4）：带 parent 的是子会话，不许记成工头；每个会话只绑一次，
+    // 父子事件交替不再重复写 zcode_session_bound。zcode-sub 行终态在收口时统一落。
+    const boundSessions = new Set<string>(options.resumeSessionId ? [options.resumeSessionId] : []);
+    const childSessions = new Set<string>();
+
     const appendStreamLedger = (event: ZCodeStreamEvent): void => {
       if (!/subagent|tool\.|session|result|message/i.test(event.type)) return;
       try {
@@ -342,6 +358,7 @@ export class ZCodeProcessManager {
           },
         });
         if (/subagent\.start|subagent_started/i.test(event.type) && event.sessionId) {
+          childSessions.add(event.sessionId);
           upsertWorker(options.db, {
             id: `zcode-sub:${event.sessionId}`,
             task_id: contract.taskId,
@@ -365,23 +382,32 @@ export class ZCodeProcessManager {
       appendStreamLedger(event);
       options.onEvent?.(event);
       if (event.sessionId && event.sessionId !== sessionId) {
+        const isChild =
+          childSessions.has(event.sessionId) ||
+          event.parentSessionId !== null ||
+          event.parentId !== null;
+        if (isChild) childSessions.add(event.sessionId);
         sessionId = event.sessionId;
         options.onSession?.(sessionId);
-        try {
-          upsertWorker(options.db, {
-            id: `zcode:${sessionId}`,
-            task_id: contract.taskId,
-            role: "zcode_foreman",
-            session_key: `zcode:${sessionId}`,
-            status: "running",
-            run_epoch: options.epoch,
-          });
-          appendEvent(options.db, {
-            task_id: contract.taskId,
-            type: "zcode_session_bound",
-            payload: { run_id: registered.runId, session_id: sessionId, resume: !!options.resumeSessionId },
-          });
-        } catch { /* 归因失败由钩子拒绝，这里不伪造成功 */ }
+        // 子会话不绑工头；同一会话不重复绑（否则父子交替会写多条 zcode_session_bound）。
+        if (!isChild && !boundSessions.has(sessionId)) {
+          boundSessions.add(sessionId);
+          try {
+            upsertWorker(options.db, {
+              id: `zcode:${sessionId}`,
+              task_id: contract.taskId,
+              role: "zcode_foreman",
+              session_key: `zcode:${sessionId}`,
+              status: "running",
+              run_epoch: options.epoch,
+            });
+            appendEvent(options.db, {
+              task_id: contract.taskId,
+              type: "zcode_session_bound",
+              payload: { run_id: registered.runId, session_id: sessionId, resume: !!options.resumeSessionId },
+            });
+          } catch { /* 归因失败由钩子拒绝，这里不伪造成功 */ }
+        }
       }
       const rawUsage = event.payload.usage ?? event.raw.usage;
       const normalizedUsage = normalizeUsage(rawUsage);
@@ -456,14 +482,31 @@ export class ZCodeProcessManager {
           : exit.code === 0
             ? null
             : `ZCode exit=${String(exit.code)} signal=${String(exit.signal)}`;
-      if (sessionId) {
+      // worker 行终态收口（组 3·审查 4）：工头只收绑过的会话（别把子会话的
+      // zcode:<id> 记成工头）；zcode-sub 行同轮落终态，不再漏在 running。
+      const runStatus = ok ? "stopped" : timedOut ? "timed_out" : "crashed";
+      const foremen = new Set<string>(boundSessions);
+      if (sessionId !== null && !childSessions.has(sessionId)) foremen.add(sessionId);
+      for (const foremanId of foremen) {
         try {
           upsertWorker(options.db, {
-            id: `zcode:${sessionId}`,
+            id: `zcode:${foremanId}`,
             task_id: contract.taskId,
             role: "zcode_foreman",
-            session_key: `zcode:${sessionId}`,
-            status: ok ? "stopped" : timedOut ? "timed_out" : "crashed",
+            session_key: `zcode:${foremanId}`,
+            status: runStatus,
+            run_epoch: options.epoch,
+          });
+        } catch { /* worker 状态是辅助信息 */ }
+      }
+      for (const childId of childSessions) {
+        try {
+          upsertWorker(options.db, {
+            id: `zcode-sub:${childId}`,
+            task_id: contract.taskId,
+            role: "zcode_subagent",
+            session_key: `zcode:${childId}`,
+            status: runStatus,
             run_epoch: options.epoch,
           });
         } catch { /* worker 状态是辅助信息 */ }

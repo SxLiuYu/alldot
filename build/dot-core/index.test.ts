@@ -418,6 +418,45 @@ test("主动监控接线：enabled=true 构造 ProactiveMonitor 并 start，enab
   }
 });
 
+test("无头工人灰度开关（dispatch.zcode_worker）：true 时装灰度路由，false 时不装（旧路径不变）", () => {
+  // 装配处（index.ts）按开关选工人：开着才把无头工人包进派发侧路由，
+  // 关着直连本机工人。回退 = 配置布尔改回 false 一个字段——两半装载把两态都钉住。
+  const on = makeHarness(BASE_ALLBOT);
+  const practiceRootOn = join(on.dir, "练习");
+  mkdirSync(practiceRootOn, { recursive: true });
+  writeDotConfig(on, {
+    practice: { root: practiceRootOn },
+    dispatch: { zcode_worker: true, zcode_worker_max_tier: 2 },
+  });
+  try {
+    const handle = registerDotCore(on.api, { home: on.dir, dotDir: on.dotDir, heartbeatIntervalMs: 0 });
+    on.db = handle.db;
+    on.stop = handle.stop;
+    assert.ok(on.logs.some((l) => l.includes("无头工人灰度已开")), "开关开：要装上无头工人灰度路由");
+    assert.ok(
+      on.logs.some((l) => l.includes("执行通道 本机工人 + 无头工人（灰度）")),
+      "派发器就位日志要写清执行通道是灰度组合",
+    );
+  } finally {
+    on.cleanup();
+  }
+
+  const off = makeHarness(BASE_ALLBOT);
+  const practiceRootOff = join(off.dir, "练习");
+  mkdirSync(practiceRootOff, { recursive: true });
+  writeDotConfig(off, { practice: { root: practiceRootOff }, dispatch: { zcode_worker: false } });
+  try {
+    const handle = registerDotCore(off.api, { home: off.dir, dotDir: off.dotDir, heartbeatIntervalMs: 0 });
+    off.db = handle.db;
+    off.stop = handle.stop;
+    assert.equal(off.logs.some((l) => l.includes("无头工人灰度已开")), false, "开关关：不碰无头工人");
+    assert.equal(off.logs.some((l) => l.includes("无头工人")), false, "开关关：日志里不出现无头工人");
+    assert.ok(off.logs.some((l) => l.includes("执行通道 本机工人")), "开关关：还是本机工人（旧路径原样）");
+  } finally {
+    off.cleanup();
+  }
+});
+
 test("主动监控接线：同一账本注册两份，只起一个轮询（防重复建任务）", () => {
   // 真机 2026-12-08：dot-core 插件在同一个网关进程里被注册了 10 份，
   // 每份都 new 一个 ProactiveMonitor。不管的话配了触发器会建出多份重复任务。

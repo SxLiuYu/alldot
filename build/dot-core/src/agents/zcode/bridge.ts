@@ -8,6 +8,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import {
+  appendEvent,
   getMilestone,
   getTask,
   listApprovals,
@@ -26,6 +27,7 @@ import {
   type ExecutionAdapter,
   type GovernedCall,
 } from "../../runtime/execution.ts";
+import { REPEAT_LIMIT } from "../../dispatch/settle.ts";
 import type { DelegationContract, ZCodeStreamEvent } from "./types.ts";
 
 interface RunContext {
@@ -42,6 +44,21 @@ interface RunContext {
   eventCount: number;
   /** finishRun 置位后再从 runs 注销；保留在 finishedRunIds 里只为诊断。 */
   finished: boolean;
+  /** 调用重复计数（键 = callDigest）；到 REPEAT_LIMIT 判打转拒掉（组 3·决策包步骤 8）。 */
+  callDigests: Map<string, number>;
+  /** 已计过重复的 callKey（PreToolUse/PermissionRequest 同一次调用只数一回）。 */
+  countedCalls: Set<string>;
+  /** 打转判定结果（statsOf/spinOf 供外层进度监督读）。 */
+  spin: SpinInfo | null;
+  /** 在飞钩子数（authorize 等待/审批等待期间 > 0，外层停滞检测据此豁免）。 */
+  inFlight: number;
+}
+
+/** 同一个动作重复到 REPEAT_LIMIT 次时的打转记录（run 结束后仍可查）。 */
+interface SpinInfo {
+  count: number;
+  tool: string;
+  argsPreview: string;
 }
 
 export interface RegisteredRun {
@@ -210,6 +227,8 @@ export class ZCodeBridge {
   private server: Server | null = null;
   private readonly runs = new Map<string, RunContext>();
   private readonly finishedRunIds = new Set<string>();
+  /** run 注销后打转记录仍可查（外层收尾/测试事后核对）。 */
+  private readonly spinRecords = new Map<string, SpinInfo>();
   private readonly logger: (line: string) => void;
   private readonly approvalWaitMs: number;
   private readonly queryAdapter: LedgerQueryAdapter;
@@ -268,6 +287,10 @@ export class ZCodeBridge {
       authorizations: new Map(),
       eventCount: 0,
       finished: false,
+      callDigests: new Map(),
+      countedCalls: new Set(),
+      spin: null,
+      inFlight: 0,
     });
     return {
       token,
@@ -287,6 +310,7 @@ export class ZCodeBridge {
     for (const [token, run] of [...this.runs]) {
       if (run.runId !== runId) continue;
       run.finished = true;
+      if (run.spin !== null) this.spinRecords.set(runId, run.spin);
       this.runs.delete(token);
       run.authorizations.clear();
       this.finishedRunIds.add(runId);
@@ -297,10 +321,30 @@ export class ZCodeBridge {
     return this.finishedRunIds.has(runId);
   }
 
-  /** 委派前预检用：这个 run 的钩子处理次数；0 表示钩子没生效。 */
+  /** 委派前预检用：这个 run 的钩子处理次数；0 示钩子没生效。 */
   eventCountOf(runId: string): number {
     for (const run of this.runs.values()) if (run.runId === runId) return run.eventCount;
     return 0;
+  }
+
+  /** 层进度监督用的钩子事件统计（组 3·决策包步骤 7）：事件数、在飞调用、打转判定。 */
+  statsOf(runId: string): { eventCount: number; activeCalls: number; spin: SpinInfo | null } {
+    for (const run of this.runs.values()) {
+      if (run.runId === runId) {
+        return {
+          eventCount: run.eventCount,
+          activeCalls: run.inFlight + run.authorizations.size,
+          spin: run.spin ?? this.spinRecords.get(runId) ?? null,
+        };
+      }
+    }
+    return { eventCount: 0, activeCalls: 0, spin: this.spinRecords.get(runId) ?? null };
+  }
+
+  /** 该 run 是否已被判打转（桥拒了第 REPEAT_LIMIT 次同调用）；run 注销后仍可查。 */
+  spinOf(runId: string): SpinInfo | null {
+    for (const run of this.runs.values()) if (run.runId === runId && run.spin !== null) return run.spin;
+    return this.spinRecords.get(runId) ?? null;
   }
 
   private runFor(req: IncomingMessage): RunContext | null {
@@ -329,8 +373,14 @@ export class ZCodeBridge {
       return;
     }
     if (req.url === "/hooks" || req.url?.startsWith("/hooks/")) {
-      const result = await this.handleHook(run, body);
-      sendJson(res, 200, result);
+      // inFlight 盖「authorize/审批在等」的窗口：外层停滞检测见它非零就不判 idle。
+      run.inFlight += 1;
+      try {
+        const result = await this.handleHook(run, body);
+        sendJson(res, 200, result);
+      } finally {
+        run.inFlight -= 1;
+      }
       return;
     }
     sendJson(res, 404, { ok: false, error: "not_found" });
@@ -397,6 +447,38 @@ export class ZCodeBridge {
     };
   }
 
+  /**
+   * 同一个调用的重复计数（打转判定）。每个 callKey 数一次（PreToolUse 与
+   * PermissionRequest 是同一次调用）。到 REPEAT_LIMIT：记 spin、落 zcode_spin_denied
+   * 事件、返回 block 话术（含「判打转，停下收尾」）；没到返回 null 行。
+   */
+  private countCallSpin(
+    run: RunContext,
+    callKey: string,
+    tool: string,
+    input: Record<string, unknown>,
+  ): Record<string, unknown> | null {
+    if (run.countedCalls.has(callKey)) return null;
+    run.countedCalls.add(callKey);
+    const digest = callDigest(tool, input);
+    const repeat = (run.callDigests.get(digest) ?? 0) + 1;
+    run.callDigests.set(digest, repeat);
+    if (repeat < REPEAT_LIMIT) return null;
+    const argsPreview = JSON.stringify(input).slice(0, 120);
+    const spin: SpinInfo = { count: repeat, tool, argsPreview };
+    run.spin = spin;
+    this.spinRecords.set(run.runId, spin);
+    const reason = `[严格打转·重复动作] 同一个动作已经重复 ${repeat} 次（${tool} ${argsPreview}），结果没变——判打转，停下收尾`;
+    try {
+      appendEvent(this.options.db, {
+        task_id: run.contract.taskId,
+        type: "zcode_spin_denied",
+        payload: { run_id: run.runId, tool, repeat, args_preview: argsPreview },
+      });
+    } catch { /* 审计失败不影响拒绝 */ }
+    return { decision: "block", reason };
+  }
+
   private async handleHook(run: RunContext, body: unknown): Promise<Record<string, unknown>> {
     const hook = parseHookPayload(body);
     run.eventCount += 1;
@@ -420,6 +502,25 @@ export class ZCodeBridge {
     const callKey = `${run.runId}:${hook.toolCallId ?? createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 24)}`;
     const parentId = hook.parentId ?? (hook.parentSessionId ? run.sessionParents.get(hook.parentSessionId) ?? null : null);
 
+    // PostToolUseFailure 于 PostToolUse 分流（组 3·审查 3）：契约里 failure 事件带
+    // 字符串 error、没有 tool_response（hooks-runtime-contract.md:143-152）。
+    // 原来 /^PostToolUse/i 一把抓，ok 看 tool_response，失败被记成 succeeded。
+    if (/^PostToolUseFailure/i.test(hook.event)) {
+      const authorization = run.authorizations.get(callKey);
+      if (authorization?.stepId) {
+        const error = text(hook.raw.error, hook.raw.output) ?? "ZCode 具调用失败";
+        const result: AdapterResult = {
+          ok: false,
+          text: error,
+          data: asRecord(hook.raw.tool_input ?? hook.toolInput),
+          error,
+        };
+        this.options.executor.complete(authorization, result);
+        run.authorizations.delete(callKey);
+      }
+      return { decision: "allow", event: hook.event };
+    }
+
     if (/^PostToolUse/i.test(hook.event)) {
       const authorization = run.authorizations.get(callKey);
       if (authorization?.stepId) {
@@ -436,6 +537,13 @@ export class ZCodeBridge {
       }
       return { decision: "allow", event: hook.event };
     }
+
+    // 同调用重复判打转（组 3·决策包步骤 8，REPEAT_LIMIT 与 local-worker 同源）：
+    // 按钩子事件统计 digest，第 N 次同一个动作不再放行。归一化与 local-worker
+    // 在环判据同口径：≥10 位数字（epoch /毫秒）按小时归桶——模型会把 now 重算
+    // 一遍塞进参数，原样比较看不出打转。
+    const spinDenied = this.countCallSpin(run, callKey, hook.toolName, hook.toolInput);
+    if (spinDenied !== null) return spinDenied;
 
     const tool = mapToolName(hook.toolName);
     const action = mapAction(hook.toolName, hook.toolInput);
@@ -455,7 +563,10 @@ export class ZCodeBridge {
       target: target ?? undefined,
       workspace: run.contract.workspace,
       externalCallId: callKey,
-      deferApproval: /^PreToolUse/i.test(hook.event),
+      // 审批载体是 PreToolUse 同步阻塞（施工单 §1.4）：不 deferApproval，让 approvalWaitMs
+      // 联等待生效。无头下 PermissionRequest 链被 DenyPermissionBroker 竞速秒拒（§1.2），
+      // 两段式（PreToolUse defer→PermissionRequest 再等）代码保留但不依赖。
+      deferApproval: false,
       approvalWaitMs: this.approvalWaitMs,
     };
     // 先让统一闸门判一次，再用声明范围收紧；最终仍由 executor 记账和执行状态迁移。
@@ -520,6 +631,21 @@ export class ZCodeBridge {
     const params = asRecord(message.params);
     const name = text(params.name) ?? "";
     const args = asRecord(params.arguments);
+    // MCP 直调也过同一条打转闸（钩子计数只看见内置工具，这里补上 alldot 工具面）。
+    const mcpSpin = this.countCallSpin(run, `mcp:${String(message.id ?? run.countedCalls.size)}`, name, args);
+    if (mcpSpin !== null) {
+      const reason = typeof mcpSpin["reason"] === "string" ? mcpSpin["reason"] : "同调用重复，判打转";
+      sendJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: reason }],
+          isError: true,
+          structuredContent: { ok: false, decision: "block", rule: "strict_spin_repeat" },
+        },
+      });
+      return;
+    }
     const tool = name === "alldot_desktop" ? "desktop" : name === "alldot_browser" ? "logged_browser" : "alldot_ledger_query";
     const action = text(args.action) ?? (tool === "alldot_ledger_query" ? "read" : "execute");
     const result = await this.options.executor.execute({
@@ -552,6 +678,19 @@ export class ZCodeBridge {
       },
     });
   }
+}
+
+/**
+ * 调用重复的 digest：工具名 + 归一化后的参数（≥10 位数字按小时归桶）。
+ * 与 local-worker.ts 的在环判据同口径（2026-11-25 真机：飞书 events 查 5 次，
+ * 时间戳每次只差 3~5 秒，原样比较永远看不出打转）。
+ */
+function callDigest(tool: string, input: Record<string, unknown>): string {
+  const args = JSON.stringify(input).replace(
+    /\b(\d{10,13})\b/g,
+    (m) => String(Math.floor(Number(m) / 3600) * 3600),
+  );
+  return `${tool}|${args}`;
 }
 
 function mapToolName(name: string): string {

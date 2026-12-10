@@ -42,6 +42,21 @@ export const TIMEOUT_REASON = "工人会话超时";
  */
 export const NEEDS_INPUT_PREFIX = "[needs-input]";
 
+/**
+ * 人进程崩溃/被硬杀/非正常退出的统一前缀（2026-12-10 组 3·审查 1）。
+ * 度器见到它转 paused（不判 failed），检查点由 zcode-worker 标成 timeout 可续跑——
+ * kill -9 后 `/tasks/<id>/resume` 才接得住。判 failed 会让 resume 拒绝（409 not_paused）。
+ */
+export const WORKER_CRASH_PREFIX = "[worker-crash]";
+
+/**
+ * 同一个调用重复到第几次就判「原地打转」。
+ * 原在 local-worker 的 runLoop 里（在环判据）；新工人不进 runLoop，判据上移到
+ * 桥的钩子事件统计（拒第 N 次重复）+ 本文件的账本兜底（三道守门的第三道，
+ * 决策包步骤 8）。local-worker 从这里 re-export，防两处阈值漂移。
+ */
+export const REPEAT_LIMIT = 4;
+
 /** needs-input 的 blocked_on.reason 前缀（契约 4/7：恢复协议据此认领）。 */
 export const NEEDS_WORKSPACE_PREFIX = "needs_workspace:";
 
@@ -89,6 +104,29 @@ function countReplaySkips(db: LedgerDb, taskId: string): number {
   return listSteps(db, taskId).filter(
     (s) => s.status === "skipped" && (s.error ?? "").startsWith("崩溃恢复"),
   ).length;
+}
+
+/**
+ * 同调用重复的账本口径（三道守门的第三道，决策包步骤 8）。
+ * 按 (run_epoch, subject_key) 数真实动手次数：「崩溃恢复/重新排队」的跳过不算新尝试；
+ * 任一组 ≥ REPEAT_LIMIT 判原地打转。桥的钩子计数（拒第 N 次重复）是第一线，
+ * 这里兜住钩子没看见的重复（MCP 直调、钩子旁路），不让打转的 run 充 done。
+ */
+function findSpinRepeat(db: LedgerDb, taskId: string): { count: number; tool: string | null } | null {
+  const counts = new Map<string, { count: number; tool: string | null }>();
+  for (const step of listSteps(db, taskId)) {
+    const err = (step.error ?? "").trim();
+    if (step.status === "skipped" && (err.startsWith("崩溃恢复") || err.startsWith("重新排队"))) continue;
+    const key = `${step.run_epoch}:${step.subject_key}`;
+    const cur = counts.get(key) ?? { count: 0, tool: step.tool };
+    cur.count += 1;
+    counts.set(key, cur);
+  }
+  let worst: { count: number; tool: string | null } | null = null;
+  for (const entry of counts.values()) {
+    if (worst === null || entry.count > worst.count) worst = entry;
+  }
+  return worst !== null && worst.count >= REPEAT_LIMIT ? worst : null;
 }
 
 /**
@@ -419,6 +457,25 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
     return {
       taskId,
       outcome: after === null ? "left" : "paused",
+      state: after?.state ?? task.state,
+      reason: after?.state_reason ?? reason,
+      counts,
+      stepCount,
+    };
+  }
+
+  // 三道守门的第三道（决策包步骤 8）：同一个调用重复 REPEAT_LIMIT 次判打转。
+  // 引擎自带的「完成」只当辅助信号；账本看到重复动作堆到阈值就不许 done。
+  // 打转可能夹着真产物（真机常见 mkdir→list→mkdir），但外层没法像旧工人那样再问
+  // 一句收尾自述，与零动手/零写入两道同口径：宁可标失败让人看。
+  const spin = findSpinRepeat(db, taskId);
+  if (spin !== null) {
+    const reason =
+      `[严格打转·重复动作] 一个动作重复 ${spin.count} 次（${spin.tool ?? "unknown"}），结果没变（账本口径）`;
+    const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
+    return {
+      taskId,
+      outcome: after === null ? "left" : "failed",
       state: after?.state ?? task.state,
       reason: after?.state_reason ?? reason,
       counts,

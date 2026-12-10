@@ -34,11 +34,12 @@ export const TIER_NAMES = ["cheap", "balanced", "strong"] as const;
 export type TierName = (typeof TIER_NAMES)[number];
 export type TierMap = Record<TierName, string>;
 
-/** 读不到 models.json 时的出厂值；strong 是本地池里除默认模型外的另一个。 */
+/** 读不到 models.json 时的出厂值；strong 用本机池里的 mimo-v2.6-pro（ZCode 侧叫
+ *  new-provider-2/mimo-v2.6-pro；池子只认裸 id，带前缀会 model_not_found——2026-12-10 实测）。 */
 export const DEFAULT_PROFILE_MODELS: TierMap = {
   cheap: DEFAULT_MODEL,
   balanced: DEFAULT_MODEL,
-  strong: "glm-5.3-flash",
+  strong: "mimo-v2.6-pro",
 };
 
 const CACHE_MS = 20_000;

@@ -76,6 +76,27 @@ function loadActions() {
       }],
     };
   }
+  // 组 3·审查 3：工具失败要走 PostToolUseFailure（错误记 failed，不许记成 succeeded）。
+  if (scenario === "fail-once") {
+    return {
+      actions: [
+        { tool: "Write", input: { file_path: "ok-first.txt", content: "first" } },
+        { tool: "Write", input: { file_path: "fail-second.txt", content: "boom" }, fail: true, error: "ENOENT: simulated failure" },
+      ],
+    };
+  }
+  // 组 3·审查 2：同一个动作连打 5 次，第 4 次该被 REPEAT_LIMIT 判打转拒掉。
+  if (scenario === "spin") {
+    return {
+      actions: [
+        { tool: "Bash", input: { command: "ls -la same-dir" } },
+        { tool: "Bash", input: { command: "ls -la same-dir" } },
+        { tool: "Bash", input: { command: "ls -la same-dir" } },
+        { tool: "Bash", input: { command: "ls -la same-dir" } },
+        { tool: "Bash", input: { command: "ls -la same-dir" } },
+      ],
+    };
+  }
   return {
     actions: [{ tool: "Write", input: { file_path: "fixture-result.txt", content: "zcode-fixture-ok" } }],
   };
@@ -248,14 +269,27 @@ for (let index = 0; index < actions.length; index += 1) {
     }
   }
 
-  const result = action.mcp ? await executeMcp(action) : executeLocal(action);
+  const result = action.mcp
+    ? await executeMcp(action)
+    : action.fail
+      ? { ok: false, output: String(action.error ?? "ENOENT: simulated failure") }
+      : executeLocal(action);
   state.executions.push({ index, callId, tool: action.tool, at: new Date().toISOString(), ok: result.ok });
   state.completed.push(index);
   writeState(state);
   if (!action.mcp) {
-    runHooks("PostToolUse", hookPayload("PostToolUse", action, callId, {
-      tool_response: { ok: result.ok, output: result.output },
-    }));
+    if (result.ok) {
+      runHooks("PostToolUse", hookPayload("PostToolUse", action, callId, {
+        tool_response: { ok: result.ok, output: result.output },
+      }));
+    } else {
+      // 工具失败走 PostToolUseFailure：契约是字符串 error、没有 tool_response
+      // （hooks-runtime-contract.md:143-152）。走 PostToolUse 会把失败记成 succeeded。
+      runHooks("PostToolUseFailure", hookPayload("PostToolUseFailure", action, callId, {
+        error: String(result.output),
+        is_interrupt: false,
+      }));
+    }
   }
   emit({
     type: "tool.updated",
@@ -267,6 +301,19 @@ for (let index = 0; index < actions.length; index += 1) {
   const usage = action.usage || { inputTokens: 10 + index, outputTokens: 5 + index };
   totalInput += Number(usage.inputTokens || 0);
   totalOutput += Number(usage.outputTokens || 0);
+
+  // kill -9 续跑验收用（组 3）：做完 N 个动作就挂住，等测试从外部硬杀进程组。
+  // pid 落到 ZCODE_FIXTURE_PID_FILE，测试按 pid taskkill /F /T（Windows 上的 kill -9）。
+  const hangAfter = Number(process.env.ZCODE_FIXTURE_HANG_AFTER || "0");
+  if (hangAfter > 0 && state.executions.length >= hangAfter) {
+    writeState(state);
+    if (process.env.ZCODE_FIXTURE_PID_FILE) {
+      writeFileSync(process.env.ZCODE_FIXTURE_PID_FILE, String(process.pid), "utf8");
+    }
+    process.stderr.write(`fixture hanging after ${state.executions.length} actions (pid ${process.pid})\n`);
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
 
   if (scenario === "resume" && index === 0 && process.env.ZCODE_FIXTURE_CRASH !== "0") {
     crashed = true;

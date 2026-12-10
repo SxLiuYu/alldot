@@ -170,6 +170,20 @@ test("say.enabled 默认关，能被 plugins.entries.dot-core.config 覆盖，�
   );
 });
 
+test("dispatch.zcode_worker 灰度开关：缺省关、解析白名单放行、max_tier 范围 0..4", () => {
+  // 三处登记的坑（2026-11-29 zcode_foreman 教训）：interface/schema 里有、
+  // 解析白名单漏了，配置写进去直接报「未知字段」（写进配置等于永远开不了）。
+  assert.equal(defaultConfig().dispatch.zcode_worker, false);
+  assert.equal(defaultConfig().dispatch.zcode_worker_max_tier, 2);
+  const cfg = parseConfig({ dispatch: { zcode_worker: true, zcode_worker_max_tier: 3 } });
+  assert.equal(cfg.dispatch.zcode_worker, true);
+  assert.equal(cfg.dispatch.zcode_worker_max_tier, 3);
+  // 5/6 档（human/deny）永不派无头工人，上限只到 4；0 = 一个都不派
+  assert.throws(() => parseConfig({ dispatch: { zcode_worker_max_tier: 5 } }), ConfigError);
+  assert.throws(() => parseConfig({ dispatch: { zcode_worker_max_tier: "2" } }), ConfigError);
+  assert.throws(() => parseConfig({ dispatch: { zcode_worker: "yes" } }), ConfigError);
+});
+
 test("notify 推送通道能被解析：空串合法、poll_sec 有范围、写错键名报错", () => {
   // 空串 = 这条通道没配。之前这里用了不存在的 strAt，整份配置读失败、
   // 所有段悄悄回落缺省（手机接入、语音一起没生效），所以专门钉一条。

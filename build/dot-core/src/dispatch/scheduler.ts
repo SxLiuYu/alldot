@@ -59,6 +59,7 @@ import {
   TIMEOUT_REASON,
   NEEDS_INPUT_PREFIX,
   NEEDS_WORKSPACE_PREFIX,
+  WORKER_CRASH_PREFIX,
   settleTask,
   type SettleOutcome,
 } from "./settle.ts";
@@ -846,16 +847,22 @@ export class Dispatcher {
           reason.slice(USER_CONTROL_PREFIX.length).trim() || "你正在用电脑，任务先停下等你说继续",
         );
       }
-      // 工人按契约说 [needs-input]（缺信息、连错同坑等）是「等人补一句话」，不是任务死了：
-      // 同样转 paused，人才能用 /tasks/<id>/resume 接着跑。判 failed 会让 resume 拒绝（409 not_paused）。
+      // 工人按契约说 [needs-input]（缺工作区/进度停滞）：同样转 paused。detail 原样带前缀，
+      // finish 会走 settle 的 needs-input 分支落 paused + blocked_on。判 failed 会让
+      // resume 拒绝（409 not_paused），而这条正是等人补充/过目的状态。
       if (reason.startsWith(NEEDS_INPUT_PREFIX)) {
+        return this.finish(task.id, workerId, sessionKey, runId, "paused", reason);
+      }
+      // 工人进程崩溃/被硬杀（kill -9）：转 paused，检查点已由 zcode-worker 标成 timeout
+      // 可续跑（组 3·审查 1），/tasks/<id>/resume 重派接上。判 failed 会把续跑堵死。
+      if (reason.startsWith(WORKER_CRASH_PREFIX)) {
         return this.finish(
           task.id,
           workerId,
           sessionKey,
           runId,
           "paused",
-          reason.slice(NEEDS_INPUT_PREFIX.length).trim() || "任务需要你补一句话才能继续",
+          reason.slice(WORKER_CRASH_PREFIX.length).trim() || "工人进程异常退出，停下等恢复协议",
         );
       }
       return this.finish(

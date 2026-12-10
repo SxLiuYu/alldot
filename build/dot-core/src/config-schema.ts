@@ -178,6 +178,16 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.dispatch.zcode_foreman,
           description: "编码类 delegate 优先交给 ZCode 工头（guarded + 钩子桥 + 同一本账）；默认关，关着走本机子工人",
         },
+        zcode_worker: {
+          type: "boolean",
+          default: D.dispatch.zcode_worker,
+          description: "无头 ZCode 工人灰度开关：开着才把判定档 ≤ zcode_worker_max_tier 且声明了工作区的任务派给无头工人，其余仍走本机工人；默认关，回退把它改回 false 即可",
+        },
+        zcode_worker_max_tier: {
+          type: "number",
+          default: D.dispatch.zcode_worker_max_tier,
+          description: "只把 judgeTier 判定档 ≤ 该值（0..4）的任务派无头工人；5/6 档（human/deny）永不派。默认 2",
+        },
         pushback_no_action: {
           type: "boolean",
           default: D.dispatch.pushback_no_action,

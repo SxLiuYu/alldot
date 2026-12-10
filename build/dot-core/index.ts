@@ -107,6 +107,8 @@ import {
 import { createRecallPluginTool, RECALL_TOOL_NAME, registerAnchorHook } from "./src/context/index.ts";
 import { afterSettle, createZCodeForeman, Dispatcher } from "./src/dispatch/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatch/local-worker.ts";
+import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
+import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
 import {
   ingestAgendaSource,
@@ -734,6 +736,10 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 调 agent 回 missing scope: operator.write），所以只能自己带工人。
   let subagent: SubagentRuntimeLike | undefined;
   let runtimeSource = "宿主";
+  // 无头 ZCode 工人（灰度开关 config.dispatch.zcode_worker，默认关）：开着才在
+  // 本机工人外面包一层派发侧路由（src/dispatch/worker-router.ts），把判定档 ≤
+  // zcode_worker_max_tier 的任务派给无头工人。见下面 catch 分支里的装配。
+  let zcodeWorker: ZCodeWorkerRuntime | undefined;
   // ZCode 编码工头（默认关，config.dispatch.zcode_foreman）。开启后 delegate 带齐
   // done_when/acceptance_commands/workspace 时先交给 guarded ZCode；探测不到或起不来
   // 就回落本机子工人，既有路径不变。闸门、审批、账本仍在 dot-core 这一侧。
@@ -790,6 +796,43 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     } catch (workerErr) {
       subagent = undefined;
       log("error", `本机工人也建不起来，派发器待命：${(workerErr as Error).message}`);
+    }
+    // 灰度开关（config.dispatch.zcode_worker，默认关）：开着才把判定档 ≤ max_tier 的
+    // 任务派给无头 ZCode 工人（src/dispatch/zcode-worker.ts），其余仍走上面的本机工人；
+    // 判档与分流在派发侧（src/dispatch/worker-router.ts）。旧代码路径一行不删：
+    // 开关关着 = 原来的本机工人直连，行为不变；回退 = zcode_worker 改回 false 一个字段。
+    // 档位 5/6（human/deny）永不派无头工人（router 侧再兜一道）。
+    if (config.dispatch.zcode_worker && subagent !== undefined) {
+      try {
+        zcodeWorker = createZCodeWorkerRuntime({
+          db,
+          snapshotsRoot,
+          hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
+          // 钩子桥等审批的口径与本机工人/工头一致（config.approvals.inline_wait_ms）。
+          approvalWaitMs: config.approvals.inline_wait_ms,
+          runTimeoutMs: config.dispatch.session_timeout_ms,
+          // 进程级单例：网关会把这个插件装多份，globalThis 登记表只留一个工人
+          //（zcode-worker.ts 的 lockKey 口径）。
+          lockKey: "dot-core.zcode-worker",
+          logger: log,
+        });
+        subagent = createWorkerRouter({
+          db,
+          primary: zcodeWorker,
+          fallback: subagent,
+          maxTier: () => config.dispatch.zcode_worker_max_tier,
+          enabled: () => config.dispatch.zcode_worker,
+          logger: log,
+        });
+        runtimeSource = "本机工人 + 无头工人（灰度）";
+        log(
+          "info",
+          `无头工人灰度已开：判定档 ≤ ${config.dispatch.zcode_worker_max_tier} 的任务派无头工人，其余仍走本机工人`,
+        );
+      } catch (err) {
+        zcodeWorker = undefined;
+        log("warn", `无头工人建不起来，仍走本机工人：${(err as Error).message}`);
+      }
     }
   }
   // 结算之后的收尾：里程碑快照 → 阶段小结 → 推进里程碑 → 记重排点 → 跑偏裁判
@@ -1162,6 +1205,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       dispatch.stop();
       clearGatewayDispatcher();
       if (zcodeForeman !== undefined) await zcodeForeman.close();
+      if (zcodeWorker !== undefined) await zcodeWorker.close();
     },
     "dot-core.dispatch.stop",
   );
@@ -1184,6 +1228,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     stop: () => {
       dispatch.stop();
       clearGatewayDispatcher();
+      if (zcodeWorker !== undefined) void zcodeWorker.close().catch(() => undefined);
       proactiveMonitor?.stop();
       proactiveLedgers.delete(paths.ledgerPath);
       heartbeat.stop();

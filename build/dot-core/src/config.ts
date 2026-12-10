@@ -140,6 +140,20 @@ export interface DotCoreConfig {
      */
     zcode_foreman: boolean;
     /**
+     * 无头 ZCode 工人灰度开关（施工单 §2c / 组 4）。默认关：关 = 100% 旧本机工人，
+     * 行为不变。开 = 只把判定档 ≤ zcode_worker_max_tier 且声明了工作区的任务派给
+     * 无头工人（src/dispatch/zcode-worker.ts，工作区是开工前提，没声明会被拒单），
+     * 其余仍走旧工人；路由在派发侧（src/dispatch/worker-router.ts）。回退 = 这个
+     * 布尔改回 false，字段是 additive，旧配置文件兼容。
+     */
+    zcode_worker: boolean;
+    /**
+     * 判定档上限（judgeTier 同一把尺，任务按代表性动作判档，见 worker-router.ts）：
+     * 只有档位 ≤ 该值的任务才派无头工人；5/6（human/deny）永不派，配置写多大都不越界。
+     * 默认 2（对齐决策包「tier≤2 跑一周再放量」的灰度节奏）。
+     */
+    zcode_worker_max_tier: number;
+    /**
      * 零动手收工守门：模型一句「做完了」但全程没执行过任何动手操作（手/practice/委托）
      * 时，打回让它真做；最多打回 NO_ACTION_PUSHBACK_LIMIT 次，之后放行
      * （纯问答/纯分析任务靠这条兜底，不会无限转）。默认开：
@@ -311,6 +325,8 @@ export function defaultConfig(): DotCoreConfig {
       max_concurrent: 1,
       lock_ttl_ms: 900000,
       zcode_foreman: false,
+      zcode_worker: false,
+      zcode_worker_max_tier: 2,
       pushback_no_action: true,
       default_workspace: null,
     },
@@ -668,6 +684,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       // 2026-11-29 补：interface 与 schema 里都有 zcode_foreman，这里漏了放行，
       // 配置文件里写它会报「未知字段」（写进配置等于永远开不了）。
       "zcode_foreman",
+      "zcode_worker",
+      "zcode_worker_max_tier",
       "pushback_no_action",
       "default_workspace",
     ]);
@@ -696,6 +714,15 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (d["zcode_foreman"] !== undefined) {
       out.dispatch.zcode_foreman = boolAt(`${path}.dispatch.zcode_foreman`, d["zcode_foreman"]);
+    }
+    if (d["zcode_worker"] !== undefined) {
+      out.dispatch.zcode_worker = boolAt(`${path}.dispatch.zcode_worker`, d["zcode_worker"]);
+    }
+    if (d["zcode_worker_max_tier"] !== undefined) {
+      // 上限只到 4：5/6 档（身份钱、危险）永远不派无头工人（auto_approve_max_tier 同款口径）。
+      out.dispatch.zcode_worker_max_tier = Math.floor(
+        numberAt(`${path}.dispatch.zcode_worker_max_tier`, d["zcode_worker_max_tier"], 0, 4),
+      );
     }
     if (d["pushback_no_action"] !== undefined) {
       out.dispatch.pushback_no_action = boolAt(`${path}.dispatch.pushback_no_action`, d["pushback_no_action"]);

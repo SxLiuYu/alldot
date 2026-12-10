@@ -15,6 +15,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, readdirSync
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 
+import { getArtifact, listSteps, type LedgerDb } from "../ledger/index.ts";
+
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
 export interface TaskCheckpoint {
@@ -68,6 +70,96 @@ export const DEFAULT_LONGTASK_CONFIG: LongTaskConfig = {
  * 检查点基本不会再被用，仍在窗口内的可恢复点原样保留。
  */
 export const RESUMABLE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+// ── 断点续跑的产物回补（2026-12-10 决策包必修项）──────────────────────────────
+//
+// 恢复提示词原来只拼 `步骤 N: <摘要>` 占位，崩溃重启后模型拿到的是描述、不是数据。
+// 现在从账本 artifacts（steps.result_ref → 内容寻址原文）回补**真实内容/文件路径**，
+// 喂回新进程，让引擎自己从工作区读回数据（路线 A 天然优势）。
+
+/** 单条产物回带原文的上限（与 hands/hand.ts 回带上一次结果同口径 8000 字符）。 */
+export const RESUME_ARTIFACT_TEXT_LIMIT = 8000;
+
+/** 恢复提示词回带产物原文的总预算（多步骤任务不把提示词撑爆）。 */
+export const RESUME_CONTENT_BUDGET = 24_000;
+
+/** 一条产物的回补内容：文件路径（引擎自己读）与/或原文。 */
+export interface ResumeArtifactFeed {
+  /** 工作区文件路径（产物是文件时；引擎可直接读取回补）。 */
+  paths: string[];
+  /** 产物真实内容（结果正文；已截断）。 */
+  content: string | null;
+}
+
+const PATH_KEYS = new Set(["path", "file_path", "filepath"]);
+const TEXT_KEYS = new Set(["summary", "text", "output", "stdout"]);
+
+/**
+ * 从结果 artifact 原文里挑出文件路径与正文。
+ * 结果 artifact 是 JSON（{ok, text/summary, data:{path…}, action:{file_path…}, files:[…]}）
+ * 就按字段挑；不是 JSON 就当纯文本整段回带。挑不出任何字段时用原文兜底，不空手回补。
+ */
+export function feedFromArtifactContent(raw: string): ResumeArtifactFeed {
+  const feed: ResumeArtifactFeed = { paths: [], content: null };
+  const text = raw.trim();
+  if (text === "") return feed;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    feed.content = text.slice(0, RESUME_ARTIFACT_TEXT_LIMIT);
+    return feed;
+  }
+  const bodies: string[] = [];
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 4 || node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 50)) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      const k = key.toLowerCase();
+      if (typeof value === "string") {
+        const v = value.trim();
+        if (v === "") continue;
+        if (PATH_KEYS.has(k) || k === "files") feed.paths.push(v);
+        else if (TEXT_KEYS.has(k)) bodies.push(v);
+      } else if (Array.isArray(value) && k === "files") {
+        for (const item of value) {
+          if (typeof item === "string" && item.trim() !== "") feed.paths.push(item.trim());
+        }
+      } else {
+        walk(value, depth + 1);
+      }
+    }
+  };
+  walk(parsed, 0);
+  feed.paths = [...new Set(feed.paths)].slice(0, 20);
+  if (bodies.length > 0) {
+    feed.content = bodies.join("\n").slice(0, RESUME_ARTIFACT_TEXT_LIMIT);
+  } else if (feed.paths.length === 0) {
+    // JSON 但挑不出路径/正文：整段原文兜底，保证回补不空手。
+    feed.content = text.slice(0, RESUME_ARTIFACT_TEXT_LIMIT);
+  }
+  return feed;
+}
+
+/**
+ * 从账本回补该任务的产物（steps.result_ref → artifacts 原文）。key 是 steps.seq 的字符串。
+ * 只取 succeeded 步；账本读不动就返回空 Map，恢复提示词退回检查点摘要占位。
+ */
+export function ledgerArtifactFeeds(db: LedgerDb, taskId: string): Map<string, ResumeArtifactFeed> {
+  const out = new Map<string, ResumeArtifactFeed>();
+  try {
+    for (const step of listSteps(db, taskId)) {
+      if (step.status !== "succeeded" || step.result_ref === null) continue;
+      const art = getArtifact(db, step.result_ref);
+      if (!art.found) continue;
+      out.set(String(step.seq), feedFromArtifactContent(art.content));
+    }
+  } catch { /* 账本读不了就退回摘要占位 */ }
+  return out;
+}
 
 // ── 管理器 ────────────────────────────────────────────────────────────────────
 
@@ -233,8 +325,12 @@ export class LongTaskManager {
     return updated;
   }
 
-  /** 获取恢复提示词（告诉模型从哪里继续）。 */
-  buildResumePrompt(taskId: string): string | null {
+  /**
+   * 获取恢复提示词（告诉模型从哪里继续）。
+   * 2026-12-10（决策包必修项）：给 `opts.db` 时从账本 artifacts 回补**真实内容/文件路径**，
+   * 喂回新进程让引擎自己从工作区读回数据；只有检查点摘要、没有原文的条目才用占位。
+   */
+  buildResumePrompt(taskId: string, opts: { db?: LedgerDb } = {}): string | null {
     const cp = this.checkpoints.get(taskId);
     if (!cp) return null;
     const parts: string[] = [];
@@ -243,12 +339,29 @@ export class LongTaskManager {
     if (cp.completedSteps.length > 0) {
       parts.push(`已完成步骤：${cp.completedSteps.join(", ")}`);
     }
-    const artifacts = Object.entries(cp.artifacts);
-    if (artifacts.length > 0) {
-      parts.push("中间产物：");
-      for (const [step, summary] of artifacts) {
-        parts.push(`  步骤 ${step}: ${summary}`);
+    const feeds = opts.db !== undefined
+      ? ledgerArtifactFeeds(opts.db, taskId)
+      : new Map<string, ResumeArtifactFeed>();
+    const artifactLines: string[] = [];
+    let budget = RESUME_CONTENT_BUDGET;
+    for (const [seq, feed] of feeds) {
+      for (const path of feed.paths) {
+        artifactLines.push(`  步骤 ${seq} 产物文件：${path}（在工作区内，需要时直接读取）`);
       }
+      if (feed.content !== null && budget > 0) {
+        const content = feed.content.slice(0, Math.min(RESUME_ARTIFACT_TEXT_LIMIT, budget));
+        budget -= content.length;
+        artifactLines.push(`  步骤 ${seq} 产物原文：`);
+        artifactLines.push(...content.split("\n").map((line) => `    ${line}`));
+      }
+    }
+    for (const [step, summary] of Object.entries(cp.artifacts)) {
+      if (feeds.has(step)) continue;
+      artifactLines.push(`  步骤 ${step}（无原文，摘要）：${summary}`);
+    }
+    if (artifactLines.length > 0) {
+      parts.push("上次产物（真实内容/位置，直接续用，不要重做）：");
+      parts.push(...artifactLines);
     }
     if (cp.lastError) {
       parts.push(`上次失败原因：${cp.lastError}`);
