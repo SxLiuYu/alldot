@@ -26,6 +26,9 @@ const TAG = "【alldot】";
 const BRIEF = 60;
 /** 结论的截断长度：够看清做成了什么，又不至于把一整篇报告塞进聊天窗口。 */
 const CONCLUSION = 260;
+/** 结果正文的字数预算：约 300 字（2026-12-11 用户实测反馈：早上的两句制把「今天必须处理的
+ *  三件事」清单掐掉了，那正是他要的内容）——300 字内全文照发、不掐句数；超了才截。 */
+const PUSH_BODY = 300;
 
 function brief(text: string, max = BRIEF): string {
   const one = text.replace(/\s+/g, " ").trim();
@@ -50,12 +53,12 @@ function briefConclusion(text: string, max = CONCLUSION): string {
   return `${(cut > 0 ? head.slice(0, cut) : head).trimEnd()}…`;
 }
 
-/** 结果正文只收两小句（2026-12-11 用户拍板「说人话」）：一句话结论 + 一句话东西在哪。
- *  工具输出原文不当正文：围栏代码块（```…```）整段剔掉，没合上的围栏整段当输出丢掉；
- *  句界按。！？；和换行算（连续句界算一处），超两句收在句界并补「…」，不切半句。
- *  输出前剥 markdown 行内符号（2026-12-11 补）：推送是纯文本，**粗体** 的星号、行内代码的
- *  反引号、行首标题井号只剥符号不剥内容——3*4 这种单星号乘号、不成对的星号都不动。 */
-function twoSentences(text: string): string {
+/** 结果正文（2026-12-11 改字数尺子，取代早上的两句制）：工具输出原文不当正文——围栏代码块
+ *  （```…```）整段剔掉，没合上的围栏整段当输出丢掉；输出前剥 markdown 行内符号（2026-12-11 补）：
+ *  推送是纯文本，**粗体** 的星号、行内代码的反引号、行首标题井号只剥符号不剥内容——3*4 这种
+ *  单星号乘号、不成对的星号都不动。截断按字数不按句数：PUSH_BODY 内全文照发、不掐句数；
+ *  超了才收在句界补「…」，位置挑法同 briefConclusion（2026-12-09 用户：截断点要挑有信息的位置）。 */
+function toPushBody(text: string): string {
   const t = text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^```[\s\S]*$/g, " ")
@@ -63,20 +66,7 @@ function twoSentences(text: string): string {
     .replace(/`([^`\n]+)`/g, "$1")
     .replace(/^#{1,6}[ \t]+/gm, "")
     .trim();
-  const marks = "。！？；\n";
-  let cuts = 0;
-  for (let i = 0; i < t.length; i++) {
-    if (!marks.includes(t[i] as string)) continue;
-    let j = i;
-    while (j + 1 < t.length && marks.includes(t[j + 1] as string)) j++;
-    cuts += 1;
-    if (cuts === 2) {
-      const head = t.slice(0, j + 1).trim();
-      return t.slice(j + 1).trim() === "" ? head : `${head}…`;
-    }
-    i = j;
-  }
-  return t;
+  return briefConclusion(t, PUSH_BODY);
 }
 
 /** 结论选段（2026-12-09 真机改，task_44f5b0f1）：一个任务可以有多条 worker_conclusion
@@ -331,19 +321,20 @@ export function pickPushEvents(
       }
       const noChange = isNoChangeConclusion(resultText);
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
-      // 正文只收「一句话结论 + 一句话东西在哪」（twoSentences）；工具输出原文不当正文，
+      // 正文按字数预算给全文/句界截断（toPushBody）；工具输出原文不当正文，
       // 剔完围栏什么都不剩时才退回 state_reason 的一句短因。
-      const body = twoSentences(resultText);
+      const body = toPushBody(resultText);
       // 完成且有正文：正文本身就是结论（2026-12-11 说人话）——「TAG + 正文」当一条消息发，
       // 不再拼「做完了：意图」标题、不加「结论：」前缀；正文为空才退回标题式。
+      // body 已按 PUSH_BODY 收过尾（该截的已截并补「…」），直接拼，不再过 260 的结论截断。
       // 失败照旧「没做成：」标题 +「原因：」正文，那两样有信息量。
       if (done && body !== "") {
-        out.push({ key: `result:${t.id}`, kind: "result", text: `${TAG}${briefConclusion(body)}` });
+        out.push({ key: `result:${t.id}`, kind: "result", text: `${TAG}${body}` });
         continue;
       }
       const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
       const tail = body !== ""
-        ? `原因：${briefConclusion(body)}`
+        ? `原因：${body}`
         : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
           ? `原因：${brief(t.state_reason, CONCLUSION)}`
           : "";

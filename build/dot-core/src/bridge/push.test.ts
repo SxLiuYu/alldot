@@ -436,25 +436,49 @@ test("pickPushEvents：结论全是催写应答段时退回最长的一条（信
   }
 });
 
-test("pickPushEvents：结论被截断时收在条目边界，不切半条（2026-12-09）", () => {
+test("pickPushEvents：结果正文按字数给——短结论/清单全文照发，超 300 字才在句界截断补「…」（2026-12-11）", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const done = createTask(t.db, { intent: "列清单", state: "done" });
-    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
-    // 每条 15 字 + 换行的清单，长度远超 260 的结论预算；条目边界与 260 硬切点不对齐，
-    // 硬切会切在半条里，按边界切才对。
+    // ① 短结论：全文照发，不掐句数、不补省略号。
+    const short = createTask(t.db, { intent: "归档", state: "done" });
+    setTimestamps(t.db, short, isoAgo(600_000), isoAgo(300_000));
+    const shortText = "已存到 12月待办-20261211.md";
+    appendEvent(t.db, { task_id: short, type: "worker_conclusion", payload: { text: shortText } });
+
+    // ② 中等清单结论（100-300 字，含「今天必须处理的三件事」条目）：全文照发。
+    //    用户 12-11 实测样例：两句制把这份清单掐掉了，那正是他要的内容。
+    const mid = createTask(t.db, { intent: "整理本月清单", state: "done" });
+    setTimestamps(t.db, mid, isoAgo(600_000), isoAgo(300_000));
+    const midText =
+      "我把企微历史消息（30 天）、公司邮箱、飞书日历都翻了一遍，整理成本月清单，存到 12月待办-20261211.md。" +
+      "今天必须处理的三件事：一、找张三确认合同（今天下班前）；二、给李四回邮件并附上报价单；三、把周报提交到系统里。";
+    appendEvent(t.db, { task_id: mid, type: "worker_conclusion", payload: { text: midText } });
+
+    // ③ 超长清单（远超 300 字的正文预算）：收在句界/条目边界补「…」，不切半条（2026-12-09）。
+    //    每条 15 字 + 换行，条目边界与 300 硬切点不对齐，硬切会切在半条里，按边界切才对。
+    const over = createTask(t.db, { intent: "列清单", state: "done" });
+    setTimestamps(t.db, over, isoAgo(600_000), isoAgo(300_000));
     const item = (n: number): string => `${String(n).padStart(2, "0")}. 邮件标题｜发件人${String(n).padStart(2, "0")}\n`;
-    const long = "已读完，清单如下。\n" + Array.from({ length: 20 }, (_, k) => item(k + 1)).join("");
-    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: long } });
+    const long = "已读完，清单如下。\n" + Array.from({ length: 30 }, (_, k) => item(k + 1)).join("");
+    appendEvent(t.db, { task_id: over, type: "worker_conclusion", payload: { text: long } });
 
     const out = pickPushEvents(t.path, FIXED_NOW);
-    const hit = out.find((e) => e.key === `result:${done}`);
-    assert.ok(hit);
-    // 正文没有「结论：」前缀了（2026-12-11 说人话），截断检查直接看 TAG 之后的正文。
-    const tail = hit.text.startsWith("【alldot】") ? hit.text.slice("【alldot】".length) : hit.text;
-    assert.ok(tail.length <= 261, `截断后不该超过预算太多：${tail.length}`);
-    assert.match(tail, /发件人\d\d…$/, "截断点要落在条目末尾（发件人NN…），不能切在条目中间");
+    // 正文没有「结论：」前缀（2026-12-11 说人话），截断检查直接看 TAG 之后的正文。
+    const bodyOf = (id: string): string => {
+      const hit = out.find((e) => e.key === `result:${id}`);
+      assert.ok(hit, `任务 ${id} 要进候选`);
+      return hit.text.startsWith("【alldot】") ? hit.text.slice("【alldot】".length) : hit.text;
+    };
+
+    assert.equal(bodyOf(short), shortText, "短结论全文照发");
+    assert.ok(midText.length > 100 && midText.length <= 300, `中等样例该落在 100-300 字：${midText.length}`);
+    assert.equal(bodyOf(mid), midText, "中等清单结论全文照发，「今天必须处理的三件事」不许被句数掐掉");
+
+    const overBody = bodyOf(over);
+    assert.ok(overBody.length <= 301, `截断后不该超过预算太多：${overBody.length}`);
+    assert.equal(overBody.endsWith("…"), true, "超长结论要补「…」");
+    assert.match(overBody, /发件人\d\d…$/, "截断点要落在条目末尾（发件人NN…），不能切在条目中间");
   } finally {
     t.cleanup();
   }
