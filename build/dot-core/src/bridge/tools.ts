@@ -59,7 +59,9 @@ export const BRAIN_TOOLS: ToolDefinition[] = [
     description:
       "把一件要动手的事交给大脑（dot-core）。这是机器人唯一能把活派出去的入口；" +
       "机器人自己不动手、不调用任何执行工具。参数 intent 用一句人话写清要做什么；" +
-      "declared 里写范围/验收标准等机器能读的声明。返回任务号和第一张进度卡。" +
+      "declared 里写范围/验收标准等机器能读的声明。" +
+      "调用成功后，返回的 text 就是给用户的现成回话，直接转述给用户（可以照抄，或贴着它的口吻说）。" +
+      "返回 value JSON 里的 task_id 是内部编号，不要念给用户，也不要写「收到，任务已建（编号）：意图」这类确认格式。" +
       "只是问一句、不需要动手（闲聊、确认、答疑）请用 brain_reply；那种话走这条路" +
       "会占掉一个工人会话，最后以「一步都没做」失败。",
     inputSchema: {
@@ -87,7 +89,8 @@ export const BRAIN_TOOLS: ToolDefinition[] = [
     name: "brain_status",
     description:
       "问大脑现在怎么样了。不传 task_id 返回进行中的任务与待批清单；" +
-      "传 task_id 返回那个任务的进度卡原文。卡片文字由账本模板渲染，回答时照原样转述，别自己编数字。",
+      "传 task_id 返回那个任务的进度卡原文。卡片文字由账本模板渲染，回答时照原样转述，别自己编数字。" +
+      "有进度卡时照原样转述；无卡返回的是内部清单，概括成人话再说，不要贴 JSON、不要念任务编号。",
     inputSchema: {
       type: "object",
       properties: {
@@ -127,7 +130,7 @@ export const BRAIN_TOOLS: ToolDefinition[] = [
   {
     name: "brain_reply",
     description:
-      "只回答、不派活：把用户问的一句话交给大脑，直接回一段给用户看的文本。不建任务、不写 tasks 表、不派工人；token 花费记进 spend_ledger。这是只回答的通道，不要用它派活；答不出来就说不知道，不要编。",
+      "只回答、不派活：把用户问的一句话交给大脑，直接回一段给用户看的文本。不建任务、不写 tasks 表、不派工人；token 花费记进 spend_ledger。这是只回答的通道，不要用它派活；答不出来就说不知道，不要编。成功后返回的 text 可直接转述给用户。",
     inputSchema: {
       type: "object",
       properties: {

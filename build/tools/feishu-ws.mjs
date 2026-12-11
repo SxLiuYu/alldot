@@ -4,7 +4,7 @@
 // 凭据沿用 ~/.allbot/allbot.json 的 channels.feishu（appId/appSecret），不另存一份。
 //
 // 现阶段（2026-12-09）：
-// - 收到单聊/群聊消息 → 在账本建一条任务（走和界面同一套入库）→ 回一条「收到，任务已建：…」。
+// - 收到单聊/群聊消息 → 在账本建一条任务（走和界面同一套入库）→ 回一条「好，我去办：…。办完在这里说一声。」。
 // - 审批卡按钮（card.action.trigger）→ 调桥的 POST /api/approvals/answer 落结论 →
 //   把卡片换成「已同意/已拒绝」结果卡。桥 token 每次现读 ~/.allbot/dot/bridge-token，
 //   不打印、不缓存（token 会轮换）。幂等由账本保证：已决的单回 already_decided，不重复记账。
@@ -119,12 +119,12 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
       const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
       const m = /task_[0-9a-f]+/.exec(out);
       if (m) {
-        await replyText(msg, `收到，任务已建（${m[0]}）：${intent.slice(0, 80)}。做完我会在这里告诉你。`);
+        await replyText(msg, `好，我去办：${intent.slice(0, 80)}。办完在这里说一声。`);
       } else {
-        await replyText(msg, `收到，但建任务没成功：${out.slice(0, 140)}`);
+        await replyText(msg, `没建成：${out.slice(0, 140)}`);
       }
     } catch (err) {
-      await replyText(msg, `收到，但处理出错了：${String((err ?? "").toString()).slice(0, 140)}`);
+      await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
     }
   },
 });
