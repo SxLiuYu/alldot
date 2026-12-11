@@ -69,6 +69,7 @@ import {
   createWecomHand,
   runFilesHand,
   runExecHand,
+  resolveWecomPaths,
   EXEC_TOOL_NAME,
   EXEC_TOOL_DESCRIPTION,
   EXEC_TOOL_PARAMETERS,
@@ -122,8 +123,12 @@ import type { FeishuHandLike } from "./src/agenda/feishu-calendar.ts";
 import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
-import { createReplyService, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
+import { createReplyService, mergeReplyToolRunners, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
 import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
+import { createFeishuImToolRunner } from "./src/reply/feishu-im.ts";
+import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
+import { createEmailQueryToolRunner } from "./src/reply/email-query.ts";
+import { createWechatQueryToolRunner } from "./src/reply/wechat-query.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
 import { createLiveAutoApproveMaxTier } from "./src/runtime/live-config.ts";
@@ -631,13 +636,22 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const completeJson = async (prompt: string): Promise<string> =>
     (await poolJson({ messages: [{ role: "user", content: prompt }], tools: [] })).text;
   // 只回答通道（brain_reply）：起步只调一次模型、预算 2000、55s 中止点。
-  // 有飞书凭据时挂「查今日/明日日程」只读工具（query_schedule）：模型要工具就回喂结果再答，
-  // 最多 REPLY_MAX_TOOL_ROUNDS 轮；没凭据时不挂，tools 恒空、行为和以前一样。
+  // 只读查询工具按「谁的依赖齐谁挂」聚合（tools 拼接、run 按名字分发）：
+  //   飞书日历 / 飞书群消息（allbot.json 的 channels.feishu）、企微（解密库可用）、
+  //   邮箱（~/.allbot/dot/email.json 存在）、微信（config.wechat.enabled 且配了 mcp_url）。
+  // 哪个依赖不满足就不挂哪个，不许全有或全无；没挂的由提示词按实际缺失如实说查不了。
+  // 四家都只读：写动作（发消息/发邮件）照旧走工人任务 + 审批，不在这条通道里。
   const poolReply = createPoolModelComplete(config, undefined, undefined, {
     maxTokens: 2000,
     timeoutMs: REPLY_TIMEOUT_MS,
   });
-  const replyToolRunner = feishuCreds === null ? undefined : createScheduleToolRunner({ creds: feishuCreds });
+  const replyToolRunner = mergeReplyToolRunners([
+    feishuCreds === null ? undefined : createScheduleToolRunner({ creds: feishuCreds }),
+    createFeishuImToolRunner({ creds: feishuCreds }),
+    createWecomQueryToolRunner({ paths: resolveWecomPaths(handDeps), enabled: config.wecom.enabled }),
+    createEmailQueryToolRunner(),
+    createWechatQueryToolRunner({ enabled: config.wechat.enabled, mcpUrl: config.wechat.mcp_url }),
+  ]);
   const reply = createReplyService({
     db,
     complete: poolReply,

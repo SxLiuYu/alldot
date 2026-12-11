@@ -364,7 +364,7 @@ function exists(path: string): boolean {
   }
 }
 
-function fmtTime(sec: number): string {
+export function fmtTime(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return "未知时间";
   const d = new Date(sec * 1000);
   const now = new Date();
@@ -373,13 +373,13 @@ function fmtTime(sec: number): string {
   return d.getFullYear() === now.getFullYear() ? `${mmdd} ${hm}` : `${d.getFullYear()}-${mmdd} ${hm}`;
 }
 
-interface ConversationRow {
+export interface ConversationRow {
   id: string;
   name: string;
   lastTime: number;
 }
 
-function listConversations(paths: WecomPaths): ConversationRow[] {
+export function listConversations(paths: WecomPaths): ConversationRow[] {
   if (!exists(paths.sessionDbPath)) return [];
   const db = openReadOnly(paths.sessionDbPath);
   try {
@@ -479,7 +479,7 @@ function formatMessages(
   return lines.join("\n");
 }
 
-function readMessages(
+export function readMessages(
   paths: WecomPaths,
   conv: ConversationRow,
   opts: { limit: number; since?: number; until?: number },
@@ -509,7 +509,7 @@ function readMessages(
   }
 }
 
-interface SearchHit {
+export interface SearchHit {
   conversationId: string;
   conversationName: string;
   sender: string;
@@ -517,7 +517,7 @@ interface SearchHit {
   text: string;
 }
 
-function searchMessages(
+export function searchMessages(
   paths: WecomPaths,
   opts: {
     keyword: string;
@@ -630,7 +630,7 @@ export function wecomStatus(paths: WecomPaths): WecomStatus {
   return base;
 }
 
-function statusText(paths: WecomPaths): string {
+export function statusText(paths: WecomPaths): string {
   const s = wecomStatus(paths);
   const lines = [
     `企业微信解密库：${s.dbPath}`,

@@ -15,9 +15,11 @@
 export const DEFAULT_UPSTREAM_BASE_URL = "http://127.0.0.1:18789";
 export const DEFAULT_TIMEOUT_MS = 8000;
 /**
- * 桥等只回答通道的超时：覆盖最多 3 次模型调用（REPLY_MAX_TOOL_ROUNDS=2 轮只读工具 + 1 轮收尾）
- * × dot-core 的 55s 中止点 + 余量。工具回合上线前是 65s（只按一次调用算），一挂工具必穿。
- * 正常情况下用户看到的是 dot-core 的 504 结构化错误，而不是桥这边的「连不上」。
+ * 桥等只回答通道的超时：按「最坏模型调用数」给——REPLY_MAX_TOOL_ROUNDS=3 轮只读工具
+ * （日历/企微/邮箱/微信/飞书群五路，模型可能一路一路串行要） + 1 轮收尾 = 最多 4 次模型调用。
+ * 每次模型调用 dot-core 侧 55s 中止点；工具侧各自封顶（微信 40s、邮箱 20s、飞书 15s）并折文本，
+ * 不占预算大头。典型直答 20～90s；4 次都顶满 55s 的病理场景会先撞这个超时、回落建任务，
+ * 不让一条消息挂到 4 分钟以上。
  */
 export const REPLY_CLIENT_TIMEOUT_MS = 170_000;
 

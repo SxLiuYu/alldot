@@ -35,10 +35,12 @@ export const REPLY_MAX_CONTEXT_CHARS = 4000;
 /** intent 上限。 */
 export const REPLY_MAX_INTENT_CHARS = 2000;
 /**
- * 工具轮数上限：每轮一次模型调用 + 一次工具回喂。查日程一轮就够，
- * 上限挡的是「模型反复要工具」把超时预算吃穿（每次 complete 最多 REPLY_TIMEOUT_MS）。
+ * 工具轮数上限：每轮一次模型调用 + 一次工具回喂。2026-12-11 第四轮从 2 抬到 3：
+ * 挂齐了日历/企微/邮箱/微信/飞书群五路只读查询后，问「企微、邮箱和微信各有什么」
+ * 模型可能一路一路串行要工具（能并行要则一轮就够），三轮才够用。
+ * 上限本身仍挡「模型反复要工具」把超时预算吃穿（每次 complete 最多 REPLY_TIMEOUT_MS=55s）。
  */
-export const REPLY_MAX_TOOL_ROUNDS = 2;
+export const REPLY_MAX_TOOL_ROUNDS = 3;
 
 export interface ReplyInput {
   intent: string;
@@ -107,26 +109,57 @@ export function replyErrorMessage(code: ReplyAnyErrorCode, detail?: string, stat
 }
 
 /**
- * 只回答用的系统提示词。五件事：不建任务、不知道就说不知道、短、工具取不到照实说、要办的事打回。
- * 测试会逐字查「不要建任务」「不知道就说不知道」「【要办】」几句。
+ * 直答通道能挂的只读查询工具（名字 → 能查什么）。提示词第 4 条按**实际挂上的**生成，
+ * 末尾再按**实际缺的**说一句「查不了」——不把没工具说成权限或故障，也不教用户查后台。
+ * 工具定义在 reply/feishu-schedule.ts、wecom-query.ts、email-query.ts、wechat-query.ts、feishu-im.ts。
  */
-export const REPLY_SYSTEM_PROMPT = [
-  "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。",
-  "规矩：",
-  "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
-  "2) 不知道就说不知道，不要编。",
-  "3) 用人话短答，一两句能说清就别长篇。",
-  "4) 要查日程先调 query_schedule；工具回「日程取不到」就照实说取不到，不要编日程。",
-  "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
-].join("\n");
+export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = Object.freeze([
+  { name: "query_schedule", can: "飞书主日历今天/明天的日程" },
+  { name: "query_wecom", can: "企业微信的会话和消息（本地解密快照，可能滞后）" },
+  { name: "query_email", can: "邮箱的账号、收件列表和正文" },
+  { name: "query_wechat", can: "微信的会话和消息（走界面读，可能慢）" },
+  { name: "query_feishu_im", can: "飞书群的列表和群消息" },
+]);
 
-function buildMessages(intent: string, context?: string): WorkerMessage[] {
+/**
+ * 按实际挂上的工具生成系统提示词。规矩：不建任务、不知道就说不知道、短答、
+ * 数据用挂上的只读工具查（列清各自能查什么）、要动手办的事打回【要办】、
+ * 没挂的工具如实说查不了（不说成权限或故障）。
+ */
+export function buildReplySystemPrompt(mountedToolNames: readonly string[]): string {
+  const mounted = REPLY_QUERY_TOOLS.filter((t) => mountedToolNames.includes(t.name));
+  const missing = REPLY_QUERY_TOOLS.filter((t) => !mountedToolNames.includes(t.name));
+  const rule4 =
+    mounted.length === 0
+      ? "4) 你现在没有任何查询工具：问数据就如实说查不了，不要编。"
+      : `4) 查数据先调挂给你的只读查询工具（只读不写；工具回「…取不到/…失败」就照实说取不到，不要编）：${mounted
+          .map((t) => `${t.name}（${t.can}）`)
+          .join("；")}。一次问几家就一次把几个工具都调上。`;
+  const missingLine =
+    `没挂的工具（按实际缺失：${missing.length === 0 ? "无" : missing.map((t) => t.name).join("、")}）` +
+    "如实说查不了，不说成权限或故障，也不教用户去查后台配置。";
+  return [
+    "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。",
+    "规矩：",
+    "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
+    "2) 不知道就说不知道，不要编。",
+    "3) 用人话短答，一两句能说清就别长篇。",
+    rule4,
+    "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
+    missingLine,
+  ].join("\n");
+}
+
+/** 五路工具全挂时的提示词（测试与没注入 toolRunner 时共用这份文字）。 */
+export const REPLY_SYSTEM_PROMPT = buildReplySystemPrompt(REPLY_QUERY_TOOLS.map((t) => t.name));
+
+function buildMessages(intent: string, context: string | undefined, systemPrompt: string): WorkerMessage[] {
   const user =
     context !== undefined && context.trim() !== ""
       ? `用户问：${intent}\n\n上文：\n${context}`
       : `用户问：${intent}`;
   return [
-    { role: "system", content: REPLY_SYSTEM_PROMPT },
+    { role: "system", content: systemPrompt },
     { role: "user", content: user },
   ];
 }
@@ -189,6 +222,48 @@ export interface ReplyToolRunner {
   run(name: string, argumentsJson: string): Promise<string>;
 }
 
+/** 从工具定义里取 function.name（提示词按名字生成、聚合按名字分发）。 */
+function toolNamesOf(tools: readonly unknown[]): string[] {
+  const names: string[] = [];
+  for (const t of tools) {
+    const fn = (t as { function?: { name?: unknown } } | null)?.function;
+    if (fn !== undefined && typeof fn.name === "string" && fn.name !== "") names.push(fn.name);
+  }
+  return names;
+}
+
+/**
+ * 聚合多个只读查询工具成一个 ReplyToolRunner：tools 数组拼接、run 按工具名分发给
+ * 拥有该工具的 runner。谁没挂上（undefined/null）就不参与；一个都没有返回 undefined
+ * （createReplyService 就当没挂工具，tools 恒空）。永不抛：子 runner 抽风也折成文本。
+ */
+export function mergeReplyToolRunners(
+  runners: ReadonlyArray<ReplyToolRunner | undefined | null>,
+): ReplyToolRunner | undefined {
+  const list = runners.filter((r): r is ReplyToolRunner => r !== undefined && r !== null);
+  if (list.length === 0) return undefined;
+  const byName = new Map<string, ReplyToolRunner>();
+  const tools: unknown[] = [];
+  for (const r of list) {
+    tools.push(...r.tools);
+    for (const name of toolNamesOf(r.tools)) {
+      if (!byName.has(name)) byName.set(name, r);
+    }
+  }
+  return {
+    tools,
+    async run(name: string, argumentsJson: string): Promise<string> {
+      const owner = byName.get(name);
+      if (owner === undefined) return `没有这个工具：${name}`;
+      try {
+        return await owner.run(name, argumentsJson);
+      } catch (err) {
+        return `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    },
+  };
+}
+
 export interface ReplyServiceDeps {
   db: LedgerDb;
   complete: ModelComplete;
@@ -211,10 +286,12 @@ export interface ReplyServiceDeps {
 export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
   const model = deps.model ?? DEFAULT_MODEL;
   const log = deps.logger ?? (() => {});
+  // 提示词按实际挂上的查询工具生成：挂哪几家才列哪几家，没挂的在末尾如实说查不了。
+  const systemPrompt = buildReplySystemPrompt(toolNamesOf(deps.toolRunner?.tools ?? []));
 
   return async (input: ReplyInput): Promise<ReplyOutcome> => {
     const startedAt = Date.now();
-    const messages = buildMessages(input.intent, input.context);
+    const messages = buildMessages(input.intent, input.context, systemPrompt);
     const runner = deps.toolRunner;
     const tools = runner?.tools ?? [];
     const maxToolRounds = deps.maxToolRounds ?? REPLY_MAX_TOOL_ROUNDS;

@@ -10,6 +10,9 @@
 // - 「调整/排」漏判例句（下午把日程调整下 / 明天日程排一下）判 task；「安排」里的排不误伤；
 // - 直答模型回【要办】开头 → directAnswer 走回落建任务（intent 原话），不回说明文、不发「直答没成」；
 // - 直答回复正常文本不受影响。
+// 第四轮拍板（数据源词归查询侧）：
+// - 直答通道自己挂齐企微/微信/邮箱/飞书群的只读查询工具，「查企微/查邮箱」判 direct 自己查；
+// - 动手词仍优先：「帮我发个企微消息」「发邮件给老板」判 task。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -201,6 +204,37 @@ test("硬验收：直答回复正常文本不受影响", async () => {
   assert.deepEqual(sent, ["明天天气晴，25 度。"]);
   assert.equal(calls.task.length, 0);
   assert.equal(calls.fallbackNotice, 0);
+});
+
+// 2026-12-11 第四轮拍板硬验收：企微/微信/邮箱/飞书由直答通道自己查（一个大脑一套工具，不靠回落建任务）。
+// 数据源词判 direct：「企微有什么新消息」「查下邮箱」走直答；动手词仍先于查询词（同一句话里带「发/帮我」判 task）。
+test("硬验收：查企微/邮箱/微信判 direct，动手指令仍先判 task", async () => {
+  const directs = [
+    "企微有什么新消息",
+    "查下邮箱",
+    "微信消息给我看看",
+  ];
+  for (const text of directs) {
+    assert.equal(classifyFeishuText(text), "direct", text);
+    const { calls, handlers } = makeHandlers();
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "direct", fallback: false }, text);
+    assert.deepEqual(calls.direct, [text]);
+    assert.equal(calls.task.length, 0, `数据源查询不许先建任务：${text}`);
+  }
+  // 动手词优先：带数据源词的活仍判 task，不许被查询词截走
+  const tasks = [
+    "帮我发个企微消息",
+    "发邮件给老板",
+    "整理微信聊天记录",
+    "删掉邮箱里的邮件",
+  ];
+  for (const text of tasks) {
+    assert.equal(classifyFeishuText(text), "task", text);
+    const { calls, handlers } = makeHandlers();
+    await dispatchFeishuText(text, handlers);
+    assert.equal(calls.direct.length, 0, `动手指令不许直答：${text}`);
+  }
 });
 
 test("isTaskHandoff 只认【要办】前缀", () => {

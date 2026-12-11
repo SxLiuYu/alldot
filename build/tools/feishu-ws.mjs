@@ -7,7 +7,8 @@
 // - 收到单聊/群聊消息先分流（feishu-reply-triage.mjs）：问 alldot 自己状态的读账本秒回；
 //   短查询（日程/天气/几点/什么 之类）走桥的只回答通道（POST /bridge/reply）一条消息出结果，不建任务；
 //   其余在账本建一条任务（走和界面同一套入库）→ 回「好，办完发你。」。
-//   直答 65 秒没成/失败（含回执没发出去）就回一句「直答没成，我建任务去办。」再回落建任务，宁可慢不可丢消息。
+//   直答 170 秒没成/失败（含回执没发出去）就回一句「直答没成，我建任务去办。」再回落建任务，宁可慢不可丢消息。
+//   170 秒与桥等只回答通道的 REPLY_CLIENT_TIMEOUT_MS 对齐（挂工具后一次直答最多 3 轮工具回喂 + 1 轮收尾）。
 //   直答模型回「【要办】…」= 识别出这是要动手办的事（词表漏判的语义兜底）：不回说明文，
 //   改走建任务（intent 用用户原话），回执还是「好，办完发你。」一条。
 // - 审批卡按钮（card.action.trigger）→ 调桥的 POST /api/approvals/answer 落结论 →
@@ -147,10 +148,11 @@ async function replyStatus(msg) {
 
 /**
  * 直答：问桥的只回答通道（/bridge/reply → 网关 /dot/bridge/v1/reply），一条消息出结果，不建任务。
- * 65 秒没成（超时/失败/回的不是回答/回执没发出去）回 false，调用方好回落建任务。
- * 65 秒是按 reply 通道单次模型调用约 55 秒定的：30 秒会把 31-55 秒的正常直答掐断，
- * 网关侧还跑完记账、又回落建任务，重复成本。
- * 桥 token 现读不打印（token 会轮换）。via 记 feishu-ws，记账照旧在 reply 通道里。
+ * 170 秒没成（超时/失败/回的不是回答/回执没发出去）回 false，调用方好回落建任务。
+ * 170 秒与桥的 REPLY_CLIENT_TIMEOUT_MS 对齐：挂工具后一次直答最多 3 轮工具回喂 + 1 轮收尾
+ * （每家工具自带超时并折文本：微信 40s、邮箱 20s、飞书 15s），65 秒（按单次模型调用 55 秒定的）
+ * 会把第二、三轮正常直答掐断、回落建任务。桥 token 现读不打印（token 会轮换）。
+ * via 记 feishu-ws，记账照旧在 reply 通道里。
  * 回的以【要办】开头（isTaskHandoff）= 模型识别出这是要动手办的事（词表漏判的语义兜底）：
  * 回 { fallback: true } 让 dispatchFeishuText 改走建任务（intent 用用户原话），
  * 不把模型的说明文转给用户；回执由建任务发「好，办完发你。」，和普通建任务一条回执保持一致。
@@ -172,7 +174,7 @@ async function directAnswer(msg, text) {
         // 模型没有时钟：告诉它现在几点，「今天/明天」才对得上。
         context: `现在是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}（本地时间）。`,
       }),
-      signal: AbortSignal.timeout(65_000),
+      signal: AbortSignal.timeout(170_000),
     });
   } catch {
     return false;

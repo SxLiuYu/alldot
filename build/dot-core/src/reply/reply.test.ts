@@ -17,6 +17,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  buildReplySystemPrompt,
   createReplyService,
   replyErrorMessage,
   REPLY_TIMEOUT_MS,
@@ -418,4 +419,53 @@ test("【要办】协议：提示词含这条规矩；模型回【要办】开�
   if (!out.ok) throw new Error("unreachable");
   assert.equal(out.reply, "【要办】把今天的日程调整到下午", "标记必须原样透传，feishu-ws 靠前缀识别打回");
   assert.equal(count(db, "spend_ledger"), 1, "透传照常记账（模型确实答了这一句）");
+});
+
+// 2026-12-11 第四轮拍板：企微/微信/邮箱/飞书群都由直答通道自己挂只读查询工具（一个大脑一套工具，
+// 不靠回落建任务）。提示词第 4 条按实际挂上的工具生成；第 5 条收窄回「要动手办的事」；
+// 没挂的工具按实际缺失如实说查不了，不说成权限或故障、不教用户查后台。
+test("提示词：第 4 条列挂上的查询工具，缺的如实说查不了；第 5 条只管动手办的事", () => {
+  for (const name of ["query_schedule", "query_wecom", "query_email", "query_wechat", "query_feishu_im"]) {
+    assert.ok(REPLY_SYSTEM_PROMPT.includes(name), `全挂时第 4 条要列 ${name}`);
+  }
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("没挂的工具（按实际缺失：无）"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("如实说查不了"), "缺的要如实说查不了");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("不说成权限或故障"), "不许说成权限或故障");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("也不教用户去查后台配置"), "不许教用户查后台");
+  // 上一版错方向的扩展句这轮拿掉：没工具的数据不再打回【要办】
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("你没有对应工具"));
+
+  // 只挂一路：第 4 条只列它，其余进「没挂的工具」那句
+  const only = buildReplySystemPrompt(["query_wecom"]);
+  const rule4Of = (prompt: string): string => prompt.split("\n").find((l) => l.startsWith("4) ")) ?? "";
+  assert.ok(rule4Of(only).includes("query_wecom"));
+  assert.ok(!rule4Of(only).includes("query_schedule"), "没挂的工具不许列进第 4 条");
+  assert.ok(only.includes("按实际缺失：query_schedule"));
+  // 一路都没挂：明说没有查询工具
+  const none = buildReplySystemPrompt([]);
+  assert.ok(none.includes("没有任何查询工具"));
+  assert.ok(none.includes("按实际缺失：query_schedule"));
+});
+
+test("挂工具时系统提示词按实际挂载生成（没挂的不列进第 4 条）", async () => {
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({
+    text: "好的",
+    toolCalls: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const reply = createReplyService({
+    db,
+    complete: cap.complete,
+    toolRunner: {
+      tools: [{ type: "function", function: { name: "query_schedule" } }],
+      run: async () => "x",
+    },
+  });
+  await reply({ intent: "今天日程", maxChars: 500, via: "mcp" });
+  const system = cap.calls[0]?.messages.find((m) => m.role === "system")?.content ?? "";
+  const rule4 = system.split("\n").find((l) => l.startsWith("4) ")) ?? "";
+  assert.ok(rule4.includes("query_schedule"));
+  assert.ok(!rule4.includes("query_wecom"), "没挂的工具不许列进第 4 条");
+  assert.ok(system.includes("按实际缺失：query_wecom"));
 });
