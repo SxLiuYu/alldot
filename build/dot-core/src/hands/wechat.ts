@@ -69,7 +69,8 @@ export const WECHAT_TOOL_MAP: Readonly<Record<WechatAction, string>> = Object.fr
 export const WECHAT_ACTION_HELP =
   "微信只认这些动作：list（当前可见会话列表）/ chats（历史库里的全部会话，第一步就用它）/ " +
   "messages（当前会话正文）/ read（按名字读某个会话）/" +
-  " history（按名字读历史记录，先跑 chats 拿名字；可选 since/until/limit）/ " +
+  " history（按名字读历史记录，先跑 chats 拿名字；可选 since/until/limit/voice，" +
+  "voice=本次最多把几条语音转成文字，不传默认 3，0=只要「[语音]」占位）/ " +
   "open（按名字打开会话）/ send（发文字，要 to（会话名，必须在白名单里）和 text；可选 dry_run=true 只预检不真发）/ " +
   "commit（把输入框里现成的草稿发出去）/ screenshot（截微信窗口）/ " +
   "status（微信在哪、窗口多大，排错才用；实测 150 秒，别当第一步）";
@@ -213,6 +214,9 @@ export function filterWechatParams(
       if (since !== undefined) out["since"] = since;
       const until = textOf(p["until"]);
       if (until !== undefined) out["until"] = until;
+      // voice：本次最多转几条语音（0 = 只要「[语音]」占位，别传 = 服务端默认 3）。
+      const voice = Number(p["voice"]);
+      if (Number.isFinite(voice)) out["voice"] = Math.max(0, Math.min(10, Math.floor(voice)));
       return out;
     }
     case "open": {

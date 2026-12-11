@@ -2446,7 +2446,11 @@ async function promoteToTask(intent) {
       return;
     }
 
-    const idMatch = /task_[A-Za-z0-9_-]+/.exec(resultText);
+    // 任务号从 value（structuredContent）拿（2026-12-11）：回执文本里带用户原话，
+    // 原话里的 task_xxx 会把正则带偏；value.task_id 才是这单的号，拿不到才从文本里找。
+    const sc = (result && result.structuredContent) || {};
+    const valueTaskId = String((sc.task_id != null && sc.task_id) || (sc.task && sc.task.id) || '');
+    const idMatch = valueTaskId ? [valueTaskId] : /task_[A-Za-z0-9_-]+/.exec(resultText);
     if (idMatch) {
       currentTaskId = idMatch[0];
       updateProgress(progressEl, 'active', '任务 ' + currentTaskId + ' 已创建，执行中…');

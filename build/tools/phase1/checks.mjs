@@ -443,7 +443,7 @@ async function s5() {
     });
     assert.equal(taskCall.status, 200);
     assert.equal(taskCall.body.result?.isError, undefined, JSON.stringify(taskCall.body));
-    assert.match(taskCall.body.result.content[0].text, /已交给大脑/);
+    assert.match(taskCall.body.result.content[0].text, /好，我去办：MCP 端到端审批/);
     const taskId = created[0];
     assert.ok(taskId);
 

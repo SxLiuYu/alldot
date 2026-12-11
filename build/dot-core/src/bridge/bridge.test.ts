@@ -387,7 +387,9 @@ test("POST /mcp：initialize、tools/list、五个工具各自的转发", async 
     });
     const taskResult = resultOf(task) as { content: Array<{ text: string }>; isError?: boolean };
     assert.equal(taskResult.isError, undefined);
-    assert.ok(taskResult.content[0]?.text.includes("已交给大脑"));
+    // 受理回执说人话（2026-12-11）：带用户原话的意图，task 号不进文本。
+    assert.ok(taskResult.content[0]?.text.includes("好，我去办：整理桌面截图"));
+    assert.ok(taskResult.content[0]?.text.includes("办完在这里说一声"));
     assert.ok(taskResult.content[0]?.text.includes(FAKE_CARD));
 
     const status = await callMcp(url, token, {

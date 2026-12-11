@@ -293,8 +293,10 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
       [`result:${done}`],
       `只该推那条完成的任务：${JSON.stringify(out.map((e) => e.key))}`,
     );
-    assert.match(out[0]?.text ?? "", /^【alldot】做完了：查一下昨天的归档/);
-    assert.match(out[0]?.text ?? "", /结论：最新是 auction_2026-12-07\.json/);
+    // 说人话（2026-12-11）：完成推送就是「TAG + 正文」，不再拼「做完了：意图」标题和「结论：」前缀。
+    assert.match(out[0]?.text ?? "", /^【alldot】最新是 auction_2026-12-07\.json/);
+    assert.equal(out[0]?.text.includes("做完了"), false, "完成推送不带「做完了：」");
+    assert.equal(out[0]?.text.includes("结论："), false, "完成推送不带「结论：」");
   } finally {
     t.cleanup();
   }
@@ -383,7 +385,8 @@ test("pickPushEvents：结论被截断时收在条目边界，不切半条（202
     const out = pickPushEvents(t.path, FIXED_NOW);
     const hit = out.find((e) => e.key === `result:${done}`);
     assert.ok(hit);
-    const tail = /结论：([\s\S]*)/.exec(hit.text)?.[1] ?? "";
+    // 正文没有「结论：」前缀了（2026-12-11 说人话），截断检查直接看 TAG 之后的正文。
+    const tail = hit.text.startsWith("【alldot】") ? hit.text.slice("【alldot】".length) : hit.text;
     assert.ok(tail.length <= 261, `截断后不该超过预算太多：${tail.length}`);
     assert.match(tail, /发件人\d\d…$/, "截断点要落在条目末尾（发件人NN…），不能切在条目中间");
   } finally {

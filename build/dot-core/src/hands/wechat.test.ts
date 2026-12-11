@@ -106,7 +106,7 @@ test("参数裁剪：多余键不往下递，limit 有默认", () => {
   });
 });
 
-test("参数裁剪：chats 不透多余键；history 只留 name/since/until/limit，limit 夹在 1..1000", () => {
+test("参数裁剪：chats 不透多余键；history 只留 name/since/until/limit/voice，limit 夹在 1..1000", () => {
   assert.deepEqual(filterWechatParams("chats", { limit: 5, evil: 1 }), {});
   assert.deepEqual(filterWechatParams("history", {}), { limit: 200 });
   assert.deepEqual(
@@ -121,6 +121,10 @@ test("参数裁剪：chats 不透多余键；history 只留 name/since/until/lim
   );
   assert.deepEqual(filterWechatParams("history", { name: "某人", limit: 5000 }), { name: "某人", limit: 1000 });
   assert.deepEqual(filterWechatParams("history", { name: "某人", limit: -3 }), { name: "某人", limit: 200 });
+  // voice：0 表示不要转写，10 是上限，非数字不透（不传就走服务端默认 3）
+  assert.deepEqual(filterWechatParams("history", { name: "某人", voice: 0 }), { name: "某人", limit: 200, voice: 0 });
+  assert.deepEqual(filterWechatParams("history", { name: "某人", voice: 99 }), { name: "某人", limit: 200, voice: 10 });
+  assert.deepEqual(filterWechatParams("history", { name: "某人", voice: "abc" }), { name: "某人", limit: 200 });
 });
 
 test("缺参数在动手前拒：send 没 text、read/history/open 没名字", () => {

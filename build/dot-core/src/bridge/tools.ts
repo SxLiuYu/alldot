@@ -213,16 +213,6 @@ function cardOf(value: unknown): string | null {
   return null;
 }
 
-function taskIdOf(value: unknown): string | null {
-  const rec = asRecord(value);
-  if (rec === null) return null;
-  const task = asRecord(rec.task);
-  if (task !== null && typeof task.id === "string") return task.id;
-  if (typeof rec.task_id === "string") return rec.task_id;
-  if (typeof rec.taskId === "string") return rec.taskId;
-  return null;
-}
-
 function messageOf(value: unknown): string | null {
   const rec = asRecord(value);
   if (rec === null) return null;
@@ -316,9 +306,12 @@ async function runBrainTask(args: Record<string, unknown>, ctx: BridgeToolContex
   });
 
   const card = cardOf(value);
-  const taskId = taskIdOf(value);
-  if (card !== null) return textResult(`已交给大脑。\n${card}`, value);
-  return textResult(`已交给大脑${taskId === null ? "" : `：任务 ${taskId}`}。`, value);
+  // 受理回执说人话（2026-12-11）：带上用户原话的意图；task 号不进这段文本——value 里已经有
+  // （task_id/task.id），调用方要用号就从 value 拿，别从话里抠。
+  const said = intent.replace(/[。．.!！?？;；、，,~～\s]+$/u, "");
+  const receipt = `好，我去办：${said}。办完在这里说一声。`;
+  if (card !== null) return textResult(`${receipt}\n${card}`, value);
+  return textResult(receipt, value);
 }
 
 async function runBrainStatus(args: Record<string, unknown>, ctx: BridgeToolContext): Promise<ToolResult> {

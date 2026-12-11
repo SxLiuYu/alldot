@@ -52,11 +52,16 @@ function briefConclusion(text: string, max = CONCLUSION): string {
 
 /** 结果正文只收两小句（2026-12-11 用户拍板「说人话」）：一句话结论 + 一句话东西在哪。
  *  工具输出原文不当正文：围栏代码块（```…```）整段剔掉，没合上的围栏整段当输出丢掉；
- *  句界按。！？；和换行算（连续句界算一处），超两句收在句界并补「…」，不切半句。 */
+ *  句界按。！？；和换行算（连续句界算一处），超两句收在句界并补「…」，不切半句。
+ *  输出前剥 markdown 行内符号（2026-12-11 补）：推送是纯文本，**粗体** 的星号、行内代码的
+ *  反引号、行首标题井号只剥符号不剥内容——3*4 这种单星号乘号、不成对的星号都不动。 */
 function twoSentences(text: string): string {
   const t = text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^```[\s\S]*$/g, " ")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^#{1,6}[ \t]+/gm, "")
     .trim();
   const marks = "。！？；\n";
   let cuts = 0;
@@ -320,12 +325,19 @@ export function pickPushEvents(
       }
       const noChange = isNoChangeConclusion(resultText);
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
-      const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
       // 正文只收「一句话结论 + 一句话东西在哪」（twoSentences）；工具输出原文不当正文，
       // 剔完围栏什么都不剩时才退回 state_reason 的一句短因。
       const body = twoSentences(resultText);
+      // 完成且有正文：正文本身就是结论（2026-12-11 说人话）——「TAG + 正文」当一条消息发，
+      // 不再拼「做完了：意图」标题、不加「结论：」前缀；正文为空才退回标题式。
+      // 失败照旧「没做成：」标题 +「原因：」正文，那两样有信息量。
+      if (done && body !== "") {
+        out.push({ key: `result:${t.id}`, kind: "result", text: `${TAG}${briefConclusion(body)}` });
+        continue;
+      }
+      const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
       const tail = body !== ""
-        ? `${done ? "结论" : "原因"}：${briefConclusion(body)}`
+        ? `原因：${briefConclusion(body)}`
         : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
           ? `原因：${brief(t.state_reason, CONCLUSION)}`
           : "";
