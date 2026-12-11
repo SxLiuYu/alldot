@@ -1,0 +1,152 @@
+/**
+ * src/reply/feishu-schedule.ts —— 给只回答通道挂的「查今日/明日日程」只读工具。
+ *
+ * 三步 OpenAPI，全程不写飞书任何东西（与侦察结论一致）：
+ *   ① POST /open-apis/auth/v3/tenant_access_token/internal 换 token（缓存 100 分钟）；
+ *   ② GET /open-apis/calendar/v4/calendars/primary 取主日历 id —— 注意在 data 顶层
+ *     （data.calendar_id），不是 data.calendar.calendar_id；
+ *   ③ GET /open-apis/calendar/v4/calendars/{id}/events?start_time&end_time 读 items[]。
+ * 凭据走 hands/feishu.ts 的 FeishuCreds（allbot.json 的 channels.feishu），不另存一份。
+ *
+ * run 永不抛：失败一律折成「日程取不到：…」回喂，让模型照实说取不到，不许编日程。
+ */
+
+import type { FeishuCreds } from "../hands/feishu.ts";
+import type { ReplyToolRunner } from "./index.ts";
+
+export const SCHEDULE_TOOL_NAME = "query_schedule";
+
+const SCHEDULE_TOOL_DEF = {
+  type: "function",
+  function: {
+    name: SCHEDULE_TOOL_NAME,
+    description: "查飞书主日历今天或明天的日程（只读，不写任何东西）。",
+    parameters: {
+      type: "object",
+      properties: {
+        day: {
+          type: "string",
+          enum: ["today", "tomorrow"],
+          description: "查哪天：today=今天、tomorrow=明天",
+        },
+      },
+      required: ["day"],
+    },
+  },
+};
+
+export interface ScheduleToolOptions {
+  creds: FeishuCreds;
+  /** 测试用：替掉 fetch。 */
+  fetchImpl?: typeof fetch;
+  /** 测试用：固定「现在」（今天/明天按本地日期算）。 */
+  now?: () => Date;
+  timeoutMs?: number;
+}
+
+function baseUrl(creds: FeishuCreds): string {
+  return creds.domain === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
+}
+
+function two(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function dayWindow(day: "today" | "tomorrow", now: Date): { start: number; end: number; label: string } {
+  const offset = day === "tomorrow" ? 1 : 0;
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+  const start = Math.floor(base.getTime() / 1000);
+  return {
+    start,
+    end: start + 24 * 3600,
+    label: `${base.getFullYear()}-${two(base.getMonth() + 1)}-${two(base.getDate())}（${offset === 0 ? "今天" : "明天"}）`,
+  };
+}
+
+function timeOf(value: unknown): string | null {
+  const t = typeof value === "object" && value !== null ? (value as { timestamp?: unknown }).timestamp : value;
+  const sec = typeof t === "string" && /^-?\d+$/.test(t) ? Number(t) : typeof t === "number" ? t : null;
+  if (sec === null || !Number.isFinite(sec)) return null;
+  const d = new Date(sec * 1000);
+  return `${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+export function createScheduleToolRunner(opts: ScheduleToolOptions): ReplyToolRunner {
+  const creds = opts.creds;
+  const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const now = opts.now ?? (() => new Date());
+  let token: { value: string; at: number } | null = null;
+
+  async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
+      const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const j = (await res.json()) as { code?: number; msg?: string; tenant_access_token?: string };
+      if (typeof j.tenant_access_token !== "string" || j.tenant_access_token === "") {
+        throw new Error(`换飞书 token 失败：${j.code ?? "?"} ${j.msg ?? ""}`.trim());
+      }
+      token = { value: j.tenant_access_token, at: Date.now() };
+    }
+    const res = await doFetch(`${baseUrl(creds)}/open-apis${path}`, {
+      method: init.method ?? "GET",
+      headers: {
+        authorization: `Bearer ${token.value}`,
+        ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
+    if (j.code !== 0) throw new Error(`飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
+    return j.data as T;
+  }
+
+  async function querySchedule(day: "today" | "tomorrow"): Promise<string> {
+    const { start, end, label } = dayWindow(day, now());
+    const primary = await api<{ calendar_id?: string }>("/calendar/v4/calendars/primary");
+    const calendarId = typeof primary?.calendar_id === "string" ? primary.calendar_id : "";
+    if (calendarId === "") throw new Error("飞书没返回主日历");
+    const data = await api<{ items?: Array<Record<string, unknown>> }>(
+      `/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events?start_time=${start}&end_time=${end}&page_size=100`,
+    );
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const lines: string[] = [];
+    for (const raw of items) {
+      if (raw === null || typeof raw !== "object") continue;
+      const e = raw as Record<string, unknown>;
+      const status = typeof e["status"] === "string" ? e["status"] : "";
+      if (status === "cancelled" || status === "declined") continue;
+      const s = timeOf(e["start_time"]);
+      const t = timeOf(e["end_time"]);
+      const summary = typeof e["summary"] === "string" && e["summary"] !== "" ? e["summary"] : "(无标题)";
+      lines.push(s === null && t === null ? `· 全天 ${summary}` : `· ${s ?? "??"}-${t ?? "??"} ${summary}`);
+    }
+    if (lines.length === 0) return `${label}没有日程。`;
+    return `${label}有 ${lines.length} 个日程：\n${lines.join("\n")}`;
+  }
+
+  return {
+    tools: [SCHEDULE_TOOL_DEF],
+    async run(name: string, argumentsJson: string): Promise<string> {
+      if (name !== SCHEDULE_TOOL_NAME) return `没有这个工具：${name}`;
+      let day = "";
+      try {
+        const args = JSON.parse(argumentsJson === "" ? "{}" : argumentsJson) as { day?: unknown };
+        day = typeof args.day === "string" ? args.day : "";
+      } catch {
+        return "日程取不到：参数不是合法 JSON。";
+      }
+      if (day !== "today" && day !== "tomorrow") return "日程取不到：day 只能是 today 或 tomorrow。";
+      try {
+        return await querySchedule(day);
+      } catch (err) {
+        return `日程取不到：${err instanceof Error ? err.message : String(err)}`;
+      }
+    },
+  };
+}

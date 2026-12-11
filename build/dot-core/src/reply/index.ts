@@ -2,7 +2,8 @@
  * src/reply/index.ts —— 「只回答、不派活」的只回答通道（brain_reply 的大脑一侧）。
  *
  * 和工人（src/dispatch/local-worker.ts）共用同一个模型池，但语义完全不同：
- *   - 只调一次模型，tools 恒为空数组，不建任务、不写 tasks / steps / approvals / milestones；
+ *   - 不建任务、不写 tasks / steps / approvals / milestones；不挂工具时只调一次模型、tools 恒空；
+ *     挂了只读查询工具（toolRunner）时按「模型要工具 → 回喂结果」最多再走 REPLY_MAX_TOOL_ROUNDS 轮；
  *   - 成功时只写两处账：spend_ledger 一行（task_id=NULL、worker_id='bridge-reply'）
  *     与 events 里的 spend_recorded（recordSpend 内写）+ reply_answered（这里写）；
  *   - 失败/超时不记账（拿不到 usage），只在 dot-core 日志留一行 warn；
@@ -33,6 +34,11 @@ export const REPLY_MAX_MAX_CHARS = 2000;
 export const REPLY_MAX_CONTEXT_CHARS = 4000;
 /** intent 上限。 */
 export const REPLY_MAX_INTENT_CHARS = 2000;
+/**
+ * 工具轮数上限：每轮一次模型调用 + 一次工具回喂。查日程一轮就够，
+ * 上限挡的是「模型反复要工具」把超时预算吃穿（每次 complete 最多 REPLY_TIMEOUT_MS）。
+ */
+export const REPLY_MAX_TOOL_ROUNDS = 2;
 
 export interface ReplyInput {
   intent: string;
@@ -101,15 +107,17 @@ export function replyErrorMessage(code: ReplyAnyErrorCode, detail?: string, stat
 }
 
 /**
- * 只回答用的系统提示词。三件事：不建任务、不知道就说不知道、短。
- * 测试会逐字查「不要建任务」「不知道就说不知道」两句。
+ * 只回答用的系统提示词。五件事：不建任务、不知道就说不知道、短、工具取不到照实说、要办的事打回。
+ * 测试会逐字查「不要建任务」「不知道就说不知道」「【要办】」几句。
  */
 export const REPLY_SYSTEM_PROMPT = [
   "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。",
   "规矩：",
-  "1) 不要建任务：不派活、不写任务、不调任何执行工具，只回答。",
+  "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
   "2) 不知道就说不知道，不要编。",
   "3) 用人话短答，一两句能说清就别长篇。",
+  "4) 要查日程先调 query_schedule；工具回「日程取不到」就照实说取不到，不要编日程。",
+  "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
 ].join("\n");
 
 function buildMessages(intent: string, context?: string): WorkerMessage[] {
@@ -169,12 +177,28 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/**
+ * 只读查询工具（reply 通道挂的日历查询等）。
+ * tools 原样进模型请求；run 永不抛——失败折成「日程取不到：…」这类文本回喂，让模型照实说。
+ * 只准挂读工具：这通道的契约是「只回答」，写动作一律不给（系统提示词也这么写）。
+ */
+export interface ReplyToolRunner {
+  /** OpenAI function 工具定义，原样传给 deps.complete。 */
+  tools: unknown[];
+  /** 执行一次工具调用，返回回喂给模型的文本。 */
+  run(name: string, argumentsJson: string): Promise<string>;
+}
+
 export interface ReplyServiceDeps {
   db: LedgerDb;
   complete: ModelComplete;
   model?: string;
   maxTokens?: number;
   timeoutMs?: number;
+  /** 只读查询工具；不传时 tools 恒空数组、只调一次模型（原行为）。 */
+  toolRunner?: ReplyToolRunner;
+  /** 工具轮数上限，默认 REPLY_MAX_TOOL_ROUNDS。 */
+  maxToolRounds?: number;
   now?: () => Date;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -190,9 +214,50 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
 
   return async (input: ReplyInput): Promise<ReplyOutcome> => {
     const startedAt = Date.now();
+    const messages = buildMessages(input.intent, input.context);
+    const runner = deps.toolRunner;
+    const tools = runner?.tools ?? [];
+    const maxToolRounds = deps.maxToolRounds ?? REPLY_MAX_TOOL_ROUNDS;
+    const usage = { input_tokens: 0, output_tokens: 0 };
+    let usageMissing = false;
+    const accumulate = (t: ModelTurn): void => {
+      if (t.usage === undefined) {
+        usageMissing = true;
+        return;
+      }
+      usage.input_tokens += t.usage.input_tokens;
+      usage.output_tokens += t.usage.output_tokens;
+    };
     let turn: ModelTurn;
     try {
-      turn = await deps.complete({ messages: buildMessages(input.intent, input.context), tools: [] });
+      turn = await deps.complete({ messages, tools });
+      accumulate(turn);
+      let toolRounds = 0;
+      while (turn.toolCalls.length > 0 && runner !== undefined && toolRounds < maxToolRounds) {
+        toolRounds += 1;
+        // assistant 这条要把 tool_calls 原样回灌（与工人循环同因：少了它模型会重复调用）。
+        messages.push({
+          role: "assistant",
+          content: turn.text,
+          tool_calls: turn.toolCalls.map((call) => ({
+            id: call.id,
+            type: "function" as const,
+            function: { name: call.name, arguments: call.arguments },
+          })),
+        });
+        for (const call of turn.toolCalls) {
+          let result: string;
+          try {
+            result = await runner.run(call.name, call.arguments);
+          } catch (err) {
+            // 工具自己抛了也不能断回答：折成失败文本回喂，模型照实说取不到。
+            result = `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
+          }
+          messages.push({ role: "tool", tool_call_id: call.id, content: result });
+        }
+        turn = await deps.complete({ messages, tools });
+        accumulate(turn);
+      }
     } catch (err) {
       const elapsed = Date.now() - startedAt;
       const c = classify(err);
@@ -208,9 +273,6 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       log("warn", `只回答通道：模型没出正文（tool_calls=${turn.toolCalls.length}，${elapsed}ms）`);
       return { ok: false, error: "model_empty", message, status: 502, elapsed_ms: elapsed };
     }
-
-    const usage = turn.usage ?? { input_tokens: 0, output_tokens: 0 };
-    const usageMissing = turn.usage === undefined;
 
     // 只写 spend_ledger + events；task_id 恒为 NULL（recordSpend 对 null 不碰 tasks）。
     // 账本写入各自 try/catch：DB 异常不能打破「永不抛」契约（桥回 500）。

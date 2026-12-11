@@ -123,6 +123,7 @@ import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
 import { createReplyService, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
+import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
 import { createLiveAutoApproveMaxTier } from "./src/runtime/live-config.ts";
@@ -629,13 +630,21 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const poolJson = createPoolModelComplete(config, undefined, undefined, { maxTokens: 2500 });
   const completeJson = async (prompt: string): Promise<string> =>
     (await poolJson({ messages: [{ role: "user", content: prompt }], tools: [] })).text;
-  // 只回答通道（brain_reply）：只调一次、tools 恒空、预算 2000、55s 中止点。
-  // 与工人的 1200 不一样：长回答需要预算，用户等不了两分钟。
+  // 只回答通道（brain_reply）：起步只调一次模型、预算 2000、55s 中止点。
+  // 有飞书凭据时挂「查今日/明日日程」只读工具（query_schedule）：模型要工具就回喂结果再答，
+  // 最多 REPLY_MAX_TOOL_ROUNDS 轮；没凭据时不挂，tools 恒空、行为和以前一样。
   const poolReply = createPoolModelComplete(config, undefined, undefined, {
     maxTokens: 2000,
     timeoutMs: REPLY_TIMEOUT_MS,
   });
-  const reply = createReplyService({ db, complete: poolReply, timeoutMs: REPLY_TIMEOUT_MS, logger: log });
+  const replyToolRunner = feishuCreds === null ? undefined : createScheduleToolRunner({ creds: feishuCreds });
+  const reply = createReplyService({
+    db,
+    complete: poolReply,
+    timeoutMs: REPLY_TIMEOUT_MS,
+    logger: log,
+    ...(replyToolRunner === undefined ? {} : { toolRunner: replyToolRunner }),
+  });
   const say = config.say.enabled ? createSayRewriter({ enabled: true, complete }) : undefined;
   // 自我优化要落地的目录：仓库根（本文件在 build/dot-core/ 下，往上一级就是仓库根）
   const selfImproveRoot = fileURLToPath(new URL("../../", import.meta.url)).replace(/[\/]+$/, "");

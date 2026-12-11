@@ -15,10 +15,11 @@
 export const DEFAULT_UPSTREAM_BASE_URL = "http://127.0.0.1:18789";
 export const DEFAULT_TIMEOUT_MS = 8000;
 /**
- * 桥等只回答通道的超时：65s > dot-core 的 55s 中止点。
+ * 桥等只回答通道的超时：覆盖最多 3 次模型调用（REPLY_MAX_TOOL_ROUNDS=2 轮只读工具 + 1 轮收尾）
+ * × dot-core 的 55s 中止点 + 余量。工具回合上线前是 65s（只按一次调用算），一挂工具必穿。
  * 正常情况下用户看到的是 dot-core 的 504 结构化错误，而不是桥这边的「连不上」。
  */
-export const REPLY_CLIENT_TIMEOUT_MS = 65_000;
+export const REPLY_CLIENT_TIMEOUT_MS = 170_000;
 
 export class BrainUnavailableError extends Error {
   readonly causeText: string;
@@ -154,7 +155,7 @@ export class BrainClient {
     return this.post(`/dot/bridge/v1/tasks/${encodeURIComponent(taskId)}/cancel`, body);
   }
 
-  /** 只回答通道（brain_reply）：等 65s，比 dot-core 自己的 55s 中止点长。 */
+  /** 只回答通道（brain_reply）：等 170s（REPLY_CLIENT_TIMEOUT_MS），覆盖最多 3 次模型调用，比 dot-core 自己的 55s 中止点长。 */
   reply(body: Record<string, unknown>, timeoutMs = REPLY_CLIENT_TIMEOUT_MS): Promise<HttpResult> {
     return this.post("/dot/bridge/v1/reply", body, timeoutMs);
   }

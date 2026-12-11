@@ -6,8 +6,11 @@
  *   events 有 spend_recorded(task_id NULL) 与 reply_answered，且没有第二个事件名；
  * - 五类 ModelPoolError 的码/状态/文案逐字；
  * - 空正文与「只有 tool_calls」→ model_empty，且不记账；
- * - 超 max_chars → truncated 且不超上限；调模型时 tools=[]；提示词含两句规矩；
- * - model_timeout 文案里的秒数由 REPLY_TIMEOUT_MS 派生（55 秒）。
+ * - 超 max_chars → truncated 且不超上限；没挂工具时调模型 tools=[]；提示词含两句规矩；
+ * - 挂只读工具：tools 原样传、tool_calls 回灌、结果按 role=tool 回喂、usage 逐轮累加只记一行账；
+ * - 工具执行抛错折成文本回喂、回答照出；模型一直要工具到轮数上限收尾；
+ * - model_timeout 文案里的秒数由 REPLY_TIMEOUT_MS 派生（55 秒）；
+ * - 【要办】协议：提示词含这条规矩，模型回【要办】开头文本原样透传（feishu-ws 靠前缀识别打回建任务）。
  */
 
 import test from "node:test";
@@ -34,7 +37,15 @@ function count(db: LedgerDb, table: "spend_ledger" | "events"): number {
 }
 
 interface Capture {
-  calls: Array<{ messages: Array<{ role: string; content: string }>; tools: unknown[] }>;
+  calls: Array<{
+    messages: Array<{
+      role: string;
+      content: string;
+      tool_call_id?: string;
+      tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
+    }>;
+    tools: unknown[];
+  }>;
   complete: ModelComplete;
 }
 
@@ -47,7 +58,7 @@ function fakeComplete(impl: () => Promise<ModelTurn>): Capture {
   return { calls, complete };
 }
 
-test("成功：回原文、只会话一次、tools 为空；spend_ledger 一行 task_id NULL；events 两条", async () => {
+test("成功（没挂工具）：回原文、只会话一次、tools 为空；spend_ledger 一行 task_id NULL；events 两条", async () => {
   const db = makeDb();
   const cap = fakeComplete(async () => ({
     text: " 这是回答正文。 ",
@@ -65,7 +76,7 @@ test("成功：回原文、只会话一次、tools 为空；spend_ledger 一行 
   assert.equal(typeof out.spend_id, "string");
   assert.equal(typeof out.event_seq, "number");
   assert.equal(cap.calls.length, 1);
-  assert.deepEqual(cap.calls[0]?.tools, [], "只回答通道调模型时 tools 必须是空数组");
+  assert.deepEqual(cap.calls[0]?.tools, [], "没挂 toolRunner 时 tools 必须是空数组");
 
   const spend = db.prepare("SELECT * FROM spend_ledger").all() as Array<Record<string, unknown>>;
   assert.equal(spend.length, 1);
@@ -196,7 +207,9 @@ test("超 max_chars → truncated=true 且不超上限；提示词含两句规�
   const system = cap.calls[0]?.messages.find((m) => m.role === "system")?.content ?? "";
   assert.ok(system.includes("不要建任务"));
   assert.ok(system.includes("不知道就说不知道"));
+  assert.ok(system.includes("只用给你的只读查询工具，绝不写任何东西"));
   assert.ok(REPLY_SYSTEM_PROMPT.includes("不要建任务"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("只用给你的只读查询工具，绝不写任何东西"));
 
   const events = db.prepare("SELECT payload_json FROM events WHERE type = 'reply_answered'").all() as Array<{
     payload_json: string;
@@ -265,4 +278,144 @@ test("replyErrorMessage 的 route 校验码逐字（C 表）", () => {
   assert.equal(replyErrorMessage("bad_max_chars"), "回答不了：max_chars 要是 40..2000 的整数。");
   assert.equal(replyErrorMessage("bad_via"), "回答不了：via 只能是 1..32 位小写字母/数字/下划线/连字符。");
   assert.equal(replyErrorMessage("reply_not_wired"), "回答不了：dot-core 没接模型，这条通道用不了。");
+});
+
+test("挂只读工具：tools 原样传、tool_calls 回灌、结果按 role=tool 回喂；usage 逐轮累加只记一行账", async () => {
+  const db = makeDb();
+  const tools = [{ type: "function", function: { name: "query_schedule", parameters: { type: "object" } } }];
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [{ id: "call_1", name: "query_schedule", arguments: '{"day":"today"}' }],
+      usage: { input_tokens: 10, output_tokens: 5 },
+    },
+    { text: " 今天两个会。 ", toolCalls: [], usage: { input_tokens: 20, output_tokens: 15 } },
+  ];
+  let i = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    return turns[i++]!;
+  };
+  const runCalls: Array<{ name: string; args: string }> = [];
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: {
+      tools,
+      run: async (name, args) => {
+        runCalls.push({ name, args });
+        return "日程取到了";
+      },
+    },
+  });
+  const out = await reply({ intent: "今天日程", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, "今天两个会。");
+  assert.deepEqual(out.usage, { input_tokens: 30, output_tokens: 20 }, "usage 要逐轮累加");
+  assert.equal(calls.length, 2, "一轮工具回喂 + 一轮收尾，共两次模型调用");
+  assert.deepEqual(calls[0]?.tools, tools, "工具定义要原样传给模型");
+  assert.deepEqual(calls[1]?.tools, tools, "收尾那轮也带着工具");
+  assert.deepEqual(runCalls, [{ name: "query_schedule", args: '{"day":"today"}' }]);
+
+  const second = calls[1]?.messages ?? [];
+  const assistant = second.find((m) => m.role === "assistant");
+  assert.equal(assistant?.tool_calls?.[0]?.id, "call_1", "assistant 要把 tool_calls 原样回灌");
+  assert.equal(assistant?.tool_calls?.[0]?.function.name, "query_schedule");
+  assert.equal(assistant?.tool_calls?.[0]?.function.arguments, '{"day":"today"}');
+  const toolMsg = second.find((m) => m.role === "tool");
+  assert.equal(toolMsg?.tool_call_id, "call_1");
+  assert.equal(toolMsg?.content, "日程取到了");
+
+  const spend = db.prepare("SELECT * FROM spend_ledger").all() as Array<Record<string, unknown>>;
+  assert.equal(spend.length, 1, "多轮也只记一行账");
+  assert.equal(spend[0]?.task_id, null);
+  assert.equal(spend[0]?.worker_id, "bridge-reply");
+  assert.equal(spend[0]?.input_tokens, 30);
+  assert.equal(spend[0]?.output_tokens, 20);
+});
+
+test("工具执行抛错兜底：折成失败文本回喂，回答照出、不抛", async () => {
+  const db = makeDb();
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [{ id: "call_1", name: "query_schedule", arguments: '{"day":"tomorrow"}' }],
+      usage: { input_tokens: 8, output_tokens: 4 },
+    },
+    { text: "日程取不到，明天的安排我答不了。", toolCalls: [], usage: { input_tokens: 9, output_tokens: 6 } },
+  ];
+  let i = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    return turns[i++]!;
+  };
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: {
+      tools: [{ type: "function", function: { name: "query_schedule" } }],
+      run: async () => {
+        throw new Error("网关 502");
+      },
+    },
+  });
+  const out = await reply({ intent: "明天日程", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true, "工具失败不能把回答弄丢");
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, "日程取不到，明天的安排我答不了。");
+  const toolMsg = (calls[1]?.messages ?? []).find((m) => m.role === "tool");
+  assert.equal(toolMsg?.tool_call_id, "call_1");
+  assert.ok((toolMsg?.content ?? "").startsWith("工具执行失败：网关 502"), "工具抛错要折成文本回喂");
+  assert.equal(count(db, "spend_ledger"), 1);
+});
+
+test("模型一直要工具：到轮数上限收尾，正文空则 model_empty 且不记账", async () => {
+  const db = makeDb();
+  let n = 0;
+  const complete: ModelComplete = async () => {
+    n += 1;
+    return {
+      text: "",
+      toolCalls: [{ id: `call_${n}`, name: "query_schedule", arguments: "{}" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    };
+  };
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: { tools: [], run: async () => "x" },
+    maxToolRounds: 2,
+  });
+  const out = await reply({ intent: "查", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, false);
+  if (out.ok) throw new Error("unreachable");
+  assert.equal(out.error, "model_empty");
+  assert.equal(n, 3, "上限 2 轮工具 = 最多 3 次模型调用");
+  assert.equal(count(db, "spend_ledger"), 0);
+  assert.equal(count(db, "events"), 0);
+});
+
+// 2026-12-11 第三轮返工：词表漏判的活（「下午把日程调整下」被判直答）靠模型语义兜底——
+// 提示词第 5 条要求模型识别出「要办的事」回【要办】开头；本通道只透传，feishu-ws 靠前缀打回建任务。
+test("【要办】协议：提示词含这条规矩；模型回【要办】开头文本原样透传", async () => {
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("【要办】开头"), "提示词要写清【要办】开头");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("要动手办的事"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("不要硬答也不要道歉"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("等系统建任务去办"));
+
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({
+    text: "【要办】把今天的日程调整到下午",
+    toolCalls: [],
+    usage: { input_tokens: 11, output_tokens: 9 },
+  }));
+  const reply = createReplyService({ db, complete: cap.complete });
+  const out = await reply({ intent: "下午把日程调整下", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, "【要办】把今天的日程调整到下午", "标记必须原样透传，feishu-ws 靠前缀识别打回");
+  assert.equal(count(db, "spend_ledger"), 1, "透传照常记账（模型确实答了这一句）");
 });

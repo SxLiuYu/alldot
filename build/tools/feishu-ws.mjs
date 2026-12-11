@@ -3,8 +3,13 @@
 // 官方 SDK（@larksuiteoapi/node-sdk）负责鉴权和断线重连，这里只管收到消息后干什么。
 // 凭据沿用 ~/.allbot/allbot.json 的 channels.feishu（appId/appSecret），不另存一份。
 //
-// 现阶段（2026-12-09）：
-// - 收到单聊/群聊消息 → 在账本建一条任务（走和界面同一套入库）→ 回一条「好，我去办：…。办完在这里说一声。」。
+// 现阶段（2026-12-11）：
+// - 收到单聊/群聊消息先分流（feishu-reply-triage.mjs）：问 alldot 自己状态的读账本秒回；
+//   短查询（日程/天气/几点/什么 之类）走桥的只回答通道（POST /bridge/reply）一条消息出结果，不建任务；
+//   其余在账本建一条任务（走和界面同一套入库）→ 回「好，办完发你。」。
+//   直答 65 秒没成/失败（含回执没发出去）就回一句「直答没成，我建任务去办。」再回落建任务，宁可慢不可丢消息。
+//   直答模型回「【要办】…」= 识别出这是要动手办的事（词表漏判的语义兜底）：不回说明文，
+//   改走建任务（intent 用用户原话），回执还是「好，办完发你。」一条。
 // - 审批卡按钮（card.action.trigger）→ 调桥的 POST /api/approvals/answer 落结论 →
 //   把卡片换成「已同意/已拒绝」结果卡。桥 token 每次现读 ~/.allbot/dot/bridge-token，
 //   不打印、不缓存（token 会轮换）。幂等由账本保证：已决的单回 already_decided，不重复记账。
@@ -12,6 +17,8 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+import { dispatchFeishuText, isTaskHandoff } from "./feishu-reply-triage.mjs";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -32,6 +39,7 @@ const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret,
 
 const log = (...a) => console.log(new Date().toISOString(), "[feishu-ws]", ...a);
 
+/** 发消息给飞书。返回 true=发出去了 / false=发送异常（调用方好决定要不要回落），不抛错。 */
 async function replyText(message, text) {
   try {
     await client.im.v1.message.create({
@@ -43,8 +51,10 @@ async function replyText(message, text) {
       },
     });
     log("已回复", message.chat_id);
+    return true;
   } catch (err) {
     log("回复失败", (err ?? "").toString().slice(0, 200));
+    return false;
   }
 }
 
@@ -94,35 +104,13 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
       return;
     }
     try {
-      // 先拦「问 alldot 自己状态」的消息：直接读账本秒回，不建任务、不花模型 token。
-      if (/(还没|未完成|没做完|进度|状态|做了什么|干了什么|在干嘛|在做什么)/.test(text)) {
-        await replyStatus(msg);
-        return;
-      }
-      // 走和界面/桥同一个账本入口建任务，保证审批、结算、成本账都齐全。
-      const { spawnSync } = await import("node:child_process");
-      const repo = "C:/Users/user/Documents/研究/dot";
-      const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
-      const r = spawnSync(
-        process.execPath,
-        [
-          "build/tools/run-dispatcher.mjs",
-          "dispatch",
-          intent,
-          "--workspace",
-          "C:/Users/user/Documents/练习",
-          "--profile",
-          "balanced",
-        ],
-        { cwd: repo, encoding: "utf8", timeout: 30_000, windowsHide: true },
-      );
-      const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
-      const m = /task_[0-9a-f]+/.exec(out);
-      if (m) {
-        await replyText(msg, `好，我去办：${intent.slice(0, 80)}。办完在这里说一声。`);
-      } else {
-        await replyText(msg, `没建成：${out.slice(0, 140)}`);
-      }
+      // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
+      await dispatchFeishuText(text, {
+        status: () => replyStatus(msg),
+        direct: (t) => directAnswer(msg, t),
+        fallbackNotice: () => replyText(msg, "直答没成，我建任务去办。"),
+        task: (t) => createTask(msg, t),
+      });
     } catch (err) {
       await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
     }
@@ -154,6 +142,80 @@ async function replyStatus(msg) {
     try {
       db?.close();
     } catch { /* 关不上不影响 */ }
+  }
+}
+
+/**
+ * 直答：问桥的只回答通道（/bridge/reply → 网关 /dot/bridge/v1/reply），一条消息出结果，不建任务。
+ * 65 秒没成（超时/失败/回的不是回答/回执没发出去）回 false，调用方好回落建任务。
+ * 65 秒是按 reply 通道单次模型调用约 55 秒定的：30 秒会把 31-55 秒的正常直答掐断，
+ * 网关侧还跑完记账、又回落建任务，重复成本。
+ * 桥 token 现读不打印（token 会轮换）。via 记 feishu-ws，记账照旧在 reply 通道里。
+ * 回的以【要办】开头（isTaskHandoff）= 模型识别出这是要动手办的事（词表漏判的语义兜底）：
+ * 回 { fallback: true } 让 dispatchFeishuText 改走建任务（intent 用用户原话），
+ * 不把模型的说明文转给用户；回执由建任务发「好，办完发你。」，和普通建任务一条回执保持一致。
+ */
+async function directAnswer(msg, text) {
+  const token = readBridgeToken();
+  if (token === null) return false;
+  let res;
+  try {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    res = await fetch(`${BRIDGE_BASE}/bridge/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-dot-bridge-token": token },
+      body: JSON.stringify({
+        // reply 通道允许 2000 字：别沿用建任务那条 500 字截断，只防路由的 2000 上限。
+        intent: text.trim().slice(0, 2000),
+        via: "feishu-ws",
+        // 模型没有时钟：告诉它现在几点，「今天/明天」才对得上。
+        context: `现在是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}（本地时间）。`,
+      }),
+      signal: AbortSignal.timeout(65_000),
+    });
+  } catch {
+    return false;
+  }
+  let value = null;
+  try {
+    value = await res.json();
+  } catch {
+    value = null;
+  }
+  const reply = value !== null && typeof value.reply === "string" ? value.reply.trim() : "";
+  if (!res.ok || value === null || value.ok !== true || reply === "") return false;
+  // 【要办】协议：这是要办的事，不硬答不回说明文，打回建任务（用户随后收到建任务那条「好，办完发你。」）。
+  if (isTaskHandoff(reply)) return { fallback: true };
+  // 回执发不出去也算直答没成（否则用户什么都没收到，活还被当成答过了）。
+  return await replyText(msg, reply);
+}
+
+/** 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。 */
+async function createTask(msg, text) {
+  const { spawnSync } = await import("node:child_process");
+  const repo = "C:/Users/user/Documents/研究/dot";
+  const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
+  const r = spawnSync(
+    process.execPath,
+    [
+      "build/tools/run-dispatcher.mjs",
+      "dispatch",
+      intent,
+      "--workspace",
+      "C:/Users/user/Documents/练习",
+      "--profile",
+      "balanced",
+    ],
+    { cwd: repo, encoding: "utf8", timeout: 30_000, windowsHide: true },
+  );
+  const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
+  const m = /task_[0-9a-f]+/.exec(out);
+  if (m) {
+    // 极简回执：不复读意图（「我去办：日程给我」读着怪），任务内容结果卡会带。
+    await replyText(msg, "好，办完发你。");
+  } else {
+    await replyText(msg, `没建成：${out.slice(0, 140)}`);
   }
 }
 
