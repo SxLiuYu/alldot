@@ -15,6 +15,7 @@ import {
   createCardActionHandler,
   handleApprovalCardAction,
   parseCardActionValue,
+  proposalBodyLines,
   type FeishuCard,
 } from "./feishu-card.ts";
 
@@ -68,6 +69,49 @@ test("buildApprovalCard：卡片只保留标题、事由、同意/拒绝按钮�
   // 卡片上永远不出现链接（链接只走文本推送）。
   assert.equal(json.includes("/a/"), false);
   assert.equal(json.includes("http"), false);
+});
+
+test("buildApprovalCard：自我优化提案卡正文是「想改什么/为什么/风险」，不把标题当正文重复（2026-12-11）", () => {
+  const card = buildApprovalCard({
+    approvalId: "apv_p1",
+    tier: 3,
+    summary: "自我优化提案：email 步骤的重试策略提示词（环节名：email）",
+    what: "自我优化提案：email 步骤的重试策略提示词（环节名：email）",
+    proposal: {
+      proposedChange: "把 email 步骤的重试提示词改成「换一种取信方式再试」",
+      why: "邮件重试三次都用同一句提示词，失败后不换路子。",
+      risk: "改提示词可能让正常路径变啰嗦",
+    },
+  });
+  const header = card["header"] as { title: { content: string } };
+  assert.match(header.title.content, /自我优化提案：email 步骤的重试策略提示词/);
+  const elements = card["elements"] as Array<Record<string, unknown>>;
+  assert.equal(elements.length, 2, "还是事由 div + 按钮 action 两个元素");
+  const content = String((elements[0]?.["text"] as { content: string }).content);
+  assert.equal(
+    content,
+    "想改什么：把 email 步骤的重试提示词改成「换一种取信方式再试」\n" +
+      "为什么：邮件重试三次都用同一句提示词，失败后不换路子。\n" +
+      "风险：改提示词可能让正常路径变啰嗦",
+  );
+  assert.equal(content.includes("自我优化提案"), false, "标题不许当正文重复第二遍");
+  // 按钮照旧。
+  const values = buttonValues(card);
+  assert.equal(values.length, 2);
+  assert.deepEqual(values[0], { approvalId: "apv_p1", decision: "agree" });
+});
+
+test("proposalBodyLines：截断 120/80/80，空字段不占位", () => {
+  const lines = proposalBodyLines({
+    proposedChange: "x".repeat(150),
+    why: "y".repeat(100),
+    risk: "",
+  });
+  assert.equal(lines.length, 2, "空的 risk 不占位");
+  assert.equal(lines[0], `想改什么：${"x".repeat(120)}…`);
+  assert.equal(lines[1], `为什么：${"y".repeat(80)}…`);
+  // 三个字段都缺时返回空数组，调用方走 summary 原路。
+  assert.deepEqual(proposalBodyLines({}), []);
 });
 
 test("parseCardActionValue：对象/JSON 字符串都认；缺字段、乱值回 null", () => {

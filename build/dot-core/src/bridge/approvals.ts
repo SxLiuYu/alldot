@@ -25,6 +25,14 @@ import {
   type LedgerDb,
 } from "../ledger/index.ts";
 
+/** detail_json 里的自我优化提案素材（why/proposedChange/risk），推送正文用它，
+ *  不再把标题当正文重复一遍（2026-12-11 用户：审批卡只有标题两遍）。 */
+export interface ApprovalProposal {
+  why?: string;
+  proposedChange?: string;
+  risk?: string;
+}
+
 export interface ApprovalItem {
   id: string;
   taskId: string | null;
@@ -32,6 +40,8 @@ export interface ApprovalItem {
   summary: string;
   /** 账本里的一句话标题（「要干什么」）；推送卡片标题用它，summary（问句/事由）放正文。 */
   title: string;
+  /** detail_json 带 why/proposedChange 时的提案素材；普通工具审批（命令/路径那类）是 null。 */
+  proposal: ApprovalProposal | null;
   createdAt: string;
   expiresAt: string;
   expired: boolean;
@@ -95,6 +105,32 @@ export function approvalSummaryText(row: ApprovalRow): string {
   return row.title;
 }
 
+/** detail_json 里带 why/proposedChange 的是自我优化提案那种 question 卡（selfimprove/index.ts
+ *  的 persistProposal）；普通工具审批（detail 是命令/路径那类）没有这两个字段，回 null 走原路。 */
+export function approvalProposalDetail(row: ApprovalRow): ApprovalProposal | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.detail_json) as unknown;
+  } catch {
+    // detail 不是 JSON 就当没有。
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const str = (key: string): string | undefined => {
+    const v = rec[key];
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : undefined;
+  };
+  const why = str("why");
+  const proposedChange = str("proposedChange");
+  if (why === undefined && proposedChange === undefined) return null;
+  return {
+    ...(why === undefined ? {} : { why }),
+    ...(proposedChange === undefined ? {} : { proposedChange }),
+    ...(str("risk") === undefined ? {} : { risk: str("risk") as string }),
+  };
+}
+
 export function toApprovalItem(row: ApprovalRow, now: Date, ttlMs = DEFAULT_TTL_MS): ApprovalItem {
   return {
     id: row.id,
@@ -102,6 +138,7 @@ export function toApprovalItem(row: ApprovalRow, now: Date, ttlMs = DEFAULT_TTL_
     tier: row.tier,
     summary: approvalSummaryText(row),
     title: row.title,
+    proposal: approvalProposalDetail(row),
     createdAt: row.created_at,
     expiresAt: approvalExpiresAt(row, ttlMs),
     expired: isExpired(row, now, ttlMs),

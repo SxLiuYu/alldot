@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
 import { approvalLinkQuery } from "./approval-link.ts";
-import { buildApprovalCard, type FeishuCard } from "./feishu-card.ts";
+import { buildApprovalCard, proposalBodyLines, type FeishuCard } from "./feishu-card.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents } from "../ledger/events.ts";
 import { listTasks, listSteps, sumSpend, type TaskRow } from "../ledger/index.ts";
@@ -267,11 +267,16 @@ export function pickPushEvents(
     const what = it.title.trim() !== "" ? it.title : it.summary;
     const why = it.summary.replace(/^允许这一步吗：\s*/, "").trim();
     const whyLine = why !== "" && why !== what.trim() ? `\n${brief(why, 120)}` : "";
+    // 自我优化提案（detail_json 带 why/proposedChange）：正文拼「想改什么/为什么/风险」，
+    // 不再把标题当正文重复一遍（2026-12-11 用户：收到的卡只有标题两遍）；
+    // 普通工具审批（detail 是命令/路径那类）没有 proposal，走上面 whyLine 原路一个字不动。
+    const proposalLines = it.proposal != null ? proposalBodyLines(it.proposal) : [];
+    const bodyBlock = proposalLines.length > 0 ? `\n${proposalLines.join("\n")}` : whyLine;
     out.push({
       key: `approval:${it.id}`,
       kind: "approval",
       text:
-        `${TAG}要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${whyLine}\n` +
+        `${TAG}要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${bodyBlock}\n` +
         (links !== "" ? links : "打开 alldot 界面的「审批」抽屉就能点同意或拒绝。"),
       // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
       // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
@@ -280,6 +285,7 @@ export function pickPushEvents(
         tier: it.tier,
         summary: it.summary,
         what: it.title,
+        ...(it.proposal == null ? {} : { proposal: it.proposal }),
       }),
     });
   }

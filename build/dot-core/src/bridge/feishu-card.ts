@@ -21,6 +21,13 @@ export interface CardActionValue {
 /** 飞书 interactive 卡片的 JSON（msg_type=interactive 的 content）。 */
 export type FeishuCard = Record<string, unknown>;
 
+/** 自我优化提案卡的正文素材（detail_json 的 why/proposedChange/risk）。 */
+export interface ProposalDetail {
+  why?: string;
+  proposedChange?: string;
+  risk?: string;
+}
+
 export interface ApprovalCardInput {
   approvalId: string;
   tier: number;
@@ -28,11 +35,27 @@ export interface ApprovalCardInput {
   summary: string;
   /** 「要干什么」标题（审批单 title，例如「要执行：npm test」）；不给就退回 summary。 */
   what?: string;
+  /** 自我优化提案的正文素材；给了就按「想改什么/为什么/风险」拼正文（2026-12-11 用户：
+   *  提案卡只有标题重复两遍），普通工具审批卡不给、走 summary 那条原路。 */
+  proposal?: ProposalDetail | null;
 }
 
 function trunc(text: string, max: number): string {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > max ? `${one.slice(0, max)}…` : one;
+}
+
+/** 提案卡正文：「想改什么/为什么/风险」各一行，空字段不占位。
+ *  截断 120/80/80——拼完三行约 300 字，飞书 div 行数/字数都装得下。 */
+export function proposalBodyLines(p: ProposalDetail): string[] {
+  const lines: string[] = [];
+  const change = (p.proposedChange ?? "").trim();
+  const why = (p.why ?? "").trim();
+  const risk = (p.risk ?? "").trim();
+  if (change !== "") lines.push(`想改什么：${trunc(change, 120)}`);
+  if (why !== "") lines.push(`为什么：${trunc(why, 80)}`);
+  if (risk !== "") lines.push(`风险：${trunc(risk, 80)}`);
+  return lines;
 }
 
 /** 问句前缀「允许这一步吗：」是给模型的请示话术，卡片上是废话——标题已写「要你批一下」。 */
@@ -45,12 +68,16 @@ function stripAskPrefix(text: string): string {
  *  链接兜底行（「按钮点了没反应就用链接」）和批单/任务/有效至的 meta 行都删了。
  *  链接只走文本推送（push.ts），meta 进账本的审批详情里看。
  *  2026-12-11 说人话：标题用审批单 title（要干什么），正文用事由（影响什么），
- *  并剥掉「允许这一步吗：」这类请示前缀——不许出现「允许这一步吗：需要人工决定」的空话。 */
+ *  并剥掉「允许这一步吗：」这类请示前缀——不许出现「允许这一步吗：需要人工决定」的空话。
+ *  同日：自我优化提案（proposal 带 why/proposedChange）正文改拼「想改什么/为什么/风险」，
+ *  不再把标题当正文重复一遍；普通工具审批卡原路不动。 */
 export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
   const what = stripAskPrefix((input.what ?? "").trim() !== "" ? (input.what as string) : input.summary);
   const why = stripAskPrefix(input.summary);
+  const proposalLines = input.proposal != null ? proposalBodyLines(input.proposal) : [];
+  const body = proposalLines.length > 0 ? proposalLines.join("\n") : why === "" ? what : why;
   const elements: unknown[] = [
-    { tag: "div", text: { tag: "lark_md", content: why === "" ? what : why } },
+    { tag: "div", text: { tag: "lark_md", content: body } },
     {
       tag: "action",
       actions: [

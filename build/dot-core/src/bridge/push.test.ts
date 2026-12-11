@@ -189,6 +189,72 @@ test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 
   }
 });
 
+test("pickPushEvents：自我优化提案卡正文是「想改什么/为什么/风险」，不再把标题当正文重复两遍（2026-12-11）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 自我优化提案（selfimprove/index.ts 的 persistProposal）：kind=question、task_id=null，
+    // detail_json 里带 why/proposedChange/risk，标题是「自我优化提案：…」。
+    const { approval } = createApproval(t.db, {
+      task_id: null,
+      kind: "question",
+      tier: 3,
+      title: "自我优化提案：email 步骤的重试策略提示词（环节名：email）",
+      detail: {
+        proposal_id: "prop_1",
+        kind: "prompt",
+        target: "email 步骤的重试策略提示词",
+        why: "邮件重试三次都用同一句提示词，失败后不换路子。",
+        evidence: "task_9 三次重试",
+        proposedChange: "把 email 步骤的重试提示词改成「换一种取信方式再试」",
+        risk: "改提示词可能让正常路径变啰嗦",
+        expectedGain: "重试成功率上去",
+      },
+      subject_key: "self_proposal:prop_1",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+    // 普通工具审批（detail 不带 why/proposedChange）对照：走原路一个字不动。
+    const taskId = createTask(t.db, { intent: "建日程", state: "awaiting_approval" });
+    const { approval: plain } = createApproval(t.db, {
+      task_id: taskId,
+      tier: 2,
+      detail: "test 审批",
+      title: "建日程需要批准：报送材料",
+      subject_key: "push-plain-vs-proposal",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `approval:${approval.id}`);
+    assert.ok(hit, "提案单要进候选");
+    // 标题保持现有，正文是三行素材。
+    assert.match(hit.text, /要你批一下（第 3 档）：自我优化提案：email 步骤的重试策略提示词/);
+    assert.match(hit.text, /想改什么：把 email 步骤的重试提示词改成「换一种取信方式再试」/);
+    assert.match(hit.text, /为什么：邮件重试三次都用同一句提示词，失败后不换路子。/);
+    assert.match(hit.text, /风险：改提示词可能让正常路径变啰嗦/);
+    // 标题不许当正文重复第二遍。
+    const body = hit.text.split("\n").slice(1).join("\n");
+    assert.equal(body.includes("自我优化提案：email"), false, `标题重复进正文了：${body}`);
+    // 卡片同样三行，按钮照旧。
+    const cardJson = JSON.stringify(hit.card);
+    assert.ok(cardJson.includes("想改什么"), cardJson.slice(0, 400));
+    assert.ok(cardJson.includes("为什么：邮件重试三次都用同一句提示词"));
+    assert.ok(cardJson.includes("风险：改提示词可能让正常路径变啰嗦"));
+    assert.ok(cardJson.includes(`"approvalId":"${approval.id}"`));
+    assert.ok(cardJson.includes('"decision":"agree"'));
+
+    // 普通工具审批卡原路不动：正文没有提案三行。
+    const plainHit = out.find((e) => e.key === `approval:${plain.id}`);
+    assert.ok(plainHit);
+    assert.equal(/想改什么|为什么：|风险：/.test(plainHit.text), false, `普通卡不该带提案三行：${plainHit.text}`);
+    assert.match(plainHit.text, /要你批一下（第 2 档）：建日程需要批准：报送材料/);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("startPushLoop：审批卡的 card 参数原样交给 sender（2026-12-09）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-push-card-"));
   const src = eventSource();

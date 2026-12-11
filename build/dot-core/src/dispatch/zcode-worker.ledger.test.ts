@@ -108,6 +108,17 @@ function writeSourceProviderConfig(path: string): void {
   );
 }
 
+/** 删测试临时目录：Windows 上被硬杀的工人进程要等句柄释放，rmSync 会 EPERM
+ *  （2026-12-11 全量跑：kill -9 用例收尾删 zcode-ledger-kill9-* 报 Permission denied，
+ *  断言全过却把测试标挂）。先按线性退避重试，仍删不掉就放过——清理不许翻测试结论。 */
+function rmTempDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  } catch {
+    /* 句柄迟迟不放（被杀进程/杀软扫描）：断言已经过了，目录留给系统清 */
+  }
+}
+
 interface World {
   dir: string;
   workspace: string;
@@ -192,7 +203,7 @@ async function makeWorld(
         db.close();
       } catch { /* 已关 */ }
       resetLongTaskManager();
-      rmSync(dir, { recursive: true, force: true });
+      rmTempDir(dir);
     },
   };
 }
@@ -530,7 +541,7 @@ test("buildResumePrompt：账本 artifacts 真实内容/文件路径回补，不
     assert.equal(feed.content, "写完两份");
     db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -651,7 +662,7 @@ test("进度外置：账本窗口反复同一产物 → 停滞 [needs-input]（�
     assert.ok(checks.length >= 3, `progress_check 审计应留痕：${checks.length}`);
     db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -684,7 +695,7 @@ test("settle 守门：同一调用重复到 REPEAT_LIMIT 次 → 账本口径判
     assert.match(report.reason ?? "", /严格打转·重复动作/);
     db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -720,7 +731,7 @@ test("settle 守门：同 epoch 4 次委派同技能（zcode-skill 记录步）�
     assert.doesNotMatch(report.reason ?? "", /严格打转/);
     db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
