@@ -13,6 +13,8 @@
 #    8932  干净浏览器（Playwright MCP，--isolated）
 #    8933  微信手（wechat-mcp 的 streamable-HTTP 入口）
 #   18796  企微库刷新小工（wecom_refresh.py --serve，读企微前自动刷快照用）
+#   飞书长连接（feishu-ws）：不监听端口（WebSocket 客户端），用进程探活（2026-12-13
+#   补：重启机器后没人拉它，飞书卡片回调就一直不在线）。
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File dot-up.ps1            # 缺哪个起哪个
@@ -81,6 +83,14 @@ function Test-Http([string]$uri, [int]$timeoutSec = 8) {
     }
 }
 
+# 进程探活：feishu-ws 不监听端口（WebSocket 客户端），只能看进程在不在。
+# 匹配 .mjs 结尾是为了排除查询自己（powershell 的 -like '*feishu-ws.mjs*' 命令行）。
+function Test-FeishuWs() {
+    $hits = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*build*feishu-ws.mjs*' }
+    return ($null -ne $hits -and @($hits).Count -gt 0)
+}
+
 # 服务表：port / 名称 / 探法 / 启动命令 / 日志名 / 起来要等多久
 $services = @(
     @{ port = 18789; name = '网关（dot-core + 桥路由）'; kind = 'tcp'; log = 'gateway.log'
@@ -96,7 +106,9 @@ $services = @(
     @{ port = 8933;  name = '微信手（wechat-mcp）'; kind = 'tcp'; log = 'wechat-mcp.log'
        cmd = (Get-StartCmd 'wechat_cmd' ''); waitSec = 90 },
     @{ port = 18796; name = '企微库刷新小工（wecom-refresh）'; kind = 'tcp'; log = 'wecom-refresh.log'
-       cmd = (Get-StartCmd 'wecom_refresh_cmd' ''); waitSec = 60 }
+       cmd = (Get-StartCmd 'wecom_refresh_cmd' ''); waitSec = 60 },
+    @{ port = 0;     name = '飞书长连接（feishu-ws，卡片回调）'; kind = 'feishu-ws'; log = 'feishu-ws.log'
+       cmd = ('node "' + (Join-Path $repoRoot 'build\tools\feishu-ws.mjs') + '"'); waitSec = 60 }
 )
 
 if ($SkipGateway) {
@@ -104,7 +116,7 @@ if ($SkipGateway) {
 }
 
 if ($Only -ne '') {
-    $services = @($services | Where-Object { [string]$_.port -eq $Only })
+    $services = @($services | Where-Object { [string]$_.port -eq $Only -or ([string]$_.kind -eq $Only) })
     if ($services.Count -eq 0) { Write-Host ("没有端口 {0} 这一项" -f $Only) -ForegroundColor Red; exit 1 }
 }
 
@@ -132,12 +144,13 @@ function Start-One($svc) {
     while ($waited -lt [int]$svc.waitSec) {
         Start-Sleep -Seconds 5
         $waited += 5
-        if (Test-Port ([int]$svc.port)) {
+        $alive = if ([string]$svc.kind -eq 'feishu-ws') { Test-FeishuWs } else { Test-Port ([int]$svc.port) }
+        if ($alive) {
             Write-Host ("  [已拉起] {0,-28} :{1}（等了 {2}s，日志 {3}）" -f $svc.name, $svc.port, $waited, $out) -ForegroundColor Green
             return $true
         }
         # 进程可能起来了但端口还没听 —— 只要命令本身挂了就别白等
-        if ($waited -eq 30 -and -not (Test-Port ([int]$svc.port))) {
+        if ($waited -eq 30 -and -not $alive) {
             $errFile = $out + '.err'
             if ((Test-Path $errFile) -and ((Get-Item $errFile).Length -gt 0)) {
                 # 继续等：MCP 服务常在 stderr 打一堆 warning 之后才监听
@@ -157,7 +170,7 @@ function Start-One($svc) {
 Write-Host ('alldot 服务盘点（{0}）：' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 $okCount = 0
 foreach ($svc in $services) {
-    $alive = Test-Port ([int]$svc.port)
+    $alive = if ([string]$svc.kind -eq 'feishu-ws') { Test-FeishuWs } else { Test-Port ([int]$svc.port) }
     if ($alive) {
         Write-Host ("  [在跑]   {0,-28} :{1}" -f $svc.name, $svc.port) -ForegroundColor Green
         $okCount++

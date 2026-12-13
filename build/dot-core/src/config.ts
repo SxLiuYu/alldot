@@ -63,6 +63,11 @@ export interface DotCoreConfig {
      * 5（身份/钱）、6（危险）永远不自动 —— 那两档的含义就是「交还人手」。
      */
     auto_approve_max_tier: number;
+    /**
+     * 孤儿卡扫描开关（D4）：开着才把「你批过、任务却已经结束」的卡检出来告知。
+     * 默认开；经桥的推送循环 `pickOptions.orphanSweepEnabled` 传进去。扫描只读，不重放。
+     */
+    orphan_sweep_enabled: boolean;
   };
   desktop: {
     batch_actions: number;
@@ -167,6 +172,35 @@ export interface DotCoreConfig {
      * 账本统计里 workspace 用得最多的是 dot 仓库根，可把它配成这个键的值。
      */
     default_workspace: string | null;
+    /**
+     * 自动拆里程碑的条数上限（D3）：模型拆出的条目超过这个数就截断，被丢弃项
+     * 汇总进最后一个里程碑的 done_when。默认 3（01c 实测：一句话只读被拆 3 个
+     * 烧 8 万 token，收紧到「最多 3」）。经 `autoPlan` 的可选 `maxMilestones` 传进去。
+     */
+    max_auto_milestones: number;
+    /**
+     * delegate 子任务并行跑的上限（D5b）：后台队列同时在跑的子任务数上限。
+     * 默认 3。经 `createLocalWorkerRuntime` 闭包层的 `backgroundStartLimit` 传进去。
+     */
+    background_max_parallel: number;
+    /**
+     * delegate 子任务默认在后台跑（D5a/D5e）：「off」= 与今天逐字一致，子任务同步阻塞
+     * 父任务；「explore」/「general」= 默认进后台队列，父任务不等。默认 off（不越 U7）。
+     * 说明书文字与默认规则都由这个值生成。
+     */
+    delegate_default_background: "off" | "explore" | "general";
+    /**
+     * ZCode usage 事件语义（D7）：「snapshot」= 每个事件是累计快照（后到的覆盖先到的）；
+     * 「delta」= 每个事件是增量（逐条累加）。本机源码未证（S7），默认 snapshot；
+     * 部署阶段探针对账，偏差大就切这里，不改代码。四层透传到 zcode runner。
+     */
+    zcode_usage_semantics: "snapshot" | "delta";
+    /**
+     * ZCode 运行中把 token 用量写成 live 行（D7）：默认 true，靠这层显式传进 runner。
+     * runner 侧默认关（`liveUsage === true` 才写）；探针那次不传 → 不写。
+     * 关掉只停 live 落账，权威行照旧记。
+     */
+    zcode_live_usage: boolean;
   };
   /**
    * 本机工人的上下文预算治理（src/context/autocompact.ts，移植自 ZCode compact）。
@@ -218,6 +252,13 @@ export interface DotCoreConfig {
      * 应用凭据不在这里填，复用 ~/.allbot/allbot.json 的 channels.feishu。
      */
     feishu_app_chat_id: string;
+    /**
+     * 父任务已经结束、子任务结果才回来时要不要补推一条（D5d）。默认 true。
+     * 经推送循环 `pickOptions.childResultWhenParentDone` 传进去；改 false 回到今天「子任务一律不推」。
+     */
+    child_result_when_parent_done: boolean;
+    /** 同一个父任务最多补推几条子结果（D5d）。默认 3，超过只在日志里记、不静默丢。 */
+    child_result_max_per_parent: number;
   };
   /**
    * 自我优化（体检 → 提改动建议）。默认关。
@@ -232,6 +273,13 @@ export interface DotCoreConfig {
   proactive: {
     enabled: boolean;
     poll_interval_ms: number;
+    /**
+     * 「猜你想要」推荐（D10）：默认关（U3 未拍板）。开着只跑本地规则/模板、不调模型，
+     * 由 `build/dot-core/index.ts` 守卫内注入 `onSuggestTick` 触发。
+     */
+    suggest_enabled: boolean;
+    /** 两次推荐之间的冷却秒数（D10）。默认 21600（6 小时）。 */
+    suggest_cooldown_sec: number;
     agenda: {
       enabled: boolean;
       calendarId: string;
@@ -261,8 +309,25 @@ export interface DotCoreConfig {
       keepRawBodyAfterSettle: boolean;
     };
   };
-  /** 手机接入：默认 loopback（老安装行为不变）。 */
+  /**
+   * 手机接入：默认 loopback（老安装行为不变）。
+   */
   mobile_access: MobileAccessConfig;
+  /**
+   * 只回答通道（brain_reply）的预算与记忆提炼（D1/D9）。这是本轮新增的唯一一个根节，
+   * 四个键的默认值就是安全值；值在 `build/dot-core/index.ts` 构造 `createReplyService`
+   * 时传进去。`first_call_timeout_ms` 必须严格小于 `deadline_ms`（校验在 parseConfig 里）。
+   */
+  reply: {
+    /** 单条直答的墙钟总预算，毫秒。默认 150000；范围 30000..160000。 */
+    deadline_ms: number;
+    /** 首调的单次模型超时，毫秒。默认 55000；范围 5000..55000，且 < deadline_ms。 */
+    first_call_timeout_ms: number;
+    /** 直答结束后是否提炼记忆（D9）。默认 true。 */
+    memory_extract_enabled: boolean;
+    /** 直答记忆提炼的冷却秒数（D9）。默认 600（10 分钟）。 */
+    memory_extract_cooldown_sec: number;
+  };
   /** 语音：默认关，开之前要配好环境变量里的上游 key。 */
   voice: VoiceSettings;
   /**
@@ -276,7 +341,9 @@ export interface DotCoreConfig {
 export function defaultConfig(): DotCoreConfig {
   return {
     vision: { enabled: false },
-    approvals: { inline_wait_ms: 90000, ttl_hours: 24, auto_approve_max_tier: 0 },
+    // orphan_sweep_enabled 默认关：真实账本里有几十张历史遗留的「批过没执行」卡，默认开会在升级后第一轮
+    // 连推一大批提醒；要开先清掉积压，或在配置里显式打开。
+    approvals: { inline_wait_ms: 90000, ttl_hours: 24, auto_approve_max_tier: 0, orphan_sweep_enabled: false },
     desktop: {
       batch_actions: 10,
       exclude_processes: [],
@@ -329,6 +396,11 @@ export function defaultConfig(): DotCoreConfig {
       zcode_worker_max_tier: 2,
       pushback_no_action: true,
       default_workspace: null,
+      max_auto_milestones: 3,
+      background_max_parallel: 3,
+      delegate_default_background: "off",
+      zcode_usage_semantics: "snapshot",
+      zcode_live_usage: true,
     },
     // 2026-11-30 修正：原来写 200000，但模型池里所有模型（deepseek-v4.1-flash /
     // glm-5.3-flash）声明的 contextWindow 都是 131072。按 20 万算预算，auto compact
@@ -352,11 +424,15 @@ export function defaultConfig(): DotCoreConfig {
       poll_sec: 10,
       approval_link_base: "",
       feishu_app_chat_id: "",
+      child_result_when_parent_done: true,
+      child_result_max_per_parent: 3,
     },
     self_improve: { enabled: true, max_proposals_per_day: 2 },
     proactive: {
       enabled: false,
       poll_interval_ms: 60_000,
+      suggest_enabled: false,
+      suggest_cooldown_sec: 21600,
       agenda: {
         enabled: false,
         calendarId: "charlie",
@@ -378,6 +454,12 @@ export function defaultConfig(): DotCoreConfig {
       },
     },
     mobile_access: { mode: "loopback", allowed_cidrs: [] },
+    reply: {
+      deadline_ms: 150_000,
+      first_call_timeout_ms: 55_000,
+      memory_extract_enabled: true,
+      memory_extract_cooldown_sec: 600,
+    },
     voice: {
       enabled: false,
       base_url: "https://www.example.com",
@@ -492,6 +574,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "self_improve",
     "proactive",
     "mobile_access",
+    "reply",
     "voice",
     "data_classes",
   ]);
@@ -506,6 +589,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "inline_wait_ms",
       "ttl_hours",
       "auto_approve_max_tier",
+      "orphan_sweep_enabled",
     ]);
     if (a["inline_wait_ms"] !== undefined) {
       out.approvals.inline_wait_ms = numberAt(
@@ -526,6 +610,9 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
         0,
         4,
       );
+    }
+    if (a["orphan_sweep_enabled"] !== undefined) {
+      out.approvals.orphan_sweep_enabled = boolAt(`${path}.approvals.orphan_sweep_enabled`, a["orphan_sweep_enabled"]);
     }
   }
 
@@ -688,6 +775,11 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "zcode_worker_max_tier",
       "pushback_no_action",
       "default_workspace",
+      "max_auto_milestones",
+      "background_max_parallel",
+      "delegate_default_background",
+      "zcode_usage_semantics",
+      "zcode_live_usage",
     ]);
     if (d["enabled"] !== undefined) out.dispatch.enabled = boolAt(`${path}.dispatch.enabled`, d["enabled"]);
     if (d["interval_ms"] !== undefined) {
@@ -732,6 +824,34 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       if (value === null) out.dispatch.default_workspace = null;
       else if (typeof value === "string") out.dispatch.default_workspace = value.trim() === "" ? null : value.trim();
       else fail(`${path}.dispatch.default_workspace`, "应为字符串或 null");
+    }
+    if (d["max_auto_milestones"] !== undefined) {
+      // 至少 1：0 等于不许拆里程碑（与 D3 的「少于 1 判失败」矛盾）。
+      out.dispatch.max_auto_milestones = Math.floor(
+        numberAt(`${path}.dispatch.max_auto_milestones`, d["max_auto_milestones"], 1, 10),
+      );
+    }
+    if (d["background_max_parallel"] !== undefined) {
+      out.dispatch.background_max_parallel = Math.floor(
+        numberAt(`${path}.dispatch.background_max_parallel`, d["background_max_parallel"], 1, 8),
+      );
+    }
+    if (d["delegate_default_background"] !== undefined) {
+      const v = nonEmptyStringAt(`${path}.dispatch.delegate_default_background`, d["delegate_default_background"]);
+      if (v !== "off" && v !== "explore" && v !== "general") {
+        fail(`${path}.dispatch.delegate_default_background`, "只能是 off / explore / general");
+      }
+      out.dispatch.delegate_default_background = v;
+    }
+    if (d["zcode_usage_semantics"] !== undefined) {
+      const v = nonEmptyStringAt(`${path}.dispatch.zcode_usage_semantics`, d["zcode_usage_semantics"]);
+      if (v !== "snapshot" && v !== "delta") {
+        fail(`${path}.dispatch.zcode_usage_semantics`, "只能是 snapshot 或 delta");
+      }
+      out.dispatch.zcode_usage_semantics = v;
+    }
+    if (d["zcode_live_usage"] !== undefined) {
+      out.dispatch.zcode_live_usage = boolAt(`${path}.dispatch.zcode_live_usage`, d["zcode_live_usage"]);
     }
   }
 
@@ -786,6 +906,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "poll_sec",
       "approval_link_base",
       "feishu_app_chat_id",
+      "child_result_when_parent_done",
+      "child_result_max_per_parent",
     ]);
     if (n["enabled"] !== undefined) out.notify.enabled = boolAt(`${path}.notify.enabled`, n["enabled"]);
     if (n["feishu_webhook"] !== undefined) {
@@ -809,6 +931,18 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     if (n["feishu_app_chat_id"] !== undefined) {
       out.notify.feishu_app_chat_id = stringAt(`${path}.notify.feishu_app_chat_id`, n["feishu_app_chat_id"]).trim();
     }
+    if (n["child_result_when_parent_done"] !== undefined) {
+      out.notify.child_result_when_parent_done = boolAt(
+        `${path}.notify.child_result_when_parent_done`,
+        n["child_result_when_parent_done"],
+      );
+    }
+    if (n["child_result_max_per_parent"] !== undefined) {
+      // 至少 1：0 等于永远不补推（要关就关上面那个开关，别用 0 表达）。
+      out.notify.child_result_max_per_parent = Math.floor(
+        numberAt(`${path}.notify.child_result_max_per_parent`, n["child_result_max_per_parent"], 1, 20),
+      );
+    }
   }
 
   if (root["self_improve"] !== undefined) {
@@ -830,12 +964,22 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     const pr = objectAt(`${path}.proactive`, root["proactive"], [
       "enabled",
       "poll_interval_ms",
+      "suggest_enabled",
+      "suggest_cooldown_sec",
       "agenda",
     ]);
     if (pr["enabled"] !== undefined) out.proactive.enabled = boolAt(`${path}.proactive.enabled`, pr["enabled"]);
     if (pr["poll_interval_ms"] !== undefined) {
       out.proactive.poll_interval_ms = Math.floor(
         numberAt(`${path}.proactive.poll_interval_ms`, pr["poll_interval_ms"], 1000, 24 * 3600 * 1000),
+      );
+    }
+    if (pr["suggest_enabled"] !== undefined) {
+      out.proactive.suggest_enabled = boolAt(`${path}.proactive.suggest_enabled`, pr["suggest_enabled"]);
+    }
+    if (pr["suggest_cooldown_sec"] !== undefined) {
+      out.proactive.suggest_cooldown_sec = Math.floor(
+        numberAt(`${path}.proactive.suggest_cooldown_sec`, pr["suggest_cooldown_sec"], 0, 7 * 24 * 3600),
       );
     }
     if (pr["agenda"] !== undefined) {
@@ -927,6 +1071,38 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       out.mobile_access.allowed_cidrs = stringListAt(
         `${path}.mobile_access.allowed_cidrs`,
         m["allowed_cidrs"],
+      );
+    }
+  }
+
+  if (root["reply"] !== undefined) {
+    const r = objectAt(`${path}.reply`, root["reply"], [
+      "deadline_ms",
+      "first_call_timeout_ms",
+      "memory_extract_enabled",
+      "memory_extract_cooldown_sec",
+    ]);
+    if (r["deadline_ms"] !== undefined) {
+      out.reply.deadline_ms = Math.floor(numberAt(`${path}.reply.deadline_ms`, r["deadline_ms"], 30_000, 160_000));
+    }
+    if (r["first_call_timeout_ms"] !== undefined) {
+      out.reply.first_call_timeout_ms = Math.floor(
+        numberAt(`${path}.reply.first_call_timeout_ms`, r["first_call_timeout_ms"], 5_000, 55_000),
+      );
+    }
+    // 首调超时必须小于总预算（否则首调就把整段预算吃掉，后面的工具轮没时间）。
+    if (out.reply.first_call_timeout_ms >= out.reply.deadline_ms) {
+      fail(`${path}.reply.first_call_timeout_ms`, "必须小于 reply.deadline_ms");
+    }
+    if (r["memory_extract_enabled"] !== undefined) {
+      out.reply.memory_extract_enabled = boolAt(
+        `${path}.reply.memory_extract_enabled`,
+        r["memory_extract_enabled"],
+      );
+    }
+    if (r["memory_extract_cooldown_sec"] !== undefined) {
+      out.reply.memory_extract_cooldown_sec = Math.floor(
+        numberAt(`${path}.reply.memory_extract_cooldown_sec`, r["memory_extract_cooldown_sec"], 0, 7 * 24 * 3600),
       );
     }
   }
@@ -1052,6 +1228,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
       },
     },
     mobile_access: { ...config.mobile_access, allowed_cidrs: [...config.mobile_access.allowed_cidrs] },
+    reply: { ...config.reply },
     voice: { ...config.voice },
     data_classes: { ...config.data_classes },
   };
@@ -1092,6 +1269,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
       agenda: { ...base.proactive.agenda, ...override.proactive.agenda },
     },
     mobile_access: { ...base.mobile_access, ...override.mobile_access },
+    reply: { ...base.reply, ...override.reply },
     voice: { ...base.voice, ...override.voice },
     data_classes: { ...base.data_classes, ...override.data_classes },
   };

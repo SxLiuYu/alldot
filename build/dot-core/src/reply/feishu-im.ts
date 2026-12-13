@@ -11,7 +11,7 @@
  */
 
 import type { FeishuCreds } from "../hands/feishu.ts";
-import type { ReplyToolRunner } from "./index.ts";
+import type { ReplyToolRunner, SourceFetch } from "./index.ts";
 
 export const FEISHU_IM_TOOL_NAME = "query_feishu_im";
 
@@ -99,16 +99,17 @@ function parseWhen(value: unknown): number | null {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
-export function createFeishuImToolRunner(opts: FeishuImToolOptions): ReplyToolRunner | undefined {
-  if (opts.creds === null) return undefined;
-  // 提到独立常量：下面 api() 等是函数声明（会提升），直接用 opts.creds 收窄不进去。
-  const creds: FeishuCreds = opts.creds;
-  const doFetch = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? 15_000;
-  const now = opts.now ?? (() => new Date());
+/**
+ * 飞书 tenant token + GET 的公共实现（D12 抽出来给工具与结构化取数共用：
+ * 同一份凭据、同一套换 token/错误口径，不再各抄一份）。
+ */
+export function makeFeishuImApi(
+  creds: FeishuCreds,
+  doFetch: typeof fetch,
+  timeoutMs = 15_000,
+): <T>(path: string) => Promise<T> {
   let token: { value: string; at: number } | null = null;
-
-  async function api<T>(path: string): Promise<T> {
+  return async function api<T>(path: string): Promise<T> {
     if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
       const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
         method: "POST",
@@ -130,7 +131,17 @@ export function createFeishuImToolRunner(opts: FeishuImToolOptions): ReplyToolRu
     const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
     if (j.code !== 0) throw new Error(`飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
     return j.data as T;
-  }
+  };
+}
+
+export function createFeishuImToolRunner(opts: FeishuImToolOptions): ReplyToolRunner | undefined {
+  if (opts.creds === null) return undefined;
+  // 提到独立常量：下面 api() 等是函数声明（会提升），直接用 opts.creds 收窄不进去。
+  const creds: FeishuCreds = opts.creds;
+  const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const now = opts.now ?? (() => new Date());
+  const api = makeFeishuImApi(creds, doFetch, timeoutMs);
 
   async function queryChats(): Promise<string> {
     const data = await api<{ items?: Array<Record<string, unknown>> }>("/im/v1/chats?page_size=100");
@@ -193,4 +204,95 @@ export function createFeishuImToolRunner(opts: FeishuImToolOptions): ReplyToolRu
       }
     },
   };
+}
+
+/** 一条飞书群消息的结构化结果（D12 待办收集用）。 */
+export interface FeishuImRawMessage {
+  chatId: string;
+  chatName: string;
+  messageId: string;
+  sender: string;
+  text: string;
+  /** ISO 时间（create_time 是毫秒字符串）。 */
+  occurredAt: string;
+}
+
+export interface FeishuImFetchOptions {
+  /** 凭据；null → not_configured。 */
+  creds: FeishuCreds | null;
+  /** 测试用：替掉 fetch。 */
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  /** 最多读几个群（默认 10）与每群几条（默认 50，飞书接口上限）。 */
+  maxChats?: number;
+  perChat?: number;
+  /** 起始时间（ISO 或 YYYY-MM-DD）；不给默认窗口 7 天。 */
+  since?: string;
+  until?: string;
+  now?: () => Date;
+}
+
+function isoFromMs(value: unknown): string {
+  const raw = typeof value === "number" || typeof value === "string" ? String(value).trim() : "";
+  if (!/^\d+$/.test(raw)) return "";
+  const parsed = Date.parse(new Date(Number(raw)).toISOString());
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : "";
+}
+
+/**
+ * 结构化取飞书群最近消息（D12）：与 query_feishu_im 同一个 makeFeishuImApi、同一份凭据。
+ * 先 /im/v1/chats（page_size 100，取前 maxChats 个），再对每个群读窗口内的消息
+ * （ByCreateTimeDesc，page_size 50）。飞书取的是**机器人能看到的群消息**，不是飞书任务/待办 API。
+ * 没凭据 → not_configured；接口报错 → failed；调用方（待办收集器）负责超时。
+ */
+export async function fetchFeishuImRecentMessages(
+  opts: FeishuImFetchOptions,
+): Promise<SourceFetch<FeishuImRawMessage>> {
+  if (opts.creds === null) return { ok: false, status: "not_configured", detail: "没配飞书凭据" };
+  const creds: FeishuCreds = opts.creds;
+  const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const now = opts.now ?? (() => new Date());
+  const api = makeFeishuImApi(creds, doFetch, timeoutMs);
+  const perChat = Math.max(1, Math.min(50, opts.perChat ?? 50));
+  const end = parseWhen(opts.until) ?? Math.floor(now().getTime() / 1000);
+  const start = parseWhen(opts.since) ?? end - 7 * 24 * 3600;
+  try {
+    const chatData = await api<{ items?: Array<Record<string, unknown>> }>("/im/v1/chats?page_size=100");
+    const chats = Array.isArray(chatData?.items) ? chatData.items.slice(0, Math.max(1, opts.maxChats ?? 10)) : [];
+    const items: FeishuImRawMessage[] = [];
+    for (const chat of chats) {
+      const chatId = String(chat["chat_id"] ?? "").trim();
+      if (chatId === "") continue;
+      const chatName = textOf(chat["name"]) ?? chatId;
+      const qs = new URLSearchParams({
+        container_id_type: "chat",
+        container_id: chatId,
+        start_time: String(start),
+        end_time: String(end),
+        page_size: String(perChat),
+        sort_type: "ByCreateTimeDesc",
+      });
+      const data = await api<{ items?: Array<Record<string, unknown>> }>(`/im/v1/messages?${qs.toString()}`);
+      const rows = Array.isArray(data?.items) ? data.items : [];
+      for (const m of rows) {
+        const messageId = String(m["message_id"] ?? "").trim();
+        if (messageId === "") continue;
+        const msgType = typeof m["msg_type"] === "string" ? m["msg_type"] : "";
+        const sender = asRecord(m["sender"]);
+        const who = typeof sender["name"] === "string" ? sender["name"] : String(sender["id"] ?? "");
+        items.push({
+          chatId,
+          chatName,
+          messageId,
+          sender: who,
+          text: messageText(msgType, asRecord(m["body"])["content"]),
+          occurredAt: isoFromMs(m["create_time"]),
+        });
+      }
+    }
+    return { ok: true, items };
+  } catch (err) {
+    return { ok: false, status: "failed", detail: err instanceof Error ? err.message : String(err) };
+  }
 }

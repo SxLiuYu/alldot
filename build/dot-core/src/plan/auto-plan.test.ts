@@ -114,14 +114,35 @@ test("autoPlan：容忍 JSON 前后的杂文本", async () => {
   }
 });
 
-test("autoPlan：模型回太少里程碑（<2）拒绝", async () => {
+test("autoPlan：模型回 0 个（空数组或全部缺 title）仍判失败且不建里程碑（D3 下限改 <1）", async () => {
+  const f = fixture();
+  try {
+    for (const model of [
+      async () => JSON.stringify([]),
+      async () => JSON.stringify([{ title: "" }, { title: "  " }, {}]),
+    ]) {
+      const taskId = createTask(f.db, { intent: "做个东西" });
+      const result = await autoPlan(f.db, taskId, model);
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /太少|不对/);
+      assert.equal(listMilestones(f.db, taskId).length, 0, "0 个不建里程碑");
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：模型回 1 个被接受并建 1 个里程碑（D3 下限 <1）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db, { intent: "做个东西" });
     const model = async () => JSON.stringify([{ title: "only one", done_when: "done" }]);
     const result = await autoPlan(f.db, taskId, model);
-    assert.equal(result.ok, false);
-    assert.match(result.reason, /太少|不对/);
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 1);
+    const ms = listMilestones(f.db, taskId);
+    assert.equal(ms.length, 1, "账本里真的建了 1 个");
+    assert.equal(ms[0]?.title, "only one");
   } finally {
     f.cleanup();
   }
@@ -173,7 +194,7 @@ test("autoPlan：缺 done_when 的条目被过滤", async () => {
   }
 });
 
-test("autoPlan：里程碑数量上限（超过 5 个也全收，提示词约束不强制）", async () => {
+test("autoPlan：超过上限被截到 3，被丢弃项进最后一项 done_when（D3 2026-12-12）", async () => {
   const f = fixture();
   try {
     const taskId = createTask(f.db, { intent: "做个东西" });
@@ -182,9 +203,55 @@ test("autoPlan：里程碑数量上限（超过 5 个也全收，提示词约束
         Array.from({ length: 7 }, (_, i) => ({ title: `t${i}`, done_when: `d${i}` })),
       );
     const result = await autoPlan(f.db, taskId, model);
-    // 当前实现接受 >=2 的数量（上限未强制），这里钉住行为
-    assert.equal(result.ok, true);
-    assert.equal(result.milestones.length, 7);
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 3, "默认上限 3");
+    assert.match(result.reason, /截断/, "reason 要写明截断，不能静默丢尾部阶段");
+    const ms = listMilestones(f.db, taskId);
+    assert.equal(ms.length, 3, "账本里也只建 3 个");
+    const lastDoneWhen = ms[ms.length - 1]?.done_when ?? "";
+    for (const dropped of ["t3", "t4", "t5", "t6"]) {
+      assert.ok(lastDoneWhen.includes(dropped), `被丢弃的 ${dropped} 应出现在最后一项 done_when：${lastDoneWhen}`);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("L4：截断时被砍掉的阶段保留 title+done_when 作为后续验收清单（不只搬标题）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "明确四个阶段的交付任务：步骤：一、二、三、四" });
+    const model = async () =>
+      JSON.stringify([
+        { title: "阶段1", done_when: "验收条件1" },
+        { title: "阶段2", done_when: "验收条件2" },
+        { title: "阶段3", done_when: "验收条件3" },
+        { title: "阶段4", done_when: "独有回滚验证必须通过" },
+      ]);
+    const result = await autoPlan(f.db, taskId, model);
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 3);
+    const lastDoneWhen = result.milestones.at(-1)?.done_when ?? "";
+    assert.ok(lastDoneWhen.includes("阶段4"), `被砍阶段标题要保留：${lastDoneWhen}`);
+    assert.ok(lastDoneWhen.includes("独有回滚验证必须通过"), `被砍阶段的验收条件不能丢：${lastDoneWhen}`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("autoPlan：漏判的只读查询（G1 没认出）模型回 3 个 → 最多 3 个，不是 1 个（D3 如实承认不闭合）", async () => {
+  const f = fixture();
+  try {
+    // 「确认…原因」不在 G1 的查询信号表里，判定漏掉 → 走模型；模型回 3 个就照收（上限 3）。
+    const taskId = createTask(f.db, { intent: "帮我确认下 CI 日志里那几条失败的原因" });
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"a 完成"},{"title":"b","done_when":"b 完成"},{"title":"c","done_when":"c 完成"}]';
+    });
+    assert.equal(planCalled, true, "漏判的只读查询仍会问模型");
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 3, "上限是 3：漏判场景只能收敛到 3，不是 1");
   } finally {
     f.cleanup();
   }
@@ -391,6 +458,33 @@ test("autoPlan：真动手的「写一份周报」照旧交给模型拆（G1 负
     });
     assert.equal(result.ok, true, result.reason);
     assert.equal(planCalled, true, "真写活照旧让模型拆");
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D14 消费者测试（配置通道随阶段 3 落地）
+//
+// 设计 §4 D14：`dispatch.max_auto_milestones=1` → 模型回 3 个只建 1 个、被丢弃项
+// 进 `done_when`。消费点在 D3：`local-worker.ts` 把
+// `deps.config.dispatch.max_auto_milestones` 当可选 `maxMilestones` 传给 `autoPlan`。
+// ────────────────────────────────────────────────────────────────────────────
+
+test("D14 消费者：dispatch.max_auto_milestones=1 → 模型回 3 个只建 1 个，被丢弃项进 done_when", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "做个东西" });
+    const model = async () =>
+      '[{"title":"a","done_when":"a 完成"},{"title":"c","done_when":"c 完成"},{"title":"e","done_when":"e 完成"}]';
+    const result = await autoPlan(f.db, taskId, model, { maxMilestones: 1 });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.milestones.length, 1, "配置上限 1 时只建 1 个");
+    const ms = listMilestones(f.db, taskId);
+    assert.equal(ms.length, 1);
+    const doneWhen = ms[0]?.done_when ?? "";
+    assert.ok(doneWhen.includes("c") && doneWhen.includes("e"), `被丢弃项应在 done_when 里：${doneWhen}`);
+    assert.match(result.reason, /截断/);
   } finally {
     f.cleanup();
   }

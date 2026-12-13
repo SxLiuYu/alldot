@@ -7,8 +7,10 @@ import { join, resolve } from "node:path";
 
 import {
   appendEvent,
+  inTransaction,
   putArtifact,
   recordSpend,
+  upsertSpend,
   upsertWorker,
   type LedgerDb,
 } from "../../ledger/index.ts";
@@ -116,6 +118,18 @@ export interface ZCodeRunOptions {
   onConfig?: (config: ZCodeRunConfig) => void;
   onEvent?: (event: ZCodeStreamEvent) => void;
   onSession?: (sessionId: string) => void;
+  /**
+   * D7：usage 事件的语义。「snapshot」= 每个事件是累计快照（后到的覆盖先到的，默认）；
+   * 「delta」= 每个事件是增量（逐条累加）。本机源码未证（S7），由配置
+   * `dispatch.zcode_usage_semantics` 透传进来，两种语义下 `sumSpend` 都不双计。
+   */
+  usageSemantics?: "snapshot" | "delta";
+  /**
+   * D7：是否把运行中的用量写成 live 行（`zcode-usage-live:<runId>`）。
+   * **默认关**（N4）：只有显式 `true` 才写；生产链路由配置 `dispatch.zcode_live_usage`
+   * （默认 true）显式传进来，探针那次不传 → 不写。
+   */
+  liveUsage?: boolean;
 }
 
 export interface ZCodeRunResult {
@@ -330,7 +344,50 @@ export class ZCodeProcessManager {
     let stderr = "";
     let response = "";
     let sessionId: string | null = options.resumeSessionId ?? null;
-    const usageState: { current: ZCodeUsage | null } = { current: null };
+    const usageState: { current: ZCodeUsage | null; total: ZCodeUsage } = {
+      current: null,
+      total: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null, eventId: null },
+    };
+    const usageSemantics = options.usageSemantics ?? "snapshot";
+    const liveUsage = options.liveUsage === true;
+    const liveSpendId = `zcode-usage-live:${registered.runId}`;
+    // D7（N3）：开跑前先处理同任务留下的旧 live 行（上次崩溃没退役的）：
+    // 转成权威行 `zcode-usage-recovered:<旧 runId>` + 把旧 live 行退役为 0，两步同事务。
+    // 这样「崩溃留下的 live 行」不会与新 run 的权威行叠加（不双计），也不会被静默清零（不丢账）。
+    try {
+      const stale = options.db
+        .prepare(
+          "SELECT id, input_tokens, output_tokens FROM spend_ledger WHERE task_id = ? AND id LIKE 'zcode-usage-live:%' AND id != ?",
+        )
+        .all(contract.taskId, liveSpendId) as Array<{ id: string; input_tokens: number | null; output_tokens: number | null }>;
+      if (stale.length > 0) {
+        inTransaction(options.db, () => {
+          for (const row of stale) {
+            const inTok = Number(row.input_tokens ?? 0);
+            const outTok = Number(row.output_tokens ?? 0);
+            const recoveredId = `zcode-usage-recovered:${String(row.id).replace(/^zcode-usage-live:/, "")}`;
+            recordSpend(options.db, {
+              id: recoveredId,
+              task_id: contract.taskId,
+              worker_id: `zcode:${registered.runId}`,
+              model: "zcode",
+              input_tokens: inTok,
+              output_tokens: outTok,
+            });
+            upsertSpend(options.db, {
+              id: row.id,
+              task_id: contract.taskId,
+              worker_id: null,
+              model: "zcode",
+              input_tokens: 0,
+              output_tokens: 0,
+            });
+          }
+        });
+      }
+    } catch {
+      // 清理旧 live 行失败不阻断本次 run：最坏情况是多一条 live 行，不伪报花费成功。
+    }
     let structured: ZCodeStructuredFinish | null = null;
     let timedOut = false;
     let homeRemoved = false;
@@ -411,7 +468,43 @@ export class ZCodeProcessManager {
       }
       const rawUsage = event.payload.usage ?? event.raw.usage;
       const normalizedUsage = normalizeUsage(rawUsage);
-      if (normalizedUsage) usageState.current = normalizedUsage;
+      if (normalizedUsage) {
+        usageState.current = normalizedUsage;
+        // D7 第 3 条：snapshot 语义下总量 = 最新快照；delta 语义下逐条累加。
+        usageState.total =
+          usageSemantics === "snapshot"
+            ? normalizedUsage
+            : {
+                inputTokens: usageState.total.inputTokens + normalizedUsage.inputTokens,
+                outputTokens: usageState.total.outputTokens + normalizedUsage.outputTokens,
+                totalTokens: usageState.total.totalTokens + normalizedUsage.totalTokens,
+                cost:
+                  usageState.total.cost != null && normalizedUsage.cost != null
+                    ? usageState.total.cost + normalizedUsage.cost
+                    : (normalizedUsage.cost ?? usageState.total.cost ?? null),
+                eventId: normalizedUsage.eventId,
+              };
+        // D7 第 4 条：live 行写「到目前为止的总量」，两种语义下都成立。
+        // N4：只有显式 liveUsage===true 才写（runner 侧默认关）。
+        if (liveUsage) {
+          try {
+            upsertSpend(
+              options.db,
+              {
+                id: liveSpendId,
+                task_id: contract.taskId,
+                worker_id: `zcode:${sessionId ?? registered.runId}`,
+                model: "zcode",
+                input_tokens: usageState.total.inputTokens,
+                output_tokens: usageState.total.outputTokens,
+              },
+              { eventThreshold: 1000 },
+            );
+          } catch {
+            // live 落账失败不能杀进程：权威行在 finish 时照记总量。
+          }
+        }
+      }
       const candidateFinish = event.payload.structured_output ?? event.raw.structured_output ?? event.payload.finish ?? event.raw.finish;
       const normalizedFinish = normalizeFinish(candidateFinish);
       if (normalizedFinish) structured = normalizedFinish;
@@ -457,20 +550,39 @@ export class ZCodeProcessManager {
 
       const usage = usageState.current;
       if (usage) {
+        const total = usageState.total;
         const usageKey = usage.eventId ?? createHash("sha256")
-          .update(`${sessionId ?? registered.runId}|${usage.inputTokens}|${usage.outputTokens}`)
+          .update(`${sessionId ?? registered.runId}|${total.inputTokens}|${total.outputTokens}`)
           .digest("hex");
         try {
-          recordSpend(options.db, {
-            id: `zcode-usage:${usageKey}`,
-            task_id: contract.taskId,
-            worker_id: `zcode:${sessionId ?? registered.runId}`,
-            model: "zcode",
-            input_tokens: usage.inputTokens,
-            output_tokens: usage.outputTokens,
+          // D7 第 5 条（N3）：两步同事务。
+          // 先退役 live 行（delta = −总量，`tasks.spent_tokens` 修正回来），再写权威行 total；
+          // 先退役后写是为了让 recordSpend 里的预算提醒看到真实总量（否则事务内会看到 2×total）。
+          // 任一步抛错整个事务回滚：`sumSpend` 不会出现 2×total，也不会只剩一半。
+          inTransaction(options.db, () => {
+            if (liveUsage) {
+              upsertSpend(options.db, {
+                id: liveSpendId,
+                task_id: contract.taskId,
+                worker_id: `zcode:${sessionId ?? registered.runId}`,
+                model: "zcode",
+                input_tokens: 0,
+                output_tokens: 0,
+              });
+            }
+            // 范围成本 r4 §4 第 7 条：权威行走 upsertSpend。`recordSpend` 是 INSERT OR IGNORE，
+            // resume 后同一个 usageKey（末事件值与上轮相同）会把新 total 丢掉（漏计）。
+            upsertSpend(options.db, {
+              id: `zcode-usage:${usageKey}`,
+              task_id: contract.taskId,
+              worker_id: `zcode:${sessionId ?? registered.runId}`,
+              model: "zcode",
+              input_tokens: total.inputTokens,
+              output_tokens: total.outputTokens,
+            });
           });
         } catch {
-          // 确定性 id 已存在时 recordSpend 自身会忽略；其他错误不能伪报花费成功。
+          // 确定性 id 已存在时 upsert 自身按 delta 更新；其他错误不能伪报花费成功。
         }
       }
 

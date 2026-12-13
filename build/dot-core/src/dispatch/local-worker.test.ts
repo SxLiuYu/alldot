@@ -25,7 +25,7 @@ import { getTask } from "../ledger/records.ts";
 import { getLongTaskManager, resetLongTaskManager, type TaskCheckpoint } from "../longtask/index.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
-import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, sentinelActionForCall, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
+import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, sentinelActionForCall, buildDelegateToolDecl, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
 import { settleTask } from "./settle.ts";
 import { type HandCode } from "../hands/hand.ts";
 import { type HandToolSpec } from "../hands/hand-tool.ts";
@@ -2547,7 +2547,7 @@ test("排队已满：第 12 个后台 explore 在建任务前就拒绝，账本�
   }
 });
 
-test("general 后台任务不受 3 个上限影响：第 4 个仍立刻派出并启动", async () => {
+test("general 后台也进同一个队列：4 连派前 3 个已派出、第 4 个排队，之后都启动（D5b）", async () => {
   const f = fixture();
   try {
     const h = backgroundHarness(f, [
@@ -2555,17 +2555,240 @@ test("general 后台任务不受 3 个上限影响：第 4 个仍立刻派出并
       { brief: "做 B", agent: "general" },
       { brief: "做 C", agent: "general" },
       { brief: "做 D", agent: "general" },
-    ], { childDelayMs: () => 150 });
+    ], { childDelayMs: (i) => (i === 0 ? 200 : 20) });
 
     const { runId } = await h.rt.run({ sessionKey: `task:${h.parentId}`, message: "派 4 个常规后台" });
-    const result = await h.rt.waitForRun({ runId, timeoutMs: 5000 });
+    const result = await h.rt.waitForRun({ runId, timeoutMs: 8000 });
     assert.equal(result.status, "ok", String(result.error ?? ""));
 
     const firstResults = h.parentToolResults.slice(0, 4);
     assert.equal(firstResults.length, 4);
-    assert.ok(firstResults.every((text) => text.includes("已派出")), "general 后台不排队，4 个都立即派出");
-    assert.ok(firstResults.every((text) => !text.includes("已排队")));
-    assert.equal(h.childStarts.length, 4, "4 个 general 后台都真正启动了");
+    assert.ok(firstResults.slice(0, 3).every((text) => text.includes("已派出")), "前 3 个立即派出");
+    assert.match(firstResults[3]!, /已排队/, "general 后台受同一个并行上限约束，第 4 个排队");
+    assert.match(firstResults[3]!, /前面有 3 个子任务在跑/, "回执文案是 agent 中性的");
+    assert.equal(h.childStarts.length, 4, "排队的 general 后台后来被启动");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("默认 off：delegate 不带 background 仍同步阻塞，父任务等子任务结论（D5e）", async () => {
+  const f = fixture();
+  try {
+    assert.equal(f.config.dispatch.delegate_default_background, "off", "出厂默认 off");
+    const parentId = createTask(f.db.db, { intent: "派一个同步子任务" });
+    const toolTextsAtSecondTurn: string[] = [];
+    const childStateAtSecondTurn: string[] = [];
+    let parentTurn = 0;
+    const complete: ModelComplete = async ({ tools, messages }) => {
+      const isParent = tools.some((t) => (t as { function?: { name?: string } }).function?.name === "delegate");
+      if (isParent) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "同步查一下", agent: "general" }) }] };
+        }
+        toolTextsAtSecondTurn.push(messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n"));
+        const child = f.db.db.prepare("SELECT id FROM tasks WHERE parent_id = ?").get(parentId) as { id: string } | undefined;
+        childStateAtSecondTurn.push(child === undefined ? "(无)" : String(getTask(f.db.db, child.id)?.state));
+        return { text: "收工", toolCalls: [] };
+      }
+      return { text: "同步结论：查完了", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 4,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派一个" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(toolTextsAtSecondTurn.length, 1);
+    assert.match(toolTextsAtSecondTurn[0]!, /做完了/, "同步路径：父任务拿到的是子任务结论");
+    assert.match(toolTextsAtSecondTurn[0]!, /同步结论：查完了/);
+    assert.deepEqual(childStateAtSecondTurn, ["done"], "父任务继续下一步时子任务已经收口");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("默认 explore：只读调研不带 background 也立刻派到后台，父任务先往下走（D5e）", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.delegate_default_background = "explore";
+    const parentId = createTask(f.db.db, { intent: "派一个只读调研" });
+    let releaseChild!: () => void;
+    const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
+    let parentTurn = 0;
+    let secondTurnToolText = "";
+    let childStateAtSecondTurn = "";
+    const complete: ModelComplete = async ({ tools, messages }) => {
+      const isParent = tools.some((t) => (t as { function?: { name?: string } }).function?.name === "delegate");
+      if (isParent) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "只读看看", agent: "explore", workspace: "." }) }] };
+        }
+        secondTurnToolText = messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n");
+        const child = f.db.db.prepare("SELECT id FROM tasks WHERE parent_id = ?").get(parentId) as { id: string } | undefined;
+        childStateAtSecondTurn = child === undefined ? "(无)" : String(getTask(f.db.db, child.id)?.state);
+        // 状态取到以后再放行子任务：收工 tail 最多等 15 分钟，测试不能真等。
+        releaseChild();
+        return { text: "收工", toolCalls: [] };
+      }
+      await childGate;
+      return { text: "调研结论：看过了", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 4,
+      backgroundNotifyWaitMs: 0,
+    });
+    try {
+      const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派一个" });
+      const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+      assert.equal(result.status, "ok", String(result.error ?? ""));
+      assert.match(secondTurnToolText, /已派出、尚未完成/, "explore 默认后台：回执是「已派出」");
+      assert.match(secondTurnToolText, /不要为同一件事重复派/);
+      assert.ok(childStateAtSecondTurn === "running" || childStateAtSecondTurn === "queued", `父任务继续时子任务还没做完：${childStateAtSecondTurn}`);
+    } finally {
+      releaseChild();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("三个取值下说明书与实际分支一致（D5a/D5e 一致性）", async () => {
+  for (const rule of ["off", "explore", "general"] as const) {
+    const f = fixture();
+    try {
+      f.config.dispatch.delegate_default_background = rule;
+      const decl = buildDelegateToolDecl(rule);
+      const description = decl.function.description;
+      const parentId = createTask(f.db.db, { intent: `默认规则 ${rule}` });
+      let parentTurn = 0;
+      let toolText = "";
+      const complete: ModelComplete = async ({ tools, messages }) => {
+        const isParent = tools.some((t) => (t as { function?: { name?: string } }).function?.name === "delegate");
+        if (isParent) {
+          parentTurn += 1;
+          if (parentTurn === 1) {
+            // 故意不带 background：走默认规则
+            return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "查一下", agent: "explore", workspace: "." }) }] };
+          }
+          toolText = messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n");
+          return { text: "收工", toolCalls: [] };
+        }
+        return { text: "只读结论", toolCalls: [] };
+      };
+      const rt = createLocalWorkerRuntime({
+        db: f.db.db,
+        config: f.config,
+        complete,
+        handDeps: { judge: ALLOW_JUDGE },
+        extraHands: [],
+        maxSteps: 4,
+        backgroundNotifyWaitMs: 0,
+      });
+      const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派一个" });
+      const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+      assert.equal(result.status, "ok", String(result.error ?? ""));
+      if (rule === "off") {
+        assert.match(description, /默认同步/, "off 的说明书说同步");
+        assert.match(toolText, /做完了/, "off 的实际分支是同步");
+      } else if (rule === "explore") {
+        assert.match(description, /默认会把只读调研/, "explore 的说明书说只读调研默认后台");
+        assert.match(toolText, /已派出/, "explore 的实际分支是后台");
+      } else {
+        assert.match(description, /默认会把所有子任务/, "general 的说明书说全部默认后台");
+        assert.match(toolText, /已派出/, "general 的实际分支是后台");
+      }
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
+test("队列回执里的并行数取配置值：background_max_parallel=1 时回执说 1（D5b N1）", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.background_max_parallel = 1;
+    const h = backgroundHarness(f, [
+      { brief: "查 A", agent: "explore" },
+      { brief: "查 B", agent: "explore" },
+    ], { childDelayMs: (i) => (i === 0 ? 200 : 20) });
+    const { runId } = await h.rt.run({ sessionKey: `task:${h.parentId}`, message: "派 2 个" });
+    const result = await h.rt.waitForRun({ runId, timeoutMs: 8000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    const queued = h.parentToolResults.find((text) => text.includes("已排队"));
+    assert.ok(queued !== undefined, "上限 1 时第 2 个必须排队");
+    assert.match(queued!, /前面有 1 个子任务在跑/, "回执的并行数取配置值，不是写死的 3");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("D7 接缝：local-worker 把 dispatch.zcode_usage_semantics / zcode_live_usage 传给工头", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.zcode_usage_semantics = "delta";
+    f.config.dispatch.zcode_live_usage = false;
+    const requests: Array<Record<string, unknown>> = [];
+    const parentId = createTask(f.db.db, { intent: "交给 ZCode 的编码活" });
+    let parentTurn = 0;
+    const complete: ModelComplete = async ({ tools }) => {
+      const isParent = tools.some((t) => (t as { function?: { name?: string } }).function?.name === "delegate");
+      if (isParent) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            text: "",
+            toolCalls: [{
+              id: "p1",
+              name: "delegate",
+              arguments: JSON.stringify({
+                brief: "改一个文件并跑测试",
+                workspace: ".",
+                done_when: ["测试通过"],
+                acceptance_commands: ["node -e 0"],
+              }),
+            }],
+          };
+        }
+        return { text: "收工", toolCalls: [] };
+      }
+      return { text: "子任务结论", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 4,
+      // 假工头：抓 request 后回 unavailable（子任务回落到本机子工人，父任务照常收工）。
+      zcode: {
+        available: () => true,
+        delegate: async (request) => {
+          requests.push(request as unknown as Record<string, unknown>);
+          return { status: "unavailable", reason: "test" };
+        },
+        close: async () => undefined,
+      },
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派个编码活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(requests.length, 1, "工头应被调用一次");
+    assert.equal(requests[0]!["usageSemantics"], "delta", "配置值透传到工头 request");
+    assert.equal(requests[0]!["liveUsage"], false, "zcode_live_usage 同样透传");
   } finally {
     f.cleanup();
   }
@@ -3838,4 +4061,195 @@ test("checkRootAllowed：根落在 denied 系统目录仍被拒", () => {
   // 对照：普通可写位置放行（tmpdir 与 c:\users 前缀都在白名单）。
   assert.equal(checkRootAllowed(tmpdir()), null);
   assert.equal(checkRootAllowed("C:/Users/user/Documents"), null);
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D11 / AC10：实际调用路径也过清单校验（B1）+ 回退事件只在 runLoop 记一次（B4）。
+// 不注入 complete：走真池客户端，用 fetch 桩抓请求体；临时 models.json / allbot.json
+// 通过 LocalWorkerDeps 的 tierMapPath / allbotConfigPath 注入，不碰真 ~/.allbot。
+// ────────────────────────────────────────────────────────────────────────────
+
+interface TierFixture {
+  dir: string;
+  modelsPath: string;
+  allbotPath: string;
+  cleanup: () => void;
+}
+
+function tierFixture(models: Record<string, string>, availableIds: string[]): TierFixture {
+  const dir = mkdtempSync(join(tmpdir(), "dot-tier-fixture-"));
+  const modelsPath = join(dir, "models.json");
+  const allbotPath = join(dir, "allbot.json");
+  writeFileSync(modelsPath, JSON.stringify(models), "utf8");
+  writeFileSync(
+    allbotPath,
+    JSON.stringify({
+      models: {
+        providers: {
+          local: {
+            baseUrl: "http://127.0.0.1:3065/v1",
+            api: "openai-completions",
+            models: availableIds.map((id) => ({ id })),
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  return { dir, modelsPath, allbotPath, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** 抓请求体、按脚本回回合的 fetch 桩（脚本用完就回一句正文）。 */
+function stubPoolFetch(turns: Array<Record<string, unknown>>): {
+  bodies: Array<Record<string, unknown>>;
+  restore: () => void;
+} {
+  const realFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  let i = 0;
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    const turn = turns[i] ?? { choices: [{ message: { content: "做完了" } }] };
+    i += 1;
+    return new Response(JSON.stringify(turn), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  return { bodies, restore: () => { globalThis.fetch = realFetch; } };
+}
+
+function fallbackEvents(db: ReturnType<typeof makeTempDb>["db"]): Array<{ task_id: string; payload_json: string }> {
+  return db
+    .prepare("SELECT task_id, payload_json FROM events WHERE type = 'profile_model_fallback' ORDER BY seq ASC")
+    .all() as Array<{ task_id: string; payload_json: string }>;
+}
+
+test("D11：坏 strong id → 实际请求体里是回退值，一次 run 只记一条 profile_model_fallback（B1/B4）", async () => {
+  const f = fixture();
+  const tiers = tierFixture({ cheap: DEFAULT_MODEL, balanced: DEFAULT_MODEL, strong: "typo-model" }, [
+    DEFAULT_MODEL,
+    "mimo-v2.6-pro",
+  ]);
+  const stub = stubPoolFetch([{ choices: [{ message: { content: "做完了" } }] }]);
+  try {
+    const taskId = createTask(f.db.db, { intent: "列一下", state: "running", profile: "strong" });
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      poolEndpoint: () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 3,
+      tierMapPath: tiers.modelsPath,
+      allbotConfigPath: tiers.allbotPath,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.notEqual(result.status, "error", `坏 id 不能把工人弄哑：${result.error ?? ""}`);
+
+    assert.ok(stub.bodies.length >= 1, "至少要发一次模型请求");
+    assert.equal(stub.bodies[0]?.model, DEFAULT_MODEL, "坏 id 在发请求前就换回安全值");
+    assert.ok(
+      stub.bodies.length >= 2,
+      `收尾提炼还会再取一次模型（实际 ${stub.bodies.length} 次请求）`,
+    );
+
+    const rows = fallbackEvents(f.db.db);
+    assert.equal(rows.length, 1, "一次 run（含收尾提炼）只记一条");
+    assert.equal(rows[0]?.task_id, taskId, "事件要带 task_id");
+    const payload = JSON.parse(rows[0]?.payload_json ?? "{}") as Record<string, unknown>;
+    assert.equal(payload.tier, "strong");
+    assert.equal(payload.value, "typo-model");
+    assert.equal(payload.fallback, DEFAULT_MODEL);
+  } finally {
+    stub.restore();
+    tiers.cleanup();
+    f.cleanup();
+  }
+});
+
+test("D11：同一 run 里多轮模型调用，profile_model_fallback 仍只一条", async () => {
+  const f = fixture();
+  const tiers = tierFixture({ strong: "typo-model" }, [DEFAULT_MODEL]);
+  // 第一轮要一个不存在的工具（会再调一次模型），第二轮收工。
+  const stub = stubPoolFetch([
+    { choices: [{ message: { content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "exec", arguments: "{}" } }] } }] },
+    { choices: [{ message: { content: "那我干不了" } }] },
+  ]);
+  try {
+    const taskId = createTask(f.db.db, { intent: "试着用 exec 跑命令", state: "running", profile: "strong" });
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      poolEndpoint: () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 5,
+      tierMapPath: tiers.modelsPath,
+      allbotConfigPath: tiers.allbotPath,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "跑个命令" });
+    await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.ok(stub.bodies.length >= 2, "这一 run 里至少两次模型调用");
+    assert.equal(fallbackEvents(f.db.db).length, 1, "多次取模型也只记一条");
+  } finally {
+    stub.restore();
+    tiers.cleanup();
+    f.cleanup();
+  }
+});
+
+test("D11：配置好的档位都在清单里 → 不记 profile_model_fallback", async () => {
+  const f = fixture();
+  const tiers = tierFixture({ strong: "mimo-v2.6-pro" }, [DEFAULT_MODEL, "mimo-v2.6-pro"]);
+  const stub = stubPoolFetch([{ choices: [{ message: { content: "做完了" } }] }]);
+  try {
+    const taskId = createTask(f.db.db, { intent: "列一下", state: "running", profile: "strong" });
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      poolEndpoint: () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 3,
+      tierMapPath: tiers.modelsPath,
+      allbotConfigPath: tiers.allbotPath,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "列一下" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.notEqual(result.status, "error", result.error);
+    assert.equal(stub.bodies[0]?.model, "mimo-v2.6-pro", "好配置原样使用");
+    assert.equal(fallbackEvents(f.db.db).length, 0);
+  } finally {
+    stub.restore();
+    tiers.cleanup();
+    f.cleanup();
+  }
+});
+
+// D1（阶段 2）：池客户端的 per-call timeoutMs 覆盖构造基线。
+// 直答通道每次模型调用都传自己的预算段（首调 55s、之后 min(剩余, 55s)），
+// 不再吃 createPoolModelComplete 构造时固化的那个超时。
+test("D1：createPoolModelComplete 的 per-call timeoutMs 覆盖构造基线（假 fetch 不返回就按 per-call 掐断）", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = ((_url: unknown, init?: { signal?: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      })) as typeof fetch;
+    const complete = createPoolModelComplete(
+      undefined,
+      "test-model",
+      () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      { timeoutMs: 60_000 },
+    );
+    const started = Date.now();
+    await assert.rejects(
+      () => complete({ messages: [], tools: [], timeoutMs: 30 }),
+      (err: unknown) => err instanceof ModelPoolError && err.kind === "timeout",
+    );
+    assert.ok(Date.now() - started < 5_000, "per-call 30ms 要真的覆盖 60s 构造基线");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

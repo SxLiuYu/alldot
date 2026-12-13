@@ -10,8 +10,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "预留开关，当前版本不生效（没有消费点，开了也不会启用视觉能力）"
+            "default": false
           }
         }
       },
@@ -30,6 +29,10 @@
           "auto_approve_max_tier": {
             "type": "number",
             "default": 0
+          },
+          "orphan_sweep_enabled": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -60,8 +63,7 @@
           },
           "mcp_url": {
             "type": "string",
-            "default": "http://127.0.0.1:8000/mcp",
-            "description": "Windows-MCP 的 streamable-HTTP 地址"
+            "default": "http://127.0.0.1:8000/mcp"
           }
         }
       },
@@ -71,45 +73,37 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "微信那只手（wechat-mcp 的 HTTP 入口）默认开；服务没起时调了就是干不了"
+            "default": true
           },
           "mcp_url": {
             "type": "string",
-            "default": "http://127.0.0.1:8933/mcp",
-            "description": "wechat-mcp 的 streamable-HTTP 地址（默认 http://127.0.0.1:8933/mcp）"
+            "default": "http://127.0.0.1:8933/mcp"
           }
         }
       },
       "wecom": {
         "type": "object",
         "additionalProperties": false,
-        "description": "企业微信那只只读手：读 D:/项目/IM/wxwork_export 的解密副本（不是官方 API）。库是快照，读到最新要重新解密",
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "企业微信只读手默认开；库不存在时调了就是「干不了」，不影响别的工具"
+            "default": true
           },
           "db_path": {
             "type": "string",
-            "default": "D:/项目/IM/wxwork_export/live/base.db",
-            "description": "解密后的消息库（base.db）绝对路径"
+            "default": "D:/项目/IM/wxwork_export/live/base.db"
           },
           "session_db_path": {
             "type": "string",
-            "default": "D:/项目/IM/wxwork_export/live/session.db",
-            "description": "解密后的会话库（session.db）绝对路径；缺了只能按 conversation_id 读"
+            "default": "D:/项目/IM/wxwork_export/live/session.db"
           },
           "user_db_path": {
             "type": "string",
-            "default": "D:/项目/IM/wxwork_export/live/user.db",
-            "description": "解密后的用户库（user.db）绝对路径；给发送者显示名，缺了显示用户号"
+            "default": "D:/项目/IM/wxwork_export/live/user.db"
           },
           "source_db_path": {
             "type": "string",
-            "default": "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db",
-            "description": "加密源库路径，只用来比较新旧；空串=不比较"
+            "default": "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db"
           }
         }
       },
@@ -131,8 +125,7 @@
                   "captcha",
                   "滑块",
                   "人机验证"
-                ],
-                "description": "snapshot/截图里命中就停手交还人手的验证码关键词"
+                ]
               }
             }
           },
@@ -149,8 +142,7 @@
               "string",
               "null"
             ],
-            "default": null,
-            "description": "干净浏览器 profile；null=--isolated，不留任何状态"
+            "default": null
           }
         }
       },
@@ -281,28 +273,55 @@
           },
           "zcode_foreman": {
             "type": "boolean",
-            "default": false,
-            "description": "编码类 delegate 优先交给 ZCode 工头（guarded + 钩子桥 + 同一本账）；默认关，关着走本机子工人"
+            "default": false
           },
           "zcode_worker": {
             "type": "boolean",
-            "default": false,
-            "description": "无头 ZCode 工人灰度开关：开着才把判定档 ≤ zcode_worker_max_tier 且声明了工作区的任务派给无头工人，其余仍走本机工人；默认关，回退把它改回 false 即可"
+            "default": false
           },
           "zcode_worker_max_tier": {
             "type": "number",
-            "default": 2,
-            "description": "只把 judgeTier 判定档 ≤ 该值（0..4）的任务派无头工人；5/6 档（human/deny）永不派。默认 2"
+            "default": 2
           },
           "pushback_no_action": {
             "type": "boolean",
-            "default": true,
-            "description": "零动手收工守门：全程没执行过任何动手操作就宣布完成时打回重做（最多 2 次，之后放行）；默认开"
+            "default": true
           },
           "default_workspace": {
-            "type": ["string", "null"],
-            "default": null,
-            "description": "explore 子任务的兜底工作区（过白名单后注入）；null=没配，没声明工作区的只读调研照旧报 workspace_missing"
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "max_auto_milestones": {
+            "type": "number",
+            "default": 3
+          },
+          "background_max_parallel": {
+            "type": "number",
+            "default": 3
+          },
+          "delegate_default_background": {
+            "type": "string",
+            "enum": [
+              "off",
+              "explore",
+              "general"
+            ],
+            "default": "off"
+          },
+          "zcode_usage_semantics": {
+            "type": "string",
+            "enum": [
+              "snapshot",
+              "delta"
+            ],
+            "default": "snapshot"
+          },
+          "zcode_live_usage": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -312,23 +331,19 @@
         "properties": {
           "context_window": {
             "type": "number",
-            "default": 131072,
-            "description": "模型池模型的上下文窗口（token）；auto compact 与 microcompact 的分母"
+            "default": 131072
           },
           "autocompact_enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "超过阈值时把历史换成模型写的结构化摘要（保留 system 与锚点）"
+            "default": true
           },
           "microcompact_enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "到达阈值 90% 时先清旧的工具结果（保留最近 5 组）"
+            "default": true
           },
           "microcompact_threshold_tokens": {
             "type": "number",
-            "default": 24000,
-            "description": "清理旧工具结果的绝对阈值（token 估算）；默认 24000（实测平衡点），0=按窗口自动算"
+            "default": 24000
           }
         }
       },
@@ -341,8 +356,7 @@
               "string",
               "null"
             ],
-            "default": null,
-            "description": "练习文件夹绝对路径；null=没配，最小那只手拒绝执行"
+            "default": null
           }
         }
       },
@@ -352,55 +366,53 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "说人话改写层开关；默认关，关着时桥的卡片逐字不动"
+            "default": false
           }
         }
       },
       "notify": {
         "type": "object",
         "additionalProperties": false,
-        "description": "推送配置：只在 ~/.allbot/dot/config.json 里生效，插件配置（plugins.entries.dot-core.config）里写了不生效",
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "把「要你批」和「任务结果」推到手机开关；默认关，配好 webhook 再开"
+            "default": false
           },
           "feishu_webhook": {
             "type": "string",
-            "default": "",
-            "description": "飞书自定义机器人 webhook 地址；不填则走微信通道"
+            "default": ""
           },
           "wechat_python": {
             "type": "string",
-            "default": "",
-            "description": "微信 helper 用的 python.exe；填了才启用微信通道"
+            "default": ""
           },
           "wechat_script": {
             "type": "string",
-            "default": "",
-            "description": "微信 helper 脚本路径（build/tools/wechat-notify.py）"
+            "default": ""
           },
           "wechat_marker": {
             "type": "string",
-            "default": "alldot",
-            "description": "发送前用来确认当前会话对不对的标记文字（默认 alldot）"
+            "default": "alldot"
           },
           "poll_sec": {
             "type": "number",
-            "default": 10,
-            "description": "轮询账本的间隔秒数；只推审批与任务结果，不推进度"
+            "default": 10
           },
           "approval_link_base": {
             "type": "string",
-            "default": "",
-            "description": "公网入口前缀（如 https://relay.example.com/dot）；配了才在审批推送里附一键批准链接"
+            "default": ""
           },
           "feishu_app_chat_id": {
             "type": "string",
-            "default": "",
-            "description": "应用机器人发推送的目标会话 chat_id（oc_ 开头）；配了推送优先走应用机器人，失败回落 webhook。凭据复用 allbot.json 的 channels.feishu"
+            "default": ""
+          },
+          "child_result_when_parent_done": {
+            "type": "boolean",
+            "default": true
+          },
+          "child_result_max_per_parent": {
+            "type": "number",
+            "default": 3
           }
         }
       },
@@ -410,13 +422,11 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true,
-            "description": "自我优化开关；默认开（2026-11-25 按用户要求改为默认开），关着时只允许体检，不许出提案、不许写补丁。开着也只写账本提案与请示卡，绝不改源码"
+            "default": true
           },
           "max_proposals_per_day": {
             "type": "number",
-            "default": 2,
-            "description": "每天最多落几条提案（按 UTC 日期算）"
+            "default": 2
           }
         }
       },
@@ -426,38 +436,39 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "主动监控总开关；默认关。开了才轮询触发器（文件/定时/网页/邮件），触发器本身也各有 enabled 开关"
+            "default": false
           },
           "poll_interval_ms": {
             "type": "number",
-            "default": 60000,
-            "description": "主动监控轮询间隔毫秒；默认 60000"
+            "default": 60000
+          },
+          "suggest_enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "suggest_cooldown_sec": {
+            "type": "number",
+            "default": 21600
           },
           "agenda": {
             "type": "object",
             "additionalProperties": false,
-            "description": "主动值班：邮件/网页变化转飞书日程建议。第一版只出草稿，必须人工审批",
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false,
-                "description": "议程链路总开关；默认关"
+                "default": false
               },
               "calendarId": {
                 "type": "string",
-                "default": "charlie",
-                "description": "目标飞书日历 ID"
+                "default": "charlie"
               },
               "timezone": {
                 "type": "string",
-                "default": "Asia/Shanghai",
-                "description": "时间解释时区"
+                "default": "Asia/Shanghai"
               },
               "defaultDurationMinutes": {
                 "type": "number",
-                "default": 30,
-                "description": "默认会议时长分钟"
+                "default": 30
               },
               "workingHours": {
                 "type": "array",
@@ -469,16 +480,14 @@
                 "default": [
                   "09:00",
                   "18:00"
-                ],
-                "description": "工作时段 [开始, 结束]"
+                ]
               },
               "autoCreate": {
                 "type": "boolean",
                 "enum": [
                   false
                 ],
-                "default": false,
-                "description": "第一版固定 false，不允许自动建日程"
+                "default": false
               },
               "ignoreCategories": {
                 "type": "array",
@@ -488,8 +497,7 @@
                 "default": [
                   "promotion",
                   "notification"
-                ],
-                "description": "默认不建日程的事项类别"
+                ]
               },
               "diffIgnoreSelectors": {
                 "type": "array",
@@ -500,8 +508,7 @@
                   "nav",
                   "footer",
                   ".timestamp"
-                ],
-                "description": "网页 diff 归一化时忽略的选择器"
+                ]
               },
               "minorOverlapPolicy": {
                 "type": "string",
@@ -509,60 +516,51 @@
                   "keep_and_note",
                   "offer_alternatives"
                 ],
-                "default": "keep_and_note",
-                "description": "轻微重叠处理方式：保留原时间并写明冲突，或给备选时间"
+                "default": "keep_and_note"
               },
               "minorOverlapMinutes": {
                 "type": "number",
-                "default": 15,
-                "description": "重叠不超过这个分钟数算轻微"
+                "default": 15
               },
               "maxExtractionsPerSource": {
                 "type": "number",
                 "default": 2,
                 "minimum": 1,
-                "maximum": 1000,
-                "description": "同一来源最多提取次数（含失败重试）；默认 2"
+                "maximum": 1000
               },
               "maxDailyExtractions": {
                 "type": "number",
                 "default": 50,
                 "minimum": 1,
-                "maximum": 1000000,
-                "description": "每日 UTC 提取预留上限；默认 50"
+                "maximum": 1000000
               },
               "extractionTimeoutMs": {
                 "type": "number",
                 "default": 180000,
                 "minimum": 1000,
-                "maximum": 3600000,
-                "description": "单次提取模型调用超时毫秒；默认 180000"
+                "maximum": 3600000
               },
               "retryBaseDelayMs": {
                 "type": "number",
                 "default": 60000,
                 "minimum": 1000,
-                "maximum": 3600000,
-                "description": "失败重试指数退避基数毫秒；默认 60000"
+                "maximum": 3600000
               },
               "rawBodyRetentionDays": {
                 "type": "number",
                 "default": 7,
                 "minimum": 0,
-                "maximum": 3650,
-                "description": "原始正文 artifact 保留天数；0=不自动删除，默认 7"
+                "maximum": 3650
               },
               "extractionRetentionDays": {
                 "type": "number",
                 "default": 30,
                 "minimum": 0,
-                "maximum": 3650,
-                "description": "提取结果 artifact 保留天数；0=不自动删除，默认 30"
+                "maximum": 3650
               },
               "keepRawBodyAfterSettle": {
                 "type": "boolean",
-                "default": false,
-                "description": "来源终态结算后是否仍保留原始正文；默认 false"
+                "default": false
               }
             }
           }
@@ -571,7 +569,6 @@
       "mobile_access": {
         "type": "object",
         "additionalProperties": false,
-        "description": "手机接入方式；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。默认 loopback（只本机，手机连不上）",
         "properties": {
           "mode": {
             "type": "string",
@@ -581,43 +578,58 @@
               "tunnel",
               "relay"
             ],
-            "default": "loopback",
-            "description": "loopback=只本机；lan=局域网直连；tunnel=内网穿透；relay=自定义中继"
+            "default": "loopback"
           },
           "allowed_cidrs": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "default": [],
-            "description": "额外放行的来源 IP/CIDR（留空=按接入模式默认规则）"
+            "default": []
+          }
+        }
+      },
+      "reply": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "deadline_ms": {
+            "type": "number",
+            "default": 150000
+          },
+          "first_call_timeout_ms": {
+            "type": "number",
+            "default": 55000
+          },
+          "memory_extract_enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "memory_extract_cooldown_sec": {
+            "type": "number",
+            "default": 600
           }
         }
       },
       "voice": {
         "type": "object",
         "additionalProperties": false,
-        "description": "语音 ASR/TTS 上游；只在 ~/.allbot/dot/config.json 里生效，插件配置里写了不生效。复用 nanoMuse 的 /v1/audio/* 接口，密钥走环境变量，不写进配置",
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "语音开关；默认关"
+            "default": false
           },
           "base_url": {
             "type": "string",
-            "default": "https://www.example.com",
-            "description": "上游 base URL，不带 /v1"
+            "default": "https://www.example.com"
           },
           "api_key_env": {
             "type": "string",
-            "default": "ALLDOT_VOICE_API_KEY",
-            "description": "上游 API key 的环境变量名（默认 ALLDOT_VOICE_API_KEY）"
+            "default": "ALLDOT_VOICE_API_KEY"
           },
           "voice": {
             "type": "string",
-            "default": "alloy",
-            "description": "TTS 音色"
+            "default": "alloy"
           },
           "max_asr_seconds": {
             "type": "number",
@@ -632,12 +644,43 @@
       "data_classes": {
         "type": "object",
         "additionalProperties": false,
-        "description": "四类敏感数据开关；ask=读/改写前弹审批卡（默认），off=直接拒，allow=不用问。键名与 gate 的 DataClass 写死一致",
         "properties": {
-          "credential": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
-          "browser_session": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
-          "chat_db": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" },
-          "trading_account": { "type": "string", "enum": ["ask", "off", "allow"], "default": "ask" }
+          "credential": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "off",
+              "allow"
+            ],
+            "default": "ask"
+          },
+          "browser_session": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "off",
+              "allow"
+            ],
+            "default": "ask"
+          },
+          "chat_db": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "off",
+              "allow"
+            ],
+            "default": "ask"
+          },
+          "trading_account": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "off",
+              "allow"
+            ],
+            "default": "ask"
+          }
         }
       }
     }

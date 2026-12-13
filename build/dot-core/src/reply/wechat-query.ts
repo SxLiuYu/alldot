@@ -12,7 +12,7 @@
 
 import { McpHttpClient, toolResultText } from "../mcp/client.ts";
 import { filterWechatParams, normalizeWechatAction, validateWechatRequest, WECHAT_TOOL_MAP, type WechatAction } from "../hands/wechat.ts";
-import type { ReplyToolRunner } from "./index.ts";
+import type { ReplyToolRunner, SourceFetch } from "./index.ts";
 
 export const WECHAT_QUERY_TOOL_NAME = "query_wechat";
 
@@ -53,6 +53,135 @@ export interface WechatQueryToolOptions {
   timeoutMs?: number;
   /** 测试用：替掉 MCP 客户端。 */
   client?: McpHttpClient;
+}
+
+/** 一条微信消息的结构化结果（D12 待办收集用；原始行文本一起带出）。 */
+export interface WechatRawMessage {
+  conversationName: string;
+  sender: string;
+  text: string;
+  /** ISO 时间；行里认不出时间就空串。 */
+  occurredAt: string;
+  /** 该会话里的行号（从 1 起，含认不出的行），sourceRef 用它。 */
+  line: number;
+}
+
+export interface WechatFetchOptions {
+  enabled?: boolean;
+  mcpUrl?: string;
+  timeoutMs?: number;
+  /** 测试用：替掉 MCP 客户端。 */
+  client?: McpHttpClient;
+  /** 最多读几个会话（默认 5）与每会话几条（默认 40）。 */
+  maxChats?: number;
+  perChat?: number;
+  since?: string;
+  until?: string;
+}
+
+/** 会话列表的一行：去掉列表标记、`｜最近 …` 后缀与括号里的 id。 */
+function parseChatNames(text: string, max: number): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    let line = raw.trim();
+    if (line === "") continue;
+    line = line.replace(/^(?:[-·•*]|\d+[.、)])\s*/, "");
+    const name = line.split(/[｜|]/)[0]!.replace(/[（(][^）)]*[）)]\s*$/, "").trim();
+    if (name === "" || /^[\d\s.、)]+$/.test(name)) continue;
+    if (!out.includes(name)) out.push(name);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function isoOf(date: string, time: string): string {
+  const t = time.length === 5 ? `${time}:00` : time;
+  const parsed = Date.parse(`${date}T${t}`);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : "";
+}
+
+/**
+ * 认一行消息。wechat-mcp 的真实输出结构未验证（设计 S13），所以只认两种最常见写法：
+ *   `[2026-12-11 10:00] 张三: 内容` 与 `张三 2026-12-11 10:00: 内容`。
+ * 一行都认不出 → 整个来源按 unparsed 如实说（不冒充「没有待办」）。
+ */
+function parseMessageLine(line: string): { sender: string; occurredAt: string; text: string } | null {
+  const t = line.trim();
+  if (t === "") return null;
+  const bracket = /^\[?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\]?\s+([^:：\n]{1,40})[:：]\s*(.*)$/.exec(t);
+  if (bracket !== null) {
+    return { occurredAt: isoOf(bracket[1]!, bracket[2]!), sender: bracket[3]!.trim(), text: (bracket[4] ?? "").trim() };
+  }
+  const senderFirst = /^([^:：\n]{1,20})\s+(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*[:：]?\s*(.*)$/.exec(t);
+  if (senderFirst !== null) {
+    return {
+      occurredAt: isoOf(senderFirst[2]!, senderFirst[3]!),
+      sender: senderFirst[1]!.trim(),
+      text: (senderFirst[4] ?? "").trim(),
+    };
+  }
+  return null;
+}
+
+/**
+ * 结构化取微信最近消息（D12）：同一个 McpHttpClient、同一个 40s 超时。
+ * 先 wx_chats 拿会话名，再对最近 N 个会话各调 wx_history（voice: 0 不转语音）。
+ * 开关关/没配地址 → not_configured；某个会话读失败 → failed（不静默少读）；
+ * 查到了内容但一行都认不出 → unparsed。调用方（待办收集器）负责超时。
+ */
+export async function fetchWechatRecentMessages(opts: WechatFetchOptions): Promise<SourceFetch<WechatRawMessage>> {
+  if (opts.enabled === false) return { ok: false, status: "not_configured", detail: "微信开关关着" };
+  const mcpUrl = typeof opts.mcpUrl === "string" ? opts.mcpUrl.trim() : "";
+  if (opts.client === undefined && mcpUrl === "") {
+    return { ok: false, status: "not_configured", detail: "没配 wechat-mcp 地址" };
+  }
+  const client = opts.client ?? new McpHttpClient({ url: mcpUrl, timeoutMs: opts.timeoutMs ?? WECHAT_QUERY_TIMEOUT_MS });
+  try {
+    const chatsRes = await client.callTool(WECHAT_TOOL_MAP["chats"], {});
+    if (!chatsRes.ok) return { ok: false, status: "failed", detail: chatsRes.detail };
+    const chatsText = toolResultText(chatsRes.result);
+    const names = parseChatNames(chatsText, opts.maxChats ?? 5);
+    if (names.length === 0) {
+      const raw = chatsText.trim();
+      if (raw === "" || /没有|暂无|无会话/.test(raw)) return { ok: true, items: [] };
+      return { ok: false, status: "unparsed", detail: "微信会话列表结构认不出" };
+    }
+    const items: WechatRawMessage[] = [];
+    let parsedAny = false;
+    let sawContent = false;
+    for (const name of names) {
+      const params: Record<string, unknown> = { name, limit: opts.perChat ?? 40, voice: 0 };
+      if (opts.since !== undefined) params["since"] = opts.since;
+      if (opts.until !== undefined) params["until"] = opts.until;
+      const res = await client.callTool(WECHAT_TOOL_MAP["history"], params);
+      if (!res.ok) {
+        return { ok: false, status: "failed", detail: `读会话「${name}」失败：${res.detail}` };
+      }
+      const text = toolResultText(res.result);
+      if (text.trim() !== "") sawContent = true;
+      let lineNo = 0;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim() === "") continue;
+        lineNo += 1;
+        const parsed = parseMessageLine(line);
+        if (parsed === null) continue;
+        parsedAny = true;
+        items.push({
+          conversationName: name,
+          sender: parsed.sender,
+          text: parsed.text,
+          occurredAt: parsed.occurredAt,
+          line: lineNo,
+        });
+      }
+    }
+    if (sawContent && !parsedAny) {
+      return { ok: false, status: "unparsed", detail: "微信消息结构认不出（没有可识别的「时间/发送者/正文」行）" };
+    }
+    return { ok: true, items };
+  } catch (err) {
+    return { ok: false, status: "failed", detail: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** 依赖（开关开 + 配了服务地址）不满足返回 undefined：接线按「谁齐挂谁」聚合。 */

@@ -33,7 +33,7 @@ import {
   resolveDotPaths,
 } from "../dot-core/src/bridge/index.ts";
 import { defaultConfig, loadConfig } from "../dot-core/src/config.ts";
-import { createSayRewriter } from "../dot-core/src/say/index.ts";
+import { buildBridgeSay } from "./say-wiring.mjs";
 import { createPoolModelComplete, readPoolEndpoint } from "../dot-core/src/dispatch/local-worker.ts";
 
 function parseArgs(argv) {
@@ -102,7 +102,8 @@ let say;
 if (dotConfig.say.enabled) {
   const pool = createPoolModelComplete(undefined, undefined, () => readPoolEndpoint(dotPaths.configPath));
   const complete = async (prompt) => (await pool({ messages: [{ role: "user", content: prompt }], tools: [] })).text;
-  say = createSayRewriter({ enabled: true, complete });
+  // 装配在 say-wiring.mjs（可测）：个性化用 <dotDir>/profile.json，尊重 --data-dir。
+  say = buildBridgeSay({ dotConfig, dotPaths, complete });
 }
 
 const service = createBridgeService({

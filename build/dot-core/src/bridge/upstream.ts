@@ -15,11 +15,10 @@
 export const DEFAULT_UPSTREAM_BASE_URL = "http://127.0.0.1:18789";
 export const DEFAULT_TIMEOUT_MS = 8000;
 /**
- * 桥等只回答通道的超时：按「最坏模型调用数」给——REPLY_MAX_TOOL_ROUNDS=3 轮只读工具
- * （日历/企微/邮箱/微信/飞书群五路，模型可能一路一路串行要） + 1 轮收尾 = 最多 4 次模型调用。
- * 每次模型调用 dot-core 侧 55s 中止点；工具侧各自封顶（微信 40s、邮箱 20s、飞书 15s）并折文本，
- * 不占预算大头。典型直答 20～90s；4 次都顶满 55s 的病理场景会先撞这个超时、回落建任务，
- * 不让一条消息挂到 4 分钟以上。
+ * 桥等只回答通道的超时：覆盖 reply 侧 150s 总预算（模型调用 + 工具执行都在预算内），
+ * 最多 5 次模型调用（首调 + 3 轮工具回喂 + 1 轮收尾）。每次模型调用按剩余预算传 per-call 超时
+ * （首调上限 55s），工具侧各自封顶（微信 40s、邮箱 20s、飞书 15s）并折文本。
+ * 170s 比 dot-core 的 150s 多留 20s 给记账与回包，用户不会再收到「reply 侧成功、客户端已超时」。
  */
 export const REPLY_CLIENT_TIMEOUT_MS = 170_000;
 
@@ -157,7 +156,7 @@ export class BrainClient {
     return this.post(`/dot/bridge/v1/tasks/${encodeURIComponent(taskId)}/cancel`, body);
   }
 
-  /** 只回答通道（brain_reply）：等 170s（REPLY_CLIENT_TIMEOUT_MS），覆盖最多 3 次模型调用，比 dot-core 自己的 55s 中止点长。 */
+  /** 只回答通道（brain_reply）：等 170s（REPLY_CLIENT_TIMEOUT_MS），覆盖最多 5 次模型调用（首调 + 3 轮工具回灌 + 1 轮强制收尾），比 dot-core 自己的直答总预算（默认 150s）长。 */
   reply(body: Record<string, unknown>, timeoutMs = REPLY_CLIENT_TIMEOUT_MS): Promise<HttpResult> {
     return this.post("/dot/bridge/v1/reply", body, timeoutMs);
   }

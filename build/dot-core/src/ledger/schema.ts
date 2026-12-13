@@ -150,6 +150,31 @@ CREATE TABLE IF NOT EXISTS agenda_proposals (
 `;
 
 /**
+ * 个人待办一张业务表（D12）。追加在十二张表与主动值班五张表之外，不动原 DDL。
+ * 每次 migrate 都跑（含 user_version 已是 1 的旧账本），用 IF NOT EXISTS 幂等。
+ * 唯一键 (source, source_ref)：同一条来源消息只落一行；跨来源同文的合并靠 dedupe_key，
+ * 主条目保留、其余引用进 merged_refs_json（不新建行，避免 remaining 条数重复）。
+ */
+export const TODO_TABLES_DDL = `
+CREATE TABLE IF NOT EXISTS todo_items (
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, source_ref TEXT NOT NULL,
+  thread_key TEXT NOT NULL, title TEXT NOT NULL, snippet TEXT NOT NULL,
+  sender TEXT, occurred_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
+  done_at TEXT, done_evidence_json TEXT,
+  dedupe_key TEXT NOT NULL, merged_refs_json TEXT NOT NULL DEFAULT '[]',
+  first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+  UNIQUE(source, source_ref));
+
+CREATE INDEX IF NOT EXISTS idx_todo_items_dedupe ON todo_items (dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_todo_items_status ON todo_items (status, occurred_at);
+`;
+
+export function ensureTodoTables(db: LedgerDb): void {
+  db.exec(TODO_TABLES_DDL);
+}
+
+/**
  * 旧库补列。阶段 A 的表没有阶段 B 的提取/执行字段，migrate 必须每次都跑这段，
  * 且只能 ADD COLUMN：不删表、不重写历史、不要求 user_version 升版。
  */
@@ -307,6 +332,7 @@ export function migrate(db: LedgerDb): MigrationResult {
   if (from >= SCHEMA_VERSION) {
     ensureRuntimeColumns(db);
     ensureAgendaTables(db);
+    ensureTodoTables(db);
     db.exec(EVENTS_INDEX_DDL);
     return { from, to: from, applied: [] };
   }
@@ -315,6 +341,7 @@ export function migrate(db: LedgerDb): MigrationResult {
     db.exec(LEDGER_DDL);
     ensureRuntimeColumns(db);
     ensureAgendaTables(db);
+    ensureTodoTables(db);
     db.exec(EVENTS_INDEX_DDL);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });

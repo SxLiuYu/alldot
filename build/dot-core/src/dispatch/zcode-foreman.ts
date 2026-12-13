@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { ZCodeBridge } from "../agents/zcode/bridge.ts";
 import { DelegationManager } from "../agents/zcode/delegation.ts";
 import { detectZCode } from "../agents/zcode/detect.ts";
+import type { ZCodeProcessManager } from "../agents/zcode/runner.ts";
 import type { DelegationContract, DelegationResult, ZCodeCapability } from "../agents/zcode/types.ts";
 import type { LedgerDb } from "../ledger/index.ts";
 import { GovernedExecutor } from "../runtime/execution.ts";
@@ -34,6 +35,10 @@ export interface ZCodeForemanRequest {
   budget: { tokens?: number | null; timeMs?: number | null };
   skills?: string[];
   delegationId?: string;
+  /** D7：usage 事件语义（snapshot / delta），透传到 DelegationManager → runner。 */
+  usageSemantics?: "snapshot" | "delta";
+  /** D7：是否写运行中的 live 花费行，透传到 runner（runner 侧默认关）。 */
+  liveUsage?: boolean;
 }
 
 export type ZCodeForemanResult =
@@ -71,6 +76,11 @@ export interface ZCodeForemanDeps {
   approvalWaitMs?: number;
   /** 自动同意上限的实时 getter（runtime/live-config.ts）；不给 = 每次问（fail-closed）。 */
   autoApproveMaxTier?: () => number;
+  /**
+   * 仅测试注入用：替换 DelegationManager 里的 runner，断言 D7 的配置值真的透传到
+   * `DelegateOptions`（照 `DelegationManagerOptions.runner` 的写法）。
+   */
+  runner?: ZCodeProcessManager;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -134,6 +144,7 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
           realHome: deps.realHome,
           hookScript: hook,
           approvalWaitMs: deps.approvalWaitMs,
+          ...(deps.runner === undefined ? {} : { runner: deps.runner }),
           logger: (line) => log("info", line),
         });
         log("info", `ZCode 工头就绪（${cap.runtime ?? "unknown"}，${cap.version ?? "版本未知"}）`);
@@ -179,6 +190,8 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
           delegationId: request.delegationId,
           probe: deps.probeEnabled ?? process.env.ALLDOT_ZCODE_PROBE === "1",
           corruptConfig: deps.corruptConfig,
+          ...(request.usageSemantics === undefined ? {} : { usageSemantics: request.usageSemantics }),
+          ...(request.liveUsage === undefined ? {} : { liveUsage: request.liveUsage }),
         });
         if (result.hookNotEffective) {
           return { status: "unavailable", reason: result.error ?? "hook_not_effective" };

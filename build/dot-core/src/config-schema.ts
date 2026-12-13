@@ -33,6 +33,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         inline_wait_ms: { type: "number", default: D.approvals.inline_wait_ms },
         ttl_hours: { type: "number", default: D.approvals.ttl_hours },
         auto_approve_max_tier: { type: "number", default: D.approvals.auto_approve_max_tier },
+        orphan_sweep_enabled: {
+          type: "boolean",
+          default: D.approvals.orphan_sweep_enabled,
+          description: "孤儿卡扫描开关：检出「你批过、任务已结束」的卡并告知；默认关，只读不重放。打开前先处理掉历史积压的卡，否则第一轮会把积压的卡逐张推给你",
+        },
       },
     },
     desktop: {
@@ -198,6 +203,33 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.dispatch.default_workspace,
           description: "explore 子任务的兜底工作区（过白名单后注入）；null=没配，没声明工作区的只读调研照旧报 workspace_missing",
         },
+        max_auto_milestones: {
+          type: "number",
+          default: D.dispatch.max_auto_milestones,
+          description: "自动拆里程碑的条数上限（超出截断，被丢弃项汇总进最后一个里程碑的 done_when）；默认 3",
+        },
+        background_max_parallel: {
+          type: "number",
+          default: D.dispatch.background_max_parallel,
+          description: "delegate 子任务后台并行跑的上限；默认 3",
+        },
+        delegate_default_background: {
+          type: "string",
+          enum: ["off", "explore", "general"],
+          default: D.dispatch.delegate_default_background,
+          description: "delegate 子任务默认在后台跑：off=与今天一致（同步阻塞），explore/general=默认进后台队列；默认 off",
+        },
+        zcode_usage_semantics: {
+          type: "string",
+          enum: ["snapshot", "delta"],
+          default: D.dispatch.zcode_usage_semantics,
+          description: "ZCode usage 事件语义：snapshot=累计快照（覆盖），delta=增量（累加）；本机未证，默认 snapshot，部署探针对账后按需切",
+        },
+        zcode_live_usage: {
+          type: "boolean",
+          default: D.dispatch.zcode_live_usage,
+          description: "ZCode 运行中把 token 用量写成 live 行；默认 true。关掉只停 live 落账，权威行照旧记",
+        },
       },
     },
     context: {
@@ -295,6 +327,16 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.notify.feishu_app_chat_id,
           description: "应用机器人发推送的目标会话 chat_id（oc_ 开头）；配了推送优先走应用机器人，失败回落 webhook。凭据复用 allbot.json 的 channels.feishu",
         },
+        child_result_when_parent_done: {
+          type: "boolean",
+          default: D.notify.child_result_when_parent_done,
+          description: "父任务已结束、子任务结果才回来时补推一条；默认 true，改 false 回到今天「子任务一律不推」",
+        },
+        child_result_max_per_parent: {
+          type: "number",
+          default: D.notify.child_result_max_per_parent,
+          description: "同一个父任务最多补推几条子结果；默认 3，超出只在日志里记不静默丢",
+        },
       },
     },
     self_improve: {
@@ -326,6 +368,16 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           type: "number",
           default: D.proactive.poll_interval_ms,
           description: "主动监控轮询间隔毫秒；默认 60000",
+        },
+        suggest_enabled: {
+          type: "boolean",
+          default: D.proactive.suggest_enabled,
+          description: "「猜你想要」推荐开关；默认关。开着只跑本地规则/模板、不调模型",
+        },
+        suggest_cooldown_sec: {
+          type: "number",
+          default: D.proactive.suggest_cooldown_sec,
+          description: "两次推荐之间的冷却秒数；默认 21600（6 小时）",
         },
         agenda: {
           type: "object",
@@ -404,6 +456,33 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           items: { type: "string" },
           default: D.mobile_access.allowed_cidrs,
           description: "额外放行的来源 IP/CIDR（留空=按接入模式默认规则）",
+        },
+      },
+    },
+    reply: {
+      type: "object",
+      additionalProperties: false,
+      description: "只回答通道（brain_reply）的预算与记忆提炼；默认值即安全值，经 build/dot-core/index.ts 传给 createReplyService",
+      properties: {
+        deadline_ms: {
+          type: "number",
+          default: D.reply.deadline_ms,
+          description: "单条直答的墙钟总预算毫秒；范围 30000..160000，默认 150000",
+        },
+        first_call_timeout_ms: {
+          type: "number",
+          default: D.reply.first_call_timeout_ms,
+          description: "首调的单次模型超时毫秒；范围 5000..55000，且必须小于 deadline_ms，默认 55000",
+        },
+        memory_extract_enabled: {
+          type: "boolean",
+          default: D.reply.memory_extract_enabled,
+          description: "直答结束后是否提炼记忆；默认 true",
+        },
+        memory_extract_cooldown_sec: {
+          type: "number",
+          default: D.reply.memory_extract_cooldown_sec,
+          description: "直答记忆提炼的冷却秒数；默认 600（10 分钟）",
         },
       },
     },

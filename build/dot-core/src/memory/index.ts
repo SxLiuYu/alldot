@@ -56,6 +56,8 @@ export interface MemorySearchResult {
 export class MemoryStore {
   private readonly path: string;
   private entries: MemoryEntry[] = [];
+  /** 上次整份读盘的时刻（`reloadIfStale` 的节流基准）。 */
+  private lastReloadAt = 0;
 
   constructor(path?: string) {
     // DOT_MEMORY_PATH：测试把记忆库指到临时文件。不隔离的话，测试收工时 autoExtract
@@ -72,7 +74,18 @@ export class MemoryStore {
     this.load();
   }
 
+  /**
+   * 读取节流（D9）：只在距上次读盘超过 maxAgeMs 时才重读整份 JSONL。
+   * 直答每来一句就注入一次记忆，全量 parse 每请求一次太浪费；本进程自己 add() 过的
+   * 条目已经在内存里，节流只影响「别的进程写的」可见性（最多晚 maxAgeMs）。
+   */
+  reloadIfStale(maxAgeMs = 5_000): void {
+    if (Date.now() - this.lastReloadAt < maxAgeMs) return;
+    this.reload();
+  }
+
   private load(): void {
+    this.lastReloadAt = Date.now();
     if (!existsSync(this.path)) return;
     try {
       const raw = readFileSync(this.path, "utf8");
@@ -333,14 +346,26 @@ const PROFILE_PATTERNS: readonly RegExp[] = [
   /^我(?:用|在做|做的是)/,
 ];
 
-/** user 条目是否其实是稳定的人物信息（用于把历史记忆迁移成 profile）。
- *  来源是单次任务的（task:*、llm:task_*）不动——那是做法，不是人物档案。 */
-export function isProfileCandidate(entry: MemoryEntry): boolean {
-  if (entry.kind !== "user") return false;
+/** 内容是否像一条稳定的人物档案（与 kind 无关，D9 拆开形态校验）。
+ *  口径与 `isProfileCandidate` 原来那段一致：剥掉开头的 `[...]` 标签再 trim。 */
+export function matchesProfilePattern(content: string): boolean {
+  const text = content.replace(/^\[[^\]]*\]\s*/, "").trim();
+  return PROFILE_PATTERNS.some((re) => re.test(text));
+}
+
+/** 「形状上是一条可用的人物档案」：active ∧ 不是单任务来源 ∧ 命中档案句式。**不看 kind**。
+ *  D9 让 kind=profile 的直答提炼候选也能过这道校验（原来只认 kind=user）。 */
+export function isProfileShaped(entry: MemoryEntry): boolean {
   if ((entry.status ?? "active") !== "active") return false;
   if (/^task:/.test(entry.source) || /^llm:task_/.test(entry.source)) return false;
-  const text = entry.content.replace(/^\[[^\]]*\]\s*/, "").trim();
-  return PROFILE_PATTERNS.some((re) => re.test(text));
+  return matchesProfilePattern(entry.content);
+}
+
+/** user 条目是否其实是稳定的人物信息（用于把历史记忆迁移成 profile）。
+ *  来源是单次任务的（task:*、llm:task_*）不动——那是做法，不是人物档案。
+ *  行为与拆开前逐字一致：`kind === "user"` ∧ 形状校验。 */
+export function isProfileCandidate(entry: MemoryEntry): boolean {
+  return entry.kind === "user" && isProfileShaped(entry);
 }
 
 // ── 全局单例 ──────────────────────────────────────────────────────────────────
@@ -355,35 +380,49 @@ export function getMemoryStore(path?: string): MemoryStore {
 /**
  * 生成注入系统提示词的记忆上下文。
  * 调用时机：工人开工前，把用户偏好和相关经验加进 extraSystemPrompt。
+ *
+ * `opts.sections`（D9）：只取其中几段。直答只用 `["profile", "user"]`（不注入任务经验，
+ * 省 token）；不传 = 三段全开，工人调用（local-worker.ts）行为逐字不变。
  */
-export function buildMemoryContext(store: MemoryStore, taskIntent: string): string {
+export function buildMemoryContext(
+  store: MemoryStore,
+  taskIntent: string,
+  opts: { sections?: ReadonlyArray<"profile" | "user" | "experience"> } = {},
+): string {
   const parts: string[] = [];
+  const sections = opts.sections ?? ["profile", "user", "experience"];
 
   // 用户档案（稳定信息：身份/环境/长期习惯）。按字数预算取，不按固定条数截。
-  const profiles = takeWithin(store.profileEntries(), (e) => e.content, 600, 4);
-  if (profiles.length > 0) {
-    parts.push("## 用户档案（稳定信息）");
-    for (const p of profiles) {
-      parts.push(`- ${p.content}`);
+  if (sections.includes("profile")) {
+    const profiles = takeWithin(store.profileEntries(), (e) => e.content, 600, 4);
+    if (profiles.length > 0) {
+      parts.push("## 用户档案（稳定信息）");
+      for (const p of profiles) {
+        parts.push(`- ${p.content}`);
+      }
     }
   }
 
   // 用户偏好（按分数排好的；单次任务约束不进这里）。最多 8 条/900 字，
   // 原来 slice(0,5) 会让真正靠后但更值钱的长期偏好永远进不来。
-  const prefs = takeWithin(store.userPreferences({ excludeOneOff: true }), (e) => e.content, 900, 8);
-  if (prefs.length > 0) {
-    parts.push("## 用户偏好（记住这些）");
-    for (const p of prefs) {
-      parts.push(`- ${p.content}`);
+  if (sections.includes("user")) {
+    const prefs = takeWithin(store.userPreferences({ excludeOneOff: true }), (e) => e.content, 900, 8);
+    if (prefs.length > 0) {
+      parts.push("## 用户偏好（记住这些）");
+      for (const p of prefs) {
+        parts.push(`- ${p.content}`);
+      }
     }
   }
 
   // 相关任务经验
-  const experience = takeWithin(store.taskExperience(taskIntent), (e) => e.content, 600, 3);
-  if (experience.length > 0) {
-    parts.push("## 相关经验（之前做过类似的事）");
-    for (const e of experience) {
-      parts.push(`- ${e.content}`);
+  if (sections.includes("experience")) {
+    const experience = takeWithin(store.taskExperience(taskIntent), (e) => e.content, 600, 3);
+    if (experience.length > 0) {
+      parts.push("## 相关经验（之前做过类似的事）");
+      for (const e of experience) {
+        parts.push(`- ${e.content}`);
+      }
     }
   }
 

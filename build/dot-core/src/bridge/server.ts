@@ -995,10 +995,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       } catch (err) {
         logger(`[dot-bridge] 审批 ${id} 收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
       }
-      sendJson(res, 200, { ok: true, decision: result.decision });
+      // title：原单标题给卡片回调（结果卡显示批的是什么，2026-12-13 用户报「同意之后看不到批的内容」）。
+      sendJson(res, 200, { ok: true, decision: result.decision, title: result.title ?? "" });
       return;
     }
-    sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+    sendJson(res, result.status, { ok: false, error: result.error, message: result.message, title: result.title ?? "" });
   }
 
   /**
@@ -1448,6 +1449,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
               seenPath: join(paths.dotDir, "state", "push-seen.jsonl"),
               pollSec: nc.poll_sec,
               log: (line) => logger(`[dot-bridge] ${line}`),
+              // D5d（D14 配置通道）：父任务已终态时补推子任务结论 + 每父条数上限。
+              // D4：批过没执行的卡只读检测 + 告知（approvals.orphan_sweep_enabled，默认 false）。
+              pickOptions: {
+                childResultWhenParentDone: dotCfg.notify.child_result_when_parent_done,
+                childResultMaxPerParent: dotCfg.notify.child_result_max_per_parent,
+                orphanSweepEnabled: dotCfg.approvals.orphan_sweep_enabled,
+              },
               ...(linkBase === "" ? {} : { link: { base: linkBase, secret: currentToken().token } }),
             });
             logger(

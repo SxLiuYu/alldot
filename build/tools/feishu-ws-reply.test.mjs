@@ -1,0 +1,138 @@
+/**
+ * build/tools/feishu-ws-reply.test.mjs —— 直答多轮上下文的验收（D13，非 AC 增强项）。
+ *
+ * 钉住六件事：
+ * 1. 同一会话按轮拼接「问/答」，旧的在前；
+ * 2. DOT_REPLY_HISTORY_TURNS=0（或 turns:0）关闭，什么都不记；
+ * 3. 超过总长上限从最旧一轮开始丢；
+ * 4. 只存用户原话与直答正文（拼出来每行都是「问：/答：」，没有工具原文）；
+ * 5. 群聊不累积；
+ * 6. 超过会话上限按最近使用淘汰最旧的（LRU）。
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  appendHistoryTurn,
+  buildFallbackNoticeText,
+  historyContext,
+  REPLY_HISTORY_MAX_CHATS,
+} from "./feishu-ws-reply.mjs";
+
+test("单聊：按轮拼接，旧的在前", () => {
+  const store = new Map();
+  appendHistoryTurn(store, "oc_1", "p2p", "今天有什么日程", "今天 10 点开会。");
+  appendHistoryTurn(store, "oc_1", "p2p", "明天呢", "明天没安排。");
+
+  const text = historyContext(store, "oc_1");
+  assert.ok(text.includes("问：今天有什么日程"));
+  assert.ok(text.includes("答：今天 10 点开会。"));
+  assert.ok(text.includes("问：明天呢"));
+  assert.ok(text.includes("答：明天没安排。"));
+  assert.ok(
+    text.indexOf("今天有什么日程") < text.indexOf("明天呢"),
+    "旧的在前",
+  );
+});
+
+test("DOT_REPLY_HISTORY_TURNS=0 关闭：不记也不拼", () => {
+  const store = new Map();
+  const env = { DOT_REPLY_HISTORY_TURNS: "0" };
+  assert.equal(appendHistoryTurn(store, "oc_1", "p2p", "问", "答", { env }), false);
+  assert.equal(store.size, 0);
+  assert.equal(historyContext(store, "oc_1", { env }), "");
+  // turns:0 直接覆盖也一样
+  appendHistoryTurn(store, "oc_1", "p2p", "问", "答");
+  assert.equal(historyContext(store, "oc_1", { turns: 0 }), "");
+});
+
+test("超过总长上限：从最旧一轮开始丢，长度不超上限", () => {
+  const store = new Map();
+  const long = "很".repeat(300);
+  appendHistoryTurn(store, "oc_1", "p2p", `旧问题${long}`, `旧回答${long}`);
+  appendHistoryTurn(store, "oc_1", "p2p", "新问题", "新回答");
+
+  const text = historyContext(store, "oc_1", { maxChars: 200 });
+  assert.ok(text.length <= 200, `长度要收敛：${text.length}`);
+  assert.ok(text.includes("新问题"), "最新一轮必须保留");
+  assert.equal(text.includes("旧问题"), false, "最旧一轮先丢");
+});
+
+test("只存用户原话与直答正文：拼出来每行都是「问：/答：」", () => {
+  const store = new Map();
+  appendHistoryTurn(store, "oc_1", "p2p", "邮箱里有几封新邮件", "3 封。");
+  const text = historyContext(store, "oc_1");
+  const body = text.split("\n").slice(1); // 第一行是表头
+  assert.ok(body.length > 0);
+  for (const line of body) {
+    assert.ok(line.startsWith("问：") || line.startsWith("答："), `不该混进别的行：${line}`);
+  }
+  assert.equal(text.includes("tool"), false, "工具原始输出不进历史");
+});
+
+test("群聊不累积：group 类型既不记也拼不出上下文", () => {
+  const store = new Map();
+  assert.equal(appendHistoryTurn(store, "oc_group", "group", "问", "答"), false);
+  assert.equal(store.size, 0);
+  assert.equal(historyContext(store, "oc_group"), "");
+});
+
+test("会话超过 200 个：按最近使用淘汰最旧的", () => {
+  const store = new Map();
+  for (let i = 0; i < REPLY_HISTORY_MAX_CHATS + 1; i += 1) {
+    appendHistoryTurn(store, `oc_${i}`, "p2p", `问 ${i}`, `答 ${i}`);
+  }
+  assert.equal(store.size, REPLY_HISTORY_MAX_CHATS);
+  assert.equal(store.has("oc_0"), false, "最旧的会话被淘汰");
+  assert.equal(store.has(`oc_${REPLY_HISTORY_MAX_CHATS}`), true, "最新的还在");
+
+  // 用过的会话不会被当成最旧：摸一下 oc_1 再塞一个新会话，淘汰的应是 oc_2。
+  historyContext(store, "oc_1");
+  appendHistoryTurn(store, "oc_new", "p2p", "问", "答");
+  assert.equal(store.has("oc_1"), true, "刚用过的不淘汰");
+  assert.equal(store.has("oc_2"), false);
+});
+
+// ── D12 失败说明：点名哪些来源没查成（旧文案保持不变）──────────────────────────
+
+test("失败说明：桥没给来源 → 只有基础说明（老文案不变）", () => {
+  const text = buildFallbackNoticeText(undefined, undefined, undefined);
+  assert.equal(text, "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。");
+});
+
+test("失败说明：点名没查成的工具，有试过清单就补一句", () => {
+  const text = buildFallbackNoticeText(["日程"], ["日程", "待办"], undefined);
+  assert.ok(text.startsWith("这次查询没成功，所以没有可靠结果"), text);
+  assert.ok(text.includes("没查成的是：日程（这次试过：日程、待办）。"), text);
+
+  const onlyFailed = buildFallbackNoticeText(["邮箱"], undefined, undefined);
+  assert.ok(onlyFailed.includes("没查成的是：邮箱。"), onlyFailed);
+  assert.ok(!onlyFailed.includes("这次试过"), "没有试过清单就不编");
+});
+
+test("失败说明：个人待办来源逐家点名状态，ok 的不提", () => {
+  const text = buildFallbackNoticeText(
+    undefined,
+    undefined,
+    [
+      { source: "邮箱", status: "ok" },
+      { source: "微信", status: "timeout", detail: "30 秒没回" },
+      { source: "飞书", status: "not_configured" },
+    ],
+  );
+  assert.ok(text.includes("个人待办来源里没查成：微信（超时：30 秒没回）、飞书（没接上）。"), text);
+  assert.ok(!text.includes("邮箱（"), "查成了的来源不点名");
+  const allOk = buildFallbackNoticeText(undefined, undefined, [{ source: "邮箱", status: "ok" }]);
+  assert.equal(allOk, "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。", "全 ok 不加点名行");
+});
+
+// F3（07-r1 功能审查阻断）：日程工具的真实失败前缀是「日程取不到：…」（feishu-schedule.ts），
+// 必须被 isToolFailureText 识别，并一路走到失败说明里点名「日程」。
+test("F3：日程真实失败前缀「日程取不到」被识别，失败说明点名日程", async () => {
+  const { isToolFailureText } = await import("../dot-core/src/reply/index.ts");
+  const real = "日程取不到：参数不是合法 JSON。";
+  assert.equal(isToolFailureText(real), true, "生产前缀必须被识别");
+  const text = buildFallbackNoticeText(["日程"], ["日程"], undefined);
+  assert.ok(text.includes("没查成的是：日程"), text);
+});

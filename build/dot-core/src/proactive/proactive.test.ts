@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProactiveMonitor, interpolateTemplate, EMAIL_TRIGGER_MAX_PER_TICK } from "./index.ts";
+import { ProactiveMonitor, interpolateTemplate, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES } from "./index.ts";
 
 function fixture(): { monitor: ProactiveMonitor; fired: string[]; dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "proactive-test-"));
@@ -165,6 +165,41 @@ test("proactive：schedule 类型按时间触发", async () => {
     // 还没到 1 分钟，不触发
     await f.monitor.tick();
     assert.equal(f.fired.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("proactive：schedule 最短间隔护栏（2026-12-13 修，防 1 分钟循环烧 token）", async () => {
+  const f = fixture();
+  try {
+    // add 侧：1 分钟被钳到下限 10。
+    const t = f.monitor.add({
+      name: "每1分钟", type: "schedule", enabled: true,
+      condition: { everyMinutes: 1 }, taskTemplate: "任务", cooldownSec: 0,
+    });
+    assert.equal(t.condition.everyMinutes, MIN_SCHEDULE_INTERVAL_MINUTES, "add 要把 1 分钟钳到下限");
+    assert.equal(MIN_SCHEDULE_INTERVAL_MINUTES, 10, "下限是 10 分钟");
+    // 大于下限的值不动。
+    const big = f.monitor.add({
+      name: "每2小时", type: "schedule", enabled: true,
+      condition: { everyMinutes: 120 }, taskTemplate: "任务", cooldownSec: 0,
+    });
+    assert.equal(big.condition.everyMinutes, 120);
+
+    // check 侧：直接落盘一个 everyMinutes:1 的老触发器（模拟 2026-12-08 的真机事故），
+    // lastFired 设在 5 分钟前——按原值（1 分钟）早该再触发，按钳后的 10 分钟不该触发。
+    // tick() 每轮重读磁盘（2026-12-10 审查修复），新 monitor 会看到这份文件。
+    writeFileSync(join(f.dir, "triggers.json"), JSON.stringify([{
+      id: "trg_legacy_1min", name: "老触发器", type: "schedule", enabled: true,
+      condition: { everyMinutes: 1 }, taskTemplate: "任务", cooldownSec: 0,
+      created_at: "2026-12-08T00:00:00.000Z",
+      lastFired: new Date(Date.now() - 5 * 60_000).toISOString(),
+    }]), "utf-8");
+    const legacyFired: string[] = [];
+    const m2 = new ProactiveMonitor(async (trigger) => { legacyFired.push(trigger.name); }, join(f.dir, "triggers.json"));
+    await m2.tick();
+    assert.deepEqual(legacyFired, [], "5 分钟 < 钳后 10 分钟，老触发器不该再触发");
   } finally {
     f.cleanup();
   }

@@ -30,7 +30,7 @@ const PLAN_PROMPT = `你是一个任务拆解器。把下面的任务拆成可�
 要求：
 1. 每个里程碑有 title（一句话）和 done_when（验收条件，写清楚怎么算做完）。
 2. 里程碑按先后顺序排列，前面的做完才能做后面的。
-3. 按实际需要拆：只有多个交付物或明确多阶段才拆多个，一般 2-5 个；够用就行，别为凑数拆。
+3. 默认只给 1 个里程碑。只有任务明确有多个交付物、或有必须先后完成的多个阶段时才拆；拆也最多 3 个；不确定就不拆。
 4. 只输出 JSON 数组，不要其他文字。
 
 格式：
@@ -130,6 +130,18 @@ export function isSimpleReadonlyQuery(
 }
 
 /**
+ * 里程碑条数上限的模块默认值（D3，2026-12-12）。生产由
+ * `config.dispatch.max_auto_milestones` 经 `autoPlan` 的可选 `maxMilestones` 传进来。
+ */
+export const DEFAULT_MAX_AUTO_MILESTONES = 3;
+
+/** autoPlan 的可选项：D3 的拆分上限通道（B3）。 */
+export interface AutoPlanOptions {
+  /** 模型拆出的条目超过这个数就截断；缺省用 `DEFAULT_MAX_AUTO_MILESTONES`。 */
+  maxMilestones?: number;
+}
+
+/**
  * 从任务描述自动拆里程碑。
  * 已有计划的任务直接跳过（planTask 只做首拆）。
  */
@@ -137,6 +149,7 @@ export async function autoPlan(
   db: LedgerDb,
   taskId: string,
   complete: PlanComplete,
+  opts?: AutoPlanOptions,
 ): Promise<AutoPlanResult> {
   const task = getTask(db, taskId);
   if (task === null) return { ok: false, milestones: [], reason: "任务不存在" };
@@ -227,7 +240,9 @@ export async function autoPlan(
     return { ok: false, milestones: [], reason: `模型回的不是合法 JSON：${raw.slice(0, 200)}` };
   }
 
-  if (!Array.isArray(parsed) || parsed.length < 2) {
+  // 0 个仍失败：模型回空数组、或全部缺 title/done_when，都算没拆出来（不能建 0 里程碑任务）。
+  // 1 个是合法输入（D3：默认只给 1 个里程碑）。
+  if (!Array.isArray(parsed) || parsed.length < 1) {
     return { ok: false, milestones: [], reason: `模型回的里程碑数量不对（${Array.isArray(parsed) ? parsed.length : "不是数组"}）` };
   }
 
@@ -242,8 +257,28 @@ export async function autoPlan(
     }
   }
 
-  if (milestones.length < 2) {
+  // 0 个仍失败（同上一处：解析后一条都没剩下）。
+  if (milestones.length < 1) {
     return { ok: false, milestones, reason: `解析出来的里程碑太少（${milestones.length}）` };
+  }
+
+  // D3 截断：超过上限只留前 N 个。被丢弃项不能只搬标题——验收条件（done_when）才是
+  // 「怎么算做完」的依据，丢了就等于把复杂任务的尾部阶段错误合并。L4：把每条被砍掉阶段的
+  // title + done_when 作为「后续验收清单」并入最后一项的 done_when，执行者能逐项验收。
+  const rawMax = opts?.maxMilestones ?? DEFAULT_MAX_AUTO_MILESTONES;
+  const maxMilestones = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : DEFAULT_MAX_AUTO_MILESTONES;
+  let kept = milestones;
+  let truncationNote = "";
+  if (milestones.length > maxMilestones) {
+    const dropped = milestones.slice(maxMilestones);
+    kept = milestones.slice(0, maxMilestones);
+    const last = kept[kept.length - 1]!;
+    const checklist = dropped.map((m) => `${m.title}（验收：${m.done_when}）`).join("；");
+    kept[kept.length - 1] = {
+      title: last.title,
+      done_when: `${last.done_when}；未单列的阶段（后续验收清单，需逐项验收）：${checklist}`,
+    };
+    truncationNote = `（模型回了 ${milestones.length} 个，按上限 ${maxMilestones} 截断，被丢弃的 ${dropped.length} 个已连同验收条件并入最后一项 done_when）`;
   }
 
   // 调 planTask 建里程碑
@@ -252,10 +287,11 @@ export async function autoPlan(
       taskId,
       goal: intent.slice(0, 200),
       why: "自动拆解（auto-plan）",
-      milestones,
+      milestones: kept,
     });
-    return { ok: true, milestones, reason: `自动拆了 ${milestones.length} 个里程碑` };
+    return { ok: true, milestones: kept, reason: `自动拆了 ${kept.length} 个里程碑${truncationNote}` };
   } catch (err) {
-    return { ok: false, milestones, reason: `planTask 失败：${(err as Error).message}` };
+    // 失败分支也回截断后的 kept，和 reason 里的「按上限 N 截断」一致。
+    return { ok: false, milestones: kept, reason: `planTask 失败：${(err as Error).message}` };
   }
 }

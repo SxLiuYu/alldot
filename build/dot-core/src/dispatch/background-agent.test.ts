@@ -241,6 +241,17 @@ test("15 分钟收工窗口超时丢弃 run：孤儿子任务仍自己落终态�
       assert.ok(child);
       childId = child!.id;
       assert.ok(child!.state === "running" || child!.state === "queued", "父收工时子任务还在跑");
+      // D5d（正确性 §6-2）：收工 tail 放弃子任务时要落 local_subagent_abandoned 标记，
+      // 推送侧拿它当 cutoff，「tail 放弃后、父终态前」完成的子任务才不会被漏推。
+      const abandoned = f.db.db
+        .prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'local_subagent_abandoned'")
+        .all(taskId) as Array<{ payload_json: string }>;
+      assert.equal(abandoned.length, 1, "放弃子任务要落一条 local_subagent_abandoned");
+      assert.equal(
+        (JSON.parse(abandoned[0]!.payload_json) as { child_task_id?: string }).child_task_id,
+        child!.id,
+        "标记要指到被放弃的子任务",
+      );
     } finally {
       Date.now = realNow;
     }

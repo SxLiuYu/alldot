@@ -17,56 +17,34 @@ import { listApprovals } from "./approvals.ts";
 import { approvalLinkQuery } from "./approval-link.ts";
 import { buildApprovalCard, proposalBodyLines, type FeishuCard } from "./feishu-card.ts";
 import { openLedger } from "../ledger/db.ts";
-import { queryEvents } from "../ledger/events.ts";
-import { listTasks, listSteps, sumSpend, type TaskRow } from "../ledger/index.ts";
+import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
+import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
+import { findUnexecutedApproved } from "../dispatch/orphan-approvals.ts";
 
 /** 推文里每条首行的标记，用户靠它在飞书里一眼认出是 alldot 发的。 */
 const TAG = "【alldot】";
 /** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
 const BRIEF = 60;
-/** 结论的截断长度：够看清做成了什么，又不至于把一整篇报告塞进聊天窗口。 */
+/** 结论的截断长度：仅用于没有结论时的失败原因摘要。 */
 const CONCLUSION = 260;
-/** 结果正文的字数预算：约 300 字（2026-12-11 用户实测反馈：早上的两句制把「今天必须处理的
- *  三件事」清单掐掉了，那正是他要的内容）——300 字内全文照发、不掐句数；超了才截。 */
-const PUSH_BODY = 300;
+/** 单条推送的保守分段长度。它不是正文上限：超出后分多条发，正文一个字不省。 */
+const PUSH_MESSAGE_CHARS = 1500;
 
 function brief(text: string, max = BRIEF): string {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > max ? `${one.slice(0, max)}…` : one;
 }
 
-/** 结论截断：被截断时收在句子/条目边界（换行或。！？；），别切半句半条
- *  （2026-12-09 用户：截断点要挑有信息的位置）；预算六成内没有边界才硬切。
- *  与 brief 不同：保留换行——清单类交付物在手机上按行读才像清单。 */
-function briefConclusion(text: string, max = CONCLUSION): string {
-  const t = text.trim();
-  if (t.length <= max) return t;
-  const head = t.slice(0, max);
-  const minCut = Math.floor(max * 0.6);
-  let cut = -1;
-  for (let i = head.length - 1; i >= minCut; i--) {
-    if ("。！？；\n".includes(head[i] as string)) {
-      cut = i + 1;
-      break;
-    }
-  }
-  return `${(cut > 0 ? head.slice(0, cut) : head).trimEnd()}…`;
-}
-
-/** 结果正文（2026-12-11 改字数尺子，取代早上的两句制）：工具输出原文不当正文——围栏代码块
- *  （```…```）整段剔掉，没合上的围栏整段当输出丢掉；输出前剥 markdown 行内符号（2026-12-11 补）：
- *  推送是纯文本，**粗体** 的星号、行内代码的反引号、行首标题井号只剥符号不剥内容——3*4 这种
- *  单星号乘号、不成对的星号都不动。截断按字数不按句数：PUSH_BODY 内全文照发、不掐句数；
- *  超了才收在句界补「…」，位置挑法同 briefConclusion（2026-12-09 用户：截断点要挑有信息的位置）。 */
+/** 结果正文：去掉工具输出围栏和纯文本不需要的 markdown 符号，但不截断正文。
+ *  平台单条装不下时由 resultEvents 分段，不在此处补省略号。 */
 function toPushBody(text: string): string {
-  const t = text
+  return text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^```[\s\S]*$/g, " ")
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
     .replace(/`([^`\n]+)`/g, "$1")
     .replace(/^#{1,6}[ \t]+/gm, "")
     .trim();
-  return briefConclusion(t, PUSH_BODY);
 }
 
 /** 结论选段（2026-12-09 真机改，task_44f5b0f1）：一个任务可以有多条 worker_conclusion
@@ -151,21 +129,59 @@ function startedAtMs(t: TaskRow, steps: Array<{ started_at: string | null }>): n
   return Number.isFinite(best) ? best : Date.parse(t.created_at);
 }
 
-/** 长任务进度文案：intent 摘要 + 第几步/共几步 + 已花 token + 已跑多久。步数与花费都来自账本。
- *  一步都没落（total=0）时不显示步数字样，只留已花 token 和时长，绝不拼「第 x/0 步」（2026-12-09 复核 N1）。 */
+/**
+ * 账本 steps.status 的中文标签（N9：推送文案里不许印 succeeded 这类英文状态）。
+ * 取值来自 ledger/schema.ts 的 steps.status CHECK；未知状态回落原值，不吞。
+ */
+export const STEP_STATUS_LABEL: Record<string, string> = {
+  pending: "未开始",
+  started: "进行中",
+  succeeded: "已完成",
+  failed: "失败",
+  interrupted: "被打断",
+  skipped: "跳过",
+  rolled_back: "已回滚",
+};
+
+function stepStatusLabel(status: string): string {
+  return STEP_STATUS_LABEL[status] ?? status;
+}
+
+/**
+ * 长任务进度文案：intent 摘要 + 已落账 N 步 + 最近一步（中文状态）+ 里程碑 k/n + 已花 token + 已跑多久。
+ * 口径（D6）：
+ * - 去掉分母：「已落账 N 步」，N = 已落账步数（listSteps 长度）；
+ * - 最近一步取 steps 最后一条：有 tool 名就「最近一步：<tool>（<状态>）」，没有就只报状态；
+ * - 里程碑 k = min(已完成数 + 1, n)，已完成只数 state === "done"（skipped 不算），全部完成时 k = n；
+ * - 一步都没落（total=0）时「已落账 N 步」和「最近一步」都不出现，整条文案里不出现「步」字。
+ */
 function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, startedAt: number): string {
   const steps = listSteps(db, t.id);
   const total = steps.length;
-  const running = [...steps].reverse().find((s) => s.status === "started");
-  const done = steps.filter((s) =>
-    ["succeeded", "failed", "interrupted", "skipped", "rolled_back"].includes(s.status),
-  ).length;
-  const where = total === 0
-    ? ""
-    : `正在做第 ${running !== undefined ? Number(running.seq) : Math.min(done + 1, total)}/${total} 步`;
+  const last = total === 0 ? undefined : steps[total - 1];
+  const stepLine = total === 0 ? "" : `已落账 ${total} 步`;
+  const lastLine =
+    last === undefined
+      ? ""
+      : last.tool === null || last.tool === ""
+        ? `最近一步：${stepStatusLabel(last.status)}`
+        : `最近一步：${last.tool}（${stepStatusLabel(last.status)}）`;
+  const milestones = listMilestones(db, t.id);
+  const msTotal = milestones.length;
+  const msDone = milestones.filter((m) => m.state === "done").length;
+  const msIndex = msTotal === 0 ? 0 : Math.min(msDone + 1, msTotal);
+  const msTitle = msTotal === 0 ? "" : (milestones[msIndex - 1]?.title ?? "");
+  const msLine = msTotal === 0 ? "" : `里程碑 ${msIndex}/${msTotal}：${msTitle}`;
   const spent = sumSpend(db, t.id);
   const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
-  return [`${TAG}还在跑：${brief(t.intent)}`, where, `已花 ${spent} token`, `已跑 ${minutes} 分钟`]
+  return [
+    `${TAG}还在跑：${brief(t.intent)}`,
+    stepLine,
+    lastLine,
+    msLine,
+    `已花 ${spent} token`,
+    `已跑 ${minutes} 分钟`,
+  ]
     .filter((s) => s !== "")
     .join("｜");
 }
@@ -195,11 +211,42 @@ function isNoChangeConclusion(conclusion: string): boolean {
 /** 一条要推给用户的事。key 是去重键，形如 approval:apv_x / result:task_x / progress:task_x:<桶号>。 */
 export interface PushEvent {
   key: string;
-  kind: "approval" | "result" | "progress";
+  kind: "approval" | "result" | "progress" | "orphan_approval";
   text: string;
   /** 审批专用的飞书 interactive 卡片（同意/拒绝按钮走 card.action.trigger 回调）。
    *  只有应用机器人通道发卡片；webhook 兜底和微信仍发 text，text 里保留一键链接。 */
   card?: FeishuCard;
+}
+
+/** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
+ *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。 */
+function resultEvents(taskId: string, text: string): PushEvent[] {
+  const t = text.trim();
+  if (t.length <= PUSH_MESSAGE_CHARS) {
+    return [{ key: `result:${taskId}`, kind: "result", text: t }];
+  }
+  const parts: string[] = [];
+  let start = 0;
+  while (t.length - start > PUSH_MESSAGE_CHARS) {
+    const end = start + PUSH_MESSAGE_CHARS;
+    const minCut = start + Math.floor(PUSH_MESSAGE_CHARS * 0.6);
+    let cut = -1;
+    for (let i = end - 1; i >= minCut; i--) {
+      if ("。！？；\n".includes(t[i] as string)) {
+        cut = i + 1;
+        break;
+      }
+    }
+    if (cut <= start) cut = end;
+    parts.push(t.slice(start, cut));
+    start = cut;
+  }
+  parts.push(t.slice(start));
+  return parts.map((part, i): PushEvent => ({
+    key: `result:${taskId}:part:${i + 1}`,
+    kind: "result",
+    text: `${TAG}（${i + 1}/${parts.length} 段）\n${i === 0 && part.startsWith(TAG) ? part.slice(TAG.length) : part}`,
+  }));
 }
 
 /** 生成一键批准链接所需的原料；不给就只推文字（没有公网入口时不硬凑链接）。 */
@@ -227,6 +274,97 @@ const SETTLE_GRACE_MS = 90_000;
 const PROGRESS_AFTER_MS = 5 * 60_000;
 const PROGRESS_BUCKET_MS = 10 * 60_000;
 
+/**
+ * D5d：父任务已终态时补推子任务结论的可选项。
+ * 未传 = 今天的行为（子任务一律不推）。
+ */
+export interface PickPushOptions {
+  /** 父任务已终态时是否补推子任务结论。未传 = 不推（今天的行为）。 */
+  childResultWhenParentDone?: boolean;
+  /** 同一父任务本次最多推几条，默认 3。 */
+  childResultMaxPerParent?: number;
+  /**
+   * L5：某个 key 是否已经推送过（startPushLoop 用 seen/approvalSent 注入）。
+   * 每父限额在**未推送**的候选里数，避免「已推的最新 N 条」每轮都占满名额、
+   * 让限额外的旧结果永久挨饿。不传 = 不知道（原行为）。
+   */
+  isSent?: (key: string) => boolean;
+  /**
+   * D4：是否检测「批过没执行」的卡。未传 = 不检测（今天的行为）。
+   * 打开时每张卡单独产出一条 `kind:"orphan_approval"`（key=`orphan:<审批 id>`），只读、无副作用。
+   */
+  orphanSweepEnabled?: boolean;
+  /** D4：每轮孤儿卡最多推几张（默认 3）。检测端还有 7 天窗口挡历史存量，这里再防
+   *  短时间集中出现的一批卡把对话刷屏；溢出的张数附在最后一条里，不逐条推。 */
+  orphanMaxPerSweep?: number;
+  /** 挑事件时的日志出口（被截断的子结果、扫描失败都记一行，不静默丢）。 */
+  log?: (line: string) => void;
+}
+
+/** D5d 条件 4：父任务账本上有没有这个子任务的合并标记。
+ *  两处会写 `local_subagent_completed`（对话内注入 `local-worker.ts` 的终态通知、收工 tail），
+ *  两处都算「父已经收到过这条结论」。用 `scanEventsDesc` 倒序扫：`queryEvents` 是
+ *  `ORDER BY seq ASC LIMIT ?` 的升序窗口，父任务事件一多，tail 末尾落的标记不在前 N 条里。
+ *  扫满 maxEvents 仍未命中会抛错（它拒绝把「没找到」当「不存在」）→ 调用方保守不推。 */
+function hasChildMergeMarker(db: ReturnType<typeof openLedger>, parentId: string, childId: string): boolean {
+  const hit = scanEventsDesc(db, {
+    type: "local_subagent_completed",
+    pageSize: 500,
+    maxEvents: 20_000,
+    match: (event) => {
+      if (event.task_id !== parentId) return null;
+      try {
+        const payload = JSON.parse(event.payload_json) as { child_task_id?: unknown };
+        return payload.child_task_id === childId ? event : null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  return hit !== null;
+}
+
+/** D5d 条件 5：父任务收工 tail 放弃这个子任务时落的标记（毫秒；没有返回 null）。 */
+function childAbandonedAtMs(
+  db: ReturnType<typeof openLedger>,
+  parentId: string,
+  childId: string,
+): number | null {
+  const hit = scanEventsDesc(db, {
+    type: "local_subagent_abandoned",
+    pageSize: 500,
+    maxEvents: 20_000,
+    match: (event) => {
+      if (event.task_id !== parentId) return null;
+      try {
+        const payload = JSON.parse(event.payload_json) as { child_task_id?: unknown };
+        return payload.child_task_id === childId ? event : null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  return hit === null ? null : Date.parse(hit.ts);
+}
+
+/** D5d：子任务结论的推送文案与分段。复用 resultEvents（1500 字分段、独立 key），
+ *  key 用 `result:child:<childId>`（分段时带 `:part:N`），与父任务的 key 不撞。 */
+function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
+  const body = toPushBody(conclusion);
+  const tag = `${TAG}（父任务 ${parentId} 的子任务）`;
+  if (t.state === "done" && body !== "") {
+    return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
+  }
+  const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
+  const tail =
+    body !== ""
+      ? `原因：${body}`
+      : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
+        ? `原因：${brief(t.state_reason, CONCLUSION)}`
+        : "";
+  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n${tail}`);
+}
+
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
 export function pickPushEvents(
   ledgerPath: string,
@@ -234,8 +372,12 @@ export function pickPushEvents(
   windowMs = 15 * 60_000,
   settleGraceMs = SETTLE_GRACE_MS,
   link?: ApprovalLinkSource,
+  opts?: PickPushOptions,
 ): PushEvent[] {
   const out: PushEvent[] = [];
+  const log = opts?.log ?? (() => {});
+  /** D5d：本次要补推的子任务结论（父任务已终态、子任务晚于 cutoff 完成、父账本里没有合并标记）。 */
+  const childCandidates: Array<{ task: TaskRow; parentId: string; conclusion: string }> = [];
   const ap = listApprovals(ledgerPath, now);
   for (const it of ap.items) {
     if (it.expired) continue;
@@ -298,7 +440,41 @@ export function pickPushEvents(
       // - 取消不推：绝大多数是自己叫停的，推了只是噪音（曾经一天十几条）。
       // - 子任务不推：delegate 子任务终态一次能出二十几条，父任务完成时已经代表结果了。
       if (t.state === "cancelled") continue;
-      if (t.parent_id !== null && t.parent_id !== undefined && t.parent_id !== "") continue;
+      const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
+      if (parentId !== "") {
+        // D5d：子任务默认不推（今天的行为）。父任务已终态时，满足下面全部条件才补推一条：
+        //   1. 配置显式打开（未传 opts = 不推）；
+        //   2. 父任务终态且不是 cancelled（与上面「取消不推」同口径）；
+        //   3. 子任务自己是 done/failed（cancelled 上面已经 continue）；
+        //   4. 父任务账本上没有这个子任务的合并标记（父对话里已经收到过）；
+        //   5. 子任务完成时间严格晚于 cutoff（有 abandoned 标记用它，否则用父任务 updated_at）；
+        //   6. settle grace 照常生效。
+        if (opts?.childResultWhenParentDone !== true) continue;
+        if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
+        if (t.state !== "done" && t.state !== "failed") continue;
+        const parent = getTask(db, parentId);
+        if (parent === null) continue;
+        if (parent.state !== "done" && parent.state !== "failed") continue;
+        try {
+          if (hasChildMergeMarker(db, parentId, t.id)) continue;
+        } catch (err) {
+          log(`子任务 ${t.id} 的合并标记扫描失败，本次不推：${(err as Error).message}`);
+          continue;
+        }
+        let abandonedAt: number | null = null;
+        try {
+          abandonedAt = childAbandonedAtMs(db, parentId, t.id);
+        } catch (err) {
+          log(`子任务 ${t.id} 的放弃标记扫描失败，按父任务 updated_at 兜底：${(err as Error).message}`);
+        }
+        // r5-1：两个分支都先 Date.parse 成毫秒数再比，不能拿数字和 ISO 字符串比（恒假）。
+        const cutoff = abandonedAt ?? Date.parse(parent.updated_at);
+        // 时间戳坏了就保守不推：宁可漏推，不能重复推。
+        if (!Number.isFinite(cutoff) || !Number.isFinite(at)) continue;
+        if (!(at > cutoff)) continue;
+        childCandidates.push({ task: t, parentId, conclusion: lastConclusion(db, t.id) });
+        continue;
+      }
       // 刚变成终态的先不推：多里程碑任务会在 done 与 queued 之间闪一下。
       if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
       const conclusion = lastConclusion(db, t.id);
@@ -321,15 +497,12 @@ export function pickPushEvents(
       }
       const noChange = isNoChangeConclusion(resultText);
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
-      // 正文按字数预算给全文/句界截断（toPushBody）；工具输出原文不当正文，
-      // 剔完围栏什么都不剩时才退回 state_reason 的一句短因。
+      // 工具输出围栏不当正文；清理后保留完整结果，单条装不下就分段。
       const body = toPushBody(resultText);
-      // 完成且有正文：正文本身就是结论（2026-12-11 说人话）——「TAG + 正文」当一条消息发，
-      // 不再拼「做完了：意图」标题、不加「结论：」前缀；正文为空才退回标题式。
-      // body 已按 PUSH_BODY 收过尾（该截的已截并补「…」），直接拼，不再过 260 的结论截断。
-      // 失败照旧「没做成：」标题 +「原因：」正文，那两样有信息量。
+      // 完成且有正文：正文本身就是结论，直接「TAG + 正文」；正文为空才退回标题式。
+      // 失败照旧「没做成：」标题 +「原因：」正文。两种结果都不截断。
       if (done && body !== "") {
-        out.push({ key: `result:${t.id}`, kind: "result", text: `${TAG}${body}` });
+        out.push(...resultEvents(t.id, `${TAG}${body}`));
         continue;
       }
       const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
@@ -338,7 +511,30 @@ export function pickPushEvents(
         : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
           ? `原因：${brief(t.state_reason, CONCLUSION)}`
           : "";
-      out.push({ key: `result:${t.id}`, kind: "result", text: tail === "" ? head : `${head}\n${tail}` });
+      const text = tail === "" ? head : `${head}\n${tail}`;
+      out.push(...resultEvents(t.id, text));
+    }
+    // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
+    // 被截掉的记一行日志，不静默丢。L5：已经推过的子结果不占名额（按 seen 游标跳过），
+    // 这样第一轮推最新 3 条、下一轮轮到余下的，不会永远只推最新 3 条。
+    if (childCandidates.length > 0) {
+      const rawMax = opts?.childResultMaxPerParent ?? 3;
+      const maxPerParent = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 3;
+      const isSent = opts?.isSent ?? (() => false);
+      const perParent = new Map<string, number>();
+      for (const c of childCandidates) {
+        // R2-L5：长结果会拆成多个 part；先按每个真实 key 过滤已发段，只有全部段都发过
+        // 才跳过（不占名额）。part:1 已发不代表整条长结果已发。
+        const pending = childResultEvents(c.task, c.parentId, c.conclusion).filter((e) => !isSent(e.key));
+        if (pending.length === 0) continue;
+        const used = perParent.get(c.parentId) ?? 0;
+        if (used >= maxPerParent) {
+          log(`父任务 ${c.parentId} 的子结果超过每父 ${maxPerParent} 条上限，子任务 ${c.task.id} 本次不推`);
+          continue;
+        }
+        perParent.set(c.parentId, used + 1);
+        out.push(...pending);
+      }
     }
     // 长任务进度：顶层 running 任务跑超 5 分钟后每 10 分钟报一条。终态由上面的 result 负责，
     // 这里只挑 running，两者不重叠；桶号进 key，seen 保证同一桶只推一次。
@@ -360,6 +556,26 @@ export function pickPushEvents(
         key: `progress:${t.id}:${bucket}`,
         kind: "progress",
         text: progressText(db, t, now, started),
+      });
+    }
+    // D4：批过没执行的卡（只读检测 + 告知，不自动重放）。逐张一条，key 用审批 id。
+    // 每轮上限（默认 3）：检测端 7 天窗口挡掉了历史存量，这里再防新卡扎堆刷屏；
+    // 溢出的张数附在最后一条文本末尾，不逐条推。
+    if (opts?.orphanSweepEnabled === true) {
+      const orphans = findUnexecutedApproved(db, { now });
+      const maxPerSweep = Math.max(1, opts?.orphanMaxPerSweep ?? 3);
+      const shown = orphans.slice(0, maxPerSweep);
+      const overflow = orphans.length - shown.length;
+      shown.forEach((orphan, i) => {
+        const text =
+          orphan.reason === "task_ended"
+            ? `${TAG}你批过的这张卡没执行（任务已经结束）：${brief(orphan.title, 120)}`
+            : `${TAG}你批过的这张卡挂了很久还没执行：${brief(orphan.title, 120)}`;
+        const suffix =
+          i === shown.length - 1 && overflow > 0
+            ? `（另有 ${overflow} 张同类卡没逐条列出，要清的话找我说一声）`
+            : "";
+        out.push({ key: `orphan:${orphan.id}`, kind: "orphan_approval", text: text + suffix });
       });
     }
   } catch {
@@ -563,6 +779,8 @@ export interface PushLoopOptions {
   retryDelaysSec?: readonly number[];
   /** 覆盖事件挑选（测试用）；默认 pickPushEvents。 */
   pickEvents?: (ledgerPath: string, now: Date) => PushEvent[];
+  /** D5d/D4：传给 `pickPushEvents` 的第 6 个可选参（notify.child_result_* 等配置）。 */
+  pickOptions?: PickPushOptions;
   /** 一键批准链接的原料；不给就只推文字。 */
   link?: ApprovalLinkSource;
   /** 覆盖轮询周期（毫秒，测试用）；默认 pollSec * 1000。 */
@@ -619,9 +837,24 @@ export function startPushLoop(o: PushLoopOptions): () => void {
   const tickInner = async (announce: boolean): Promise<void> => {
     let events: PushEvent[] = [];
     try {
+      const po = o.pickOptions;
       events = o.pickEvents
         ? o.pickEvents(o.ledgerPath, now())
-        : pickPushEvents(o.ledgerPath, now(), undefined, undefined, o.link);
+        : pickPushEvents(
+            o.ledgerPath,
+            now(),
+            undefined,
+            undefined,
+            o.link,
+            po === undefined
+              ? undefined
+              : {
+                  ...po,
+                  // L5：把「已推过」告诉挑选阶段，每父限额只数没推过的。
+                  isSent: po.isSent ?? ((key: string) => seen.has(key) || approvalSent.has(key)),
+                  log: po.log ?? o.log,
+                },
+          );
     } catch (err) {
       o.log?.(`挑选失败：${(err as Error).message}`);
       return;

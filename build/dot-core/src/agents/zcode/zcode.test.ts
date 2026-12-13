@@ -7,12 +7,12 @@ import { tmpdir } from "node:os";
 import { detectZCode } from "./detect.ts";
 import { configHashesEqual, createIsolatedHome, hashConfigRoots } from "./isolation.ts";
 import { ZCodeBridge } from "./bridge.ts";
-import { buildZCodeRunConfig, hookConfigEffective } from "./runner.ts";
-import { createMilestone, createTask, decideApproval, listApprovals, migrate, openLedger, queryEvents, updateMilestone } from "../../ledger/index.ts";
+import { buildZCodeRunConfig, hookConfigEffective, type ZCodeProcessManager, type ZCodeRunResult } from "./runner.ts";
+import { createMilestone, createTask, decideApproval, getTask, listApprovals, listSpend, migrate, openLedger, queryEvents, recordSpend, sumSpend, updateMilestone } from "../../ledger/index.ts";
 import { ApprovalService } from "../../runtime/approval-service.ts";
 import { GovernedExecutor } from "../../runtime/execution.ts";
 import { createZCodeForeman } from "../../dispatch/zcode-foreman.ts";
-import { createDefaultProbeSandbox } from "./delegation.ts";
+import { createDefaultProbeSandbox, DelegationManager } from "./delegation.ts";
 // @ts-expect-error phase1 JS harness intentionally has no TypeScript declarations.
 import { cleanupAcceptanceRoot, createHarness, ROOT } from "../../../../tools/phase1/checks.mjs";
 
@@ -524,5 +524,324 @@ test("验收命令等批准：4 档的 node -e / node --test 在有审批通道�
       await h.close();
       cleanupAcceptanceRoot();
     }
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D7（2026-12-12）：ZCode 运行中 token 可见且不双计
+//
+// 全部走 fixture 引擎 + 临时账本：引擎按脚本吐 usage 事件，runner 落 live 行 /
+// 权威行 / 退役，断言只看 spend_ledger 与 tasks.spent_tokens。
+// ────────────────────────────────────────────────────────────────────────────
+
+const USAGE_HOOK = join(ROOT, "build", "tools", "zcode-hook.mjs");
+
+/** 写一个 fixture 引擎：先报 session，再逐条吐 usage（顶层 usage，parseStreamEvent 放 event.raw.usage）。 */
+function usageEngine(
+  dir: string,
+  label: string,
+  usages: Array<{ input: number; output?: number; eventId?: string }>,
+): string {
+  const path = join(dir, `usage-engine-${label}.mjs`);
+  const lines = [
+    `process.stdout.write(JSON.stringify({ type: "session.started", session_id: "sess-usage-${label}" }) + "\\n");`,
+  ];
+  for (const u of usages) {
+    const usage = { inputTokens: u.input, outputTokens: u.output ?? 0, eventId: u.eventId ?? null };
+    lines.push(`process.stdout.write(JSON.stringify({ type: "turn.completed", usage: ${JSON.stringify(usage)} }) + "\\n");`);
+  }
+  writeFileSync(path, lines.join("\n"), "utf8");
+  return path;
+}
+
+const FIXTURE_CAPABILITY = {
+  available: true,
+  status: "available" as const,
+  version: "zcode-fixture/1.0.0",
+  runtime: "fixture" as const,
+  command: process.execPath,
+  args: [],
+  zcodeCjs: null,
+  zcodeExe: null,
+  reason: "test fixture",
+  probedAt: new Date().toISOString(),
+  attempts: [],
+};
+
+/** 最小 usage 世界：临时账本 + 真 bridge（127.0.0.1）+ 注入 fixture 引擎的 DelegationManager。 */
+async function usageWorld(
+  label: string,
+  usages: Array<{ input: number; output?: number; eventId?: string }>,
+) {
+  const dir = mkdtempSync(join(tmpdir(), `zcode-usage-${label}-`));
+  const workspace = join(dir, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "accept.mjs"), "process.exit(0);\n", "utf8");
+  const db = openLedger(join(dir, "dot.db"));
+  migrate(db);
+  const task = createTask(db, {
+    intent: "usage 落账测试",
+    declared: { workspace, scope: ["."] },
+    source: "test",
+    state: "running",
+    budget_tokens: 100_000,
+  });
+  const milestone = createMilestone(db, {
+    task_id: task.id,
+    seq: 1,
+    title: "干活",
+    done_when: "干完",
+    state: "active",
+  });
+  const approvals = new ApprovalService(db, { inlineWaitMs: 20, pollMs: 2 });
+  const executor = new GovernedExecutor(db, { snapshotsRoot: join(dir, "snapshots"), approvalService: approvals });
+  const bridge = new ZCodeBridge({ db, executor, approvalWaitMs: 20 });
+  await bridge.start();
+  const engine = usageEngine(dir, label, usages);
+  const manager = new DelegationManager({
+    db,
+    executor,
+    bridge,
+    capability: FIXTURE_CAPABILITY,
+    runtimeDir: join(dir, "runtime"),
+    realHome: join(dir, "user-home"),
+    hookScript: USAGE_HOOK,
+    fixturePath: engine,
+    approvalWaitMs: 20,
+    logger: () => {},
+  });
+  return {
+    dir,
+    db,
+    task,
+    milestone,
+    manager,
+    contract(overrides: Record<string, unknown> = {}) {
+      return {
+        taskId: task.id,
+        milestoneId: milestone.id,
+        goal: "跑一次 usage",
+        workspace,
+        allowedPaths: ["."],
+        doneWhen: ["跑完"],
+        budget: { tokens: 10_000, timeMs: 20_000 },
+        acceptanceCommands: ["node accept.mjs"],
+        ...overrides,
+      };
+    },
+    async close() {
+      await manager.close().catch(() => undefined);
+      await bridge.close().catch(() => undefined);
+      try { db.close(); } catch { /* 已关 */ }
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("D7 runner fixture：3 个快照事件（10/20/30）→ live=30、权威行=30、live 退役 0、sumSpend=30", async () => {
+  const w = await usageWorld("snapshot", [
+    { input: 10, eventId: "u1" },
+    { input: 20, eventId: "u2" },
+    { input: 30, eventId: "u3" },
+  ]);
+  try {
+    const result = await w.manager.delegate(w.contract(), {
+      prefer: "zcode",
+      usageSemantics: "snapshot",
+      liveUsage: true,
+      timeoutMs: 20_000,
+    });
+    assert.ok(result.sessionId !== null, "session 应被解析出来");
+    const rows = listSpend(w.db, w.task.id);
+    const authority = rows.find((r) => String(r.id) === "zcode-usage:u3");
+    const live = rows.find((r) => String(r.id).startsWith("zcode-usage-live:"));
+    assert.ok(authority, `缺权威行：${JSON.stringify(rows.map((r) => r.id))}`);
+    assert.equal(Number(authority!.input_tokens), 30, "权威行写总量（最后一个快照）");
+    assert.ok(live, "liveUsage=true 时要有 live 行");
+    assert.equal(Number(live!.input_tokens), 0, "finish 后 live 行退役为 0");
+    assert.equal(sumSpend(w.db, w.task.id), 30, "snapshot 语义不双计");
+    assert.equal(getTask(w.db, w.task.id)?.spent_tokens, 30);
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 runner fixture：3 个增量事件（10/20/30）→ sumSpend=60（delta 语义逐条累加）", async () => {
+  const w = await usageWorld("delta", [
+    { input: 10, eventId: "d1" },
+    { input: 20, eventId: "d2" },
+    { input: 30, eventId: "d3" },
+  ]);
+  try {
+    await w.manager.delegate(w.contract(), {
+      prefer: "zcode",
+      usageSemantics: "delta",
+      liveUsage: true,
+      timeoutMs: 20_000,
+    });
+    const rows = listSpend(w.db, w.task.id);
+    const authority = rows.find((r) => String(r.id) === "zcode-usage:d3");
+    assert.ok(authority, `缺权威行：${JSON.stringify(rows.map((r) => r.id))}`);
+    assert.equal(Number(authority!.input_tokens), 60, "delta 语义权威行写累加总量");
+    assert.equal(sumSpend(w.db, w.task.id), 60, "增量语义下 sumSpend 是三条之和");
+    assert.equal(getTask(w.db, w.task.id)?.spent_tokens, 60);
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 runner fixture：liveUsage 不传时不写 live 行（与基线一致，N4）", async () => {
+  const w = await usageWorld("nolive", [{ input: 40, eventId: "n1" }]);
+  try {
+    await w.manager.delegate(w.contract(), { prefer: "zcode", timeoutMs: 20_000 });
+    const rows = listSpend(w.db, w.task.id);
+    assert.equal(
+      rows.filter((r) => String(r.id).startsWith("zcode-usage-live:")).length,
+      0,
+      `runner 侧默认关：不传 liveUsage 不写 live 行：${JSON.stringify(rows.map((r) => r.id))}`,
+    );
+    assert.equal(sumSpend(w.db, w.task.id), 40, "权威行照旧记");
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 runner fixture：崩溃留下的旧 live 行 → 新 run 启动转 recovered + 退役，不双计不丢账", async () => {
+  const w = await usageWorld("recover", [{ input: 30, eventId: "r1" }]);
+  try {
+    // 模拟上次崩溃：同任务留一条 live 行 500 token。
+    recordSpend(w.db, {
+      id: "zcode-usage-live:crashed-run",
+      task_id: w.task.id,
+      worker_id: "zcode:crashed-run",
+      model: "zcode",
+      input_tokens: 500,
+      output_tokens: 0,
+    });
+    assert.equal(sumSpend(w.db, w.task.id), 500);
+
+    await w.manager.delegate(w.contract(), { prefer: "zcode", liveUsage: true, timeoutMs: 20_000 });
+    const rows = listSpend(w.db, w.task.id);
+    const recovered = rows.find((r) => String(r.id) === "zcode-usage-recovered:crashed-run");
+    const oldLive = rows.find((r) => String(r.id) === "zcode-usage-live:crashed-run");
+    assert.ok(recovered, `旧 live 行要转成 recovered 权威行：${JSON.stringify(rows.map((r) => r.id))}`);
+    assert.equal(Number(recovered!.input_tokens), 500, "崩溃总量不能丢");
+    assert.equal(Number(oldLive?.input_tokens ?? -1), 0, "旧 live 行退役为 0");
+    // 500（崩溃那次的账）+ 30（新 run 的权威行）；新 run 的 live 行也已退役。
+    assert.equal(sumSpend(w.db, w.task.id), 530, "不双计也不丢账");
+    assert.equal(getTask(w.db, w.task.id)?.spent_tokens, 530);
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 runner fixture：resume 后同一个 usageKey 的权威行被更新成新总量（不丢计，r4 §4 第 7 条）", async () => {
+  const w = await usageWorld("resume", [{ input: 30, eventId: "same-key" }]);
+  try {
+    // 上一轮已经写过同 key 的权威行（旧总量 10），resume 后末事件值变大。
+    recordSpend(w.db, {
+      id: "zcode-usage:same-key",
+      task_id: w.task.id,
+      worker_id: "zcode:old",
+      model: "zcode",
+      input_tokens: 10,
+      output_tokens: 0,
+    });
+    assert.equal(sumSpend(w.db, w.task.id), 10);
+
+    await w.manager.delegate(w.contract(), { prefer: "zcode", timeoutMs: 20_000 });
+    assert.equal(sumSpend(w.db, w.task.id), 30, "同 key 的权威行要更新成新总量，不能 INSERT OR IGNORE 丢掉");
+    assert.equal(getTask(w.db, w.task.id)?.spent_tokens, 30);
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 runner fixture：finish 两步同事务——live 退役抛错时整个事务回滚，不出现 2×total", async () => {
+  const w = await usageWorld("tx", [{ input: 30, eventId: "t1" }]);
+  try {
+    // 注入失败点：live 行退役是 UPDATE，用触发器让它在 finish 时 abort。
+    // 运行中的第一次 live 写入是 INSERT，不受影响。
+    w.db.exec(
+      `CREATE TRIGGER boom_live_retire BEFORE UPDATE ON spend_ledger
+       WHEN OLD.id LIKE 'zcode-usage-live:%'
+       BEGIN SELECT RAISE(ABORT, 'boom'); END;`,
+    );
+    await w.manager.delegate(w.contract(), { prefer: "zcode", liveUsage: true, timeoutMs: 20_000 });
+    const rows = listSpend(w.db, w.task.id);
+    assert.equal(
+      rows.filter((r) => String(r.id).startsWith("zcode-usage:")).length,
+      0,
+      `权威行必须随事务回滚掉：${JSON.stringify(rows.map((r) => r.id))}`,
+    );
+    assert.equal(sumSpend(w.db, w.task.id), 30, "只剩运行中的 live 行 30，不是 2×30");
+  } finally {
+    await w.close();
+  }
+});
+
+test("D7 接缝：工头 request → DelegateOptions → ZCodeRunOptions 都带上 usageSemantics / liveUsage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zcode-usage-foreman-"));
+  const db = openLedger(join(dir, "dot.db"));
+  const captured: Array<Record<string, unknown>> = [];
+  const foreman = createZCodeForeman({
+    db,
+    snapshotsRoot: join(dir, "snapshots"),
+    hookScript: USAGE_HOOK,
+    runtimeDir: join(dir, "runtime"),
+    realHome: join(dir, "user-home"),
+    capability: FIXTURE_CAPABILITY,
+    detect: () => FIXTURE_CAPABILITY,
+    // 仅测试注入：假 runner 抓 ZCodeRunOptions（同时证明 delegation 那一层透传了）。
+    runner: {
+      activeCount: 0,
+      closeAll: async () => undefined,
+      run: async (options: Record<string, unknown>) => {
+        captured.push(options);
+        return {
+          ok: false,
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          error: "fixture：不真跑",
+          sessionId: null,
+          response: "",
+          usage: null,
+          structured: null,
+          events: [],
+          eventCount: 0,
+          stdout: "",
+          stderr: "",
+          homeRemoved: true,
+        } as unknown as ZCodeRunResult;
+      },
+    } as unknown as ZCodeProcessManager,
+    logger: () => {},
+  });
+  try {
+    migrate(db);
+    const workspace = join(dir, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const task = createTask(db, { intent: "接缝测试", declared: { workspace, scope: ["."] }, source: "test", state: "running" });
+    const milestone = createMilestone(db, { task_id: task.id, seq: 1, title: "干活", done_when: "干完", state: "active" });
+    await foreman.delegate({
+      taskId: task.id,
+      milestoneId: milestone.id,
+      goal: "跑一次",
+      workspace,
+      allowedPaths: ["."],
+      doneWhen: ["跑完"],
+      acceptanceCommands: ["node -e 0"],
+      budget: { tokens: 1000, timeMs: 5000 },
+      usageSemantics: "delta",
+      liveUsage: false,
+    });
+    assert.equal(captured.length, 1, `假 runner 应被调用一次：${captured.length}`);
+    assert.equal(captured[0]!["usageSemantics"], "delta", "工头 → DelegateOptions → ZCodeRunOptions 透传 usageSemantics");
+    assert.equal(captured[0]!["liveUsage"], false, "liveUsage 同样透传");
+  } finally {
+    await foreman.close();
+    try { db.close(); } catch { /* 已关 */ }
+    rmSync(dir, { recursive: true, force: true });
   }
 });

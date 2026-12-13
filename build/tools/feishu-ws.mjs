@@ -7,8 +7,8 @@
 // - 收到单聊/群聊消息先分流（feishu-reply-triage.mjs）：问 alldot 自己状态的读账本秒回；
 //   短查询（日程/天气/几点/什么 之类）走桥的只回答通道（POST /bridge/reply）一条消息出结果，不建任务；
 //   其余在账本建一条任务（走和界面同一套入库）→ 回「好，办完发你。」。
-//   直答 170 秒没成/失败（含回执没发出去）就回一句「直答没成，我建任务去办。」再回落建任务，宁可慢不可丢消息。
-//   170 秒与桥等只回答通道的 REPLY_CLIENT_TIMEOUT_MS 对齐（挂工具后一次直答最多 3 轮工具回喂 + 1 轮收尾）。
+//   直答 170 秒没成/失败（含回执没发出去）就明确说查询没成功、没有可靠结果，不自动建任务。
+//   只有直答模型明确回「【要办】…」时才转建任务，避免一句查询失败变成大任务。
 //   直答模型回「【要办】…」= 识别出这是要动手办的事（词表漏判的语义兜底）：不回说明文，
 //   改走建任务（intent 用用户原话），回执还是「好，办完发你。」一条。
 // - 审批卡按钮（card.action.trigger）→ 调桥的 POST /api/approvals/answer 落结论 →
@@ -19,7 +19,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { dispatchFeishuText, isTaskHandoff } from "./feishu-reply-triage.mjs";
+import { dispatchFeishuText, isTaskHandoff, CORRECTION_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
+import { appendHistoryTurn, buildFallbackNoticeText, historyContext } from "./feishu-ws-reply.mjs";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -61,6 +62,12 @@ async function replyText(message, text) {
 
 /** 桥地址：本机 8799（server.ts DEFAULT_PORT）。回调走 loopback，不出公网。 */
 const BRIDGE_BASE = process.env.DOT_BRIDGE_URL || "http://127.0.0.1:8799";
+
+/**
+ * 直答多轮上下文（D13）：只对单聊累积，默认最近 3 轮，DOT_REPLY_HISTORY_TURNS=0 关闭。
+ * 只存用户原话与直答正文（不存工具原始输出、不落盘），Map 上限 200 个会话按 LRU 淘汰。
+ */
+const historyStore = new Map();
 
 /** 桥 token 每次现读（token 会轮换）；读不到回 null，handler 自己报错。不打印。 */
 function readBridgeToken() {
@@ -106,12 +113,23 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
     }
     try {
       // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
-      await dispatchFeishuText(text, {
-        status: () => replyStatus(msg),
-        direct: (t) => directAnswer(msg, t),
-        fallbackNotice: () => replyText(msg, "直答没成，我建任务去办。"),
-        task: (t) => createTask(msg, t),
-      });
+      // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
+      // D12 失败说明：桥的失败响应里带 failed_sources/todo_sources，按来源点名说清哪些没查成。
+      await dispatchFeishuText(
+        text,
+        {
+          status: () => replyStatus(msg),
+          direct: (t) => directAnswer(msg, t),
+          fallbackNotice: (payload) =>
+            replyText(
+              msg,
+              buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources),
+            ),
+          task: (t) => createTask(msg, t),
+          correction: () => replyText(msg, CORRECTION_NOTICE_TEXT),
+        },
+        { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
+      );
     } catch (err) {
       await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
     }
@@ -148,22 +166,44 @@ async function replyStatus(msg) {
 
 /**
  * 直答：问桥的只回答通道（/bridge/reply → 网关 /dot/bridge/v1/reply），一条消息出结果，不建任务。
- * 170 秒没成（超时/失败/回的不是回答/回执没发出去）回 false，调用方好回落建任务。
- * 170 秒与桥的 REPLY_CLIENT_TIMEOUT_MS 对齐：挂工具后一次直答最多 3 轮工具回喂 + 1 轮收尾
- * （每家工具自带超时并折文本：微信 40s、邮箱 20s、飞书 15s），65 秒（按单次模型调用 55 秒定的）
- * 会把第二、三轮正常直答掐断、回落建任务。桥 token 现读不打印（token 会轮换）。
+ * 170 秒没成（超时/失败/回的不是回答/回执没发出去）回 { failed: true }（D12：带上桥给的来源清单），
+ * 调用方只发失败说明、不自动建任务。
+ * 170 秒覆盖桥侧 150 秒总预算（D1：模型 + 工具都在预算内）+ 20 秒记账回包余量；每次模型调用
+ * 按剩余预算传 per-call 超时（首调上限 55 秒），工具侧各自封顶（微信 40s、邮箱 20s、飞书 15s）。
  * via 记 feishu-ws，记账照旧在 reply 通道里。
  * 回的以【要办】开头（isTaskHandoff）= 模型识别出这是要动手办的事（词表漏判的语义兜底）：
  * 回 { fallback: true } 让 dispatchFeishuText 改走建任务（intent 用用户原话），
  * 不把模型的说明文转给用户；回执由建任务发「好，办完发你。」，和普通建任务一条回执保持一致。
  */
+/**
+ * 直答失败的返回形状（D12）：`{ failed: true }` + 桥失败响应里带的来源清单
+ * （failed_sources / attempted_sources / todo_sources）。dispatchFeishuText 认 failed=true
+ * 交给 fallbackNotice 点名，仍然不建任务。
+ */
+function directFailure(value) {
+  const out = { failed: true };
+  if (value !== null && typeof value === "object") {
+    if (Array.isArray(value.failed_sources)) out.failedSources = value.failed_sources;
+    if (Array.isArray(value.attempted_sources)) out.attemptedSources = value.attempted_sources;
+    if (Array.isArray(value.todo_sources)) out.todoSources = value.todo_sources;
+  }
+  return out;
+}
+
 async function directAnswer(msg, text) {
   const token = readBridgeToken();
-  if (token === null) return false;
+  if (token === null) {
+    log("直答失败：桥 token 读不到");
+    return directFailure(null);
+  }
   let res;
   try {
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
+    // 模型没有时钟：告诉它现在几点，「今天/明天」才对得上。
+    const nowLine = `现在是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}（本地时间）。`;
+    // D13：单聊才带历史（群聊 historyContext 返回空串），最多 3 轮、总长 4000 字。
+    const history = historyContext(historyStore, msg.chat_id);
     res = await fetch(`${BRIDGE_BASE}/bridge/reply`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-dot-bridge-token": token },
@@ -171,26 +211,34 @@ async function directAnswer(msg, text) {
         // reply 通道允许 2000 字：别沿用建任务那条 500 字截断，只防路由的 2000 上限。
         intent: text.trim().slice(0, 2000),
         via: "feishu-ws",
-        // 模型没有时钟：告诉它现在几点，「今天/明天」才对得上。
-        context: `现在是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}（本地时间）。`,
+        context: [nowLine, history].filter((s) => s !== "").join("\n\n"),
       }),
       signal: AbortSignal.timeout(170_000),
     });
-  } catch {
-    return false;
+  } catch (err) {
+    log(`直答请求失败：${err instanceof Error ? err.name : "未知异常"}`);
+    return directFailure(null);
   }
   let value = null;
   try {
     value = await res.json();
   } catch {
-    value = null;
+    log(`直答响应不是 JSON（HTTP ${res.status}）`);
+    return directFailure(null);
   }
   const reply = value !== null && typeof value.reply === "string" ? value.reply.trim() : "";
-  if (!res.ok || value === null || value.ok !== true || reply === "") return false;
+  if (!res.ok || value === null || value.ok !== true || reply === "") {
+    log(`直答未成功（HTTP ${res.status}，ok=${value?.ok === true}，正文=${reply === "" ? "空" : "有"}）`);
+    // 失败响应里可能带来源清单（D12）：原样带出去，让失败说明点名哪些没查成。
+    return directFailure(value);
+  }
   // 【要办】协议：这是要办的事，不硬答不回说明文，打回建任务（用户随后收到建任务那条「好，办完发你。」）。
   if (isTaskHandoff(reply)) return { fallback: true };
   // 回执发不出去也算直答没成（否则用户什么都没收到，活还被当成答过了）。
-  return await replyText(msg, reply);
+  const sent = await replyText(msg, reply);
+  // 只记发出去了的那一轮：单聊才累积，群聊/失败/关闭历史时 appendHistoryTurn 自己返回 false。
+  if (sent) appendHistoryTurn(historyStore, msg.chat_id, msg.chat_type, text, reply);
+  return sent;
 }
 
 /** 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。 */

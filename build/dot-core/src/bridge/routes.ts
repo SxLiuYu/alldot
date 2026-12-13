@@ -21,6 +21,7 @@
  *   GET  /dot/bridge/v1/cost/summary?days=N（只读成本账本汇总，N 默认 7、最大 90）
  *   GET  /dot/bridge/v1/health
  *   GET|POST /dot/bridge/v1/settings（自动同意档位；5/6 档永远要人点）
+ *   GET|POST /dot/bridge/v1/profile（个性化：名字/头像/风格/语气/自定义指令；白名单键）
  *   GET|POST /dot/bridge/v1/data-classes（四类敏感数据开关；写回后同进程立即生效）
  *   GET  /dot/bridge/v1/memory（记忆列表，可看）
  *   POST|DELETE /dot/bridge/v1/memory/<id>（删一条记忆）
@@ -56,6 +57,12 @@ import {
   writeTierMap,
 } from "../dispatch/profile-models.ts";
 import { MemoryStore } from "../memory/index.ts";
+import {
+  DEFAULT_PROFILE,
+  getPersonalizeStore,
+  PersonalizeStore,
+  type AgentProfile,
+} from "../personalize/index.ts";
 import { TokenCache, tokenFromRequest, tokensEqual, type TokenState } from "./token.ts";
 import {
   appendEvent,
@@ -160,6 +167,11 @@ export interface BridgeRouteDeps {
   modelTiersPath?: string;
   /** 记忆文件路径；/memory 读写它。默认 ~/.allbot/dot/memory.jsonl（测试要换临时文件）。 */
   memoryPath?: string;
+  /**
+   * 个性化 profile.json 路径；/profile 读写它。默认 <dot>/profile.json。
+   * **不传时用 reply/say 同一个单例**（改完下一次直答就生效）；测试传临时路径时各用自己的 store。
+   */
+  profilePath?: string;
   /**
    * 审批有结论之后的通知（自我优化用）：点「同意」一条提案，要接着去生成补丁；
    * 点「同意」一张补丁卡，要接着去打上机。回调是异步的，不阻塞审批响应，抛错也只记日志。
@@ -301,6 +313,10 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
   // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。
   const memoryStore = new MemoryStore(deps.memoryPath);
+  // 个性化：不传 profilePath 时与 reply/say 的 provider 共用同一个单例，
+  // 所以 POST /profile 改完，下一次直答/说人话立刻读到新值；测试传临时路径时各用各的。
+  const personalizeStore =
+    deps.profilePath === undefined ? getPersonalizeStore() : new PersonalizeStore(deps.profilePath);
 
   async function handleStatus(req: IncomingMessage, res: ServerResponse, url: URL, db: LedgerDb): Promise<void> {
     let body: Record<string, unknown> = {};
@@ -712,7 +728,12 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   async function handleModels(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const available = readAvailableModels(allbotConfigPath);
     if (req.method === "GET") {
-      const cur = readTierMap({ path: modelTiersPath });
+      // N5（范围成本 r4）：GET 也要按清单校验，否则 invalid_tiers 恒为空数组。
+      const cur = readTierMap({
+        path: modelTiersPath,
+        availableIds: available.models.map((m) => m.id),
+      });
+      const cheapEqualsBalanced = cur.tiers.cheap === cur.tiers.balanced;
       sendJson(res, 200, {
         ok: true,
         tiers: cur.tiers,
@@ -721,6 +742,10 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         providers: available.providers,
         config_path: modelTiersPath,
         allbot_path: allbotConfigPath,
+        // 清单里没有的档位：已回退出厂值，档位名在这里，用户能看到「为什么我的选择没生效」。
+        invalid_tiers: cur.invalid,
+        cheap_equals_balanced: cheapEqualsBalanced,
+        cheap_equals_balanced_note: cheapEqualsBalanced ? "cheap 与 balanced 相同，选这两档没区别。" : null,
         note: "三档映射 cheap/balanced/strong → 模型 id；只列 allbot.json 里声明过的模型；改完 20 秒内生效。",
       });
       return;
@@ -784,6 +809,113 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       tiers,
       restored_from: r.restoredFrom ?? null,
       config_path: modelTiersPath,
+    });
+  }
+
+  /**
+   * GET  /profile → { ok, profile, path, defaults }（个性化：名字/头像/风格/语气/自定义指令）
+   * POST /profile → 部分更新，只接受白名单键
+   *
+   * 未知键一律 400：PersonalizeStore.update 直接展开 patch、不挡未知键，用户能往 profile.json
+   * 写任意字段（包括 created_at），所以这一层必须挡。改完不用重启 dot-core：
+   * reply/say 每次请求现取同一个 store（桥进程 8799 是另一份，改名字要重启它）。
+   */
+  const PROFILE_KEYS = ["name", "avatar", "style", "language", "customInstructions", "toneIntensity"] as const;
+  const PROFILE_STYLES = ["friendly", "professional", "concise", "humorous", "technical"] as const;
+  const PROFILE_LANGUAGES = ["zh-CN", "en-US", "auto"] as const;
+
+  async function handleProfile(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method === "GET") {
+      sendJson(res, 200, {
+        ok: true,
+        profile: personalizeStore.get(),
+        path: personalizeStore.path,
+        defaults: DEFAULT_PROFILE,
+      });
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "GET, POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const body = bodyRecord(await readJsonBody(req));
+    const errors: string[] = [];
+    const patch: Partial<AgentProfile> = {};
+    for (const [key, value] of Object.entries(body)) {
+      switch (key) {
+        case "name": {
+          const text = typeof value === "string" ? value.trim() : "";
+          if (text === "") errors.push("name 要是非空字符串");
+          else if ([...text].length > 20) errors.push("name 最多 20 个字");
+          else patch.name = text;
+          break;
+        }
+        case "avatar": {
+          const text = typeof value === "string" ? value.trim() : "";
+          if (text === "") errors.push("avatar 要是非空字符串");
+          else if ([...text].length > 8) errors.push("avatar 最多 8 个字");
+          else patch.avatar = text;
+          break;
+        }
+        case "style": {
+          if (typeof value === "string" && (PROFILE_STYLES as readonly string[]).includes(value)) {
+            patch.style = value as AgentProfile["style"];
+          } else {
+            errors.push(`style 只能是 ${PROFILE_STYLES.join("/")}`);
+          }
+          break;
+        }
+        case "language": {
+          if (typeof value === "string" && (PROFILE_LANGUAGES as readonly string[]).includes(value)) {
+            patch.language = value as AgentProfile["language"];
+          } else {
+            errors.push(`language 只能是 ${PROFILE_LANGUAGES.join("/")}`);
+          }
+          break;
+        }
+        case "customInstructions": {
+          if (typeof value !== "string") errors.push("customInstructions 要是字符串");
+          else if ([...value.trim()].length > 500) errors.push("customInstructions 最多 500 字");
+          else patch.customInstructions = value.trim();
+          break;
+        }
+        case "toneIntensity": {
+          if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 5) {
+            errors.push("toneIntensity 要是 1..5 的整数");
+          } else {
+            patch.toneIntensity = value;
+          }
+          break;
+        }
+        default:
+          errors.push(`未知字段：${key}（只认 ${PROFILE_KEYS.join("/")}）`);
+      }
+    }
+    if (errors.length > 0) {
+      sendJson(res, 400, { ok: false, error: "bad_personalize", message: errors.join("；"), errors });
+      return;
+    }
+    if (Object.keys(patch).length === 0) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "bad_personalize",
+        message: `没有要更新的字段（只认 ${PROFILE_KEYS.join("/")}）`,
+        errors: ["没有要更新的字段"],
+      });
+      return;
+    }
+    const updated = personalizeStore.update(patch);
+    appendEvent(dbOf(), {
+      type: "profile_changed",
+      task_id: null,
+      payload: { changed: Object.keys(patch), via: "bridge" },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      profile: updated,
+      path: personalizeStore.path,
+      message: "个性化已保存，下一次对话生效。",
     });
   }
 
@@ -961,10 +1093,20 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   }
 
   /** GET /memory：界面「可看可删」的读侧；读的是 memory.jsonl，不在账本里。
-   *  每次都从磁盘重读：工人用 getMemoryStore() 另一只实例写，handler 的快照会过期。 */
+   *  每次都从磁盘重读：工人用 getMemoryStore() 另一只实例写，handler 的快照会过期。
+   *  D9：附带 composition 只读计数（profile/user/task/context/superseded），让记忆构成可见。 */
   function handleMemoryGet(res: ServerResponse): void {
     memoryStore.reload();
-    sendJson(res, 200, { ok: true, memories: memoryStore.all() });
+    const all = memoryStore.all();
+    const countKind = (kind: string): number => all.filter((e) => e.kind === kind).length;
+    const composition = {
+      profile: countKind("profile"),
+      user: countKind("user"),
+      task: countKind("task"),
+      context: countKind("context"),
+      superseded: all.filter((e) => e.status === "superseded").length,
+    };
+    sendJson(res, 200, { ok: true, memories: all, composition });
   }
 
   /** POST|DELETE /memory/:id：删一条。remove 是 B2 锁定的接口，删不到回 404。
@@ -1468,6 +1610,11 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       error: outcome.error,
       message: outcome.message,
       status: outcome.status,
+      // D12：失败点名原样带出（哪些工具没查成 / 试过哪些 / 待办各来源状态），
+      // 飞书通道靠它把「哪些来源没查成」说给用户；没有就按字段不出现（老客户端不受影响）。
+      ...(outcome.failed_sources === undefined ? {} : { failed_sources: outcome.failed_sources }),
+      ...(outcome.attempted_sources === undefined ? {} : { attempted_sources: outcome.attempted_sources }),
+      ...(outcome.todo_sources === undefined ? {} : { todo_sources: outcome.todo_sources }),
     });
   }
 
@@ -1546,6 +1693,11 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       }
       if (rest === "/settings") {
         await handleSettings(req, res);
+        return true;
+      }
+      // 个性化：可看可改（名字/头像/风格/语气/自定义指令），改完下一次对话生效。
+      if (rest === "/profile") {
+        await handleProfile(req, res);
         return true;
       }
       if (rest === "/data-classes") {

@@ -12,6 +12,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   buildSayPrompt,
@@ -21,6 +24,7 @@ import {
   rewrite,
   truncateKeepConclusion,
 } from "./index.ts";
+import { DEFAULT_PROFILE, PersonalizeStore, personaSegments, type PersonaSegments } from "../personalize/index.ts";
 
 /** 记录被调了几次的假模型。 */
 function spyModel(reply: string | (() => string)): { complete: (prompt: string) => Promise<string>; calls: string[] } {
@@ -221,4 +225,60 @@ test("truncateKeepConclusion：短文本不动，超长保留结论，结论本�
 test("createSayRewriter：开关关着时原样返回", async () => {
   const say = createSayRewriter({ enabled: false, complete: async () => "改了" });
   assert.equal(await say("原始文本 12"), "原始文本 12");
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D8 个性化（AC6）：say 提示词也吃 persona，但保真校验不受风格影响。
+// ────────────────────────────────────────────────────────────────────────────
+
+const SAY_PERSONA: PersonaSegments = {
+  name: "小明",
+  avatar: "🦊",
+  identity: "你是 小明（🦊）。",
+  rest: ["说话风格：用简洁精炼的语言回复，直击要点，不废话。", "用中文回复。"],
+};
+
+test("D8：say 提示词带 persona 段；保真校验仍拦得住改数字", async () => {
+  const prompt = buildSayPrompt("原文", SAY_PERSONA);
+  assert.ok(prompt.includes("你是 小明（🦊），dot 的「说人话」改写器"));
+  assert.ok(prompt.includes(SAY_PERSONA.rest[0] as string), "persona 其余各行要进提示词");
+  assert.ok(prompt.includes("下面这些规矩优先于上面的风格要求，冲突时按规矩来。"));
+  assert.ok(prompt.includes("原文"));
+  assert.ok(prompt.includes("不编、不加事实"), "规矩本身一字不动");
+
+  const original = "把桌面上的截图按月份归档，一共 12 张，一张都没漏掉。";
+  const spy = spyModel("桌面上那些截图按月份分好类了，一共 13 张，一张都没漏掉。");
+  const out = await rewrite(original, {
+    enabled: true,
+    minRewriteChars: 0,
+    complete: spy.complete,
+    personaProvider: () => SAY_PERSONA,
+  });
+  assert.equal(out, original, "改了数字仍退回原文");
+});
+
+test("D8：改 store 后同进程下一次 say 就带上新名字", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "say-persona-"));
+  try {
+    const store = new PersonalizeStore(join(dir, "profile.json"));
+    const seen: string[] = [];
+    const complete = async (prompt: string): Promise<string> => {
+      seen.push(prompt);
+      return "改写后";
+    };
+    const rewriter = createSayRewriter({
+      enabled: true,
+      minRewriteChars: 0,
+      complete,
+      personaProvider: () => personaSegments(store.get()),
+    });
+    const original = "状态：failed（模型池没起来），先看一眼 key 和 3065 端口在不在听。";
+    await rewriter(original);
+    assert.ok(seen[0]?.includes(`你是 ${DEFAULT_PROFILE.name}（${DEFAULT_PROFILE.avatar}）`), "第一次用默认名字");
+    store.update({ name: "小助手", avatar: "🦊" });
+    await rewriter(original);
+    assert.ok(seen[1]?.includes("你是 小助手（🦊）"), "改完 store 下一次现取到新名字");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

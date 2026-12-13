@@ -48,13 +48,15 @@ export interface ApprovalItem {
 }
 
 export type AnswerResult =
-  | { ok: true; decision: "agree" | "reject" | "expired" }
+  | { ok: true; decision: "agree" | "reject" | "expired"; title?: string }
   | {
       ok: false;
       status: number;
       /** ledger_unavailable 只在账本打不开时出现（契约三种之外的异常值）。 */
       error: "not_found" | "expired" | "already_decided" | "ledger_unavailable";
       message: string;
+      /** 已决/已过期回执也带上原单标题（卡片回调要拿它显示批的是什么）。 */
+      title?: string;
     };
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
@@ -191,13 +193,14 @@ export function answerApproval(
 
       if (row.status !== "pending") {
         if (row.status === "expired") {
-          return { ok: false, status: 409, error: "expired", message: `批单 ${id} 已经过期，不会再改` } as const;
+          return { ok: false, status: 409, error: "expired", message: `批单 ${id} 已经过期，不会再改`, title: row.title } as const;
         }
         return {
           ok: false,
           status: 409,
           error: "already_decided",
           message: `批单 ${id} 已经是 ${row.status}，不重复记账`,
+          title: row.title,
         } as const;
       }
 
@@ -217,10 +220,10 @@ export function answerApproval(
           return true;
         });
         if (!changed) {
-          return { ok: true, decision: "expired" } as const;
+          return { ok: true, decision: "expired", title: row.title } as const;
         }
         recordDecisionFor(db, row, "reject", "system", "超时");
-        return { ok: true, decision: "expired" } as const;
+        return { ok: true, decision: "expired", title: row.title } as const;
       }
 
       const decision = answer === "agree" ? "approved" : "rejected";
@@ -234,7 +237,7 @@ export function answerApproval(
         } as const;
       }
       recordDecisionFor(db, row, answer, "dsbot", null);
-      return { ok: true, decision: answer } as const;
+      return { ok: true, decision: answer, title: row.title } as const;
     });
   } catch (err) {
     return { ok: false, status: 503, error: "ledger_unavailable", message: `写账本失败：${errorText(err)}` };

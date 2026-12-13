@@ -21,7 +21,19 @@ export const ACTION_RE =
   /(帮我|建个|建一|建任务|建个任务|发给|发个|发一|发我|发邮件|发消息|发文件|写个|写一|写份|写下|写入|整理|删掉|删了|删除|改个|改一|改成|改下|更新|调整|装个|装一|安装|跑个|跑一|打印|下载|上传|生成|提交|部署|查资料|做个|做一|安排个|安排一|安排下|定个|定一|订个|订一|约个|约一|提醒|加个|加一|订|发|取消|准备|交|催|(?<![什么的有些点看哪])安排|(?<!安)排)/;
 
 /** 查询词：命中且消息短才直答。日期词（今天/明天/后天）2026-12-11 返工拿掉：带日期的动手指令太多（「安排明天的会」），一收就把活答丢；天气/几点/几号靠上下文和模型常识答，日程靠 query_schedule 工具。问安排走问句形态（什么/吗/呢/？）或名词形态（的/有/哪 + 安排）。数据源词（企微/微信/邮件/邮箱/群消息）归这一侧：直答通道挂着 query_wecom/query_email/query_wechat/query_feishu_im，「企微有什么新消息」「查下邮箱」直答自己查，不回落建任务（第四轮拍板：两套人马别混）。 */
-export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有没有|什么|吗|呢|？|\?|(?:的|有|哪)安排|企微|微信|邮件|邮箱|群消息)/;
+export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有没有|什么|吗|呢|？|\?|(?:的|有|哪)安排|企微|微信|邮件|邮箱|群消息|待办)/;
+
+/** 个人待办不能走 replyStatus：那条读的是 alldot 自己的执行任务，答不了用户个人待办。 */
+export const PERSONAL_TODO_RE = /(待办|todo)/i;
+
+/**
+ * 纠正语短路（D2，默认关，U2 待拍板）：用户说「不是我的活/不用你办/没事了」这类纠正，
+ * 开了以后不调模型、不建任务，只回一句「知道了」。默认关 = 行为与今天逐字一致。
+ */
+export const CORRECTION_RE = /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管)/;
+
+/** 纠正语短路命中时的回执（待 U2 拍板词表与文案）。 */
+export const CORRECTION_NOTICE_TEXT = "知道了，这句我不动东西也不建任务。";
 
 /** 直答只接短消息：长查询往往带着一堆条件，交给工人慢慢看更稳。 */
 export const DIRECT_MAX_CHARS = 40;
@@ -38,25 +50,44 @@ export function isTaskHandoff(reply) {
   return String(reply ?? "").trim().startsWith(TASK_HANDOFF_PREFIX);
 }
 
-/** "status"=读账本秒回 / "direct"=直答 / "task"=建任务。 */
-export function classifyFeishuText(text) {
+/**
+ * "status"=读账本秒回 / "direct"=直答 / "task"=建任务 / "correction"=纠正语短路（默认关）。
+ * opts.enableCorrectionShortCircuit 为 true 且命中纠正语（且不是动作/查询）才短路。
+ */
+export function classifyFeishuText(text, opts = {}) {
   const t = String(text ?? "").trim();
   if (t === "") return "task";
-  if (STATUS_RE.test(t)) return "status";
+  if (
+    opts.enableCorrectionShortCircuit === true &&
+    CORRECTION_RE.test(t) &&
+    !ACTION_RE.test(t) &&
+    !QUERY_RE.test(t)
+  ) {
+    return "correction";
+  }
+  if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t)) return "status";
   if (ACTION_RE.test(t)) return "task";
   if (QUERY_RE.test(t) && t.length <= DIRECT_MAX_CHARS) return "direct";
   return "task";
 }
 
 /**
- * 分流执行。handlers：status() / direct(text)→true|false|{fallback:true} / fallbackNotice() / task(text)。
- * 直答失败（false 或抛错）→ 说一句「直答没成」再回落建任务，宁可慢不可丢消息。
- * direct 回 { fallback: true } 是【要办】协议：模型识别出这是要办的事，不发「直答没成」也不回说明文，
- * 直接建任务（intent 用用户原话）——回执由建任务发「好，办完发你。」，和普通建任务一条回执保持一致。
- * 返回 { route, fallback }：route 是最终走的路，fallback 表示直答不成回落的。
+ * 分流执行。handlers：status() / direct(text)→true|false|{fallback:true}|{failed:true,…} /
+ * fallbackNotice(payload) / task(text) / correction()（可选）。
+ * 查询失败（false / 抛错 / {failed:true}）只回一句没查到，**绝不自动建任务**：不能一句查询没答成就另起大活。
+ * direct 回 { fallback: true } 是【要办】协议：模型识别出用户明确要求办的事，直接建任务，
+ * 不回说明文、不说「没查到」（intent 用用户原话），回执由建任务发「好，办完发你。」。
+ * direct 回 { failed: true, failedSources, attemptedSources, todoSources }（D12）时把来源清单
+ * 原样交给 fallbackNotice，让它点名「哪些没查成」；老路径回 false 时给空对象（老文案不变）。
+ * dispatch 内只把失败通知写在输出文本里：原始故障由通道记日志，不发内部编号或池错误给用户。
+ * 返回 { route, fallback }：失败通知的 route 是 direct（没建任务）；模型打回办事的 route 是 task。
  */
-export async function dispatchFeishuText(text, handlers) {
-  const kind = classifyFeishuText(text);
+export async function dispatchFeishuText(text, handlers, opts = {}) {
+  const kind = classifyFeishuText(text, opts);
+  if (kind === "correction") {
+    if (typeof handlers.correction === "function") await handlers.correction();
+    return { route: "correction", fallback: false };
+  }
   if (kind === "status") {
     await handlers.status();
     return { route: "status", fallback: false };
@@ -73,10 +104,20 @@ export async function dispatchFeishuText(text, handlers) {
       await handlers.task(text);
       return { route: "task", fallback: true };
     }
+    // D12：桥的失败响应带了来源清单，交给失败说明点名（仍然不建任务）。
+    if (result !== null && typeof result === "object" && result.failed === true) {
+      if (typeof handlers.fallbackNotice === "function") {
+        await handlers.fallbackNotice({
+          failedSources: result.failedSources,
+          attemptedSources: result.attemptedSources,
+          todoSources: result.todoSources,
+        });
+      }
+      return { route: "direct", fallback: true };
+    }
     if (result !== false) return { route: "direct", fallback: false };
-    if (typeof handlers.fallbackNotice === "function") await handlers.fallbackNotice();
-    await handlers.task(text);
-    return { route: "task", fallback: true };
+    if (typeof handlers.fallbackNotice === "function") await handlers.fallbackNotice({});
+    return { route: "direct", fallback: true };
   }
   await handlers.task(text);
   return { route: "task", fallback: false };

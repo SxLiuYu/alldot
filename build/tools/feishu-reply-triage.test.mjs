@@ -4,7 +4,7 @@
 // - 查询词命中且短（≤40 字）→ 直答，不建任务；
 // - 动作词优先于查询词 → 建任务（run-dispatcher 参数不动的那条路）；
 // - 带日期词的动手指令（安排明天的会 / 明天发周报给老板）判 task，问日程/问安排判 direct；
-// - 直答失败/抛错 → 说「直答没成」并回落建任务；
+// - 直答失败/抛错 → 明确说查询没成功，不自动建任务；
 // - 状态问句仍先走 replyStatus；长查询与都不命中走建任务兜底。
 // 第三轮（语义兜底闭环）：
 // - 「调整/排」漏判例句（下午把日程调整下 / 明天日程排一下）判 task；「安排」里的排不误伤；
@@ -68,24 +68,38 @@ test("动作词优先于查询词：含查询词的活也建任务", async () =>
   assert.deepEqual(calls.task, ["帮我安排明天的会"]);
 });
 
-test("直答失败（false）→ 说「直答没成」并回落建任务", async () => {
-  const { calls, handlers } = makeHandlers({ direct: async () => false });
-  const r = await dispatchFeishuText("今天日程", handlers);
-  assert.deepEqual(r, { route: "task", fallback: true });
-  assert.equal(calls.fallbackNotice, 1);
-  assert.deepEqual(calls.task, ["今天日程"], "回落就是原话走建任务路径");
+test("直答失败/断线：只说没查到，不自动建任务，不浪费 token", async () => {
+  for (const direct of [
+    async () => false,
+    async () => { throw new Error("桥 502"); },
+  ]) {
+    const { calls, handlers } = makeHandlers({ direct });
+    const r = await dispatchFeishuText("今天还有待办吗", handlers);
+    assert.deepEqual(r, { route: "direct", fallback: true });
+    assert.equal(calls.fallbackNotice, 1, "给用户一句人话说明");
+    assert.equal(calls.task.length, 0, "绝不能把查询失败变成大任务");
+    assert.equal(calls.status, 0);
+  }
 });
 
-test("直答抛错也回落建任务，不丢消息", async () => {
-  const { calls, handlers } = makeHandlers({
-    direct: async () => {
-      throw new Error("桥 502");
-    },
-  });
-  const r = await dispatchFeishuText("明天天气", handlers);
+test("【要办】才是模型主动请求建活；普通查询失败不在 fallback 分流建任务", async () => {
+  const { calls, handlers } = makeHandlers({ direct: async () => ({ fallback: true }) });
+  const r = await dispatchFeishuText("挪一下日程", handlers);
   assert.deepEqual(r, { route: "task", fallback: true });
-  assert.equal(calls.fallbackNotice, 1);
-  assert.deepEqual(calls.task, ["明天天气"]);
+  assert.equal(calls.fallbackNotice, 0, "主动办事实不应说不成");
+  assert.deepEqual(calls.task, ["挪一下日程"]);
+});
+
+test("个人待办问句走直答，不拿 alldot 内部任务状态冒充", async () => {
+  for (const text of ["今天待办", "今天待办都完成了吗", "今天待办还没完成吗", "今天还有什么待办"]) {
+    assert.equal(classifyFeishuText(text), "direct", text);
+    const { calls, handlers } = makeHandlers();
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "direct", fallback: false }, text);
+    assert.equal(calls.status, 0, "个人待办不能读 alldot 任务状态");
+    assert.equal(calls.task.length, 0, "个人待办查询不能自动建任务");
+  }
+  assert.equal(classifyFeishuText("提醒我今天的待办"), "task", "待办相关动作仍建任务");
 });
 
 test("状态问句先走 replyStatus，不进新分流", async () => {
@@ -135,7 +149,7 @@ test("硬验收：日期在前动词在后的动手指令全判 task", async () 
 test("硬验收：问日程/问安排仍判 direct", async () => {
   assert.equal(classifyFeishuText("日程给我"), "direct");
   assert.equal(classifyFeishuText("明天有什么安排"), "direct");
-  // 「今天日程给我看看」direct 或 task 都可接受，但必须有路可走（direct 失败会回落，不丢消息）
+  // 「今天日程给我看看」direct 或 task 都可接受，但必须有路可走（direct 失败会明确告知，不丢消息）
   const k = classifyFeishuText("今天日程给我看看");
   assert.ok(k === "direct" || k === "task", `意外判定：${k}`);
 });
@@ -244,4 +258,86 @@ test("isTaskHandoff 只认【要办】前缀", () => {
   assert.equal(isTaskHandoff("要办的事我建议建任务"), false, "正文里提要办不算标记");
   assert.equal(isTaskHandoff(""), false);
   assert.equal(isTaskHandoff(null), false);
+});
+
+// ── D2 纠正语短路（默认关）────────────────────────────────────────────────────
+
+test("D2：开关关着（默认）时纠正语走原路，行为与今天一致", async () => {
+  const { calls, handlers } = makeHandlers();
+  const r = await dispatchFeishuText("不是我的活", handlers);
+  assert.deepEqual(r, { route: "task", fallback: false }, "默认关：纠正语仍按兜底建任务");
+  assert.deepEqual(calls.task, ["不是我的活"]);
+  assert.equal(calls.correction, undefined, "开关关着不许碰纠正 handler");
+});
+
+test("D2：开关打开且命中纠正语 → 只回一句，不直答不建任务", async () => {
+  let correctionCalls = 0;
+  const { calls, handlers } = makeHandlers({
+    correction: async () => {
+      correctionCalls += 1;
+    },
+  });
+  const opts = { enableCorrectionShortCircuit: true };
+  for (const text of ["不用你办", "跟你无关", "没事了"]) {
+    assert.equal(classifyFeishuText(text, opts), "correction", text);
+    const r = await dispatchFeishuText(text, handlers, opts);
+    assert.deepEqual(r, { route: "correction", fallback: false }, text);
+  }
+  assert.equal(correctionCalls, 3);
+  assert.equal(calls.direct.length, 0, "纠正语不直答");
+  assert.equal(calls.task.length, 0, "纠正语不建任务");
+});
+
+test("D2：开关打开但句子里带动作/查询词 → 不短路（活不能丢）", async () => {
+  const opts = { enableCorrectionShortCircuit: true };
+  assert.equal(classifyFeishuText("帮我发邮件，不是我的活", opts), "task", "有动作词仍判 task");
+  assert.equal(classifyFeishuText("日程不是我的活", opts), "direct", "有查询词仍判 direct");
+  const { calls, handlers } = makeHandlers({ correction: async () => assert.fail("不许短路") });
+  await dispatchFeishuText("帮我发邮件，不是我的活", handlers, opts);
+  assert.equal(calls.task.length, 1);
+});
+
+test("D2：纠正 handler 没挂时不抛，route 仍是 correction", async () => {
+  const { calls, handlers } = makeHandlers();
+  delete handlers.correction;
+  const r = await dispatchFeishuText("没事了", handlers, { enableCorrectionShortCircuit: true });
+  assert.deepEqual(r, { route: "correction", fallback: false });
+  assert.equal(calls.task.length, 0);
+});
+
+// ── D12 失败点名：桥给的来源清单原样交给失败说明 ──────────────────────────────
+
+test("D12：直答回 failed + 来源清单 → fallbackNotice 收到清单，仍不建任务", async () => {
+  const got = [];
+  const { calls, handlers } = makeHandlers({
+    direct: async () => ({
+      failed: true,
+      failedSources: ["日程"],
+      attemptedSources: ["日程", "待办"],
+      todoSources: [{ source: "微信", status: "timeout", detail: "30 秒没回" }],
+    }),
+    fallbackNotice: async (payload) => {
+      got.push(payload);
+    },
+  });
+  const r = await dispatchFeishuText("今天有什么日程", handlers);
+  assert.deepEqual(r, { route: "direct", fallback: true });
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].failedSources, ["日程"]);
+  assert.deepEqual(got[0].attemptedSources, ["日程", "待办"]);
+  assert.deepEqual(got[0].todoSources, [{ source: "微信", status: "timeout", detail: "30 秒没回" }]);
+  assert.equal(calls.task.length, 0, "查询失败绝不自动建任务");
+});
+
+test("D12：老路径回 false → 失败说明收到空对象（老文案不变）", async () => {
+  const got = [];
+  const { handlers } = makeHandlers({
+    direct: async () => false,
+    fallbackNotice: async (payload) => {
+      got.push(payload);
+    },
+  });
+  const r = await dispatchFeishuText("今天有什么日程", handlers);
+  assert.deepEqual(r, { route: "direct", fallback: true });
+  assert.deepEqual(got, [{}]);
 });

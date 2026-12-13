@@ -825,6 +825,10 @@ export function expireDueApprovals(db: LedgerDb, at: Date = new Date()): number 
  * 2. 锁：task_id 为 NULL，或者没有 `task:<task_id>` 的未过期锁（worker 还活着说明不是孤儿）。
  *
  * 幂等：只 UPDATE status='executing' 的行，重复调用返回空数组。
+ *
+ * D10：`kind='intent'` 的单（「猜你想要」建议卡）**不归这里关**——它的收口归派发器的
+ * `sweepApprovedIntents`（先推进到 executing 再建任务/落 failed）。放这里会在崩溃窗口里
+ * 把用户点过「同意」的卡关成 failed，任务永远不建。
  */
 export function closeOrphanedExecutingApprovals(
   db: LedgerDb,
@@ -838,6 +842,7 @@ export function closeOrphanedExecutingApprovals(
       .prepare(
         `SELECT a.id AS id, a.task_id AS task_id FROM approvals a
          WHERE a.status = 'executing'
+           AND a.kind != 'intent'
            AND COALESCE(a.executing_at, a.decided_at, a.created_at) < ?
            AND (a.task_id IS NULL OR NOT EXISTS (
              SELECT 1 FROM locks l
@@ -1374,6 +1379,84 @@ export function recordSpend(
           }
         }
       }
+    }
+  });
+
+  return db.prepare("SELECT * FROM spend_ledger WHERE id = ?").get(id) as unknown as SpendRow;
+}
+
+/**
+ * D7（2026-12-12）：按 id 改写一条花费行。
+ *
+ * 用途两处：
+ * - ZCode 运行中的 live 行（同一个 id 每来一个 usage 事件刷成「到目前为止的总量」）；
+ * - ZCode finish 的权威行（resume 后同一个 usageKey 要能被更新成新的 total，
+ *   不能像 `recordSpend` 的 `INSERT OR IGNORE` 那样把新总量丢掉）。
+ *
+ * 三步同事务（设计 D7 第 2 条）：改 spend_ledger 行 → 按 `新值 − 旧值` 修正
+ * `tasks.spent_tokens` → 变化够大时追加一条 `spend_updated` 事件。
+ * `eventThreshold` 未给或 `|delta| >= eventThreshold` 才落事件；同值快照（delta=0）
+ * 永远不刷事件，避免长任务每个 usage 事件都写一条。
+ * 行不存在时等价 `recordSpend`（含预算 80% / 100% 的一次性提醒）。
+ */
+export function upsertSpend(
+  db: LedgerDb,
+  input: {
+    id: string;
+    task_id?: string | null;
+    worker_id?: string | null;
+    model?: string | null;
+    input_tokens?: number;
+    output_tokens?: number;
+  },
+  opts: { eventThreshold?: number } = {},
+): SpendRow {
+  const id = input.id;
+  if (typeof id !== "string" || id === "") throw new Error("upsertSpend: id 不能为空");
+  const inTok = Math.max(0, Math.floor(input.input_tokens ?? 0));
+  const outTok = Math.max(0, Math.floor(input.output_tokens ?? 0));
+
+  inTransaction(db, () => {
+    const existing = db
+      .prepare("SELECT id, task_id, input_tokens, output_tokens FROM spend_ledger WHERE id = ?")
+      .get(id) as { id: string; task_id: string | null; input_tokens: number | null; output_tokens: number | null } | undefined;
+    if (existing === undefined) {
+      // 不存在：走既有插入逻辑（同事务内嵌套调用，db.isTransaction 为真时直接跑）。
+      recordSpend(db, {
+        id,
+        task_id: input.task_id ?? null,
+        worker_id: input.worker_id ?? null,
+        model: input.model ?? null,
+        input_tokens: inTok,
+        output_tokens: outTok,
+      });
+      return;
+    }
+    const oldTotal = Number(existing.input_tokens ?? 0) + Number(existing.output_tokens ?? 0);
+    const newTotal = inTok + outTok;
+    const delta = newTotal - oldTotal;
+    db.prepare("UPDATE spend_ledger SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(inTok, outTok, id);
+    const taskId = input.task_id === undefined ? existing.task_id : input.task_id;
+    if (taskId !== null && taskId !== undefined) {
+      db.prepare("UPDATE tasks SET spent_tokens = spent_tokens + ?, updated_at = ? WHERE id = ?").run(
+        delta,
+        nowIso(),
+        taskId,
+      );
+    }
+    const threshold = opts.eventThreshold;
+    if (delta !== 0 && (threshold === undefined || Math.abs(delta) >= threshold)) {
+      appendEvent(db, {
+        task_id: taskId ?? null,
+        type: "spend_updated",
+        payload: {
+          spend_id: id,
+          model: input.model ?? null,
+          input_tokens: inTok,
+          output_tokens: outTok,
+          delta,
+        },
+      });
     }
   });
 

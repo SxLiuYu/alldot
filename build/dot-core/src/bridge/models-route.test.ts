@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { migrate, openLedger, type LedgerDb } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler } from "./routes.ts";
-import { clearTierCache } from "../dispatch/profile-models.ts";
+import { clearTierCache, DEFAULT_MODEL } from "../dispatch/profile-models.ts";
 
 const TOKEN = "models-route-token-0123456789";
 
@@ -161,6 +161,44 @@ test("/models 没有桥 token 时 401", async () => {
   try {
     const res = await fetch(`${h.url}/models`, { method: "GET" });
     assert.equal(res.status, 401);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D11 / N5：GET 也按清单校验（否则 invalid_tiers 恒空）+ cheap_equals_balanced 可见。
+// ────────────────────────────────────────────────────────────────────────────
+
+test("/models GET 带 cheap_equals_balanced 与清单校验结果", async () => {
+  clearTierCache();
+  const h = await start();
+  try {
+    const r = await call(h, "GET", "/models");
+    assert.equal(r.status, 200);
+    assert.equal(r.json.cheap_equals_balanced, true, "harness 里 cheap 与 balanced 相同");
+    assert.equal(String(r.json.cheap_equals_balanced_note).includes("cheap 与 balanced 相同"), true);
+    assert.deepEqual(r.json.invalid_tiers, [], "清单齐全时没有坏档位");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("/models GET：models.json 里写了清单外的 id → invalid_tiers 点名且档位已回退", async () => {
+  clearTierCache();
+  const h = await start();
+  try {
+    writeFileSync(
+      h.tiersPath,
+      JSON.stringify({ cheap: "deepseek-v4.1-flash", balanced: "deepseek-v4.1-flash", strong: "typo-model" }),
+      "utf8",
+    );
+    clearTierCache();
+    const r = await call(h, "GET", "/models");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.invalid_tiers, ["strong"]);
+    assert.equal(r.json.tiers.strong, DEFAULT_MODEL, "坏 id 在读侧就回退，不原样吐给界面");
+    assert.equal(r.json.tiers.cheap, "deepseek-v4.1-flash");
   } finally {
     await h.cleanup();
   }

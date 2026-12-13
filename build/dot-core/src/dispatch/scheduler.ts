@@ -30,11 +30,16 @@
 
 import {
   claimTask,
+  appendEvent,
   closeOrphanedExecutingApprovals,
+  createTask,
   expireDueApprovals,
+  getApproval,
   getLock,
   getTask,
   listTasks,
+  markApprovalExecuted,
+  markApprovalExecuting,
   parseBlockedOn,
   randomId,
   releaseLock,
@@ -55,6 +60,7 @@ import { AGENT_EXTRACTION_RETRY_MARKER, AGENT_PROPOSAL_RETRY_MARKER } from "../a
 import type { DotCoreConfig } from "../config.ts";
 import type { PluginRuntimeLike, SubagentRuntimeLike, SubagentWaitResultLike } from "../plugin-api.ts";
 import { buildWorkerPrompt } from "./prompt.ts";
+import { checkRootAllowed } from "../hands/files.ts";
 import {
   TIMEOUT_REASON,
   NEEDS_INPUT_PREFIX,
@@ -291,6 +297,8 @@ export class Dispatcher {
       this.sweepOrphanedExecuting();
       this.sweepExpiredApprovals();
       this.sweepResolvedApprovals();
+      // D10：「猜你想要」的建议卡批了以后由这里建任务（intent 单的收口归这里，不归孤儿扫描）。
+      this.sweepApprovedIntents();
       const revived = this.reviveTimeoutPaused();
       const agendaRevived = this.reviveAgendaRetryPaused();
       const proposalRevived = this.reviveProposalRetryPaused();
@@ -569,6 +577,160 @@ export class Dispatcher {
       }
     }
     return resumed;
+  }
+
+  /**
+   * D10：已批准的 intent 单（「猜你想要」的建议卡）在这里建任务。
+   *
+   * 顺序有意（r3 阻断 B2 的修法）：**先 `markApprovalExecuting` 推进到 executing，
+   * 再决定 executed 还是 failed**。`markApprovalExecuted` 的 WHERE 是 `status='executing'`，
+   * 在 approved 上直接调必然返回 false，卡会永久停在 approved 并占住 `uniq_open_approval`
+   * 的 subject_key。确定性任务 id = `task_intent_<审批 id>`，崩溃在 createTask 之后、
+   * markApprovalExecuted 之前时，下一轮按「任务已存在」收口，不重复建。
+   *
+   * 工作区：卡上 `detail.workspace` 优先，否则 `dispatch.default_workspace`；
+   * 都没有、或不在 `checkRootAllowed` 白名单里就不建任务，卡落 failed 并落
+   * `intent_task_rejected` 事件（用户那边没有推送提示，只有事件与日志）。
+   */
+  private sweepApprovedIntents(): string[] {
+    let rows: Array<{ id?: string }> = [];
+    try {
+      rows = this.db
+        .prepare(
+          `SELECT id FROM approvals
+             WHERE kind = 'intent' AND status IN ('approved','executing')
+               AND task_id IS NULL AND executed_at IS NULL
+             LIMIT 20`,
+        )
+        .all() as Array<{ id?: string }>;
+    } catch {
+      return [];
+    }
+    const handled: string[] = [];
+    for (const row of rows) {
+      const id = String(row.id ?? "");
+      if (id === "") continue;
+      try {
+        const outcome = this.sweepOneIntent(id);
+        if (outcome !== null) handled.push(`${id}→${outcome}`);
+      } catch (err) {
+        this.log("warn", `intent 单 ${id} 收口失败（下一轮再试）：${errorMessageOf(err)}`);
+      }
+    }
+    return handled;
+  }
+
+  /** 单张 intent 单的收口；返回处理结果（null = 本轮跳过）。 */
+  private sweepOneIntent(id: string): string | null {
+    let row = getApproval(this.db, id);
+    if (row === null) return null;
+    if (row.status === "approved") {
+      const advanced = markApprovalExecuting(this.db, id);
+      if (!advanced) {
+        // 条件更新没成功：重读分流（并发窗口里仍是 approved 就下一轮再来）。
+        row = getApproval(this.db, id);
+        if (row === null) return null;
+        if (row.status === "executing") {
+          // 别的进程刚推进，继续往下走。
+        } else if (row.status === "approved") {
+          return null;
+        } else {
+          return null;
+        }
+      }
+      row = getApproval(this.db, id);
+      if (row === null) return null;
+    }
+    if (row.status !== "executing") return null;
+
+    const taskId = `task_intent_${id}`;
+    // 3) 任务已经建过（崩溃在 createTask 之后 / 上一轮已建）：直接收口，不重复建。
+    if (getTask(this.db, taskId) !== null) {
+      markApprovalExecuted(this.db, id, true);
+      appendEvent(this.db, {
+        type: "intent_task_already_exists",
+        task_id: taskId,
+        payload: { approval_id: id },
+      });
+      return "already_exists";
+    }
+
+    // 4) 解析卡上的 intent。
+    let detail: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(row.detail_json);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        detail = parsed as Record<string, unknown>;
+      }
+    } catch {
+      detail = {};
+    }
+    const intent = typeof detail["intent"] === "string" ? detail["intent"].trim() : "";
+    if (intent === "") {
+      markApprovalExecuted(this.db, id, false);
+      appendEvent(this.db, {
+        type: "intent_task_rejected",
+        payload: { approval_id: id, reason: "no_intent" },
+      });
+      this.log("warn", `intent 单 ${id} 缺 intent，卡落 failed，不建任务`);
+      return "rejected:no_intent";
+    }
+
+    // 5) 先定工作区（触发器同款：卡上带的优先，其次 dispatch.default_workspace）。
+    const cardWorkspace = typeof detail["workspace"] === "string" ? detail["workspace"].trim() : "";
+    const defaultWorkspace = this.config.dispatch.default_workspace;
+    const ws =
+      cardWorkspace !== ""
+        ? cardWorkspace
+        : typeof defaultWorkspace === "string" && defaultWorkspace.trim() !== ""
+          ? defaultWorkspace.trim()
+          : "";
+    if (ws === "" || checkRootAllowed(ws) !== null) {
+      markApprovalExecuted(this.db, id, false);
+      appendEvent(this.db, {
+        type: "intent_task_rejected",
+        payload: { approval_id: id, reason: "no_workspace" },
+      });
+      this.log("warn", `intent 单 ${id} 没有可用工作区（${ws === "" ? "空" : ws}），不建任务`);
+      return "rejected:no_workspace";
+    }
+
+    // 6) 建任务（确定性 id：重复 INSERT 会抛错，按「已存在」收口）。
+    try {
+      createTask(this.db, {
+        id: taskId,
+        intent,
+        declared: { kind: "suggest", workspace: ws },
+        source: "suggest",
+      });
+    } catch (err) {
+      if (getTask(this.db, taskId) !== null) {
+        markApprovalExecuted(this.db, id, true);
+        appendEvent(this.db, {
+          type: "intent_task_already_exists",
+          task_id: taskId,
+          payload: { approval_id: id },
+        });
+        return "already_exists";
+      }
+      markApprovalExecuted(this.db, id, false);
+      appendEvent(this.db, {
+        type: "intent_task_rejected",
+        payload: { approval_id: id, reason: "create_failed" },
+      });
+      this.log("warn", `intent 单 ${id} 建任务失败：${errorMessageOf(err)}`);
+      return "rejected:create_failed";
+    }
+
+    // 7) 收口 + 事件。
+    markApprovalExecuted(this.db, id, true);
+    appendEvent(this.db, {
+      type: "intent_task_created",
+      task_id: taskId,
+      payload: { approval_id: id },
+    });
+    this.log("info", `intent 单 ${id} 已建任务 ${taskId}`);
+    return "created";
   }
 
   private sweepExpiredApprovals(): string[] {

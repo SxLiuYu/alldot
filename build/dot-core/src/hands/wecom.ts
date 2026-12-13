@@ -509,6 +509,87 @@ export function readMessages(
   }
 }
 
+/** 一条企微消息的结构化结果（D12 待办收集用；非文本消息跳过，照 searchMessages 的口径）。 */
+export interface WecomRawMessage {
+  messageId: string;
+  conversationId: string;
+  conversationName: string;
+  sender: string;
+  isSelf: boolean;
+  /** 秒级时间戳（库里的 send_time）。 */
+  sendTime: number;
+  text: string;
+}
+
+/**
+ * 结构化读最近消息（D12）：按会话最近活跃排序取前 N 个（默认 10），每个会话取窗口内最近
+ * limit 条（默认 40），非文本消息跳过。复用同文件的只读打开、extractText、wecomTypeLabel、
+ * userNameMap、isSelf——所以只能加在这个文件里（这些辅助都是模块私有）。
+ * 解密库不在返回空数组（调用方按 not_configured 处理，与工具「库不在不挂」同口径）。
+ */
+export function readRecentMessages(
+  paths: WecomPaths,
+  opts: {
+    /** 秒级时间戳。 */
+    since?: number;
+    until?: number;
+    /** 每会话条数上限，默认 40。 */
+    limit?: number;
+    /** 取最近几个会话，默认 10。 */
+    conversations?: number;
+    /** 会话 id → 显示名；不传用 session.db 里的名字。 */
+    names?: Map<string, string>;
+  } = {},
+): WecomRawMessage[] {
+  if (!exists(paths.dbPath)) return [];
+  const convs = listConversations(paths).slice(0, Math.max(1, opts.conversations ?? 10));
+  const perConv = Math.max(1, Math.min(1000, opts.limit ?? 40));
+  const out: WecomRawMessage[] = [];
+  const db = openReadOnly(paths.dbPath);
+  try {
+    for (const conv of convs) {
+      const cond = ["conversation_id = ?"];
+      const args: Array<string | number> = [conv.id];
+      if (opts.since !== undefined) {
+        cond.push("send_time >= ?");
+        args.push(opts.since);
+      }
+      if (opts.until !== undefined) {
+        cond.push("send_time <= ?");
+        args.push(opts.until);
+      }
+      const sql =
+        "SELECT message_id, CAST(sender_id AS TEXT) AS sender_id, conversation_id, content_type, send_time, content " +
+        `FROM message_table WHERE ${cond.join(" AND ")} ORDER BY message_id DESC LIMIT ?`;
+      args.push(perConv);
+      const rows = db.prepare(sql).all(...args) as unknown as RawMessage[];
+      rows.reverse();
+      const names = userNameMap(paths, rows.map((r) => String(r.sender_id ?? "")));
+      const convName = opts.names?.get(conv.id) ?? (conv.name === "" ? conv.id : conv.name);
+      for (const r of rows) {
+        const label = wecomTypeLabel(Number(r.content_type));
+        if (label !== null) continue;
+        const text = extractText(r.content);
+        if (text === "") continue;
+        const senderId = String(r.sender_id ?? "");
+        const self = isSelf(senderId);
+        out.push({
+          messageId: String(r.message_id),
+          conversationId: r.conversation_id,
+          conversationName: convName,
+          sender: self ? "我" : names.get(senderId) ?? `用户${senderId.slice(-6)}`,
+          isSelf: self,
+          sendTime: Number(r.send_time),
+          text,
+        });
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return out;
+}
+
 export interface SearchHit {
   conversationId: string;
   conversationName: string;

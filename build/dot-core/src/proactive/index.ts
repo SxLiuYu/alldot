@@ -27,6 +27,16 @@ export type TriggerType = "file_change" | "schedule" | "web_change" | "email";
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
 
+/** schedule 触发器的最短间隔（分钟）。2026-12-08 真机烧过 37 万 token：一条触发器
+ *  的 everyMinutes 被填成 1，每分钟派一个带预算的主动任务没人发现。add() 和
+ *  checkCondition() 两处都收口（磁盘上已有的小值不用改文件，跑起来自然被钳住）。 */
+export const MIN_SCHEDULE_INTERVAL_MINUTES = 10;
+
+function clampScheduleMinutes(raw: number | undefined): number | undefined {
+  if (raw === undefined || !Number.isFinite(raw)) return raw;
+  return Math.max(MIN_SCHEDULE_INTERVAL_MINUTES, Math.floor(raw));
+}
+
 export interface Trigger {
   id: string;
   /** 触发器名称。 */
@@ -118,7 +128,18 @@ export interface ProactiveMonitorOptions {
   onSourceEvent?: (event: SourceEventInput) => Promise<void>;
   /** web_change 归一化时忽略的选择器。 */
   webIgnoreSelectors?: string[];
+  /**
+   * 「猜你想要」（D10）：每轮触发器检查之后再跑一次建议（共享同一把 ticking 互斥）。
+   * 只做本地规则，外层有 SUGGEST_TICK_TIMEOUT_MS 硬超时；失败/超时只记日志，不影响触发器。
+   * 不传 = 不跑（今天的行为）。
+   */
+  onSuggestTick?: () => Promise<void>;
+  /** 主动监控的日志出口（目前只给 onSuggestTick 的超时/失败用）。 */
+  log?: (line: string) => void;
 }
+
+/** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
+export const SUGGEST_TICK_TIMEOUT_MS = 5_000;
 
 export interface EmailSeen {
   uid: string;
@@ -173,6 +194,8 @@ export class ProactiveMonitor {
   private readonly fetchEmailBody?: (uid: string) => Promise<string>;
   private readonly webIgnoreSelectors: string[];
   private readonly onSourceEvent?: (event: SourceEventInput) => Promise<void>;
+  private readonly onSuggestTick?: () => Promise<void>;
+  private readonly log: (line: string) => void;
   /** 一轮巡检没跑完时不重入，避免共享邮件列表和重复派发。 */
   private ticking = false;
 
@@ -189,6 +212,8 @@ export class ProactiveMonitor {
     this.fetchEmailBody = opts.fetchEmailBody;
     this.webIgnoreSelectors = opts.webIgnoreSelectors ?? [];
     this.onSourceEvent = opts.onSourceEvent;
+    this.onSuggestTick = opts.onSuggestTick;
+    this.log = opts.log ?? (() => {});
     this.load();
   }
 
@@ -210,6 +235,10 @@ export class ProactiveMonitor {
   add(trigger: Omit<Trigger, "id" | "created_at">): Trigger {
     const t: Trigger = {
       ...trigger,
+      // 最短间隔护栏：schedule 的 everyMinutes 低于 10 分钟一律抬到 10。
+      ...(trigger.type === "schedule" && trigger.condition?.everyMinutes !== undefined
+        ? { condition: { ...trigger.condition, everyMinutes: clampScheduleMinutes(trigger.condition.everyMinutes) } }
+        : {}),
       id: `trg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       created_at: new Date().toISOString(),
     };
@@ -266,8 +295,32 @@ export class ProactiveMonitor {
       // 把人工修改顶掉（真机 12:49 触发时把巡检模板改回了旧版）。
       this.load();
       await this.tickEnabledTriggers();
+      // D10：触发器检查之后再跑「猜你想要」。失败/超时只记日志，不影响同一轮触发器。
+      await this.runSuggestTick();
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /** 「猜你想要」一轮，带硬超时：本地规则也不该把 60s 轮询拖住。 */
+  private async runSuggestTick(): Promise<void> {
+    const fn = this.onSuggestTick;
+    if (fn === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            this.log(`猜你想要超过 ${SUGGEST_TICK_TIMEOUT_MS}ms 没跑完，本轮跳过（不影响触发器）`);
+            resolve();
+          }, SUGGEST_TICK_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (err) {
+      this.log(`猜你想要失败（不影响触发器）：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -354,9 +407,12 @@ export class ProactiveMonitor {
       case "schedule": {
         const mins = trigger.condition.everyMinutes;
         if (!mins || mins <= 0) return noTrigger;
+        // 护栏：磁盘上已有的老触发器可能带 1 分钟这类值（烧过 37 万 token 的那次），
+        // 检查时钳到下限，不用改文件。
+        const effective = Math.max(MIN_SCHEDULE_INTERVAL_MINUTES, Math.floor(mins));
         if (!trigger.lastFired) return fired();
         const elapsed = (Date.now() - new Date(trigger.lastFired).getTime()) / 60000;
-        return elapsed >= mins ? fired() : noTrigger;
+        return elapsed >= effective ? fired() : noTrigger;
       }
 
       case "web_change": {

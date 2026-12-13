@@ -40,6 +40,23 @@ function resolveFromScript(id) {
 const SCAN_DIRS = ["build/dot-core", "build/dot-bridge", "build/tools", "build/_canary"];
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "out"]);
 
+/**
+ * 测试文件的并发上限（默认 8；`DOT_TEST_CONCURRENCY=0` 表示用 Node 默认）。
+ *
+ * 为什么不用 Node 默认：多核机器上 Node 按 availableParallelism()-1 并发跑测试文件
+ * （本机 64 核 → 一次起 63 个 node 子进程）。并发一高，一批**墙钟断言**的用例就会
+ * 偶发压线，挂点都是起子进程/等端口的用例（process-adapter 的 3 秒、entry 的 15 秒
+ * listening、zcode 探针的 8 秒、kill -9 的检查点、push 启动登记的 0ms/10ms 竞速），
+ * 与功能无关。实测同一份代码：并发 63 时多次全量各挂 1~5 条且挂点每次不同；
+ * 并发 8 时 1835 条全绿，耗时与默认并发相同（约 140s，长用例本来就串行占大头）。
+ */
+function resolveTestConcurrency(raw) {
+  if (raw === "0") return null; // 显式要 Node 默认（排障用）
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  return 8;
+}
+
 function parseArgv(argv) {
   const out = { only: "", tsc: false, list: false, summaryOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
@@ -157,7 +174,15 @@ function main() {
 
   console.log(`跑 ${files.length} 个测试文件${args.only ? `（--only ${args.only}）` : ""}`);
   const testTmpRoot = mkdtempSync(join(tmpdir(), "alldot-run-tests-"));
-  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...files], {
+  // 并发上限见 resolveTestConcurrency 的注释：默认 8，避免 63 路并发把墙钟断言压线。
+  const concurrency = resolveTestConcurrency(process.env.DOT_TEST_CONCURRENCY);
+  const testArgs = [
+    "--test",
+    "--test-reporter=tap",
+    ...(concurrency === null ? [] : [`--test-concurrency=${concurrency}`]),
+    ...files,
+  ];
+  const r = spawnSync(process.execPath, testArgs, {
     cwd: ROOT,
     env: {
       ...process.env,

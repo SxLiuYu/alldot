@@ -25,6 +25,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -65,15 +66,37 @@ interface TierCacheEntry {
   mtimeMs: number;
   readAt: number;
   tiers: TierMap;
+  /** 清单里没有、已回退出厂值的档位（缓存命中也要带，不然 invalid 会按另一份清单算）。 */
+  invalid: string[];
+  /** 档位 → 回退前的坏值（事件 payload 用；不对外暴露）。 */
+  invalidValues: Record<string, string>;
 }
 
 const cache = new Map<string, TierCacheEntry>();
+/** allbot.json 可选模型清单的 20 秒缓存（键 = 路径，带 mtime）。 */
+const availableCache = new Map<string, { mtimeMs: number; readAt: number; ids: string[] }>();
 
 export interface ReadTierResult {
   tiers: TierMap;
   /** "file" = 读到并合并过文件；"default" = 文件不存在或坏掉，用的出厂值。 */
   source: "file" | "default";
   path: string;
+  /** 清单里没有、已回退出厂值的档位；不校验（或没文件）时恒为空数组。 */
+  invalid: string[];
+}
+
+export interface ReadTierMapOptions {
+  path?: string;
+  dotDir?: string;
+  now?: number;
+  cacheMs?: number;
+  /**
+   * 可选模型清单：不传 = 不校验（原行为）；"auto" = 按 allbotPath 自己读清单；
+   * 显式集合 = 按它校验。清单为空时不校验（读失败不能把三档全判成错）。
+   */
+  availableIds?: ReadonlySet<string> | readonly string[] | "auto";
+  /** "auto" 模式读哪份 allbot.json；默认 ~/.allbot/allbot.json。 */
+  allbotPath?: string;
 }
 
 function statMtime(path: string): number {
@@ -94,28 +117,163 @@ function mergeTierMap(base: TierMap, raw: unknown): TierMap {
   return base;
 }
 
-export function readTierMap(
-  opts: { path?: string; dotDir?: string; now?: number; cacheMs?: number } = {},
-): ReadTierResult {
+function defaultAllbotPath(): string {
+  return join(homedir(), ".allbot", "allbot.json");
+}
+
+/** 解析要校验的模型 id 集合；返回 undefined = 不校验。 */
+function availableIdsFor(opts: ReadTierMapOptions, now: number, cacheMs: number): Set<string> | undefined {
+  const raw = opts.availableIds;
+  if (raw === undefined) return undefined;
+  if (raw !== "auto") {
+    const set = raw instanceof Set ? new Set(raw) : new Set(raw);
+    return set.size === 0 ? undefined : set;
+  }
+  const path = opts.allbotPath ?? defaultAllbotPath();
+  const mtimeMs = statMtime(path);
+  const cached = availableCache.get(path);
+  if (cached !== undefined && now - cached.readAt < cacheMs && mtimeMs === cached.mtimeMs) {
+    return cached.ids.length === 0 ? undefined : new Set(cached.ids);
+  }
+  const ids = readAvailableModels(path).models.map((m) => m.id);
+  availableCache.set(path, { mtimeMs, readAt: now, ids });
+  return ids.length === 0 ? undefined : new Set(ids);
+}
+
+/** 缓存键里的清单指纹：路由（显式集合）与工人（"auto"）不能共用同一份缓存条目。 */
+function idsKeyOf(ids: Set<string> | undefined): string {
+  if (ids === undefined) return "none";
+  return createHash("sha256").update([...ids].sort().join("\n"), "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * 选一个「明确可用」的回退 id（CODE-03/L1）：优先用调用方给的 fallback，其次 DEFAULT_MODEL；
+ * 两者都不在清单里时取清单里排序第一个（确定性），保证回退结果一定在可用清单内。
+ * 清单不可用（undefined）时无从校验，原样返回 preferred（与改造前一致）。
+ */
+function safeFallbackId(ids: Set<string> | undefined, preferred: string): string {
+  if (ids === undefined || ids.has(preferred)) return preferred;
+  if (ids.has(DEFAULT_MODEL)) return DEFAULT_MODEL;
+  const sorted = [...ids].sort();
+  return sorted[0] ?? preferred;
+}
+
+/**
+ * 清单里没有的档位回退成**清单内明确可用**的值，并记下档位名与坏值。
+ * 不退回「该档自己的出厂值」：strong 的出厂值 mimo 未必在当前清单里，退回它可能再哑一次。
+ * fallback 自己也要校验（L1）：fallback 不在清单时选清单里的可用项，不能把另一个清单外 id 说成安全回退。
+ */
+function applyAvailability(
+  tiers: TierMap,
+  ids: Set<string> | undefined,
+  fallback: string,
+): { invalid: string[]; invalidValues: Record<string, string> } {
+  if (ids === undefined) return { invalid: [], invalidValues: {} };
+  const safe = safeFallbackId(ids, fallback);
+  const invalid: string[] = [];
+  const invalidValues: Record<string, string> = {};
+  for (const name of TIER_NAMES) {
+    if (!ids.has(tiers[name])) {
+      invalid.push(name);
+      invalidValues[name] = tiers[name];
+      tiers[name] = safe;
+    }
+  }
+  return { invalid, invalidValues };
+}
+
+interface TierReadInternal extends ReadTierResult {
+  invalidValues: Record<string, string>;
+  /** 本次校验用的可用清单（undefined = 不校验）；非法 profile 名回退时也要用它自校验。 */
+  available: Set<string> | undefined;
+}
+
+function readTierMapInternal(opts: ReadTierMapOptions, fallback: string = DEFAULT_MODEL): TierReadInternal {
   const path = tiersPath(opts);
   const now = opts.now ?? Date.now();
   const cacheMs = opts.cacheMs ?? CACHE_MS;
+  const ids = availableIdsFor(opts, now, cacheMs);
+  const cacheKey = `${path}|${idsKeyOf(ids)}|${fallback}`;
   const mtimeMs = statMtime(path);
-  const cached = cache.get(path);
+  const cached = cache.get(cacheKey);
   if (cached !== undefined && now - cached.readAt < cacheMs && mtimeMs === cached.mtimeMs) {
-    return { tiers: { ...cached.tiers }, source: "file", path };
+    return {
+      tiers: { ...cached.tiers },
+      source: "file",
+      path,
+      invalid: [...cached.invalid],
+      invalidValues: { ...cached.invalidValues },
+      available: ids,
+    };
   }
   if (mtimeMs === 0) {
-    return { tiers: defaultTierMap(), source: "default", path };
+    // 文件不存在（CODE-03/L1）：出厂值也要过一遍清单校验——默认 strong（mimo）未必在当前清单里。
+    const tiers = defaultTierMap();
+    const { invalid, invalidValues } = applyAvailability(tiers, ids, fallback);
+    return { tiers, source: "default", path, invalid, invalidValues, available: ids };
   }
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
     const tiers = mergeTierMap(defaultTierMap(), raw);
-    cache.set(path, { mtimeMs, readAt: now, tiers });
-    return { tiers: { ...tiers }, source: "file", path };
+    const { invalid, invalidValues } = applyAvailability(tiers, ids, fallback);
+    cache.set(cacheKey, { mtimeMs, readAt: now, tiers, invalid, invalidValues });
+    return { tiers: { ...tiers }, source: "file", path, invalid, invalidValues, available: ids };
   } catch {
-    return { tiers: defaultTierMap(), source: "default", path };
+    // JSON 坏掉/读失败同样回出厂值，但**也要过清单校验**（CODE-03/L1），不能绕过。
+    const tiers = defaultTierMap();
+    const { invalid, invalidValues } = applyAvailability(tiers, ids, fallback);
+    return { tiers, source: "default", path, invalid, invalidValues, available: ids };
   }
+}
+
+export function readTierMap(opts: ReadTierMapOptions = {}): ReadTierResult {
+  const r = readTierMapInternal(opts);
+  return { tiers: r.tiers, source: r.source, path: r.path, invalid: r.invalid };
+}
+
+export interface ResolveProfileModelOptions {
+  fallback?: string;
+  path?: string;
+  dotDir?: string;
+  /** 同 readTierMap：不传不校验 / "auto" 自己读清单 / 显式集合。 */
+  availableIds?: ReadonlySet<string> | readonly string[] | "auto";
+  allbotPath?: string;
+}
+
+export interface ResolveTierResult {
+  model: string;
+  /** 解析到的档位名；profile 不是三档之一时为 null。 */
+  tier: TierName | null;
+  /** "injected" 只在工人注入 complete 时用；这里只会是 file/default。 */
+  source: "injected" | "file" | "default";
+  /** 清单里没有、已回退出厂值的档位（工人侧据此记 profile_model_fallback）。 */
+  invalid: string[];
+  /** 档位 → 回退前的坏值（事件 payload 用）。 */
+  invalidValues: Record<string, string>;
+}
+
+/**
+ * 给工人用：按档位挑模型，同时把「为什么回退」带出来（invalid / invalidValues）。
+ * 实际执行路径（modelFor → completeFor → 池客户端的 body.model）也走这一条，
+ * 所以坏 id 在真正发请求前就被换回出厂值，不会把工人搞哑。
+ * 默认不传 availableIds → 行为与改造前一致（向后兼容）。
+ */
+export function resolveProfileModelDetailed(
+  profile: string | null | undefined,
+  opts: ResolveProfileModelOptions = {},
+): ResolveTierResult {
+  const name = profile ?? "balanced";
+  const read = readTierMapInternal(opts, opts.fallback ?? DEFAULT_MODEL);
+  const tier = isTierName(name) ? name : null;
+  const picked = tier === null ? undefined : read.tiers[tier];
+  // 非法 profile 名回退时，fallback 自己也要过可用清单（L1），不能落回另一个清单外 id。
+  return {
+    model: picked ?? safeFallbackId(read.available, opts.fallback ?? DEFAULT_MODEL),
+    tier,
+    source: read.source,
+    invalid: read.invalid,
+    invalidValues: read.invalidValues,
+  };
 }
 
 /**
@@ -124,12 +282,9 @@ export function readTierMap(
  */
 export function resolveProfileModel(
   profile: string | null | undefined,
-  opts: { fallback?: string; path?: string; dotDir?: string } = {},
+  opts: ResolveProfileModelOptions = {},
 ): string {
-  const name = profile ?? "balanced";
-  const { tiers } = readTierMap({ path: opts.path, dotDir: opts.dotDir });
-  const picked = isTierName(name) ? tiers[name] : undefined;
-  return picked ?? opts.fallback ?? DEFAULT_MODEL;
+  return resolveProfileModelDetailed(profile, opts).model;
 }
 
 export interface AvailableModel {
@@ -326,4 +481,5 @@ export function rollbackTierMap(opts: { path?: string; dotDir?: string } = {}): 
 /** 仅测试用：清掉读缓存，避免用例之间串。 */
 export function clearTierCache(): void {
   cache.clear();
+  availableCache.clear();
 }

@@ -18,7 +18,7 @@ import {
   type PushEvent,
   type PushSend,
 } from "./push.ts";
-import { appendEvent, createApproval, migrate } from "../ledger/index.ts";
+import { appendEvent, createApproval, createMilestone, migrate, updateMilestone } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 
 /** 假时钟：startPushLoop 只能通过注入的 now() 感知时间。 */
@@ -436,18 +436,15 @@ test("pickPushEvents：结论全是催写应答段时退回最长的一条（信
   }
 });
 
-test("pickPushEvents：结果正文按字数给——短结论/清单全文照发，超 300 字才在句界截断补「…」（2026-12-11）", () => {
+test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单条长度时分段且首尾都在", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
-    // ① 短结论：全文照发，不掐句数、不补省略号。
     const short = createTask(t.db, { intent: "归档", state: "done" });
     setTimestamps(t.db, short, isoAgo(600_000), isoAgo(300_000));
     const shortText = "已存到 12月待办-20261211.md";
     appendEvent(t.db, { task_id: short, type: "worker_conclusion", payload: { text: shortText } });
 
-    // ② 中等清单结论（100-300 字，含「今天必须处理的三件事」条目）：全文照发。
-    //    用户 12-11 实测样例：两句制把这份清单掐掉了，那正是他要的内容。
     const mid = createTask(t.db, { intent: "整理本月清单", state: "done" });
     setTimestamps(t.db, mid, isoAgo(600_000), isoAgo(300_000));
     const midText =
@@ -455,16 +452,20 @@ test("pickPushEvents：结果正文按字数给——短结论/清单全文照�
       "今天必须处理的三件事：一、找张三确认合同（今天下班前）；二、给李四回邮件并附上报价单；三、把周报提交到系统里。";
     appendEvent(t.db, { task_id: mid, type: "worker_conclusion", payload: { text: midText } });
 
-    // ③ 超长清单（远超 300 字的正文预算）：收在句界/条目边界补「…」，不切半条（2026-12-09）。
-    //    每条 15 字 + 换行，条目边界与 300 硬切点不对齐，硬切会切在半条里，按边界切才对。
+    // 约 700 字，复现本次被 PUSH_BODY=300 截断的清单形态：最后一条和截止时间必须完整出现。
     const over = createTask(t.db, { intent: "列清单", state: "done" });
     setTimestamps(t.db, over, isoAgo(600_000), isoAgo(300_000));
     const item = (n: number): string => `${String(n).padStart(2, "0")}. 邮件标题｜发件人${String(n).padStart(2, "0")}\n`;
-    const long = "已读完，清单如下。\n" + Array.from({ length: 30 }, (_, k) => item(k + 1)).join("");
+    const long = ("已读完，清单如下。\n" + Array.from({ length: 30 }, (_, k) => item(k + 1)).join("") + "30. 述职材料截止时间：今天 18:00。").trim();
     appendEvent(t.db, { task_id: over, type: "worker_conclusion", payload: { text: long } });
 
+    // 真正超过单条分段长度时必须拆成多条；去掉每条序号包装后应能逐字拼回正文。
+    const massive = createTask(t.db, { intent: "列超长清单", state: "done" });
+    setTimestamps(t.db, massive, isoAgo(600_000), isoAgo(300_000));
+    const massiveText = ("已读完，完整清单如下。\n" + Array.from({ length: 200 }, (_, k) => item(k + 1)).join("") + "最后一行：全部结束。").trim();
+    appendEvent(t.db, { task_id: massive, type: "worker_conclusion", payload: { text: massiveText } });
+
     const out = pickPushEvents(t.path, FIXED_NOW);
-    // 正文没有「结论：」前缀（2026-12-11 说人话），截断检查直接看 TAG 之后的正文。
     const bodyOf = (id: string): string => {
       const hit = out.find((e) => e.key === `result:${id}`);
       assert.ok(hit, `任务 ${id} 要进候选`);
@@ -472,13 +473,23 @@ test("pickPushEvents：结果正文按字数给——短结论/清单全文照�
     };
 
     assert.equal(bodyOf(short), shortText, "短结论全文照发");
-    assert.ok(midText.length > 100 && midText.length <= 300, `中等样例该落在 100-300 字：${midText.length}`);
-    assert.equal(bodyOf(mid), midText, "中等清单结论全文照发，「今天必须处理的三件事」不许被句数掐掉");
+    assert.equal(bodyOf(mid), midText, "中等清单全文照发，不掐句数");
+    assert.ok(long.length > 300, `回归样例必须超过旧的 300 字限制：${long.length}`);
+    assert.equal(bodyOf(over), long, "超过 300 字仍须逐字完整，不许补省略号");
+    assert.match(bodyOf(over), /述职材料截止时间：今天 18:00。$/);
+    assert.equal(bodyOf(over).endsWith("…"), false);
 
-    const overBody = bodyOf(over);
-    assert.ok(overBody.length <= 301, `截断后不该超过预算太多：${overBody.length}`);
-    assert.equal(overBody.endsWith("…"), true, "超长结论要补「…」");
-    assert.match(overBody, /发件人\d\d…$/, "截断点要落在条目末尾（发件人NN…），不能切在条目中间");
+    const parts = out.filter((e) => e.key.startsWith(`result:${massive}:part:`));
+    assert.ok(parts.length > 1, `超过单条长度要分多条，实际 ${parts.length}`);
+    assert.deepEqual(parts.map((e) => e.key), parts.map((_, i) => `result:${massive}:part:${i + 1}`));
+    const rebuilt = parts.map((e, i) => {
+      const prefix = `【alldot】（${i + 1}/${parts.length} 段）\n`;
+      assert.ok(e.text.startsWith(prefix), `每段都要有连续序号：${e.key}`);
+      return e.text.slice(prefix.length);
+    }).join("");
+    assert.equal(rebuilt, massiveText, "分段只能改消息包装，不能删任何正文");
+    assert.match(parts[parts.length - 1]?.text ?? "", /最后一行：全部结束。$/);
+    assert.equal(parts.some((e) => e.text.includes("…")), false, "分段后不许用省略号代替内容");
   } finally {
     t.cleanup();
   }
@@ -536,6 +547,10 @@ test("startPushLoop：启动只登记不发；同一 key 失败后不会每个 t
     calls++;
     return { ok: false, detail: "暂时发不出去" };
   };
+  // 启动 tick(false) 在 startPushLoop 返回前就同步跑完了（announce=false 路径里没有 await），
+  // 所以事件必须在启动前放好：启动后立刻断言 calls===0 是确定的，
+  // 不用 setTimeout(0) 跟 10ms 的轮询抢时间（2026-12-12 实测：0ms 定时器被压到 10ms 之后就会误判）。
+  src.set([ev(1)]);
   const stop = startPushLoop({
     ledgerPath: join(dir, "unused.db"),
     sender,
@@ -547,8 +562,6 @@ test("startPushLoop：启动只登记不发；同一 key 失败后不会每个 t
     pickEvents: src.pick,
   });
   try {
-    src.set([ev(1)]); // 启动时没这个事件，只有运行中才出现
-    await new Promise((r) => setTimeout(r, 0)); // 启动 tick(false) 只登记，不该发
     assert.equal(calls, 0, "启动只登记，不许发送");
 
     await oneTick();
@@ -813,7 +826,10 @@ test("pickPushEvents：运行 6 分钟的顶层任务产出 progress，文案含
     assert.ok(p, "运行 6 分钟的任务要产出 progress");
     assert.equal(p.key, `progress:${id}:${bucketOf(FIXED_NOW)}`);
     assert.match(p.text, /整理季度报表/);
-    assert.match(p.text, /第 3\/3 步/);
+    // D6：分母去掉，改「已落账 N 步」+「最近一步：<状态>」。
+    assert.match(p.text, /已落账 3 步/);
+    assert.match(p.text, /最近一步：进行中/);
+    assert.equal(/第 \d+\/\d+ 步/.test(p.text), false, "不再出现 x/y 步");
     assert.match(p.text, /1500 token/);
     assert.match(p.text, /已跑 6 分钟/);
   } finally {
@@ -903,6 +919,96 @@ test("pickPushEvents：还没落一步的长任务不显示步数字样、不出
     assert.equal(/步/.test(p.text), false, `0 步任务不该出现步数字样：${p.text}`);
     assert.match(p.text, /已花 1000 token/);
     assert.match(p.text, /已跑 6 分钟/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D6 / AC5：进度口径 = 已落账 N 步 + 最近一步（中文状态）+ 里程碑 k/n（clamp）。
+// ────────────────────────────────────────────────────────────────────────────
+
+test("D6：最近一步带工具名与中文状态，不印英文状态词", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "查邮箱并汇总", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    addStep(t.db, id, 2, "failed");
+    t.db.prepare("UPDATE steps SET tool = ? WHERE id = ?").run("query_email", `step_${id}_2`);
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p);
+    assert.match(p.text, /已落账 2 步/);
+    assert.match(p.text, /最近一步：query_email（失败）/);
+    assert.equal(
+      /succeeded|failed|interrupted|skipped|rolled_back|pending|started/.test(p.text),
+      false,
+      `不许印英文状态：${p.text}`,
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D6：有里程碑时追加「里程碑 k/n：标题」，k = 已完成 + 1", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "三段式长任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    const m1 = createMilestone(t.db, { task_id: id, seq: 1, title: "收集", done_when: "收集完" });
+    createMilestone(t.db, { task_id: id, seq: 2, title: "整理", done_when: "整理完" });
+    createMilestone(t.db, { task_id: id, seq: 3, title: "交付", done_when: "交付完" });
+    updateMilestone(t.db, m1.id, { state: "done" });
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p);
+    assert.match(p.text, /里程碑 2\/3：整理/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D6：里程碑全部完成时 k 被 clamp 到 n", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "全部收尾的长任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    const m1 = createMilestone(t.db, { task_id: id, seq: 1, title: "收集", done_when: "ok" });
+    const m2 = createMilestone(t.db, { task_id: id, seq: 2, title: "整理", done_when: "ok" });
+    updateMilestone(t.db, m1.id, { state: "done" });
+    updateMilestone(t.db, m2.id, { state: "done" });
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p);
+    assert.match(p.text, /里程碑 2\/2：整理/);
+    assert.equal(/里程碑 3\/2/.test(p.text), false, "不能出现 k > n");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D6：skipped 的里程碑不算完成（k 不跳过它）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "有跳过的长任务", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    const m1 = createMilestone(t.db, { task_id: id, seq: 1, title: "第一步", done_when: "ok" });
+    const m2 = createMilestone(t.db, { task_id: id, seq: 2, title: "第二步", done_when: "ok" });
+    createMilestone(t.db, { task_id: id, seq: 3, title: "第三步", done_when: "ok" });
+    updateMilestone(t.db, m1.id, { state: "done" });
+    updateMilestone(t.db, m2.id, { state: "skipped" });
+
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p);
+    assert.match(p.text, /里程碑 2\/3：第二步/, "跳过的不算完成，k 停在第二步");
   } finally {
     t.cleanup();
   }
@@ -1101,6 +1207,447 @@ test("pickPushEvents：终态结论缩水成【无新增】，前序结论有新
     assert.ok(hit, `前序结论有新增，终态不许按空轮静默：${JSON.stringify(out.map((e) => e.key))}`);
     assert.match(hit.text, /范久霜/);
     assert.equal(/【无新增】/.test(hit.text), false, "缩水的终态结论不该顶掉新增清单");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── D5d：父任务已终态时补推子任务结论 ──────────────────────────────────────
+/** 造一条 delegate 子任务：parent_id 指向父任务，时间戳由调用方给。 */
+function addChild(
+  db: ReturnType<typeof makeTempDb>["db"],
+  parentId: string,
+  intent: string,
+  state: "done" | "failed" | "running",
+  createdAgoMs: number,
+  updatedAgoMs: number,
+): string {
+  const child = createTask(db, { intent, state, source: "delegate" });
+  db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parentId, child);
+  setTimestamps(db, child, isoAgo(createdAgoMs), isoAgo(updatedAgoMs));
+  return child;
+}
+
+const childKeys = (out: PushEvent[]): string[] =>
+  out.filter((e) => e.key.startsWith("result:child:")).map((e) => e.key);
+
+test("D5d：父终态且子晚于父完成 → 补推一条（key 独立）；不传 opts 保持今天的行为", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const child = addChild(t.db, parent, "子任务：查接口定义", "done", 550_000, 300_000);
+    appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "接口定义在 src/a.ts" } });
+
+    // 不传 opts：与今天一致，子任务一律不推。
+    assert.deepEqual(childKeys(pickPushEvents(t.path, FIXED_NOW)), [], "未传 opts 时不推子结果");
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const key = `result:child:${child}`;
+    const hit = out.find((e) => e.key === key);
+    assert.ok(hit, `父终态后子结果要补推：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(hit!.text, new RegExp(`父任务 ${parent} 的子任务`));
+    assert.match(hit!.text, /接口定义在 src\/a\.ts/, "正文是子任务的结论");
+    assert.ok(!out.some((e) => e.key === `result:${child}`), "key 与父任务的 result: 前缀不撞");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D5d：父账本里已有该子任务的合并标记（对话里收到过通知）→ 不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const child = addChild(t.db, parent, "子任务：查完", "done", 550_000, 300_000);
+    appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "查完了" } });
+    // 收工 tail / 对话注入两处都会写这条标记，两处都算「父已经收到过」。
+    appendEvent(t.db, {
+      task_id: parent,
+      type: "local_subagent_completed",
+      payload: { child_task_id: child, status: "completed" },
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    assert.deepEqual(childKeys(out), [], "有合并标记就不许重复推");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D5d：父还在跑 → 不推子结果", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "running" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(120_000));
+    const child = addChild(t.db, parent, "子任务：先做完了", "done", 550_000, 300_000);
+    appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "做完了" } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    assert.deepEqual(childKeys(out), [], "父任务还在跑，子结果不推");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D5d：同一父 5 个子任务 → 最多推 3 条（默认上限，新的优先）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const children: Array<{ id: string; updatedAgo: number }> = [];
+    for (let i = 0; i < 5; i++) {
+      const updatedAgo = 400_000 - i * 30_000; // 第 0 个最新
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, updatedAgo);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+      children.push({ id, updatedAgo });
+    }
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const keys = childKeys(out);
+    assert.equal(keys.length, 3, `每父默认最多 3 条：${JSON.stringify(keys)}`);
+    // 新的优先：updated_at 最近的 3 个
+    const expected = children.slice().sort((a, b) => a.updatedAgo - b.updatedAgo).slice(0, 3).map((c) => `result:child:${c.id}`);
+    assert.deepEqual(keys.slice().sort(), expected.slice().sort());
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("L5：每父限额只数未推送的子结果——第一轮 3 条，第二轮轮到余下 2 条", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const all: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 30_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+      all.push(`result:child:${id}`);
+    }
+    const sentKeys = new Set<string>();
+    const first = childKeys(
+      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+        childResultWhenParentDone: true,
+        isSent: (k) => sentKeys.has(k),
+      }),
+    );
+    assert.equal(first.length, 3, `第一轮只推最新 3 条：${JSON.stringify(first)}`);
+    for (const k of first) sentKeys.add(k);
+    const second = childKeys(
+      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+        childResultWhenParentDone: true,
+        isSent: (k) => sentKeys.has(k),
+      }),
+    );
+    assert.equal(second.length, 2, `第二轮轮到余下 2 条：${JSON.stringify(second)}`);
+    assert.deepEqual([...first, ...second].sort(), all.slice().sort(), "5 条最终都能推到，没有永久挨饿");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("startPushLoop：子结果限额不会让余下的永久挨饿（3 条后补推余下 2 条）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-l5-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const sent: string[] = [];
+  const sender: PushSend = async (text) => {
+    sent.push(text);
+    return { ok: true, detail: "已发" };
+  };
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+      pickOptions: { childResultWhenParentDone: true },
+    });
+    try {
+      await oneTick(); // 启动登记：此时还没有子任务
+      for (let i = 0; i < 5; i++) {
+        const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 30_000);
+        appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(sent.length, 5, `5 条子结果都要推到：${sent.length}`);
+      for (let i = 0; i < 5; i++) {
+        assert.equal(sent.filter((x) => x.includes(`结论 ${i}`)).length, 1, `结论 ${i} 只推一次`);
+      }
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2-L5 startPushLoop：长子结果 part1 成功、part2 失败一次 → 下一轮只补 part2", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-part-retry-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const sentTexts: string[] = [];
+  let part2Failures = 0;
+  const sender: PushSend = async (text) => {
+    sentTexts.push(text);
+    if (/（2\/\d+ 段）/.test(text) && part2Failures === 0) {
+      part2Failures += 1;
+      return { ok: false, detail: "模拟第二段失败" };
+    }
+    return { ok: true, detail: "已发" };
+  };
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      retryDelaysSec: [1],
+      log: () => {},
+      now: clock.now,
+      pickOptions: { childResultWhenParentDone: true },
+    });
+    try {
+      await oneTick(); // 启动登记
+      const child = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
+      appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
+      await new Promise((r) => setTimeout(r, 150));
+      const firstRound = [...sentTexts];
+      assert.ok(firstRound.some((x) => /（1\/\d+ 段）/.test(x)), "part1 要发");
+      assert.ok(firstRound.some((x) => /（2\/\d+ 段）/.test(x)), "part2 首轮要尝试");
+      assert.ok(firstRound.some((x) => /（3\/\d+ 段）/.test(x)), "part3 要发");
+      assert.equal(part2Failures, 1);
+
+      const beforeRetry = sentTexts.length;
+      clock.advance(2_000);
+      await new Promise((r) => setTimeout(r, 150));
+      const retry = sentTexts.slice(beforeRetry);
+      assert.equal(retry.length, 1, `下一轮只补 part2：${JSON.stringify(retry.map((x) => x.slice(0, 24)))}`);
+      assert.match(retry[0]!, /（2\/\d+ 段）/);
+      assert.equal(sentTexts.filter((x) => /（1\/\d+ 段）/.test(x)).length, 1, "part1 不重发");
+      assert.equal(sentTexts.filter((x) => /（3\/\d+ 段）/.test(x)).length, 1, "part3 不重发");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2-L5 startPushLoop：长结果全部分段发完后不再占每父名额，后面的子结果能补推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-part-limit-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const sentTexts: string[] = [];
+  const sender: PushSend = async (text) => {
+    sentTexts.push(text);
+    return { ok: true, detail: "已发" };
+  };
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+      pickOptions: { childResultWhenParentDone: true, childResultMaxPerParent: 1 },
+    });
+    try {
+      await oneTick(); // 启动登记
+      const longChild = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
+      appendEvent(t.db, { task_id: longChild, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
+      const shortChild = addChild(t.db, parent, "子任务：短结论", "done", 600_000, 400_000);
+      appendEvent(t.db, { task_id: shortChild, type: "worker_conclusion", payload: { text: "短结论" } });
+      await new Promise((r) => setTimeout(r, 250));
+      assert.ok(sentTexts.some((x) => /（1\/\d+ 段）/.test(x)), "长结果 part1 要发");
+      assert.equal(sentTexts.filter((x) => /（1\/\d+ 段）/.test(x)).length, 1, "长结果各段只发一次");
+      assert.equal(sentTexts.filter((x) => x.includes("短结论")).length, 1, "长结果全部发完后，短结果要能补推且只推一次");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("D5d：收工 tail 放弃后、父终态前完成的子任务（abandoned 标记）→ 推；没标记的照旧不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(300_000));
+    // 子任务在父任务终态写入之前就完成了：单看 updated_at 会被当成「早就收到过」。
+    const rescued = addChild(t.db, parent, "子任务：放弃后自己跑完", "done", 700_000, 500_000);
+    appendEvent(t.db, { task_id: rescued, type: "worker_conclusion", payload: { text: "自己跑完了" } });
+    const plain = addChild(t.db, parent, "子任务：早就完成过", "done", 700_000, 500_000);
+    appendEvent(t.db, { task_id: plain, type: "worker_conclusion", payload: { text: "早就完成" } });
+    // 收工 tail 放弃它时落的标记（早于子任务完成时间）。
+    appendEvent(t.db, {
+      task_id: parent,
+      type: "local_subagent_abandoned",
+      payload: { child_task_id: rescued },
+      ts: isoAgo(600_000),
+    });
+
+    const keys = childKeys(
+      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { childResultWhenParentDone: true }),
+    );
+    assert.deepEqual(keys, [`result:child:${rescued}`], `只有带 abandoned 标记的那条要推：${JSON.stringify(keys)}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// D14 消费者测试（配置通道随阶段 3 落地）
+//
+// 设计 §4 D14：三个推送/审批键都走 `PushLoopOptions.pickOptions` →
+// `pickPushEvents` 的第 6 个可选参（`PickPushOptions`），在 `bridge/server.ts` 的
+// `startPushLoop` 把 `dotCfg.notify` / `dotCfg.approvals` 传进去。
+// `approvals.orphan_sweep_enabled` 的消费方是 D4 的孤儿卡检测（阶段 4 落地）。
+// ────────────────────────────────────────────────────────────────────────────
+
+/** D4：造一张已批准、任务已结束的 tool_call 卡。 */
+function approvedOrphan(t: ReturnType<typeof makeTempDb>): string {
+  const task = createTask(t.db, { intent: "清理临时目录", state: "failed" });
+  setTimestamps(t.db, task, isoAgo(700_000), isoAgo(600_000));
+  const { approval } = createApproval(t.db, {
+    task_id: task,
+    kind: "tool_call",
+    tier: 2,
+    title: "删除 C:\\temp\\old 目录",
+    subject_key: `orphan:${Math.random().toString(36).slice(2, 8)}`,
+    detail: { action: "delete" },
+  });
+  t.db.prepare("UPDATE approvals SET status = 'approved' WHERE id = ?").run(approval.id);
+  return approval.id;
+}
+
+test("D14 消费者：approvals.orphan_sweep_enabled=true → 产出孤儿卡事件（文案与 key 固定）；false → 不产出", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = approvedOrphan(t);
+    const off = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: false });
+    assert.equal(off.filter((e) => e.kind === "orphan_approval").length, 0, "关时不产出");
+    const on = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true });
+    const orphans = on.filter((e) => e.kind === "orphan_approval");
+    assert.equal(orphans.length, 1);
+    assert.equal(orphans[0]?.key, `orphan:${id}`);
+    assert.ok((orphans[0]?.text ?? "").includes("任务已经结束"), `文案要说明原因：${orphans[0]?.text}`);
+    assert.ok((orphans[0]?.text ?? "").includes("删除 C:\\temp\\old 目录"), `文案要带卡标题：${orphans[0]?.text}`);
+    // 幂等：同一账本同一时刻再挑一次，key 不变（seen 靠它去重）。
+    const again = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true })
+      .filter((e) => e.kind === "orphan_approval");
+    assert.deepEqual(again.map((e) => e.key), [`orphan:${id}`]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D4 上限：孤儿卡扎堆时每轮最多 3 条，溢出张数附在最后一条；orphanMaxPerSweep 可收紧", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const ids = Array.from({ length: 5 }, () => approvedOrphan(t));
+    const events = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true })
+      .filter((e) => e.kind === "orphan_approval");
+    assert.equal(events.length, 3, "默认上限 3 条");
+    const shown = events.map((e) => e.key);
+    assert.ok(shown.every((k) => ids.some((id) => k === `orphan:${id}`)), "推的都是真卡");
+    assert.ok((events[2]?.text ?? "").includes("另有 2 张"), `最后一条要带溢出说明：${events[2]?.text}`);
+    assert.ok(!shown.includes(`orphan:${ids[4]}`) || !shown.includes(`orphan:${ids[3]}`), "至少一张被限额挡住");
+    // 显式收紧到 1：只出 1 条，溢出说明写 4。
+    const one = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true, orphanMaxPerSweep: 1 })
+      .filter((e) => e.kind === "orphan_approval");
+    assert.equal(one.length, 1);
+    assert.ok((one[0]?.text ?? "").includes("另有 4 张"), `收紧时溢出说明也要对：${one[0]?.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D4：没传 orphanSweepEnabled 时不产出孤儿卡事件（今天的行为）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    approvedOrphan(t);
+    const events = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(events.filter((e) => e.kind === "orphan_approval").length, 0);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D14 消费者：notify.child_result_when_parent_done=false → 父终态后不推子结果；true → 推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const child = addChild(t.db, parent, "子任务：晚于父完成", "done", 550_000, 300_000);
+    appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "子结论" } });
+
+    const off = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: false,
+    });
+    assert.deepEqual(childKeys(off), [], "配置关时不推");
+    const on = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    assert.deepEqual(childKeys(on), [`result:child:${child}`], "配置开时推一条");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D14 消费者：notify.child_result_max_per_parent=1 → 同一父 3 个子任务只推 1 条", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    for (let i = 0; i < 3; i++) {
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 20_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+    }
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+      childResultMaxPerParent: 1,
+    });
+    assert.equal(childKeys(out).length, 1, "上限 1 时只推 1 条");
   } finally {
     t.cleanup();
   }

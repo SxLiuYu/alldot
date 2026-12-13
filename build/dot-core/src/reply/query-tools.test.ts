@@ -19,9 +19,10 @@ import { DatabaseSync } from "node:sqlite";
 
 import { mergeReplyToolRunners, type ReplyToolRunner } from "./index.ts";
 import { createWecomQueryToolRunner, WECOM_QUERY_TOOL_NAME } from "./wecom-query.ts";
-import { createEmailQueryToolRunner, EMAIL_QUERY_TOOL_NAME } from "./email-query.ts";
-import { createWechatQueryToolRunner, WECHAT_QUERY_TOOL_NAME } from "./wechat-query.ts";
-import { createFeishuImToolRunner, FEISHU_IM_TOOL_NAME } from "./feishu-im.ts";
+import { createEmailQueryToolRunner, EMAIL_QUERY_TOOL_NAME, listEmailMessages } from "./email-query.ts";
+import { createWechatQueryToolRunner, WECHAT_QUERY_TOOL_NAME, fetchWechatRecentMessages } from "./wechat-query.ts";
+import { createFeishuImToolRunner, FEISHU_IM_TOOL_NAME, fetchFeishuImRecentMessages } from "./feishu-im.ts";
+import { readRecentMessages } from "../hands/wecom.ts";
 import type { McpHttpClient } from "../mcp/client.ts";
 import type { WecomPaths } from "../hands/wecom.ts";
 
@@ -295,4 +296,181 @@ test("聚合：tools 拼接、run 按名字分发、子 runner 抛错折文本�
   assert.ok((await merged.run("query_b", "{}")).startsWith("工具执行失败：b 炸了"), "子 runner 抛错也要折文本");
   assert.ok((await merged.run("query_c", "{}")).startsWith("没有这个工具："), "不认识的名字如实说");
   assert.equal(mergeReplyToolRunners([undefined, null]), undefined, "一个都没挂就不挂");
+});
+
+// ── 四来源结构化取数（D12）：待办收集器用的同一批取数，不拼人看的文本 ──────────
+
+test("邮箱结构化取数：helper 正常 → 行带 uid/发件人/账本标签", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reply-email-fetch-"));
+  const cfg = join(dir, "email.json");
+  writeFileSync(cfg, "{}", "utf8");
+  try {
+    const res = await listEmailMessages({
+      configPath: cfg,
+      runHelper: async () => ({
+        ok: true,
+        account: "work",
+        account_label: "公司邮箱",
+        folder: "INBOX",
+        messages: [{ uid: "1057", subject: "麻烦你明天把周报发我", from: ["老板"], date: "2026-12-11", seen: false }],
+      }),
+    });
+    assert.equal(res.ok, true);
+    assert.ok(res.ok);
+    assert.equal(res.items.length, 1);
+    assert.equal(res.items[0]!.uid, "1057");
+    assert.deepEqual(res.items[0]!.from, ["老板"]);
+    assert.equal(res.items[0]!.accountLabel, "公司邮箱");
+    assert.equal(res.items[0]!.folder, "INBOX");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("邮箱结构化取数：凭据不在 → not_configured；helper 失败 → failed", async () => {
+  const missing = await listEmailMessages({ configPath: join(tmpdir(), "no-such-email-fetch.json") });
+  assert.ok(!missing.ok);
+  assert.equal(missing.ok === false ? missing.status : "", "not_configured");
+
+  const dir = mkdtempSync(join(tmpdir(), "reply-email-fetch-bad-"));
+  const cfg = join(dir, "email.json");
+  writeFileSync(cfg, "{}", "utf8");
+  try {
+    const failed = await listEmailMessages({
+      configPath: cfg,
+      runHelper: async () => ({ ok: false, error: "imap_fetch_failed", message: "取信失败" }),
+    });
+    assert.ok(!failed.ok);
+    assert.equal(failed.ok === false ? failed.status : "", "failed");
+    assert.ok(failed.ok === false && failed.detail?.includes("取信失败"), "失败原因要带出来");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("微信结构化取数：先 chats 再 history，消息行解析成结构化", async () => {
+  const seen: string[] = [];
+  const client = {
+    callTool: async (tool: string) => {
+      seen.push(tool);
+      if (tool === "wx_chats") {
+        return { ok: true as const, result: { content: [{ type: "text", text: "项目群｜最近 10:00" }] }, sessionId: null };
+      }
+      return {
+        ok: true as const,
+        result: { content: [{ type: "text", text: "[2026-12-11 10:00] 张三: 麻烦你明天把周报发我" }] },
+        sessionId: null,
+      };
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  assert.equal(res.ok, true);
+  assert.ok(res.ok);
+  assert.deepEqual(seen, ["wx_chats", "wx_history"], "顺序：先会话列表再读会话");
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0]!.conversationName, "项目群");
+  assert.equal(res.items[0]!.sender, "张三");
+  assert.equal(res.items[0]!.text, "麻烦你明天把周报发我");
+  assert.equal(res.items[0]!.occurredAt, new Date("2026-12-11T10:00:00").toISOString());
+});
+
+test("微信结构化取数：没配地址 → not_configured；某个会话读失败 → failed", async () => {
+  const missing = await fetchWechatRecentMessages({ enabled: true, mcpUrl: "" });
+  assert.ok(!missing.ok);
+  assert.equal(missing.ok === false ? missing.status : "", "not_configured");
+
+  const client = {
+    callTool: async (tool: string) =>
+      tool === "wx_chats"
+        ? { ok: true as const, result: { content: [{ type: "text", text: "项目群" }] }, sessionId: null }
+        : { ok: false as const, code: "timeout", detail: "40 秒没回" },
+  } as unknown as McpHttpClient;
+  const failed = await fetchWechatRecentMessages({ enabled: true, client });
+  assert.ok(!failed.ok);
+  assert.equal(failed.ok === false ? failed.status : "", "failed");
+  assert.ok(failed.ok === false && failed.detail?.includes("项目群"), "要点名哪个会话没读成");
+});
+
+test("企微结构化取数：解密库在 → 按会话读出消息（isSelf 有标记）", () => {
+  const fx = makeWecomFixture();
+  try {
+    const rows = readRecentMessages(fx.paths, { since: Math.floor(Date.now() / 1000) - 7 * 24 * 3600 });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.conversationName, "项目群");
+    assert.equal(rows[0]!.text, "项目进度今天同步");
+    assert.equal(typeof rows[0]!.isSelf, "boolean");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("企微结构化取数：解密库不在 → 空数组（调用方按没接上说）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reply-wecom-fetch-none-"));
+  try {
+    const rows = readRecentMessages({
+      dbPath: join(dir, "base.db"),
+      sessionDbPath: join(dir, "session.db"),
+      userDbPath: join(dir, "user.db"),
+      sourceDbPath: "",
+    });
+    assert.deepEqual(rows, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("飞书结构化取数：群列表 + 每群最近消息 → 结构化行", async () => {
+  const fetchImpl = (async (input: unknown) => {
+    const url = String(input);
+    if (url.includes("tenant_access_token")) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: "t" }), { status: 200 });
+    }
+    if (url.includes("/im/v1/chats")) {
+      return new Response(JSON.stringify({ code: 0, data: { items: [{ chat_id: "oc_1", name: "研发群" }] } }), {
+        status: 200,
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        code: 0,
+        data: {
+          items: [
+            {
+              message_id: "om_1",
+              msg_type: "text",
+              create_time: "1765400000000",
+              body: { content: JSON.stringify({ text: "麻烦你明天评审前把材料发我" }) },
+              sender: { id: "u1", name: "李四" },
+            },
+          ],
+        },
+      }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
+  const res = await fetchFeishuImRecentMessages({
+    creds: { appId: "a", appSecret: "s", domain: "feishu" },
+    fetchImpl,
+    now: () => new Date("2026-12-11T12:00:00+08:00"),
+  });
+  assert.equal(res.ok, true);
+  assert.ok(res.ok);
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0]!.chatName, "研发群");
+  assert.equal(res.items[0]!.messageId, "om_1");
+  assert.equal(res.items[0]!.sender, "李四");
+  assert.equal(res.items[0]!.text, "麻烦你明天评审前把材料发我");
+});
+
+test("飞书结构化取数：没凭据 → not_configured；接口报错 → failed", async () => {
+  const missing = await fetchFeishuImRecentMessages({ creds: null });
+  assert.ok(!missing.ok);
+  assert.equal(missing.ok === false ? missing.status : "", "not_configured");
+
+  const failed = await fetchFeishuImRecentMessages({
+    creds: { appId: "a", appSecret: "s", domain: "feishu" },
+    fetchImpl: (async () => new Response(JSON.stringify({ code: 99991663, msg: "token 无效" }), { status: 200 })) as unknown as typeof fetch,
+  });
+  assert.ok(!failed.ok);
+  assert.equal(failed.ok === false ? failed.status : "", "failed");
 });

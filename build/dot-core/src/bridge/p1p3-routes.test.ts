@@ -306,7 +306,7 @@ test("POST /api/approvals/answer：同意落账；重复点回 already_decided �
     });
     assert.equal(first.status, 200);
     const firstJson = (await first.json()) as Record<string, any>;
-    assert.deepEqual(firstJson, { ok: true, decision: "agree" });
+    assert.deepEqual(firstJson, { ok: true, decision: "agree", title: "要动桌面上的文件" });
 
     const db = openLedger(fx.seeded.ledgerPath);
     try {
@@ -346,7 +346,7 @@ test("POST /api/approvals/answer：拒绝后任务终止（P0 第 1 项：桥写
     });
     assert.equal(res.status, 200);
     const json = (await res.json()) as Record<string, any>;
-    assert.deepEqual(json, { ok: true, decision: "reject" });
+    assert.deepEqual(json, { ok: true, decision: "reject", title: "要动桌面上的文件" });
 
     const db = openLedger(fx.seeded.ledgerPath);
     try {
@@ -477,7 +477,7 @@ test("POST /api/approvals/answer：过期按拒绝落账（理由「超时」）
     });
     assert.equal(res.status, 200);
     const json = (await res.json()) as Record<string, any>;
-    assert.deepEqual(json, { ok: true, decision: "expired" });
+    assert.deepEqual(json, { ok: true, decision: "expired", title: "过期卡" });
 
     const check = openLedger(fx.seeded.ledgerPath);
     try {
@@ -564,7 +564,7 @@ test("POST /api/approvals/answer：过期写事件失败时整笔回滚（决定
     const retry = await fetch(`${url}/api/approvals/answer`, { method: "POST", headers, body });
     assert.equal(retry.status, 200, "触发器移除后同一张卡可以重试成功");
     const retryJson = (await retry.json()) as Record<string, any>;
-    assert.deepEqual(retryJson, { ok: true, decision: "expired" });
+    assert.deepEqual(retryJson, { ok: true, decision: "expired", title: "过期卡-注入失败" });
 
     const check = openLedger(fx.seeded.ledgerPath);
     try {
@@ -610,7 +610,7 @@ test("POST /api/approvals/answer：decision_recorded 写失败时审批仍成功
       const res = await fetch(`${url}/api/approvals/answer`, { method: "POST", headers, body });
       assert.equal(res.status, 200, "追溯行写失败不能拖累审批本身");
       const json = (await res.json()) as Record<string, any>;
-      assert.deepEqual(json, { ok: true, decision: "reject" });
+      assert.deepEqual(json, { ok: true, decision: "reject", title: "要动桌面上的文件" });
 
       const check = openLedger(fx.seeded.ledgerPath);
       try {

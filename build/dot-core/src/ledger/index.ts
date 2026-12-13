@@ -34,8 +34,21 @@ export {
   LEDGER_TABLES,
   LEDGER_DDL,
   SCHEMA_VERSION,
+  TODO_TABLES_DDL,
+  ensureTodoTables,
   type MigrationResult,
 } from "./schema.ts";
+
+export {
+  todoItemId,
+  findTodoByRef,
+  findTodoByDedupeKey,
+  listTodoItems,
+  upsertTodoItem,
+  type TodoItemRow,
+  type UpsertTodoInput,
+  type UpsertTodoResult,
+} from "./todo.ts";
 
 export {
   appendEvent,
@@ -169,6 +182,7 @@ export {
   type ArtifactLookup,
   // spend
   recordSpend,
+  upsertSpend,
   sumSpend,
   listSpend,
   type SpendRow,

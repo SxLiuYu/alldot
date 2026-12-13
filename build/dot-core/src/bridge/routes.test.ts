@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -67,6 +67,8 @@ async function startHarness(
     configPath?: string;
     /** /memory 读写的 memory.jsonl；不给就用 ~/.allbot/dot/memory.jsonl（测试别碰它）。 */
     memoryPath?: string;
+    /** /profile 读写的 profile.json；不给就用 ~/.allbot/dot/profile.json（测试别碰它）。 */
+    profilePath?: string;
     /** 审批落定后的回调（自我优化流水线的入口）；测试里拿来核对有没有被叫、叫了几次。 */
     onApprovalDecided?: BridgeRouteDeps["onApprovalDecided"];
     /** 只回答通道的大脑实现；不给则 /reply 应回 503 reply_not_wired。 */
@@ -114,6 +116,7 @@ async function startHarness(
     notify: opts.notify,
     ...(opts.configPath === undefined ? {} : { configPath: opts.configPath }),
     ...(opts.memoryPath === undefined ? {} : { memoryPath: opts.memoryPath }),
+    ...(opts.profilePath === undefined ? {} : { profilePath: opts.profilePath }),
     ...(opts.onApprovalDecided === undefined ? {} : { onApprovalDecided: opts.onApprovalDecided }),
     ...(opts.reply === undefined ? {} : { reply: opts.reply }),
     ...(opts.replyFactory === undefined ? {} : { reply: opts.replyFactory(db) }),
@@ -824,6 +827,48 @@ test("POST /reply：缺 intent → 400 bad_intent；未注入 → 503 reply_not_
   }
 });
 
+test("POST /reply 失败响应带来源清单（D12）：failed/attempted/todo_sources 原样带出，没有就不出现", async () => {
+  const withSources: ReplyFn = async () => ({
+    ok: false,
+    error: "model_timeout",
+    status: 504,
+    message: "模型没在时间预算内回完。",
+    elapsed_ms: 150000,
+    failed_sources: ["日程"],
+    attempted_sources: ["日程", "待办"],
+    todo_sources: [{ source: "微信", status: "timeout", detail: "30 秒没回" }],
+  });
+  const h = await startHarness({ reply: withSources });
+  try {
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/reply`, { intent: "今天有什么日程" });
+    assert.equal(res.status, 504);
+    assert.equal(res.json.error, "model_timeout");
+    assert.deepEqual(res.json.failed_sources, ["日程"]);
+    assert.deepEqual(res.json.attempted_sources, ["日程", "待办"]);
+    assert.deepEqual(res.json.todo_sources, [{ source: "微信", status: "timeout", detail: "30 秒没回" }]);
+  } finally {
+    await h.cleanup();
+  }
+
+  const plain: ReplyFn = async () => ({
+    ok: false,
+    error: "model_empty",
+    status: 502,
+    message: "模型没给出回答。",
+    elapsed_ms: 1200,
+  });
+  const h2 = await startHarness({ reply: plain });
+  try {
+    const res = await call(h2, "POST", `${BRIDGE_ROUTE_BASE}/reply`, { intent: "问一句" });
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error, "model_empty");
+    assert.ok(!("failed_sources" in res.json), "没有清单时字段不出现（老客户端不受影响）");
+    assert.ok(!("todo_sources" in res.json));
+  } finally {
+    await h2.cleanup();
+  }
+});
+
 test("POST /deploy 部署实现抛错：回 500 deploy_crashed（带 patch_id），不是 internal_error", async () => {
   const h = await startHarness({
     deployFn: () => {
@@ -935,6 +980,37 @@ test("GET /memory 与 DELETE /memory/<id>：列表可读、删一条后落盘生
   } finally {
     setDataClasses(undefined);
     await h.cleanup();
+  }
+});
+
+// D9：记忆构成可见——GET /memory 带 composition 只读计数。
+test("GET /memory 带 composition：profile/user/task/context/superseded 各是多少条", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-memory-composition-"));
+  const memPath = join(dir, "memory.jsonl");
+  try {
+    const store = new MemoryStore(memPath);
+    store.add("profile", "我叫张三", { confidence: 0.9 });
+    store.add("user", "我平时用中文", { confidence: 0.9 });
+    store.add("task", "做过一次归档", {});
+    store.add("context", "工作区是 D 盘", {});
+    store.add("user", "旧偏好", { status: "superseded" });
+    const h = await startHarness({ memoryPath: memPath });
+    try {
+      const list = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/memory`);
+      assert.equal(list.status, 200);
+      assert.deepEqual(list.json.composition, {
+        profile: 1,
+        user: 2,
+        task: 1,
+        context: 1,
+        superseded: 1,
+      });
+    } finally {
+      await h.cleanup();
+    }
+  } finally {
+    setDataClasses(undefined);
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1326,5 +1402,91 @@ test("GET /cost/summary：子任务不进单数与明细，花费照算进 token
     assert.equal(day.tasks, 1, "daily.tasks 也只算顶层");
   } finally {
     await h.cleanup();
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// /profile：个性化可看可改（D8 / AC6）
+//   GET  → { ok, profile, path, defaults }
+//   POST → 只接受白名单键；未知键/越界 400；成功落盘 + 记 profile_changed
+// ────────────────────────────────────────────────────────────────────────────
+
+function profileTempDir(): { dir: string; profilePath: string } {
+  const dir = mkdtempSync(join(tmpdir(), "dot-profile-route-"));
+  return { dir, profilePath: join(dir, "profile.json") };
+}
+
+test("/profile GET 返回当前 profile、路径与默认值", async () => {
+  const { dir, profilePath } = profileTempDir();
+  const h = await startHarness({ profilePath });
+  try {
+    const r = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/profile`);
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.profile.name, "Dot");
+    assert.equal(r.json.path, profilePath);
+    assert.equal(r.json.defaults.name, "Dot");
+    assert.equal(r.json.defaults.toneIntensity, 3);
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/profile POST 只接受白名单键：未知键、越界、空更新都 400 且不落盘", async () => {
+  const { dir, profilePath } = profileTempDir();
+  const h = await startHarness({ profilePath });
+  try {
+    const unknown = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/profile`, { created_at: "2026-01-01T00:00:00.000Z" });
+    assert.equal(unknown.status, 400);
+    assert.match(String(unknown.json.message), /未知字段/);
+
+    const bad = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/profile`, { name: "", toneIntensity: 9 });
+    assert.equal(bad.status, 400);
+    assert.match(String(bad.json.message), /name 要是非空字符串/);
+    assert.match(String(bad.json.message), /toneIntensity/);
+
+    const tooLong = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/profile`, { customInstructions: "x".repeat(501) });
+    assert.equal(tooLong.status, 400);
+
+    const empty = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/profile`, {});
+    assert.equal(empty.status, 400);
+    assert.match(String(empty.json.message), /没有要更新的字段/);
+
+    assert.equal(existsSync(profilePath), false, "校验失败一个字节都不写");
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/profile POST 落盘并记 profile_changed 事件", async () => {
+  const { dir, profilePath } = profileTempDir();
+  const h = await startHarness({ profilePath });
+  try {
+    const ok = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/profile`, {
+      name: "小助手",
+      avatar: "🦊",
+      style: "concise",
+      toneIntensity: 5,
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.profile.name, "小助手");
+    assert.equal(ok.json.profile.style, "concise");
+
+    const saved = JSON.parse(readFileSync(profilePath, "utf8")) as Record<string, unknown>;
+    assert.equal(saved.name, "小助手");
+    assert.equal(saved.avatar, "🦊");
+    assert.equal(saved.toneIntensity, 5);
+
+    const row = h.db
+      .prepare("SELECT payload_json FROM events WHERE type = 'profile_changed' ORDER BY seq DESC LIMIT 1")
+      .get() as { payload_json?: string } | undefined;
+    assert.ok(row?.payload_json, "要落 profile_changed 事件");
+    const payload = JSON.parse(row.payload_json) as { changed?: string[] };
+    assert.deepEqual([...(payload.changed ?? [])].sort(), ["avatar", "name", "style", "toneIntensity"]);
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -153,6 +153,8 @@ export function parseCardActionValue(raw: unknown): CardActionValue | null {
 export interface BridgeAnswerResult {
   outcome: CardOutcome;
   detail: string;
+  /** 原单标题（桥响应带上，2026-12-13：结果卡要显示批的是什么）。 */
+  title: string;
 }
 
 /**
@@ -170,7 +172,7 @@ export async function answerApprovalViaBridge(input: {
   fetchImpl?: typeof fetch;
 }): Promise<BridgeAnswerResult> {
   if (input.token === null || input.token === "") {
-    return { outcome: "error", detail: "桥 token 没配置（~/.allbot/dot/bridge-token），去 alldot 界面的「审批」抽屉处理。" };
+    return { outcome: "error", title: "", detail: "桥 token 没配置（~/.allbot/dot/bridge-token），去 alldot 界面的「审批」抽屉处理。" };
   }
   const fetchImpl = input.fetchImpl ?? fetch;
   let res: Response;
@@ -181,7 +183,7 @@ export async function answerApprovalViaBridge(input: {
       body: JSON.stringify({ id: input.approvalId, answer: input.decision }),
     });
   } catch (err) {
-    return { outcome: "error", detail: `没联系上 alldot（${(err as Error).message}），稍后再点，或去界面批。` };
+    return { outcome: "error", title: "", detail: `没联系上 alldot（${(err as Error).message}），稍后再点，或去界面批。` };
   }
   let body: unknown = null;
   try {
@@ -190,17 +192,25 @@ export async function answerApprovalViaBridge(input: {
     body = null;
   }
   const rec = body !== null && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  // 原单标题：桥的响应里带（answerApproval 从账本 approvals.title 读出）。
+  const title = typeof rec["title"] === "string" ? (rec["title"] as string).trim() : "";
   if (rec["ok"] === true) {
     const decision = rec["decision"];
-    if (decision === "agree") return { outcome: "agreed", detail: "已记下：同意。alldot 接着往下做，做完会再推一条结果。" };
-    if (decision === "reject") return { outcome: "rejected", detail: "已记下：拒绝。这一步不会执行。" };
-    return { outcome: "expired", detail: "这张单已经超时，按拒绝记了。要继续就去界面重新发起。" };
+    if (decision === "agree")
+      return {
+        outcome: "agreed",
+        title,
+        detail: "已记下：同意。alldot 接着往下做，做完会再推一条结果。",
+      };
+    if (decision === "reject")
+      return { outcome: "rejected", title, detail: "已记下：拒绝。这一步不会执行。" };
+    return { outcome: "expired", title, detail: "这张单已经超时，按拒绝记了。要继续就去界面重新发起。" };
   }
   const error = typeof rec["error"] === "string" ? rec["error"] : "";
   const message = typeof rec["message"] === "string" ? rec["message"] : `HTTP ${res.status}`;
-  if (error === "already_decided") return { outcome: "already", detail: `${message}。不重复记账。` };
-  if (error === "not_found") return { outcome: "not_found", detail: message };
-  return { outcome: "error", detail: `桥回了：${message}` };
+  if (error === "already_decided") return { outcome: "already", title, detail: `${message}。不重复记账。` };
+  if (error === "not_found") return { outcome: "not_found", title, detail: message };
+  return { outcome: "error", title, detail: `桥回了：${message}` };
 }
 
 /** 按钮回调的完整处理：认 value → 调桥 → 出结果卡。 */
@@ -214,7 +224,7 @@ export async function handleApprovalCardAction(input: {
 }): Promise<{ value: CardActionValue | null; result: BridgeAnswerResult; card: FeishuCard }> {
   const value = parseCardActionValue(input.value);
   if (value === null) {
-    const result: BridgeAnswerResult = { outcome: "bad_value", detail: "按钮参数不对，没敢动账本。去 alldot 界面的「审批」抽屉处理。" };
+    const result: BridgeAnswerResult = { outcome: "bad_value", title: "", detail: "按钮参数不对，没敢动账本。去 alldot 界面的「审批」抽屉处理。" };
     return { value: null, result, card: buildDecisionCard(result.outcome, result.detail) };
   }
   const result = await answerApprovalViaBridge({
@@ -224,7 +234,10 @@ export async function handleApprovalCardAction(input: {
     token: input.token,
     ...(input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl }),
   });
-  const head = input.summary !== undefined && input.summary !== "" ? `${trunc(input.summary, 60)}：` : "";
+  // 结果卡先亮原单标题再下结论（2026-12-13 用户：同意之后看不到批的是什么）。
+  // 桥没带回 title（旧版桥/网络失败）时退回调用方给的 summary，再没有就只有结论。
+  const what = result.title !== "" ? trunc(result.title, 120) : input.summary !== undefined && input.summary !== "" ? trunc(input.summary, 60) : "";
+  const head = what !== "" ? `${what}\n` : "";
   return { value, result, card: buildDecisionCard(result.outcome, `${head}${result.detail}`) };
 }
 

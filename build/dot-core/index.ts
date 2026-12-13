@@ -19,6 +19,7 @@
  */
 
 import { dirname, join } from "node:path";
+import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   migrate,
@@ -111,6 +112,7 @@ import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatc
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
+import { runSuggestTick } from "./src/proactive/suggest.ts";
 import {
   ingestAgendaSource,
   type IngestResult,
@@ -123,12 +125,17 @@ import type { FeishuHandLike } from "./src/agenda/feishu-calendar.ts";
 import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
-import { createReplyService, mergeReplyToolRunners, REPLY_TIMEOUT_MS } from "./src/reply/index.ts";
+import { createReplyService, mergeReplyToolRunners } from "./src/reply/index.ts";
+import { getPersonalizeStore, personaSegments } from "./src/personalize/index.ts";
+import { buildMemoryContext, getMemoryStore } from "./src/memory/index.ts";
+import { extractFromReply } from "./src/memory/reply-extract.ts";
 import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
-import { createFeishuImToolRunner } from "./src/reply/feishu-im.ts";
+import { createFeishuImToolRunner, fetchFeishuImRecentMessages } from "./src/reply/feishu-im.ts";
 import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
-import { createEmailQueryToolRunner } from "./src/reply/email-query.ts";
-import { createWechatQueryToolRunner } from "./src/reply/wechat-query.ts";
+import { createEmailQueryToolRunner, listEmailMessages } from "./src/reply/email-query.ts";
+import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "./src/reply/wechat-query.ts";
+import { createPersonalTodoToolRunner, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
+import { readRecentMessages, wecomStaleness } from "./src/hands/wecom.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
 import { createLiveAutoApproveMaxTier } from "./src/runtime/live-config.ts";
@@ -635,15 +642,63 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const poolJson = createPoolModelComplete(config, undefined, undefined, { maxTokens: 2500 });
   const completeJson = async (prompt: string): Promise<string> =>
     (await poolJson({ messages: [{ role: "user", content: prompt }], tools: [] })).text;
-  // 只回答通道（brain_reply）：起步只调一次模型、预算 2000、55s 中止点。
+  // 只回答通道（brain_reply）：起步只调一次模型、预算 2000；总墙钟预算与首调超时来自配置
+  // （config.reply.deadline_ms / first_call_timeout_ms，D1），每次模型调用按次传超时，
+  // 池客户端的构造期基线不再决定直答能跑多久。
   // 只读查询工具按「谁的依赖齐谁挂」聚合（tools 拼接、run 按名字分发）：
   //   飞书日历 / 飞书群消息（allbot.json 的 channels.feishu）、企微（解密库可用）、
-  //   邮箱（~/.allbot/dot/email.json 存在）、微信（config.wechat.enabled 且配了 mcp_url）。
+  //   邮箱（~/.allbot/dot/email.json 存在）、微信（config.wechat.enabled 且配了 mcp_url）、
+  //   个人待办（D12：邮箱/微信/企微/飞书四来源，无参数，三态口径）。
   // 哪个依赖不满足就不挂哪个，不许全有或全无；没挂的由提示词按实际缺失如实说查不了。
-  // 四家都只读：写动作（发消息/发邮件）照旧走工人任务 + 审批，不在这条通道里。
+  // 六家都只读：写动作（发消息/发邮件）照旧走工人任务 + 审批，不在这条通道里。
   const poolReply = createPoolModelComplete(config, undefined, undefined, {
     maxTokens: 2000,
-    timeoutMs: REPLY_TIMEOUT_MS,
+    timeoutMs: config.reply.deadline_ms,
+  });
+  // 个人待办（D12）：四个来源的取数器在这里接线（窗口 7 天、每源条数上限是范围限制不是 token 闸）。
+  const todoSinceDate = (): string => new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
+  const todoSinceSec = (): number => Math.floor(Date.now() / 1000) - 7 * 86400;
+  const wecomTodoPaths = resolveWecomPaths(handDeps);
+  const wecomTodoDbPresent = (): boolean => {
+    try {
+      return statSync(wecomTodoPaths.dbPath).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const todoRunner = createPersonalTodoToolRunner({
+    db,
+    email: () => listEmailMessages({ since: todoSinceDate(), limit: 50 }),
+    wechat: () =>
+      fetchWechatRecentMessages({
+        enabled: config.wechat.enabled,
+        mcpUrl: config.wechat.mcp_url,
+        since: todoSinceDate(),
+        maxChats: 5,
+        perChat: 40,
+      }),
+    wecom: async () => {
+      if (config.wecom.enabled === false) {
+        return { ok: false as const, status: "not_configured" as const, detail: "企微开关关着" };
+      }
+      if (!wecomTodoDbPresent()) {
+        return { ok: false as const, status: "not_configured" as const, detail: "企微解密库不在" };
+      }
+      // D12：滞后不是失败，但要说出来——解密快照比源库旧时带一句说明，回答里会注明数据不是最新的。
+      const lagDetail = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
+      return {
+        ok: true as const,
+        items: readRecentMessages(wecomTodoPaths, { since: todoSinceSec(), limit: 40, conversations: 10 }),
+        ...(lagDetail === undefined ? {} : { detail: lagDetail }),
+      };
+    },
+    feishu: () =>
+      fetchFeishuImRecentMessages({
+        creds: feishuCreds,
+        since: todoSinceDate(),
+        maxChats: 10,
+        perChat: 50,
+      }),
   });
   const replyToolRunner = mergeReplyToolRunners([
     feishuCreds === null ? undefined : createScheduleToolRunner({ creds: feishuCreds }),
@@ -651,15 +706,58 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     createWecomQueryToolRunner({ paths: resolveWecomPaths(handDeps), enabled: config.wecom.enabled }),
     createEmailQueryToolRunner(),
     createWechatQueryToolRunner({ enabled: config.wechat.enabled, mcpUrl: config.wechat.mcp_url }),
+    todoRunner,
   ]);
+  // 个性化：直答与说人话都用同一个单例（/profile 改的就是它），每次请求/每次改写现取。
+  const personaProvider = () => personaSegments(getPersonalizeStore().get());
+  // 记忆注入（D9）：每请求现取、节流读盘（reloadIfStale）；只注入 profile/user 两段，省 token。
+  const memoryProvider = (intent: string): string => {
+    try {
+      const store = getMemoryStore();
+      store.reloadIfStale();
+      return buildMemoryContext(store, intent, { sections: ["profile", "user"] });
+    } catch (err) {
+      log("warn", `直答记忆注入失败（不影响回答）：${(err as Error).message}`);
+      return "";
+    }
+  };
+  // 记忆提炼（D9）：显式注入；开关关着就不注入（回到今天的行为，不多花一次模型调用）。
+  const replyExtract = config.reply.memory_extract_enabled
+    ? async (input: { userText: string; replyText: string; via: string }): Promise<void> => {
+        await extractFromReply({
+          store: getMemoryStore(),
+          db,
+          complete: async (prompt) => {
+            const turn = await poolReply({
+              messages: [{ role: "user", content: prompt }],
+              tools: [],
+              timeoutMs: config.reply.first_call_timeout_ms,
+            });
+            return turn.usage === undefined ? { text: turn.text } : { text: turn.text, usage: turn.usage };
+          },
+          via: input.via,
+          userText: input.userText,
+          replyText: input.replyText,
+          cooldownSec: config.reply.memory_extract_cooldown_sec,
+          log,
+        });
+      }
+    : undefined;
   const reply = createReplyService({
     db,
     complete: poolReply,
-    timeoutMs: REPLY_TIMEOUT_MS,
+    deadlineMs: config.reply.deadline_ms,
+    firstCallTimeoutMs: config.reply.first_call_timeout_ms,
     logger: log,
+    personaProvider,
+    memoryProvider,
+    todoCaveat: todoCaveatText,
+    ...(replyExtract === undefined ? {} : { extract: replyExtract }),
     ...(replyToolRunner === undefined ? {} : { toolRunner: replyToolRunner }),
   });
-  const say = config.say.enabled ? createSayRewriter({ enabled: true, complete }) : undefined;
+  const say = config.say.enabled
+    ? createSayRewriter({ enabled: true, complete, personaProvider })
+    : undefined;
   // 自我优化要落地的目录：仓库根（本文件在 build/dot-core/ 下，往上一级就是仓库根）
   const selfImproveRoot = fileURLToPath(new URL("../../", import.meta.url)).replace(/[\/]+$/, "");
   registerBridgeRoutes(
@@ -1099,6 +1197,20 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       },
       join(paths.dotDir, "triggers.json"),
       {
+        // D10：猜你想要——每轮触发器检查之后再跑一次建议（共享 ticking 互斥、外层 5 秒硬超时）。
+        // 只做本地规则：读账本最近完成的任务 + memory 的档案/偏好，不调模型、不发外部请求。
+        // 默认关（proactive.suggest_enabled=false）：关着 runSuggestTick 直接返回。
+        onSuggestTick: async () => {
+          await runSuggestTick({
+            db,
+            store: getMemoryStore(),
+            enabled: config.proactive.suggest_enabled,
+            cooldownSec: config.proactive.suggest_cooldown_sec,
+            defaultWorkspace: config.dispatch.default_workspace,
+            log,
+          });
+        },
+        log: (line) => log("info", line),
         webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
         onSourceEvent: config.proactive.agenda.enabled ? async (event) => {
           // 触发器没开 agenda 就只走旧模板路径，不保存来源事件。

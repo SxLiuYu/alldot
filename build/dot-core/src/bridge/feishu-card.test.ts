@@ -216,6 +216,43 @@ test("handleApprovalCardAction：value 乱的回 bad_value 结果卡，不碰桥
   assert.match(JSON.stringify(out.card), /看不懂这个按钮/);
 });
 
+test("handleApprovalCardAction：桥响应带 title → 结果卡先亮原单标题再下结论（2026-12-13 用户：同意之后看不到批的是什么）", async () => {
+  const fake = (async () =>
+    new Response('{"ok":true,"decision":"agree","title":"要执行：npm test（跑全量测试）"}', { status: 200 })) as unknown as typeof fetch;
+  const out = await handleApprovalCardAction({
+    value: { approvalId: "apv_title", decision: "agree" },
+    bridgeBase: "http://127.0.0.1:8799",
+    token: "t",
+    fetchImpl: fake,
+  });
+  assert.equal(out.result.outcome, "agreed");
+  assert.equal(out.result.title, "要执行：npm test（跑全量测试）");
+  const text = JSON.stringify(out.card);
+  assert.ok(text.includes("要执行：npm test（跑全量测试）"), `结果卡要带原单标题：${text}`);
+  assert.ok(text.includes("已记下：同意"), `结论也要在：${text}`);
+  // 标题在前、结论在后（先看到批的是什么，再看结论）。
+  assert.ok(text.indexOf("要执行：npm test") < text.indexOf("已记下：同意"), "标题在前结论在后");
+});
+
+test("handleApprovalCardAction：桥没带回 title（旧桥）→ 退回调用方 summary；两个都没有 → 只有结论", async () => {
+  const fake = (async () => new Response('{"ok":true,"decision":"agree"}', { status: 200 })) as unknown as typeof fetch;
+  const withSummary = await handleApprovalCardAction({
+    value: { approvalId: "apv_s", decision: "agree" },
+    bridgeBase: "http://127.0.0.1:8799",
+    token: "t",
+    fetchImpl: fake,
+    summary: "影响：会往仓库写文件",
+  });
+  assert.ok(JSON.stringify(withSummary.card).includes("影响：会往仓库写文件"), "退回 summary");
+  const bare = await handleApprovalCardAction({
+    value: { approvalId: "apv_b", decision: "agree" },
+    bridgeBase: "http://127.0.0.1:8799",
+    token: "t",
+    fetchImpl: fake,
+  });
+  assert.ok(JSON.stringify(bare.card).includes("已记下：同意"), "没来源时至少有结论");
+});
+
 test("createCardActionHandler：点同意→调桥→卡片换成「已同意」；重复点→「已经处理过了」", async () => {
   const updated: Array<{ messageId: string; card: FeishuCard }> = [];
   let bridgeCalls = 0;

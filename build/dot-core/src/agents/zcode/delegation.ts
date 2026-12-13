@@ -173,6 +173,13 @@ export interface DelegateOptions {
   probeTimeoutMs?: number;
   /** 负向测试用：写盘前把钩子配置改成无效形状，验证探测能拦住而不是静默跑完。 */
   corruptConfig?: (config: unknown) => void;
+  /**
+   * D7：usage 事件语义（「snapshot」累计快照 / 「delta」增量），透传给 runner。
+   * 探针那次不传（它跑在独立沙箱账本里，不需要 live 落账）。
+   */
+  usageSemantics?: "snapshot" | "delta";
+  /** D7：是否写运行中的 live 花费行；透传给 runner（runner 侧默认关）。 */
+  liveUsage?: boolean;
 }
 
 function inside(root: string, target: string): boolean {
@@ -511,6 +518,9 @@ export class DelegationManager {
         fixtureScenario: options.fixtureScenario,
         fixtureStatePath: options.fixtureStatePath,
         env: options.fixtureActionsPath ? { ZCODE_FIXTURE_ACTIONS: options.fixtureActionsPath } : undefined,
+        // D7 透传（探针那次在 verifyHook 里不传，所以沙箱账本里不写 live 行）。
+        ...(options.usageSemantics === undefined ? {} : { usageSemantics: options.usageSemantics }),
+        ...(options.liveUsage === undefined ? {} : { liveUsage: options.liveUsage }),
         onSession: (sessionId) => {
           const active = this.active.get(contract.taskId);
           if (active) active.sessionId = sessionId;

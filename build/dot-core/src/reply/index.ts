@@ -6,8 +6,13 @@
  *     挂了只读查询工具（toolRunner）时按「模型要工具 → 回喂结果」最多再走 REPLY_MAX_TOOL_ROUNDS 轮；
  *   - 成功时只写两处账：spend_ledger 一行（task_id=NULL、worker_id='bridge-reply'）
  *     与 events 里的 spend_recorded（recordSpend 内写）+ reply_answered（这里写）；
+ *     D12 例外：调过待办工具（query_personal_todo）时，收集器自己写 todo_items 与 todo_* 事件；
  *   - 失败/超时不记账（拿不到 usage），只在 dot-core 日志留一行 warn；
  *   - 永不抛（返回 ReplyOutcome），调用方（bridge/routes.ts）只管按 status 回 HTTP。
+ *
+ * 超时口径（D1）：模型调用与工具执行共用同一个总墙钟预算（默认 150s），
+ * 每次模型调用都传 per-call 超时（首调 55s，之后 min(剩余预算, 55s)），
+ * 预算不够（剩余 < 最小段）就**不发起**那一步，最后如实说「预算用尽」。
  *
  * 文案唯一生成器：replyErrorMessage()。routes 的校验错误与模型错误都从这里取字，
  * 别在别处另抄一份。
@@ -23,9 +28,24 @@ import {
   type ModelTurn,
   type WorkerMessage,
 } from "../dispatch/local-worker.ts";
+import type { PersonaSegments } from "../personalize/index.ts";
 
-/** 模型 fetch 中止点，也是文案里的秒数（两者必须一致）。 */
+/** 模型 fetch 中止点（首调上限），也是文案里的默认秒数。 */
 export const REPLY_TIMEOUT_MS = 55_000;
+/**
+ * 单条直答的总墙钟预算（模型调用 + 工具执行，D1）：150s。
+ * 比客户端 170s（bridge/upstream.ts 的 REPLY_CLIENT_TIMEOUT_MS）小 20s，
+ * 留出记账与回包的时间，用户不会再收到「reply 侧成功、客户端已超时」。
+ */
+export const REPLY_DEADLINE_MS = 150_000;
+/** 首调超时上限：保持今天的 55s（不追求「快失败」，真实延迟由模型池决定）。 */
+export const REPLY_FIRST_CALL_TIMEOUT_MS = 55_000;
+/** 预算够不够发起一次模型调用的最小段。 */
+export const REPLY_MIN_CALL_MS = 15_000;
+/** 预算够不够执行一个工具的最小段。 */
+export const REPLY_MIN_TOOL_MS = 3_000;
+/** 留给记账与回包的余量。 */
+export const REPLY_RESERVE_MS = 5_000;
 /** 回答长度上限：默认 500，允许 40..2000。 */
 export const REPLY_DEFAULT_MAX_CHARS = 500;
 export const REPLY_MIN_MAX_CHARS = 40;
@@ -61,6 +81,14 @@ export type ReplyRouteErrorCode = "bad_intent" | "bad_context" | "bad_max_chars"
 
 export type ReplyAnyErrorCode = ReplyErrorCode | ReplyRouteErrorCode;
 
+/**
+ * 失败分支的来源清单（D12，范围成本 r4 §4 第 2 条把口径写清）：
+ * - `failed_sources`：本次请求里**回喂文本被判成失败**的工具（中文名，未知回落原名）；
+ * - `attempted_sources`：本次请求**实际调过**的工具（中文名，按调用顺序去重）；
+ * - `todo_sources`：本次请求调过待办工具时，收集器最近一次的逐来源状态
+ *   （source/status/detail，来源名固定四个：邮箱/微信/企业微信/飞书）。
+ * 三个都只在本次请求真的走到对应那一步时出现；没调工具就不带空数组。
+ */
 export type ReplyOutcome =
   | {
       ok: true;
@@ -72,7 +100,16 @@ export type ReplyOutcome =
       elapsed_ms: number;
       truncated: boolean;
     }
-  | { ok: false; error: ReplyErrorCode; message: string; status: number; elapsed_ms: number };
+  | {
+      ok: false;
+      error: ReplyErrorCode;
+      message: string;
+      status: number;
+      elapsed_ms: number;
+      failed_sources?: string[];
+      attempted_sources?: string[];
+      todo_sources?: Array<{ source: string; status: string; detail?: string }>;
+    };
 
 /** 永不抛。 */
 export type ReplyFn = (input: ReplyInput) => Promise<ReplyOutcome>;
@@ -80,8 +117,16 @@ export type ReplyFn = (input: ReplyInput) => Promise<ReplyOutcome>;
 /**
  * 文案唯一生成器（C 表逐字）。status 是**模型池实际回的 HTTP**（不是本通道返回的 502）。
  * model_failed 文案里要写模型池的状态码，所以单独用 status 参数传。
+ * 第四个参数 `timeoutSec`（D1）只给 model_timeout 用：秒数取「最后一次实际发起调用的超时」，
+ * 不传仍回默认 55 秒；`detail` 只在预算用尽这类有话说时拼进括号（模型池自己的 timeout 错误码
+ * 不往用户文案里塞原始报错）。
  */
-export function replyErrorMessage(code: ReplyAnyErrorCode, detail?: string, status?: number): string {
+export function replyErrorMessage(
+  code: ReplyAnyErrorCode,
+  detail?: string,
+  status?: number,
+  timeoutSec?: number,
+): string {
   const withDetail = (prefix: string): string =>
     `${prefix}${detail !== undefined && detail !== "" ? `（${detail}）` : ""}。`;
   switch (code) {
@@ -104,14 +149,17 @@ export function replyErrorMessage(code: ReplyAnyErrorCode, detail?: string, stat
     case "model_empty":
       return "回答不了：模型只思考没出正文，换个问法或稍后再试。";
     case "model_timeout":
-      return `回答不了：模型 ${Math.round(REPLY_TIMEOUT_MS / 1000)} 秒没答完。`;
+      return `回答不了：模型 ${timeoutSec ?? Math.round(REPLY_TIMEOUT_MS / 1000)} 秒没答完${
+        detail !== undefined && detail !== "" ? `（${detail}）` : ""
+      }。`;
   }
 }
 
 /**
  * 直答通道能挂的只读查询工具（名字 → 能查什么）。提示词第 4 条按**实际挂上的**生成，
  * 末尾再按**实际缺的**说一句「查不了」——不把没工具说成权限或故障，也不教用户查后台。
- * 工具定义在 reply/feishu-schedule.ts、wecom-query.ts、email-query.ts、wechat-query.ts、feishu-im.ts。
+ * 工具定义在 reply/feishu-schedule.ts、wecom-query.ts、email-query.ts、wechat-query.ts、feishu-im.ts；
+ * 第六项 query_personal_todo 由 D12 追加（前五项的名字与 can 描述一字不动）。
  */
 export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = Object.freeze([
   { name: "query_schedule", can: "飞书主日历今天/明天的日程" },
@@ -119,14 +167,48 @@ export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = O
   { name: "query_email", can: "邮箱的账号、收件列表和正文" },
   { name: "query_wechat", can: "微信的会话和消息（走界面读，可能慢）" },
   { name: "query_feishu_im", can: "飞书群的列表和群消息" },
+  { name: "query_personal_todo", can: "邮箱、微信、企业微信、飞书四个来源里的个人待办（三态口径）" },
 ]);
+
+/**
+ * 工具名 → 中文来源名（失败点名用）。N10：未知名字回落原名，不丢来源；
+ * 待办来源名固定四个（邮箱/微信/企业微信/飞书），由 todo-source.ts 自己的中文名表出。
+ */
+export const TOOL_SOURCE_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  query_schedule: "日程",
+  query_wecom: "企业微信",
+  query_email: "邮箱",
+  query_wechat: "微信",
+  query_feishu_im: "飞书",
+  query_personal_todo: "待办",
+});
+
+export function toolSourceLabel(name: string): string {
+  return TOOL_SOURCE_LABELS[name] ?? name;
+}
+
+/**
+ * 工具回喂文本是不是「失败」。各工具的失败都折成固定前缀文本（run 永不抛）：
+ * `<中文名>查询失败：…`（邮箱/微信/企微/飞书/日程/待办）、`<中文名>取不到：…`（日程的真实前缀，
+ * F3：feishu-schedule.ts 写的是「日程取不到：…」）、`工具执行失败：…`、`没有这个工具：…`，
+ * 以及预算用尽时的 `工具没查成：<name>（时间预算用尽）`。
+ * 只用来给失败分支点名，不改回喂文本本身。
+ */
+export function isToolFailureText(text: string): boolean {
+  const t = text.trim();
+  if (t.startsWith("没有这个工具：") || t.startsWith("工具执行失败：") || t.startsWith("工具没查成：")) return true;
+  return /^[^：\n]{1,16}(?:失败|取不到)：/.test(t);
+}
 
 /**
  * 按实际挂上的工具生成系统提示词。规矩：不建任务、不知道就说不知道、短答、
  * 数据用挂上的只读工具查（列清各自能查什么）、要动手办的事打回【要办】、
  * 没挂的工具如实说查不了（不说成权限或故障）。
  */
-export function buildReplySystemPrompt(mountedToolNames: readonly string[]): string {
+export function buildReplySystemPrompt(
+  mountedToolNames: readonly string[],
+  persona?: PersonaSegments | null,
+): string {
   const mounted = REPLY_QUERY_TOOLS.filter((t) => mountedToolNames.includes(t.name));
   const missing = REPLY_QUERY_TOOLS.filter((t) => !mountedToolNames.includes(t.name));
   const rule4 =
@@ -134,12 +216,28 @@ export function buildReplySystemPrompt(mountedToolNames: readonly string[]): str
       ? "4) 你现在没有任何查询工具：问数据就如实说查不了，不要编。"
       : `4) 查数据先调挂给你的只读查询工具（只读不写；工具回「…取不到/…失败」就照实说取不到，不要编）：${mounted
           .map((t) => `${t.name}（${t.can}）`)
-          .join("；")}。一次问几家就一次把几个工具都调上。`;
+          .join("；")}。一次问几家就一次把几个工具都调上。工具回「取不到/失败」时要点名是哪一家没查成，不要笼统说没查到。`;
   const missingLine =
     `没挂的工具（按实际缺失：${missing.length === 0 ? "无" : missing.map((t) => t.name).join("、")}）` +
     "如实说查不了，不说成权限或故障，也不教用户去查后台配置。";
+  // 身份行：有 persona 时把名字合进本通道自己的身份句（不照抄 personalize 的「你是 X（Y）。」，
+  // 否则提示词里会出现两句「你是」）。persona 缺省时这一行与改造前逐字一致。
+  const identityLine =
+    persona === undefined || persona === null
+      ? "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。"
+      : `你是 ${persona.name}（${persona.avatar}），dot 的大脑，只回答用户问的这一句，直接给用户看。`;
+  // persona 的其余各行拼在规矩 1–6 之前；末尾固定一句「规矩优先」，风格要求不能改掉规矩。
+  const personaLines =
+    persona === undefined || persona === null
+      ? []
+      : [...persona.rest, "下面这些规矩优先于上面的风格要求，冲突时按规矩来。"];
+  // 规则 6 分两套文案（D12）：挂了待办工具就只认它给的三态结论；没挂就照旧如实说没接来源。
+  const rule6 = mountedToolNames.includes("query_personal_todo")
+    ? "6) 个人待办只认 query_personal_todo 给的结论。用户问待办时必须调它，并照它给的口径和措辞转述，不要自己推断『本来没有』或『全部完成』，不要把日程、聊天记录、邮件正文或 alldot 自己的执行任务当待办。工具说某些来源没查成，就点名说哪些没查成。"
+    : "6) 日程、聊天记录、邮件和 alldot 自己的执行任务都不是用户个人待办。当前没有接入可靠的个人待办来源；用户问待办时，不能根据日历为空、没查到消息或内部任务状态推断『本来没有』或『全部完成』。直接说『我目前没接你的个人待办来源，没法确认今天是没有、都完成了，还是还有剩余』；查到的日程可以另外说明，但不能把它当待办。";
   return [
-    "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。",
+    identityLine,
+    ...personaLines,
     "规矩：",
     "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
     "2) 不知道就说不知道，不要编。",
@@ -147,10 +245,11 @@ export function buildReplySystemPrompt(mountedToolNames: readonly string[]): str
     rule4,
     "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
     missingLine,
+    rule6,
   ].join("\n");
 }
 
-/** 五路工具全挂时的提示词（测试与没注入 toolRunner 时共用这份文字）。 */
+/** 全部工具挂上时的提示词（测试与没注入 toolRunner 时共用这份文字）。 */
 export const REPLY_SYSTEM_PROMPT = buildReplySystemPrompt(REPLY_QUERY_TOOLS.map((t) => t.name));
 
 function buildMessages(intent: string, context: string | undefined, systemPrompt: string): WorkerMessage[] {
@@ -211,15 +310,47 @@ function sha256(text: string): string {
 }
 
 /**
+ * 待办收集结果的「最小视图」：reply 只关心逐来源状态（给 todo_sources 与护栏点名句用）。
+ * 完整结构（条目、三态、回答）在 reply/todo-source.ts；这里用结构类型，不反向 import
+ * （避免 index.ts ↔ todo-source.ts 的运行时循环）。
+ */
+export interface TodoCollectionView {
+  sources: Array<{ source: string; status: string; detail?: string }>;
+  /** 收集器的三态结论原文（F1/F2 系统级保底：非 ok 且模型声称全清时用它替换）。 */
+  answer?: string;
+  state?: "remaining" | "all_done" | "none" | "unknown";
+}
+
+/**
+ * 四个来源结构化取数的统一返回（D12）：成功给条目数组；失败只有三种——
+ * `not_configured`（没接这个来源：凭据不在/开关关/库不在）、`failed`（查询报错）、
+ * `unparsed`（查到了内容但结构认不出，按「查到了但没认出条目」如实说，不冒充「没有」）。
+ * `timeout` 由收集器在等这个结果时补。成功时可以带一句 `detail` 说明数据的情况
+ * （企微快照滞后时用：滞后不是失败，但回答里要说出来）。
+ */
+export type SourceFetch<T> =
+  | { ok: true; items: T[]; detail?: string }
+  | { ok: false; status: "not_configured" | "failed" | "unparsed"; detail?: string };
+
+/**
  * 只读查询工具（reply 通道挂的日历查询等）。
  * tools 原样进模型请求；run 永不抛——失败折成「日程取不到：…」这类文本回喂，让模型照实说。
  * 只准挂读工具：这通道的契约是「只回答」，写动作一律不给（系统提示词也这么写）。
+ * `run` 的第三个参数 `token`（可选，CODE-01/L6）：本次工具调用的唯一标识（含请求前缀 +
+ * tool_call_id）。实现方（待办工具）按它保存本次结构化结果，reply 用同一 token 读取，
+ * 两个并发直答互不覆盖。旧实现忽略第三个参数即可。
+ * `collectionFor(token)`（可选，待办工具专用）：按 token 取本次收集的结构化结果。
+ * `lastCollection` 只留给诊断/既有测试，reply 不再读它（不跨请求串状态）。
  */
 export interface ReplyToolRunner {
   /** OpenAI function 工具定义，原样传给 deps.complete。 */
   tools: unknown[];
   /** 执行一次工具调用，返回回喂给模型的文本。 */
-  run(name: string, argumentsJson: string): Promise<string>;
+  run(name: string, argumentsJson: string, token?: string): Promise<string>;
+  /** 可选：按本次工具调用的 token 取结构化结果（待办工具专用，CODE-01/L6）。 */
+  collectionFor?(token: string): TodoCollectionView | null;
+  /** 可选：最近一次结构化结果（诊断/既有测试用；reply 不读）。 */
+  lastCollection?(): TodoCollectionView | null;
 }
 
 /** 从工具定义里取 function.name（提示词按名字生成、聚合按名字分发）。 */
@@ -250,17 +381,26 @@ export function mergeReplyToolRunners(
       if (!byName.has(name)) byName.set(name, r);
     }
   }
+  // 待办工具是唯一带结构化读数的子 runner：把它的 collectionFor 透出来（别的子 runner 没有）。
+  const withCollection = list.find((r) => typeof r.collectionFor === "function");
+  const withLast = list.find((r) => typeof r.lastCollection === "function");
   return {
     tools,
-    async run(name: string, argumentsJson: string): Promise<string> {
+    async run(name: string, argumentsJson: string, token?: string): Promise<string> {
       const owner = byName.get(name);
       if (owner === undefined) return `没有这个工具：${name}`;
       try {
-        return await owner.run(name, argumentsJson);
+        return await owner.run(name, argumentsJson, token);
       } catch (err) {
         return `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
       }
     },
+    ...(withCollection === undefined
+      ? {}
+      : { collectionFor: (token: string): TodoCollectionView | null => withCollection.collectionFor?.(token) ?? null }),
+    ...(withLast === undefined
+      ? {}
+      : { lastCollection: (): TodoCollectionView | null => withLast.lastCollection?.() ?? null }),
   };
 }
 
@@ -269,29 +409,139 @@ export interface ReplyServiceDeps {
   complete: ModelComplete;
   model?: string;
   maxTokens?: number;
-  timeoutMs?: number;
+  /** 单条直答总墙钟预算（模型 + 工具），默认 REPLY_DEADLINE_MS；生产值来自 config.reply.deadline_ms。 */
+  deadlineMs?: number;
+  /** 首调超时上限，默认 REPLY_FIRST_CALL_TIMEOUT_MS；生产值来自 config.reply.first_call_timeout_ms。 */
+  firstCallTimeoutMs?: number;
+  /** 预算够不够发起一次模型调用的最小段（测试可调）。 */
+  minCallMs?: number;
+  /** 预算够不够执行一个工具的最小段（测试可调）。 */
+  minToolMs?: number;
+  /** 留给记账与回包的余量（测试可调）。 */
+  reserveMs?: number;
   /** 只读查询工具；不传时 tools 恒空数组、只调一次模型（原行为）。 */
   toolRunner?: ReplyToolRunner;
   /** 工具轮数上限，默认 REPLY_MAX_TOOL_ROUNDS。 */
   maxToolRounds?: number;
+  /**
+   * 个性化（名字/风格/语气）。每次请求现取：改完 profile.json 下一次直答就生效
+   * （不在这里构造时固化，否则要重启）。不传 = 提示词与改造前逐字一致。
+   */
+  personaProvider?: () => PersonaSegments | null;
+  /**
+   * 待办护栏（D12）。入参是**本次请求**的收集结果（只在本请求调过待办工具时非 null，
+   * F4：不拿「收集器最近一次结果」做跨请求状态）；返回点名句或 null。
+   * 注意：F2 收口后护栏不再按模型措辞触发（改为有来源非 ok 时以收集器为底稿整段替换），
+   * 本字段当前不被服务读取，保留给既有调用方与测试（10-复核 2-4）；删除属单独的接口清理。
+   */
+  todoCaveat?: (collection: TodoCollectionView | null) => string | null;
+  /**
+   * 记忆注入（D9）：每次请求现取（`getMemoryStore().reloadIfStale()` + 只取 profile/user 两段）。
+   * 返回值拼在系统提示词末尾，与 context 共用 REPLY_MAX_CONTEXT_CHARS 预算（注入优先）。
+   * 不传 = 提示词与改造前逐字一致。
+   */
+  memoryProvider?: (intent: string) => string;
+  /**
+   * 直答成功后异步提炼记忆（D9）。显式注入：不传就不提炼（既有测试不会多出模型调用）。
+   * 类型是 `void | Promise<void>`（N6）：实现方可以同步返回，调用方先 Promise.resolve 再 .catch。
+   */
+  extract?: (input: { userText: string; replyText: string; via: string }) => void | Promise<void>;
   now?: () => Date;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+/**
+ * 模型正文声称「没有待办 / 全做完了」的句式（D12 护栏）。任一命中且待办来源没全查成时，
+ * 在末尾追加点名句——不许编「全部完成」（约束 6）。
+ */
+export const CLAIMS_ALL_CLEAR_RE =
+  /(全部完成|都完成了|都做完了|没有待办|没有要办的事|没有你的待办|(?:没有|暂无|无)[^，。；！？\n]{0,8}待办|(?:所有|全部)[^，。；！？\n]{0,6}待办[^，。；！？\n]{0,6}(?:已完成|完成|做完))/;
+
+/**
+ * 来源 detail 是否已经被正文转述：至少要有来源名，并且 detail 里有一段足够长的
+ * 关键内容原样出现（按标点/空白切段，任一段 ≥4 字即可；detail 本身很短就要求原样出现）。
+ * F1：不能用「结论可能不全」这种泛话当成 detail 已转述的证据。
+ */
+function lagDetailCovered(replyText: string, source: string, detail: string): boolean {
+  if (!replyText.includes(source)) return false;
+  if (detail === "" || replyText.includes(detail)) return true;
+  const fragments = detail
+    .split(/[，,。；;、\s]+/u)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+  return fragments.some((f) => replyText.includes(f));
+}
+
+/**
+ * 预算用尽时给用户的话（错误码仍是 model_timeout）。与「模型 N 秒没答完」分开：
+ * 这里是整条直答的墙钟用满，不是单次模型调用超时。
+ */
+export function replyBudgetExhaustedMessage(deadlineMs: number, timeoutSec: number): string {
+  return `回答不了：这次查询用完了 ${Math.round(deadlineMs / 1000)} 秒总预算，查到的部分没来得及说清（最后一次模型调用给了 ${timeoutSec} 秒）。`;
 }
 
 /**
  * 造一个只回答通道。永不抛：所有失败都折成 ReplyOutcome。
  * 记账只用 ledger 公开函数 recordSpend + appendEvent（不先 createTask 再 settle：
  * settle 会把零步骤判 failed(no_steps)）。
+ *
+ * 超时（D1）：模型调用与工具执行共用 deadlineMs 一个预算；每次模型调用都传 per-call 超时；
+ * 剩余预算不够最小段就**不发起**那一步。时钟走 deps.now（测试可注入假时钟）。
  */
 export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
   const model = deps.model ?? DEFAULT_MODEL;
   const log = deps.logger ?? (() => {});
-  // 提示词按实际挂上的查询工具生成：挂哪几家才列哪几家，没挂的在末尾如实说查不了。
-  const systemPrompt = buildReplySystemPrompt(toolNamesOf(deps.toolRunner?.tools ?? []));
+  // 挂上的工具名在构造时定型；提示词每次请求现拼（persona 现取，改完下一次就生效）。
+  const mountedNames = toolNamesOf(deps.toolRunner?.tools ?? []);
+  const deadlineMs = deps.deadlineMs ?? REPLY_DEADLINE_MS;
+  const firstCallTimeoutMs = deps.firstCallTimeoutMs ?? REPLY_FIRST_CALL_TIMEOUT_MS;
+  const minCallMs = deps.minCallMs ?? REPLY_MIN_CALL_MS;
+  const minToolMs = deps.minToolMs ?? REPLY_MIN_TOOL_MS;
+  const reserveMs = deps.reserveMs ?? REPLY_RESERVE_MS;
+  const nowMs = (): number => (deps.now?.() ?? new Date()).getTime();
 
+  let requestSeq = 0;
   return async (input: ReplyInput): Promise<ReplyOutcome> => {
-    const startedAt = Date.now();
-    const messages = buildMessages(input.intent, input.context, systemPrompt);
+    // CODE-04：个性化/记忆注入器抛错、或返回坏形状，不能击穿「永不抛」——
+    // 降级为无 persona/无记忆并记一行 warn，直答照常进行。
+    let persona: PersonaSegments | null = null;
+    try {
+      const p = deps.personaProvider?.() ?? null;
+      persona = p !== null && Array.isArray(p.rest) && typeof p.name === "string" && typeof p.avatar === "string" ? p : null;
+    } catch (err) {
+      log("warn", `直答个性化注入失败（降级为默认）：${err instanceof Error ? err.message : String(err)}`);
+    }
+    let memory = "";
+    try {
+      const m = deps.memoryProvider?.(input.intent);
+      memory = typeof m === "string" ? m.trim() : "";
+    } catch (err) {
+      log("warn", `直答记忆注入失败（降级为不注入）：${err instanceof Error ? err.message : String(err)}`);
+    }
+    let systemPrompt: string;
+    try {
+      systemPrompt =
+        memory === ""
+          ? buildReplySystemPrompt(mountedNames, persona)
+          : `${buildReplySystemPrompt(mountedNames, persona)}\n\n${memory}\n这些是你自己记下的用户信息；不确定就说不确定，不要编。`;
+    } catch (err) {
+      // 坏 persona 理论上已被上面的形状校验挡住；这里再兜一层，保证提示词构造不抛。
+      log("warn", `直答提示词构造失败（降级为默认提示词）：${err instanceof Error ? err.message : String(err)}`);
+      systemPrompt = buildReplySystemPrompt(mountedNames, null);
+    }
+    // 注入与 context 共用同一个上文预算：注入优先，context 超长截断。
+    const contextBudget = Math.max(0, REPLY_MAX_CONTEXT_CHARS - memory.length);
+    const context =
+      input.context !== undefined && input.context.length > contextBudget
+        ? input.context.slice(0, contextBudget)
+        : input.context;
+    const startedAt = nowMs();
+    /** 剩余预算（扣掉留给记账/回包的余量）；不够 min 就返回 null = 不发起。 */
+    const budgetFor = (min: number): number | null => {
+      const left = deadlineMs - (nowMs() - startedAt) - reserveMs;
+      return left >= min ? left : null;
+    };
+    const messages = buildMessages(input.intent, context, systemPrompt);
     const runner = deps.toolRunner;
     const tools = runner?.tools ?? [];
     const maxToolRounds = deps.maxToolRounds ?? REPLY_MAX_TOOL_ROUNDS;
@@ -305,9 +555,61 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       usage.input_tokens += t.usage.input_tokens;
       usage.output_tokens += t.usage.output_tokens;
     };
+    // 失败点名（D12）：只统计**本次请求**的调用与结果，不跨请求串。
+    const attempted: string[] = [];
+    const failed: string[] = [];
+    // 成功的非待办工具结果（10-复核 2-2：待办护栏整段替换时不丢这些事实）。
+    // 只存工具直出的文本，不存模型转述——替换掉的正是模型的话，能信的只有工具结果。
+    // 同名工具调多次留最后一次（最新）。
+    const ordinaryResults = new Map<string, string>();
+    let todoToolCalled = false;
+    let budgetExhausted = false;
+    let lastCallTimeoutMs = firstCallTimeoutMs;
+    // CODE-01/L6：本次请求的待办收集结果按「请求 token + tool_call_id」绑定到本次调用，
+    // 不再从 runner 单例的「最后一次」读——两个并发直答互不覆盖。
+    const requestToken = `req${++requestSeq}`;
+    let requestCollection: TodoCollectionView | null = null;
+    const currentCollection = (): TodoCollectionView | null => requestCollection;
+    const failureFields = (): {
+      failed_sources?: string[];
+      attempted_sources?: string[];
+      todo_sources?: Array<{ source: string; status: string; detail?: string }>;
+    } => {
+      const out: {
+        failed_sources?: string[];
+        attempted_sources?: string[];
+        todo_sources?: Array<{ source: string; status: string; detail?: string }>;
+      } = {};
+      if (attempted.length > 0) out.attempted_sources = attempted.map(toolSourceLabel);
+      if (failed.length > 0) out.failed_sources = failed.map(toolSourceLabel);
+      const collection = currentCollection();
+      if (collection !== null) {
+        out.todo_sources = collection.sources.map((s) => ({
+          source: s.source,
+          status: s.status,
+          ...(s.detail === undefined ? {} : { detail: s.detail }),
+        }));
+      }
+      return out;
+    };
+    const budgetFailure = (elapsed: number): ReplyOutcome => {
+      log("warn", `只回答通道：时间预算用尽（${elapsed}ms）`);
+      return {
+        ok: false,
+        error: "model_timeout",
+        message: replyBudgetExhaustedMessage(deadlineMs, Math.round(lastCallTimeoutMs / 1000)),
+        status: 504,
+        elapsed_ms: elapsed,
+        ...failureFields(),
+      };
+    };
     let turn: ModelTurn;
     try {
-      turn = await deps.complete({ messages, tools });
+      // 首调：剩余预算与首调上限取小；一开始就不够就压根不发起（不烧一次必然超时的调用）。
+      const firstBudget = budgetFor(minCallMs);
+      if (firstBudget === null) return budgetFailure(nowMs() - startedAt);
+      lastCallTimeoutMs = Math.min(firstBudget, firstCallTimeoutMs);
+      turn = await deps.complete({ messages, tools, timeoutMs: lastCallTimeoutMs });
       accumulate(turn);
       let toolRounds = 0;
       while (turn.toolCalls.length > 0 && runner !== undefined && toolRounds < maxToolRounds) {
@@ -323,32 +625,164 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           })),
         });
         for (const call of turn.toolCalls) {
+          if (!attempted.includes(call.name)) attempted.push(call.name);
+          if (call.name === "query_personal_todo") todoToolCalled = true;
+          // 本次调用的唯一 token：待办工具按它保存结构化结果，这里按同一个 token 取回。
+          const callToken = `${requestToken}:${call.id}`;
           let result: string;
-          try {
-            result = await runner.run(call.name, call.arguments);
-          } catch (err) {
-            // 工具自己抛了也不能断回答：折成失败文本回喂，模型照实说取不到。
-            result = `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
+          const toolBudget = budgetFor(minToolMs);
+          if (toolBudget === null) {
+            // 预算尾段：不发起这次工具，如实回喂「没查成」。
+            budgetExhausted = true;
+            result = `工具没查成：${call.name}（时间预算用尽）`;
+          } else {
+            const p = runner.run(call.name, call.arguments, callToken);
+            // 被 race 掐断的那条仍会自己跑完（只读工具无副作用）：挂个 catch，别变 unhandled rejection。
+            p.catch(() => undefined);
+            result = await new Promise<string>((resolve) => {
+              const timer = setTimeout(
+                () => resolve(`工具没查成：${call.name}（时间预算用尽）`),
+                toolBudget,
+              );
+              p.then(
+                (text) => {
+                  clearTimeout(timer);
+                  resolve(text);
+                },
+                (err: unknown) => {
+                  clearTimeout(timer);
+                  resolve(`工具执行失败：${err instanceof Error ? err.message : String(err)}`);
+                },
+              );
+            });
+            if (result.includes("时间预算用尽")) budgetExhausted = true;
+          }
+          // 取回**这一次调用**的收集结果（超时/没跑完时为空，按「没查成」处理）。
+          const collected = runner.collectionFor?.(callToken) ?? null;
+          if (collected !== null) requestCollection = collected;
+          if (isToolFailureText(result) && !failed.includes(call.name)) failed.push(call.name);
+          // 10-复核 2-2：成功的非待办工具结果留一份，待办护栏整段替换时作为附录带上。
+          // 日程/企微/邮箱/微信/飞书群都算；待办工具自己的结果由收集器口径出，不重复记。
+          if (call.name !== "query_personal_todo" && !isToolFailureText(result)) {
+            ordinaryResults.set(call.name, result);
           }
           messages.push({ role: "tool", tool_call_id: call.id, content: result });
         }
-        turn = await deps.complete({ messages, tools });
+        const nextBudget = budgetFor(minCallMs);
+        if (nextBudget === null) {
+          budgetExhausted = true;
+          break;
+        }
+        lastCallTimeoutMs = Math.min(nextBudget, REPLY_TIMEOUT_MS);
+        turn = await deps.complete({ messages, tools, timeoutMs: lastCallTimeoutMs });
+        accumulate(turn);
+      }
+      // 轮数用尽时模型可能还在伸手要工具、正文是空的（2026-12-11 用户实测「今天还有待办吗」：
+      // 三轮查完它还要工具、没写正文）。这时做一次不带工具的收尾调用，让它把已经查到的结果说成人话。
+      // 没有这一下就只剩 model_empty，用户只会收到查询失败说明。
+      // L2：只要还剩没执行的 tool_call，**不论正文是否非空**都强制收尾——不能把
+      // 「我还需要再查一次」这类过渡话术当成最终答案。
+      // （收尾那次不算工具轮，tools 传空数组：没工具可要，只能出正文）。
+      if (runner !== undefined && turn.toolCalls.length > 0) {
+        const tailBudget = budgetFor(minCallMs);
+        if (tailBudget === null) {
+          // R2-L2：还剩没执行的 tool_call、收尾又发不出去时，这一轮的正文只是过渡话术
+          // （可能是空的，也可能是「我还需要再查一次」），不能当最终答案成功返回。
+          // 直接返回带本次来源字段的预算失败；不再发起模型调用。
+          return budgetFailure(nowMs() - startedAt);
+        }
+        messages.push({
+          role: "user",
+          content: "工具已经查完了，不要再调工具。现在把上面查到的结果直接说给用户听；没查到的部分如实说没查到。",
+        });
+        lastCallTimeoutMs = Math.min(tailBudget, REPLY_TIMEOUT_MS);
+        turn = await deps.complete({ messages, tools: [], timeoutMs: lastCallTimeoutMs });
         accumulate(turn);
       }
     } catch (err) {
-      const elapsed = Date.now() - startedAt;
+      const elapsed = nowMs() - startedAt;
       const c = classify(err);
-      const message = replyErrorMessage(c.code, c.detail, c.messageStatus);
+      // model_timeout 的秒数按最后一次实际发起调用的超时；模型池自己的原始报错不往用户文案里塞。
+      const message = replyErrorMessage(
+        c.code,
+        c.code === "model_timeout" ? undefined : c.detail,
+        c.messageStatus,
+        c.code === "model_timeout" ? Math.round(lastCallTimeoutMs / 1000) : undefined,
+      );
       log("warn", `只回答通道失败（${c.code}，${elapsed}ms）：${err instanceof Error ? err.message : String(err)}`);
-      return { ok: false, error: c.code, message, status: c.status, elapsed_ms: elapsed };
+      return { ok: false, error: c.code, message, status: c.status, elapsed_ms: elapsed, ...failureFields() };
     }
 
-    const elapsed = Date.now() - startedAt;
+    const elapsed = nowMs() - startedAt;
     const cleaned = cleanReply(turn.text, input.maxChars);
     if (cleaned.text === "") {
+      if (budgetExhausted) return budgetFailure(elapsed);
       const message = replyErrorMessage("model_empty", turn.toolCalls.length > 0 ? "只有 tool_calls，没有正文" : undefined);
       log("warn", `只回答通道：模型没出正文（tool_calls=${turn.toolCalls.length}，${elapsed}ms）`);
-      return { ok: false, error: "model_empty", message, status: 502, elapsed_ms: elapsed };
+      return { ok: false, error: "model_empty", message, status: 502, elapsed_ms: elapsed, ...failureFields() };
+    }
+
+    // D12 护栏（F1/F2 口径，系统级保证，不依赖模型转述自觉）：
+    // - 本次调过待办工具、且有来源没查成 → 不看模型措辞，待办结论一律以收集器为事实底稿
+    //   整段替换：收集器是「还剩哪些」就用它的清单，否则给一句安全的「没查全」。
+    //   全清正则不再作为触发条件（05-r4 §4.1：「都处理完了」「没什么要做的了」这类同义句
+    //   在词表外，按措辞触发永远追不完），只作为替换后文本的兜底检查。
+    // - 有来源 ok 但带 detail（企微快照滞后）→ 最终文本必须含滞后说明与「结论可能不全」。
+    let replyText = cleaned.text;
+    if (todoToolCalled) {
+      const collection = requestCollection;
+      const nonOk =
+        collection === null
+          ? ["待办"]
+          : collection.sources.filter((s) => s.status !== "ok").map((s) => s.source);
+      const lagging =
+        collection === null
+          ? []
+          : collection.sources.filter((s) => s.status === "ok" && typeof s.detail === "string" && s.detail !== "");
+      const safeNonOkText = (): string =>
+        `这次待办没查全：${nonOk.join("、")}没查成，所以我给不了完整结论。你稍后再问一次。`;
+      if (nonOk.length > 0) {
+        replyText =
+          collection !== null && collection.state === "remaining" && typeof collection.answer === "string" && collection.answer !== ""
+            ? collection.answer
+            : safeNonOkText();
+        // 收集器答案里万一还带全清字样（例如待办原文），再兜一层，保证不命中。
+        if (CLAIMS_ALL_CLEAR_RE.test(replyText)) replyText = safeNonOkText();
+        // 10-复核 2-2：整段替换会吞掉同一回答里非待办的事实（例如日程）。
+        // 用工具直出的成功结果补一节附录——不引用模型原话（原话正是被替换的原因），
+        // 待办结论仍以收集器为准。每个工具截 300 字，最多带 5 个，附录超不过正文上限的量级。
+        if (ordinaryResults.size > 0) {
+          const facts = [...ordinaryResults.entries()].slice(0, 5).map(([name, text]) => {
+            const one = text.replace(/\s+/g, " ").trim();
+            return `${toolSourceLabel(name)}：${one.length > 300 ? `${one.slice(0, 300)}…` : one}`;
+          });
+          replyText = `${replyText}\n\n另外查到的（待办以上面的结论为准）：\n${facts.join("\n")}`;
+        }
+      }
+      // R2-F1：逐来源核对 detail 是否真的被正文转述，而不是按「结论可能不全」整段跳过。
+      // 模型只写了泛泛 caveat、没写来源和滞后原因时，这里仍要补上具体明细。
+      const laggingMissing = lagging.filter((s) => !lagDetailCovered(replyText, s.source, s.detail ?? ""));
+      if (laggingMissing.length > 0) {
+        replyText = `${replyText}\n注意：${laggingMissing.map((s) => `${s.source}：${s.detail ?? ""}`).join("、")}，结论可能不全。`;
+      }
+    }
+
+    // FUNC-R2-04：普通只读工具（日程/邮箱/微信/企微/飞书群）真实失败或工具预算超时时，
+    // 模型仍可能给「明天没有日程」这类肯定答案。成功路径也要确定性点名没查成的工具，
+    // 不依赖模型自觉；多来源部分成功时保留部分答案，但必须点名。
+    const failedOrdinary = failed.filter((name) => name !== "query_personal_todo");
+    if (failedOrdinary.length > 0) {
+      const missing = failedOrdinary
+        .map((name) => toolSourceLabel(name))
+        .filter(
+          (label) =>
+            !replyText.includes(`${label}没查成`) &&
+            !replyText.includes(`${label}取不到`) &&
+            !replyText.includes(`${label}失败`),
+        );
+      if (missing.length > 0) {
+        replyText = `${replyText}\n注意：${missing.join("、")}没查成，所以上面不是完整结论。`;
+      }
     }
 
     // 只写 spend_ledger + events；task_id 恒为 NULL（recordSpend 对 null 不碰 tasks）。
@@ -377,7 +811,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           payload: {
             reply_id: spendId,
             model,
-            chars: cleaned.text.length,
+            chars: replyText.length,
             elapsed_ms: elapsed,
             truncated: cleaned.truncated,
             via: input.via,
@@ -391,9 +825,23 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       }
     }
 
+    // D9：成功返回后异步提炼记忆，不阻塞回包、不影响直答结果。
+    // `extract` 可能同步返回 void（没有 .catch），所以先 Promise.resolve 再挂 catch（N6）。
+    if (deps.extract !== undefined) {
+      try {
+        void Promise.resolve(
+          deps.extract({ userText: input.intent, replyText, via: input.via }),
+        ).catch((err: unknown) => {
+          log("warn", `直答记忆提炼失败（不影响直答）：${err instanceof Error ? err.message : String(err)}`);
+        });
+      } catch (err) {
+        log("warn", `直答记忆提炼失败（不影响直答）：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     return {
       ok: true,
-      reply: cleaned.text,
+      reply: replyText,
       model,
       usage,
       spend_id: spendId ?? "spend_unrecorded",

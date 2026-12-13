@@ -5,7 +5,8 @@
   "approvals": {
     "inline_wait_ms": 90000,
     "ttl_hours": 24,
-    "auto_approve_max_tier": 0
+    "auto_approve_max_tier": 0,
+    "orphan_sweep_enabled": false
   },
   "desktop": {
     "batch_actions": 10,
@@ -75,7 +76,12 @@
     "zcode_worker": false,
     "zcode_worker_max_tier": 2,
     "pushback_no_action": true,
-    "default_workspace": null
+    "default_workspace": null,
+    "max_auto_milestones": 3,
+    "background_max_parallel": 3,
+    "delegate_default_background": "off",
+    "zcode_usage_semantics": "snapshot",
+    "zcode_live_usage": true
   },
   "practice": {
     "root": null
@@ -91,7 +97,9 @@
     "wechat_marker": "alldot",
     "poll_sec": 10,
     "approval_link_base": "",
-    "feishu_app_chat_id": ""
+    "feishu_app_chat_id": "",
+    "child_result_when_parent_done": true,
+    "child_result_max_per_parent": 3
   },
   "self_improve": {
     "enabled": true,
@@ -100,6 +108,8 @@
   "proactive": {
     "enabled": false,
     "poll_interval_ms": 60000,
+    "suggest_enabled": false,
+    "suggest_cooldown_sec": 21600,
     "agenda": {
       "enabled": false,
       "calendarId": "charlie",
@@ -123,6 +133,12 @@
   "mobile_access": {
     "mode": "loopback",
     "allowed_cidrs": []
+  },
+  "reply": {
+    "deadline_ms": 150000,
+    "first_call_timeout_ms": 55000,
+    "memory_extract_enabled": true,
+    "memory_extract_cooldown_sec": 600
   },
   "voice": {
     "enabled": false,

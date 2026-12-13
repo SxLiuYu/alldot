@@ -11,7 +11,7 @@
 
 import { statSync } from "node:fs";
 
-import type { ReplyToolRunner } from "./index.ts";
+import type { ReplyToolRunner, SourceFetch } from "./index.ts";
 import {
   createEmailRunner,
   EMAIL_CREDENTIALS_PATH,
@@ -104,6 +104,88 @@ function formatOutcome(action: EmailAction, out: HelperOutcome): string {
     `发件人：${from}\n---\n${body === "" ? "(正文为空)" : body.slice(0, 1500)}\n---` +
     (out["truncated"] === true || body.length > 1500 ? "\n（正文太长，已截短）" : "")
   );
+}
+
+/** 一条收件列表的结构化结果（D12 待办收集用；只判主题/发件人/日期，不读正文）。 */
+export interface EmailMessageRow {
+  uid: string;
+  subject: string;
+  from: string[];
+  date: string;
+  seen: boolean;
+  accountLabel: string;
+  folder: string;
+}
+
+export interface EmailListOptions {
+  configPath?: string;
+  timeoutMs?: number;
+  runHelper?: (args: string[]) => Promise<HelperOutcome>;
+  /** 起始日期 YYYY-MM-DD（含当天）。 */
+  since?: string;
+  /** 条数，默认与上限都是 50（helper 的 MAX_LIST_LIMIT）。 */
+  limit?: number;
+  account?: string;
+  folder?: string;
+}
+
+/**
+ * 结构化取邮箱列表（D12）：与 query_email 同一个 runner、同一份凭据、同一个 20s 超时，
+ * 只是不拼成人看的文本。凭据文件不在 → not_configured（与工具「文件不在就不挂」同口径）；
+ * helper 失败/参数不对 → failed。调用方（待办收集器）负责超时与结构判定。
+ */
+export async function listEmailMessages(opts: EmailListOptions = {}): Promise<SourceFetch<EmailMessageRow>> {
+  const configPath = opts.configPath ?? EMAIL_CREDENTIALS_PATH;
+  if (!fileExists(configPath)) {
+    return { ok: false, status: "not_configured", detail: `邮箱凭据文件不在（${configPath}）` };
+  }
+  const runner = createEmailRunner({
+    configPath,
+    ...(opts.timeoutMs === undefined ? { timeoutMs: 20_000 } : { timeoutMs: opts.timeoutMs }),
+    retryBackoffMs: 0,
+    ...(opts.runHelper === undefined ? {} : { runHelper: opts.runHelper }),
+  });
+  const params = filterEmailParams("list", {
+    ...(opts.since === undefined ? {} : { since: opts.since }),
+    limit: opts.limit ?? 50,
+    ...(opts.account === undefined ? {} : { account: opts.account }),
+    ...(opts.folder === undefined ? {} : { folder: opts.folder }),
+  });
+  const bad = validateEmailRequest("list", params);
+  if (bad !== null) return { ok: false, status: "failed", detail: bad.text };
+  try {
+    const out = await runner("list", params);
+    if (out.ok !== true) {
+      const detail = typeof out.message === "string" && out.message !== "" ? out.message : String(out.error ?? "原因不明");
+      return { ok: false, status: "failed", detail };
+    }
+    const rows = Array.isArray(out["messages"]) ? out["messages"] : [];
+    const label = accountLabel(out);
+    const folder = String(out["folder"] ?? params.folder ?? "INBOX");
+    const items: EmailMessageRow[] = [];
+    for (const item of rows) {
+      const row = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
+      const uid = String(row["uid"] ?? "").trim();
+      if (uid === "") continue;
+      const from = Array.isArray(row["from"])
+        ? (row["from"] as unknown[]).map((v) => String(v)).filter((v) => v !== "")
+        : String(row["from"] ?? "") === ""
+          ? []
+          : [String(row["from"])];
+      items.push({
+        uid,
+        subject: String(row["subject"] ?? ""),
+        from,
+        date: String(row["date"] ?? ""),
+        seen: row["seen"] === true,
+        accountLabel: label,
+        folder,
+      });
+    }
+    return { ok: true, items };
+  } catch (err) {
+    return { ok: false, status: "failed", detail: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** 依赖（凭据文件在）不满足返回 undefined：接线按「谁齐挂谁」聚合。 */

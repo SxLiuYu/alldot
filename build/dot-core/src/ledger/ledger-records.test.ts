@@ -49,6 +49,7 @@ import {
   setTaskState,
   sumSpend,
   updateMilestone,
+  upsertSpend,
   upsertWorker,
   verifyChain,
   verifyStepsChain,
@@ -466,6 +467,82 @@ test("spend_ledger：预算到顶不再暂停（2026-12-09 用户拍板不设预
   }
 });
 
+// ── D7：upsertSpend（live 行改写 + 权威行 resume 更新）──────────────────────
+
+test("upsertSpend：同 id 改写时按 delta 修正 tasks.spent_tokens，sumSpend 跟着变", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "live 行", declared: {}, source: "dsbot" }).id;
+    upsertSpend(t.db, { id: "zcode-usage-live:r1", task_id: taskId, model: "zcode", input_tokens: 10, output_tokens: 20 });
+    assert.equal(sumSpend(t.db, taskId), 30);
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 30);
+
+    // 覆盖式：总量变成 300，spent_tokens 只补 delta（270），不是再 +300。
+    upsertSpend(t.db, { id: "zcode-usage-live:r1", task_id: taskId, model: "zcode", input_tokens: 100, output_tokens: 200 });
+    assert.equal(sumSpend(t.db, taskId), 300);
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 300);
+    assert.equal(listSpend(t.db, taskId).length, 1, "同一个 id 不新增行");
+    assert.equal(verifyChain(t.db).ok, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("upsertSpend：同值快照幂等，不刷 spend_updated 事件", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "幂等", declared: {}, source: "dsbot" }).id;
+    upsertSpend(t.db, { id: "live-x", task_id: taskId, input_tokens: 50, output_tokens: 50 });
+    const before = queryEvents(t.db, { type: "spend_updated", taskId }).length;
+    upsertSpend(t.db, { id: "live-x", task_id: taskId, input_tokens: 50, output_tokens: 50 });
+    assert.equal(queryEvents(t.db, { type: "spend_updated", taskId }).length, before, "同值不刷事件");
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 100);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("upsertSpend：eventThreshold 下不刷事件，够大才落一条 spend_updated", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "阈值", declared: {}, source: "dsbot" }).id;
+    upsertSpend(t.db, { id: "live-t", task_id: taskId, input_tokens: 100, output_tokens: 0 }, { eventThreshold: 1000 });
+    const base = queryEvents(t.db, { type: "spend_updated", taskId }).length;
+    // delta = 500 < 1000：不刷事件，但钱照记。
+    upsertSpend(t.db, { id: "live-t", task_id: taskId, input_tokens: 600, output_tokens: 0 }, { eventThreshold: 1000 });
+    assert.equal(queryEvents(t.db, { type: "spend_updated", taskId }).length, base, "阈值下不刷事件");
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 600);
+    // delta = 1000：落一条。
+    upsertSpend(t.db, { id: "live-t", task_id: taskId, input_tokens: 1600, output_tokens: 0 }, { eventThreshold: 1000 });
+    assert.equal(queryEvents(t.db, { type: "spend_updated", taskId }).length, base + 1);
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 1600);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("upsertSpend：多次改写后 sumSpend 与 tasks.spent_tokens 一致（并发/连续写）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "一致性", declared: {}, source: "dsbot" }).id;
+    recordSpend(t.db, { id: "authority", task_id: taskId, input_tokens: 40, output_tokens: 0 });
+    for (const total of [100, 250, 900, 1200]) {
+      upsertSpend(t.db, { id: "live-c", task_id: taskId, input_tokens: total, output_tokens: 0 }, { eventThreshold: 1000 });
+    }
+    // 退役为 0（finish 的第二步）。
+    upsertSpend(t.db, { id: "live-c", task_id: taskId, input_tokens: 0, output_tokens: 0 });
+    assert.equal(sumSpend(t.db, taskId), 40);
+    assert.equal(getTask(t.db, taskId)?.spent_tokens, 40, "sumSpend 与 spent_tokens 必须一致");
+    assert.equal(verifyChain(t.db).ok, true);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("records 不写 steps：账本只有入口能写，SQL 直写会被链路核对抓到", () => {
   const t = makeTempDb();
   try {
@@ -776,6 +853,35 @@ test("approvals：task_id 正常的审批，四种事件仍正确写出 task_id�
       | undefined;
     assert.ok(revEv);
     assert.strictEqual(revEv!.task_id, taskId);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("closeOrphanedExecutingApprovals：intent 单不归孤儿扫描关（D10），普通 tool_call 单照关", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const old = new Date(Date.now() - 60 * 60_000);
+    const { approval: intentCard } = createApproval(t.db, {
+      kind: "intent", tier: 1, title: "再跟进一下", detail: { intent: "再跟进一次" },
+      subject_key: "suggest:orphan-check", now: old,
+    });
+    decideApproval(t.db, intentCard.id, { decision: "approved", decidedBy: "cli" });
+    assert.equal(markApprovalExecuting(t.db, intentCard.id), true);
+    const { approval: toolCard } = createApproval(t.db, {
+      task_id: null, kind: "tool_call", tier: 2, title: "执行一条命令", detail: {},
+      subject_key: "tool:orphan-check", now: old,
+    });
+    decideApproval(t.db, toolCard.id, { decision: "approved", decidedBy: "cli" });
+    assert.equal(markApprovalExecuting(t.db, toolCard.id), true);
+    t.db.prepare("UPDATE approvals SET executing_at = ? WHERE id IN (?, ?)")
+      .run(old.toISOString(), intentCard.id, toolCard.id);
+
+    const closed = closeOrphanedExecutingApprovals(t.db, new Date());
+    assert.deepEqual(closed, [toolCard.id], "只有普通 tool_call 单被关");
+    assert.equal(getApprovalRow(t.db, intentCard.id)?.status, "executing", "intent 单要留给 sweepApprovedIntents 收口");
+    assert.equal(getApprovalRow(t.db, toolCard.id)?.status, "failed");
   } finally {
     t.cleanup();
   }

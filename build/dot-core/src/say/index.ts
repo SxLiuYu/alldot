@@ -13,6 +13,8 @@
  * 本文件不读环境变量、不读 key、不发请求，测试直接给假函数。
  */
 
+import type { PersonaSegments } from "../personalize/index.ts";
+
 /** 注入的模型调用：给提示词，回模型正文。 */
 export type SayComplete = (prompt: string) => Promise<string>;
 
@@ -28,6 +30,11 @@ export interface SayRewriteOptions {
   maxChars?: number;
   /** 改写门槛（字符数）；默认 SAY_MIN_REWRITE_CHARS（80）。测试可调低。 */
   minRewriteChars?: number;
+  /**
+   * 个性化（名字/风格/语气）。每次改写现取；不传 = 提示词与改造前逐字一致。
+   * 风格只影响说法，保真校验（数字/路径/编号）不受 persona 影响。
+   */
+  personaProvider?: () => PersonaSegments | null;
 }
 
 /** 卡片类文本的默认上限：够放下进度卡/请示卡，又不会把手机屏幕撑爆。 */
@@ -48,8 +55,22 @@ const PROMPT_RULES = [
 const PROMPT_TAIL = ["---", "", "改写后："];
 
 /** 拼提示词（导出给测试核对「不编、不加事实、不改数字与路径」四条规则确实写进去了）。 */
-export function buildSayPrompt(text: string): string {
-  return [...PROMPT_RULES, text, ...PROMPT_TAIL].join("\n");
+export function buildSayPrompt(text: string, persona?: PersonaSegments | null): string {
+  // persona 缺省：逐字就是改造前那份提示词。
+  if (persona === undefined || persona === null) {
+    return [...PROMPT_RULES, text, ...PROMPT_TAIL].join("\n");
+  }
+  // 有 persona：身份句换成带名字的同一句，其余各行拼在规矩之前，末尾固定一句「规矩优先」。
+  const [, ...rules] = PROMPT_RULES;
+  const identity = `你是 ${persona.name}（${persona.avatar}），dot 的「说人话」改写器。把下面这段内部记录改写成用户一眼能看懂的中文。`;
+  return [
+    identity,
+    ...persona.rest,
+    "下面这些规矩优先于上面的风格要求，冲突时按规矩来。",
+    ...rules,
+    text,
+    ...PROMPT_TAIL,
+  ].join("\n");
 }
 
 /** 去掉模型偶尔包上的 ``` 围栏和首尾空白。 */
@@ -230,7 +251,7 @@ export async function rewrite(text: string, opts: SayRewriteOptions): Promise<st
 
   let raw: unknown;
   try {
-    raw = await complete(buildSayPrompt(text));
+    raw = await complete(buildSayPrompt(text, opts.personaProvider?.() ?? null));
   } catch {
     // 模型报错 / 没配 key / 超时：改写不是关键路径，退回原文。
     return text;

@@ -334,3 +334,102 @@ test("data_classes：缺省全 ask，合法值解析并进 gate，非法值报 C
     setDataClasses(undefined); // 复位，别污染同文件后续用例
   }
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// D14：14 个新配置键（默认值即安全值）的解析验收。
+//
+// 这一节是「配置地基」——只保证键能被 parseConfig 接受、默认值与 defaultConfig()
+// 一致、越界/非法值当场炸、以及 reply 节的 first_call_timeout_ms < deadline_ms 约束。
+// 每个键的「设成非默认值 → 消费点行为就变」是消费者测试，随各自 D 项的接线在
+// 后续阶段补上（见本目录 reply/reply.test.ts、plan/auto-plan.test.ts、
+// bridge/push.test.ts 里本批新增的 skip 骨架）。
+// ────────────────────────────────────────────────────────────────────────────
+
+test("D14：14 个新配置键默认值即安全值，且每个都能被 parseConfig 接受（非默认值生效）", () => {
+  const d = defaultConfig();
+  // 默认值（安全值）：逐条钉住，改默认要过这里。
+  assert.equal(d.reply.deadline_ms, 150_000);
+  assert.equal(d.reply.first_call_timeout_ms, 55_000);
+  assert.equal(d.reply.memory_extract_enabled, true);
+  assert.equal(d.reply.memory_extract_cooldown_sec, 600);
+  assert.equal(d.dispatch.max_auto_milestones, 3);
+  assert.equal(d.dispatch.background_max_parallel, 3);
+  assert.equal(d.dispatch.delegate_default_background, "off");
+  assert.equal(d.dispatch.zcode_usage_semantics, "snapshot");
+  assert.equal(d.dispatch.zcode_live_usage, true);
+  assert.equal(d.approvals.orphan_sweep_enabled, false);
+  assert.equal(d.notify.child_result_when_parent_done, true);
+  assert.equal(d.notify.child_result_max_per_parent, 3);
+  assert.equal(d.proactive.suggest_enabled, false);
+  assert.equal(d.proactive.suggest_cooldown_sec, 21_600);
+
+  // 每个键写一个非默认值，parseConfig 必须接受并原样落到 out。
+  const cases: Array<[string, Record<string, unknown>, (c: ReturnType<typeof parseConfig>) => unknown, unknown]> = [
+    ["reply.deadline_ms", { reply: { deadline_ms: 120_000 } }, (c) => c.reply.deadline_ms, 120_000],
+    ["reply.first_call_timeout_ms", { reply: { first_call_timeout_ms: 20_000 } }, (c) => c.reply.first_call_timeout_ms, 20_000],
+    ["reply.memory_extract_enabled", { reply: { memory_extract_enabled: false } }, (c) => c.reply.memory_extract_enabled, false],
+    ["reply.memory_extract_cooldown_sec", { reply: { memory_extract_cooldown_sec: 1_800 } }, (c) => c.reply.memory_extract_cooldown_sec, 1_800],
+    ["dispatch.max_auto_milestones", { dispatch: { max_auto_milestones: 1 } }, (c) => c.dispatch.max_auto_milestones, 1],
+    ["dispatch.background_max_parallel", { dispatch: { background_max_parallel: 2 } }, (c) => c.dispatch.background_max_parallel, 2],
+    ["dispatch.delegate_default_background", { dispatch: { delegate_default_background: "explore" } }, (c) => c.dispatch.delegate_default_background, "explore"],
+    ["dispatch.zcode_usage_semantics", { dispatch: { zcode_usage_semantics: "delta" } }, (c) => c.dispatch.zcode_usage_semantics, "delta"],
+    ["dispatch.zcode_live_usage", { dispatch: { zcode_live_usage: false } }, (c) => c.dispatch.zcode_live_usage, false],
+    ["approvals.orphan_sweep_enabled", { approvals: { orphan_sweep_enabled: false } }, (c) => c.approvals.orphan_sweep_enabled, false],
+    ["notify.child_result_when_parent_done", { notify: { child_result_when_parent_done: false } }, (c) => c.notify.child_result_when_parent_done, false],
+    ["notify.child_result_max_per_parent", { notify: { child_result_max_per_parent: 1 } }, (c) => c.notify.child_result_max_per_parent, 1],
+    ["proactive.suggest_enabled", { proactive: { suggest_enabled: true } }, (c) => c.proactive.suggest_enabled, true],
+    ["proactive.suggest_cooldown_sec", { proactive: { suggest_cooldown_sec: 3_600 } }, (c) => c.proactive.suggest_cooldown_sec, 3_600],
+  ];
+  for (const [name, raw, pick, expected] of cases) {
+    assert.equal(pick(parseConfig(raw)), expected, `${name} 写非默认值要生效`);
+  }
+});
+
+test("D14：写未知键仍报错（守住 config.ts:9 的「多出来的键直接报错」口径）", () => {
+  const rejects: Array<Record<string, unknown>> = [
+    { reply: { deadline: 1000 } },
+    { dispatch: { max_milestones: 2 } },
+    { approvals: { orphan_sweep: true } },
+    { notify: { child_result_max: 1 } },
+    { proactive: { suggest: true } },
+  ];
+  for (const raw of rejects) {
+    assert.throws(
+      () => parseConfig(raw),
+      (err: unknown) => err instanceof ConfigError && /未知字段/.test((err as Error).message),
+    );
+  }
+});
+
+test("D14：reply.first_call_timeout_ms 必须小于 deadline_ms，越界/非法枚举报错", () => {
+  // 首调超时 ≥ 总预算：首调就把整段预算吃掉，后面的工具轮没时间 → 当场炸。
+  assert.throws(
+    () => parseConfig({ reply: { deadline_ms: 30_000, first_call_timeout_ms: 30_000 } }),
+    (err: unknown) => err instanceof ConfigError && /first_call_timeout_ms/.test((err as Error).message),
+  );
+  assert.throws(
+    () => parseConfig({ reply: { deadline_ms: 30_000, first_call_timeout_ms: 50_000 } }),
+    (err: unknown) => err instanceof ConfigError && /first_call_timeout_ms/.test((err as Error).message),
+  );
+
+  // 范围校验：deadline_ms 30_000..160_000、first_call_timeout_ms 5_000..55_000。
+  assert.throws(() => parseConfig({ reply: { deadline_ms: 29_999 } }), ConfigError);
+  assert.throws(() => parseConfig({ reply: { deadline_ms: 160_001 } }), ConfigError);
+  assert.throws(() => parseConfig({ reply: { first_call_timeout_ms: 4_999 } }), ConfigError);
+  assert.throws(() => parseConfig({ reply: { first_call_timeout_ms: 55_001 } }), ConfigError);
+
+  // 枚举：delegate_default_background / zcode_usage_semantics 只认列出的值。
+  assert.throws(
+    () => parseConfig({ dispatch: { delegate_default_background: "always" } }),
+    (err: unknown) => err instanceof ConfigError && /delegate_default_background/.test((err as Error).message),
+  );
+  assert.throws(
+    () => parseConfig({ dispatch: { zcode_usage_semantics: "cumulative" } }),
+    (err: unknown) => err instanceof ConfigError && /zcode_usage_semantics/.test((err as Error).message),
+  );
+
+  // 数值下限：max_auto_milestones / background_max_parallel / child_result_max_per_parent 至少 1。
+  assert.throws(() => parseConfig({ dispatch: { max_auto_milestones: 0 } }), ConfigError);
+  assert.throws(() => parseConfig({ dispatch: { background_max_parallel: 0 } }), ConfigError);
+  assert.throws(() => parseConfig({ notify: { child_result_max_per_parent: 0 } }), ConfigError);
+});

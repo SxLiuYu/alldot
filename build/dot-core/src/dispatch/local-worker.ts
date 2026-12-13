@@ -23,7 +23,7 @@ import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_ENDPOINT,
   DEFAULT_PROFILE_MODELS,
-  resolveProfileModel,
+  resolveProfileModelDetailed,
 } from "./profile-models.ts";
 export { DEFAULT_MODEL, DEFAULT_MODEL_ENDPOINT } from "./profile-models.ts";
 import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
@@ -69,7 +69,7 @@ import { judgeTier } from "../gate/judge.ts";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { HandToolSpec } from "../hands/hand-tool.ts";
 import type { ZCodeForeman } from "./zcode-foreman.ts";
-import { StartQueue, DEFAULT_START_LIMIT, DEFAULT_MAX_WAITING } from "./background-queue.ts";
+import { StartQueue, DEFAULT_MAX_WAITING } from "./background-queue.ts";
 import { NEEDS_INPUT_PREFIX, REPEAT_LIMIT } from "./settle.ts";
 import { ProgressTracker } from "../progress/index.ts";
 
@@ -254,58 +254,80 @@ export function isSameResearch(a: string, b: string): boolean {
   if ([...A.flags].some((flag) => B.flags.has(flag)) && intersects.paths) return true;
   return intersects.paths && intersects.exts;
 }
-export const DELEGATE_TOOL_DECL = {
-  type: "function",
-  function: {
-    name: DELEGATE_TOOL_NAME,
-    description:
-      "把一块边界清楚的活交给另一个工人（独立上下文、独立账本步骤），等它做完再给你一句话结论。" +
-      "适合「改一个文件并跑一次测试」「查清某个接口在哪定义」这种能独立验收的小块。" +
-      "brief 要写清：做什么、做完怎么算成、在哪做。子任务里不能再派子任务。" +
-      "编码活如果能给出 done_when 与 acceptance_commands，系统可能交给 ZCode 工头做" +
-      "（受配置开关控制；不可用时自动回落到本机子工人）。",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["brief"],
-      properties: {
-        brief: { type: "string", description: "交给子任务的话：做什么、做完怎么算成（要给判据）" },
-        workspace: { type: "string", description: "子任务的工作区（相对路径或绝对路径），不填就沿用父任务的。调研/编码类子任务尽量显式给：父任务自己没声明工作区时，explore 子任务没这个键就只能靠 dispatch.default_workspace 兜底，没配就是 workspace_missing" },
-        done_when: {
-          type: "array",
-          items: { type: "string" },
-          description: "编码活可检验的完成标准；和 acceptance_commands 一起给才可能交给 ZCode 工头",
-        },
-        acceptance_commands: {
-          type: "array",
-          items: { type: "string" },
-          description: "验收命令，例如 node build/tools/run-tests.mjs",
-        },
-        allowed_paths: {
-          type: "array",
-          items: { type: "string" },
-          description: "允许改写的路径（相对工作区）；不填默认整个工作区",
-        },
-        budget_minutes: { type: "number", description: "这块活最多做几分钟" },
-        budget_tokens: { type: "number", description: "这块活最多花多少 token" },
-        skills: {
-          type: "array",
-          items: { type: "string" },
-          description: "要沿用的 ZCode 技能名（只链接，不复制）",
-        },
-        background: {
-          type: "boolean",
-          description: "true = 后台跑：立刻返回「已派出」，完成/失败/被停时作为系统通知回到你的对话（移植自 ZCode 的后台 subagent）",
-        },
-        agent: {
-          type: "string",
-          enum: ["general", "explore"],
-          description: "general=常规子工人（默认）；explore=只读探查代理（禁一切写操作，专做检索分析，快进快出）",
-        },
-      },
+/** D5a/D5e 的默认后台规则取值（与 `config.dispatch.delegate_default_background` 同集合）。 */
+export type DelegateDefaultBackground = "off" | "explore" | "general";
+
+/** delegate 工具的参数表：三种默认规则共用，一字不动（不新增 wait 之类的参数）。 */
+const DELEGATE_PARAMETERS = {
+  type: "object",
+  additionalProperties: false,
+  required: ["brief"],
+  properties: {
+    brief: { type: "string", description: "交给子任务的话：做什么、做完怎么算成（要给判据）" },
+    workspace: { type: "string", description: "子任务的工作区（相对路径或绝对路径），不填就沿用父任务的。调研/编码类子任务尽量显式给：父任务自己没声明工作区时，explore 子任务没这个键就只能靠 dispatch.default_workspace 兜底，没配就是 workspace_missing" },
+    done_when: {
+      type: "array",
+      items: { type: "string" },
+      description: "编码活可检验的完成标准；和 acceptance_commands 一起给才可能交给 ZCode 工头",
+    },
+    acceptance_commands: {
+      type: "array",
+      items: { type: "string" },
+      description: "验收命令，例如 node build/tools/run-tests.mjs",
+    },
+    allowed_paths: {
+      type: "array",
+      items: { type: "string" },
+      description: "允许改写的路径（相对工作区）；不填默认整个工作区",
+    },
+    budget_minutes: { type: "number", description: "这块活最多做几分钟" },
+    budget_tokens: { type: "number", description: "这块活最多花多少 token" },
+    skills: {
+      type: "array",
+      items: { type: "string" },
+      description: "要沿用的 ZCode 技能名（只链接，不复制）",
+    },
+    background: {
+      type: "boolean",
+      description: "true = 后台跑：立刻返回「已派出」，完成/失败/被停时作为系统通知回到你的对话（移植自 ZCode 的后台 subagent）",
+    },
+    agent: {
+      type: "string",
+      enum: ["general", "explore"],
+      description: "general=常规子工人（默认）；explore=只读探查代理（禁一切写操作，专做检索分析，快进快出）",
     },
   },
 } as const;
+
+/**
+ * D5a：按配置生成 delegate 的工具说明书。
+ *
+ * 说明文字必须与实际分支一致（`backgroundRun` 的计算见 runDelegate）：
+ * - `off`（默认）：默认同步，`background:true` 才进后台；
+ * - `explore`：`agent:"explore"` 不带 background 也默认进后台，显式 `background:false` 才同步；
+ * - `general`：任意 delegate 不带 background 都默认进后台（= 设计里的 `all` 变体，
+ *   取值名跟已落地的配置键 `dispatch.delegate_default_background` 一致）。
+ */
+export function buildDelegateToolDecl(defaultBackground: DelegateDefaultBackground) {
+  const description =
+    defaultBackground === "explore"
+      ? "**默认会把只读调研（`agent:\"explore\"`）立刻派到后台**：返回「已派出、尚未完成」，结论稍后作为系统通知回到你的对话；" +
+        "需要它的结论才能继续下一步的，显式传 `background:false` 保持同步。常规子任务（`agent:\"general\"`）默认仍同步；" +
+        "互相独立、可以同时跑的用 `background:true`。不要为同一件事重复派。"
+      : defaultBackground === "general"
+        ? "**默认会把所有子任务立刻派到后台**：返回「已派出、尚未完成」，结论稍后作为系统通知回到你的对话；" +
+          "需要它的结论才能继续下一步的，显式传 `background:false` 保持同步。不要为同一件事重复派。"
+        : "默认同步：等它做完，结论会进你的回复。互相独立、可以同时跑的用 `background:true`：" +
+          "立刻返回已派出，做完会有一条系统通知回到你的对话；只读调研用 `agent:\"explore\"`。" +
+          "需要它的结论才能继续下一步的，保持同步。不要为同一件事重复派。";
+  return {
+    type: "function",
+    function: { name: DELEGATE_TOOL_NAME, description, parameters: DELEGATE_PARAMETERS },
+  } as const;
+}
+
+/** `off` 变体（= 今天的行为）。既有 import 与测试不受影响。 */
+export const DELEGATE_TOOL_DECL = buildDelegateToolDecl("off");
 
 /** 后台子任务的引导/停止工具（父工人可见；对齐 ZCode 的 TaskStop / 消息 steering）。 */
 export const SUBAGENT_SEND_TOOL_NAME = "subagent_send";
@@ -527,10 +549,15 @@ export class ModelPoolError extends Error {
   }
 }
 
-/** 模型调用：注入用（测试给假的），真实现在本文件底部。 */
+/**
+ * 模型调用：注入用（测试给假的），真实现在本文件底部。
+ * `timeoutMs`（可选，D1）：这一次调用的墙钟中止点，覆盖池客户端构造时固化的基线。
+ * 不传 = 沿用基线（工人主路与测试注入的假 complete 都不传）。
+ */
 export type ModelComplete = (input: {
   messages: WorkerMessage[];
   tools: unknown[];
+  timeoutMs?: number;
 }) => Promise<ModelTurn>;
 
 /**
@@ -599,6 +626,13 @@ export interface LocalWorkerDeps {
    * 回落到本机子工人，行为与没接 ZCode 时一致。
    */
   zcode?: ZCodeForeman;
+  /**
+   * 仅测试注入用：三档映射文件与 allbot.json 清单的路径。生产不传 → 走默认路径。
+   * 有它们的原因：全量测试共享一个隔离 HOME，直接往 ~/.allbot/dot/models.json 写坏 id
+   * 会污染别的测试文件（照 poolEndpoint 的既有写法）。
+   */
+  tierMapPath?: string;
+  allbotConfigPath?: string;
 }
 
 /** 记忆整理的时机记录（~/.allbot/dot/memory-timings.json）。 */
@@ -1012,12 +1046,22 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   const complete = deps.complete ?? createPoolModelComplete(deps.config, deps.model ?? DEFAULT_MODEL, deps.poolEndpoint);
   // 按档位挑模型：同一个模型只建一次客户端；测试注入 complete 时一律用注入的。
   const completesByModel = new Map<string, ModelComplete>();
-  const modelFor = (profile: string | null | undefined): string => {
+  // 实际调用路径也过清单校验（B1）：坏 id 在这里就换回出厂值，池客户端拿到的 model 一定是好的。
+  const modelForDetailed = (profile: string | null | undefined) => {
     const fallback = deps.model ?? DEFAULT_MODEL;
-    if (deps.complete !== undefined) return fallback;
-    // 三档映射优先读 ~/.allbot/dot/models.json（20 秒缓存），读不到回退出厂常量。
-    return resolveProfileModel(profile ?? "balanced", { fallback });
+    if (deps.complete !== undefined) {
+      return { model: fallback, tier: null, source: "injected" as const, invalid: [] as string[], invalidValues: {} as Record<string, string> };
+    }
+    // 三档映射优先读 ~/.allbot/dot/models.json（20 秒缓存），读不到回退出厂常量；
+    // 值不在 allbot.json 清单里 → 该档回退出厂值，档位名进 invalid。
+    return resolveProfileModelDetailed(profile ?? "balanced", {
+      fallback,
+      availableIds: "auto",
+      ...(deps.tierMapPath === undefined ? {} : { path: deps.tierMapPath }),
+      ...(deps.allbotConfigPath === undefined ? {} : { allbotPath: deps.allbotConfigPath }),
+    });
   };
+  const modelFor = (profile: string | null | undefined): string => modelForDetailed(profile).model;
   const completeFor = (profile: string | null | undefined): ModelComplete => {
     if (deps.complete !== undefined) return deps.complete;
     const fallback = deps.model ?? DEFAULT_MODEL;
@@ -1031,6 +1075,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     return picked;
   };
   const maxSteps = deps.maxSteps ?? DEFAULT_MAX_STEPS;
+  // D5b（N1）：后台队列的并行上限声明在闭包层——`runLoop` 的 `StartQueue`（收工 tail 也要用）
+  // 与 `runDelegate` 的回执数字都取它，不能各自写死常量。
+  const backgroundStartLimit = deps.config.dispatch.background_max_parallel;
+  // D5a：delegate 的说明书按配置生成（默认规则改了，说明文字跟着变）。
+  const delegateToolDecl = buildDelegateToolDecl(deps.config.dispatch.delegate_default_background);
   const runs = new Map<string, LocalRun>();
   /** 后台子任务失败记忆去重：同一个 run 的终态只沉一条。 */
   const backgroundFailureRemembered = new WeakSet<BackgroundChildRun>();
@@ -1074,11 +1123,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
   // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
   const toolSearchEnabled = shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
-  const toolSearchDecls = [...toolDecls, DELEGATE_TOOL_DECL, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
+  const toolSearchDecls = [...toolDecls, delegateToolDecl, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
   /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
   const parentDecls: unknown[] = [
     ...toolDecls,
-    DELEGATE_TOOL_DECL,
+    delegateToolDecl,
     SUBAGENT_SEND_TOOL_DECL,
     SUBAGENT_STOP_TOOL_DECL,
     ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
@@ -1525,8 +1574,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     };
     if (brief === "") return refuse("delegate 需要 brief：写清要做什么、做完怎么算成。");
     if (brief.length > 2000) return refuse("brief 太长了（超过 2000 字），只写这一小块要做什么、怎么算成。");
-    const backgroundRun = args["background"] === true;
+    // D5e：先算 agentType 再算 backgroundRun（默认规则要看 agent 类型）。
+    // 显式 background:false 永远同步；只有没传 background 时才看配置默认规则。
     const agentType: "general" | "explore" = args["agent"] === "explore" ? "explore" : "general";
+    const explicitBackground = args["background"];
+    const backgroundRule = deps.config.dispatch.delegate_default_background;
+    const backgroundRun =
+      explicitBackground === true ||
+      (explicitBackground === undefined &&
+        (backgroundRule === "general" || (backgroundRule === "explore" && agentType === "explore")));
     if (backgroundRun && background === null) {
       return refuse("后台子任务只在父工人里可用（子工人不能再派后台任务）。");
     }
@@ -1722,21 +1778,21 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         `不要为同一件事重复派子任务；它完成/失败/被停时会有一条系统通知自动回到你的对话。` +
         `期间可以用 subagent_send 给它捎话（task_id=${child.id}），确有理由认为它卡死时用 subagent_stop 停止。`;
       let text: string;
-      // general 后台保持原状；只有 explore 后台受并行上限约束。
-      if (backgroundRun && agentType === "explore") {
+      // D5b：general 与 explore 都进同一个队列（上限取配置 background_max_parallel）。
+      if (backgroundRun) {
         const submitted = background.queue.submit(startRun, child.id);
         if (submitted.status === "started") {
           text = commonText;
         } else if (submitted.status === "queued") {
           text =
-            `后台子任务 ${child.id} 已排队、尚未完成（第 ${submitted.position} 位，前面有 ${DEFAULT_START_LIMIT} 个只读调研在跑）；` +
+            `后台子任务 ${child.id} 已排队、尚未完成（第 ${submitted.position} 位，前面有 ${backgroundStartLimit} 个子任务在跑）；` +
             `轮到它会自动开始并照常通知（task_id=${child.id}）。不要为同一件事重复派子任务。`;
         } else {
           // canAccept 与 submit 非同一步时的异常兜底：并发送来的竞争或 releaseAll 后的
           // 边界情况仍可能走到这里，子任务此时确实已建，就地 cancelled 避免 queued 孤儿。
           try {
             setTaskState(deps.db, child.id, "cancelled", {
-              reason: `后台只读调研排队已满（${DEFAULT_MAX_WAITING} 个），未启动`,
+              reason: `后台子任务排队已满（${DEFAULT_MAX_WAITING} 个），未启动`,
               blocked_on: null,
               expect: ["queued"],
             });
@@ -1807,6 +1863,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           timeMs: Number.isFinite(budgetMinutes) && budgetMinutes > 0 ? budgetMinutes * 60_000 : null,
         },
         skills: stringList(args["skills"]),
+        // D7：usage 语义与 live 落账由配置显式传入（runner 侧默认关）。
+        usageSemantics: deps.config.dispatch.zcode_usage_semantics,
+        liveUsage: deps.config.dispatch.zcode_live_usage,
       });
       if (delegated.status !== "unavailable") {
         const finished = delegated.status === "done";
@@ -1974,7 +2033,29 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   ): Promise<{ status: "ok" | "error"; error?: string; text?: string }> {
     // 这一轮用的模型跟着任务档位走（外层 complete 只是缺省）。
     const complete = completeFor(task.profile);
-    const activeModel = modelFor(task.profile);
+    const detailed = modelForDetailed(task.profile);
+    const activeModel = detailed.model;
+    // 坏档位回退只记一次：同一个 run 里多次取模型、以及收尾提炼再取一次，都只落一条事件。
+    // 按 run 建（不跨任务累积）；事件只在 runLoop 这一处记（:3100 的收尾提炼不记）。
+    const fallbackNoted = new Set<string>();
+    for (const tier of detailed.invalid) {
+      if (fallbackNoted.has(tier)) continue;
+      fallbackNoted.add(tier);
+      try {
+        appendEvent(deps.db, {
+          type: "profile_model_fallback",
+          task_id: task.id,
+          payload: {
+            tier,
+            value: detailed.invalidValues[tier] ?? null,
+            fallback: deps.model ?? DEFAULT_MODEL,
+          },
+        });
+      } catch (err) {
+        // 记事件失败不能挡执行：模型已经安全回退了。
+        log("warn", `记 profile_model_fallback 失败（${tier}）：${(err as Error).message}`);
+      }
+    }
     // 同一个调用（工具名+参数）在**本次 run 里**出现几次；用来识破模型原地打转。
     // 按 run 建，不跨任务：见上面「两张表不能提到实例上」的注释。
     const seenCalls = new Map<string, number>();
@@ -2081,7 +2162,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     /** 本 runLoop（父）派出的、还没把终态通知注入对话的后台子任务。 */
     const background: BackgroundState | null = sub.isSub ? null : {
       runs: new Map<string, BackgroundChildRun>(),
-      queue: new StartQueue(DEFAULT_START_LIMIT, DEFAULT_MAX_WAITING, {
+      queue: new StartQueue(backgroundStartLimit, DEFAULT_MAX_WAITING, {
         onError: (err) => log("warn", `后台调研启动失败：${(err as Error).message}`),
       }),
     };
@@ -2580,6 +2661,16 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             for (const [childId, run] of [...background.runs]) {
               tail += `后台子任务 ${childId}（${run.description.slice(0, 80)}）仍在跑，本次先收工；它的结论稍后会写进它自己的任务账本。\n`;
               log("warn", `父任务 ${task.id} 收工，后台子任务 ${childId} 未等完`);
+              // D5d（正确性 §6-2）：落一条「被放弃」标记，推送侧用它当 cutoff——
+              // 「tail 放弃之后、父终态写入之前」完成的子任务才不会因为 updated_at 早于
+              // 父任务终态而被当成「早就通知过」漏推。标记落不下只会让推送侧保守漏推。
+              try {
+                appendEvent(deps.db, {
+                  task_id: task.id,
+                  type: "local_subagent_abandoned",
+                  payload: { child_task_id: childId, description: run.description.slice(0, 200) },
+                });
+              } catch { /* 账本失败不影响收工 */ }
               background.runs.delete(childId);
             }
             // releaseAll 已经把排队的全启动了；只有那些 start 抛错被队列留在等待位
@@ -2975,7 +3066,10 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             // PlanComplete 签名 (prompt) => string，用适配器桥接。
             const planComplete = (prompt: string): Promise<string> =>
               complete({ messages: [{ role: "user", content: prompt }], tools: [] }).then((t) => t.text);
-            const planResult = await autoPlan(deps.db, task.id, planComplete);
+            const planResult = await autoPlan(deps.db, task.id, planComplete, {
+              // D3/B3：拆分上限走配置通道（默认 3）；超过上限截断并写进最后一项 done_when。
+              maxMilestones: deps.config.dispatch.max_auto_milestones,
+            });
             log(planResult.ok ? "info" : "warn", `任务 ${task.id} 自动拆里程碑：${planResult.reason}`);
           }
         } catch (err) {
@@ -3204,9 +3298,10 @@ export function createPoolModelComplete(
   // 提到 8192（与 allbot.json 里模型声明的 maxTokens 一致），一次 write 能写完整文档。
   const maxTokens = opts.maxTokens ?? 8192;
   // 输出上限抬高后超时也要放宽：8192 tokens 的中文正文 + 推理，120 秒不够。
-  // 只回答通道自己传 55000（那条路径的参数没变）。
+  // 这是构造基线；调用方可以按次覆盖（D1：直答通道每次调用都传自己的 per-call 预算，
+  // 首次 55s、之后 min(剩余预算, 55s)）。池客户端不再把超时固化成「一次构造管到底」。
   const timeoutMs = opts.timeoutMs ?? 180000;
-  return async ({ messages, tools }) => {
+  return async ({ messages, tools, timeoutMs: callTimeoutMs }) => {
     let baseUrl: string;
     let apiKey: string;
     try {
@@ -3227,7 +3322,8 @@ export function createPoolModelComplete(
       max_tokens: maxTokens,
     };
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    // per-call 超时优先（D1）：直答通道的每次模型调用都在总预算里分一段，不再吃构造期基线。
+    const timer = setTimeout(() => ac.abort(), callTimeoutMs ?? timeoutMs);
     // 超时必须覆盖到读完正文为止：以前 clearTimeout 放在 fetch 后面的 finally 里，
     // fetch 一收到响应头就清了定时器，resp.json() 读正文没有超时保护。
     // 2026-11-26 真机：6 个工人并发时模型池回了头但正文不来，3 个工人永远挂在
