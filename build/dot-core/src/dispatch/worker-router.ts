@@ -19,9 +19,10 @@
  *    就是「tier≤2 跑一周再放量」）。判档函数可注入（deps.tierOf），测试与将来换
  *    判档器都不用动路由。
  *
- * 2. 按档路由（createWorkerRouter）——档位 ≤ min(max_tier, 4) **且声明了工作区**的
- *    任务派 primary（无头工人），其余派 fallback（旧本机工人）；waitForRun / cancel
- *    跟着 runId 走同一个工人，不串台。工作区这一条是开工前提不是偏好：无头工人
+ * 2. 按档路由（createWorkerRouter）——**认真度档位是 cheap**（用户显式选的便宜档）、
+ *    档位 ≤ min(max_tier, 4) **且声明了工作区**的任务派 primary（无头工人），其余派
+ *    fallback（旧本机工人）；waitForRun / cancel 跟着 runId 走同一个工人，不串台。
+ *    工作区这一条是开工前提不是偏好：无头工人
  *    没工作区就拒单（zcode-worker 的 [needs-input] fail-closed），只读任务判 1 档
  *    又不需要工作区证据（judgeTier 第 10 条），不拦就会「派过去→拒单→paused→
  *    resume 再拒」永久卡死；旧工人对 explore 有 dispatch.default_workspace 兜底
@@ -132,6 +133,12 @@ export function createWorkerRouter(deps: WorkerRouterDeps): SubagentRuntimeLike 
     if (taskId === "") return { runtime: deps.fallback, label: "本机工人（认不出任务号）" };
     const task = getTask(deps.db, taskId);
     if (task === null) return { runtime: deps.fallback, label: "本机工人（任务不存在，保守）" };
+    // 认真度闸（K4）：用户选的档位优先于省钱路由。只有显式 cheap 才有资格走无头工人——
+    // 无头引擎在 Windows 上不认 HOME/USERPROFILE/ZCODE_HOME 引导、读真实家目录配置，
+    // per-run provider 配置无法保证选档（work5 实测），把 balanced/strong 派过去等于悄悄降级。
+    if (task.profile !== "cheap") {
+      return { runtime: deps.fallback, label: `本机工人（认真度档位 ${task.profile || "未设"} 不派无头）` };
+    }
     // 开工前提：任务声明了工作区（无头工人的 --cwd）。没声明的任务——典型是只读
     // 调研（judgeTier 第 10 条只读 1 档不需要工作区证据）——派给无头工人只会被拒成
     // [needs-input] → scheduler 转 paused，resume 走同一路由再拒，永久卡死。

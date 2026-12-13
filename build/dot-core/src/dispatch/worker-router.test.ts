@@ -8,6 +8,8 @@
  * 3. 新工人起不来回落旧工人；waitForRun/cancel 跟着 runId 走同一个工人，不串台；
  * 4. 端到端一条（用测试账本，不真发飞书）：进消息→建任务→审批→推送留痕，
  *    核 steps/events 完整性（哈希链 + 步骤账）。
+ * 5. 认真度闸（K4）：只有显式 cheap 进无头工人；strong/balanced/非法值一律本机，
+ *    cheap 也要过原有档位上限（用户选的档位优先于省钱路由）。
  */
 
 import test from "node:test";
@@ -76,8 +78,17 @@ function fakeWorker(
   return { runtime, calls, waits, cancels };
 }
 
-function dbTask(db: LedgerDb, intent: string, declared: Record<string, unknown>): string {
-  return createTask(db, { intent, declared, source: "test" }).id;
+/**
+ * 建一条测试任务。`profile` 不传时保持生产默认（`createTask` 落 `balanced`）；
+ * 断言「派到无头工人」的用例必须显式传 `"cheap"`，否则测的就不是档位路由而是认真度闸。
+ */
+function dbTask(db: LedgerDb, intent: string, declared: Record<string, unknown>, profile?: string): string {
+  return createTask(db, {
+    intent,
+    declared,
+    ...(profile === undefined ? {} : { profile }),
+    source: "test",
+  }).id;
 }
 
 function runParams(taskId: string): SubagentRunParamsLike {
@@ -124,10 +135,10 @@ test("开关验收：false→任务进旧工人；true+max_tier=2→tier≤2 新
   try {
     migrate(t.db);
     const ws = { workspace: "C:/tmp/router-ws" };
-    const t2 = dbTask(t.db, "在工作区里写一个说明文件", ws); // 判定档 2
-    const t3 = dbTask(t.db, "打开网页 https://example.com 逛一圈", ws); // 判定档 3
-    const t5 = dbTask(t.db, "登录邮箱查一下新邮件", ws); // 判定档 5
-    const t6 = dbTask(t.db, "删除临时文件夹里的旧文件", ws); // 判定档 6
+    const t2 = dbTask(t.db, "在工作区里写一个说明文件", ws, "cheap"); // 判定档 2
+    const t3 = dbTask(t.db, "打开网页 https://example.com 逛一圈", ws, "cheap"); // 判定档 3
+    const t5 = dbTask(t.db, "登录邮箱查一下新邮件", ws, "cheap"); // 判定档 5
+    const t6 = dbTask(t.db, "删除临时文件夹里的旧文件", ws, "cheap"); // 判定档 6
 
     const primary = fakeWorker("zcode");
     const fallback = fakeWorker("local");
@@ -190,8 +201,8 @@ test("只读任务没声明工作区：不派无头工人（拒单会 paused 永
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const noWs = dbTask(t.db, "列出今天收到的邮件", {});
-    const withWs = dbTask(t.db, "read the config and summarize", { workspace: "C:/tmp/router-ws" });
+    const noWs = dbTask(t.db, "列出今天收到的邮件", {}, "cheap");
+    const withWs = dbTask(t.db, "read the config and summarize", { workspace: "C:/tmp/router-ws" }, "cheap");
     assert.equal(taskTierOf(getTask(t.db, noWs) as TaskRow).tier, 1, "只读意图判 1 档（不需要工作区证据）");
     assert.equal(taskTierOf(getTask(t.db, withWs) as TaskRow).tier, 1);
 
@@ -214,11 +225,82 @@ test("只读任务没声明工作区：不派无头工人（拒单会 paused 永
   }
 });
 
+// ── 2b. 认真度闸（K4）：用户选的档位优先于省钱路由 ─────────────────────────
+
+test("认真度闸：strong/balanced/非法 profile 一律不派无头，只有显式 cheap 走省钱路线", async () => {
+  // 无头引擎在 Windows 上读真实家目录、不认 per-run 引导，无法保证按档位选模型；
+  // 把 strong/balanced 派过去等于悄悄降级。这里把「只有显式 cheap 才进无头」钉住。
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const ws = { workspace: "C:/tmp/router-ws" };
+    const strong = dbTask(t.db, "read the config and summarize", ws, "strong");
+    const balanced = dbTask(t.db, "read the config and summarize", ws, "balanced");
+    const bogus = dbTask(t.db, "read the config and summarize", ws, "fast"); // 桥外写入的非法值
+    const cheap = dbTask(t.db, "read the config and summarize", ws, "cheap");
+    for (const id of [strong, balanced, bogus, cheap]) {
+      assert.equal(taskTierOf(getTask(t.db, id) as TaskRow).tier, 1, "四条都是一档纯读（闸门与档位无关）");
+    }
+
+    const primary = fakeWorker("zcode");
+    const fallback = fakeWorker("local");
+    const router = createWorkerRouter({
+      db: t.db,
+      primary: primary.runtime,
+      fallback: fallback.runtime,
+      maxTier: 2,
+    });
+
+    await router.run(runParams(strong));
+    assert.equal(primary.calls.length, 0, "strong 的一档纯读也不许派无头（不因动作简单而换便宜模型）");
+    assert.equal(fallback.calls.length, 1);
+
+    await router.run(runParams(balanced));
+    assert.equal(primary.calls.length, 0, "balanced 不派无头（无头引擎不保证选档）");
+    assert.equal(fallback.calls.length, 2);
+
+    await router.run(runParams(bogus));
+    assert.equal(primary.calls.length, 0, "非法 profile 一律 fail closed → 本机工人");
+    assert.equal(fallback.calls.length, 3);
+
+    await router.run(runParams(cheap));
+    assert.equal(primary.calls.length, 1, "显式 cheap 的纯读小任务仍走便宜路线");
+    assert.equal(primary.calls[0]?.sessionKey, `task:${cheap}`);
+    assert.equal(fallback.calls.length, 3, "cheap 派进无头时不许再落本机");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("认真度闸：cheap 也要过原有上限（判定档 > max_tier → 本机工人）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const ws = { workspace: "C:/tmp/router-ws" };
+    const t3 = dbTask(t.db, "打开网页 https://example.com 逛一圈", ws, "cheap"); // 判定档 3
+    assert.equal(taskTierOf(getTask(t.db, t3) as TaskRow).tier, 3);
+
+    const primary = fakeWorker("zcode");
+    const fallback = fakeWorker("local");
+    const router = createWorkerRouter({
+      db: t.db,
+      primary: primary.runtime,
+      fallback: fallback.runtime,
+      maxTier: 2,
+    });
+    await router.run(runParams(t3));
+    assert.equal(primary.calls.length, 0, "cheap 但档位超上限：原有上限语义不变");
+    assert.equal(fallback.calls.length, 1);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("新工人起不来：run 抛错回落旧工人；旧工人抛错照旧抛", async () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const taskId = dbTask(t.db, "在工作区里写一个说明文件", { workspace: "C:/tmp/router-ws" });
+    const taskId = dbTask(t.db, "在工作区里写一个说明文件", { workspace: "C:/tmp/router-ws" }, "cheap");
     const broken = fakeWorker("zcode", undefined, { throwOnRun: true });
     const fallback = fakeWorker("local");
     const router = createWorkerRouter({
@@ -311,6 +393,8 @@ test("e2e：进消息→建任务→审批→推送留痕，核 steps/events 完
     const created = await post(`${BRIDGE_ROUTE_BASE}/tasks`, {
       intent: "write a summary file in the workspace",
       declared: { workspace: wsDir },
+      // 认真度闸后只有显式 cheap 进无头工人；这条 e2e 要测的正是无头工人路径。
+      profile: "cheap",
       source: "dsbot",
     });
     assert.equal(created.status, 201, `建任务要 201：${JSON.stringify(created.json)}`);

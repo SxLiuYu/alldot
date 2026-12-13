@@ -18,9 +18,11 @@
  *   `--cwd` 工作区、每任务独立 HOME（这些由 agents/zcode/runner.ts 统一生成）。
  * - `result` 行是 stream-json 的终止符（之后不得再有业务行），runner 已按此解析。
  *
- * 模型按 `task.profile` 三档（PROFILE_MODELS）选档，生成 per-run 个人 provider 配置：
- * 复用真配置的 providerRules，只改 `config.defaultModelSelection`；
- * 生成失败一律 fail-closed 拒绝派单，不降级乱选（施工单 §5 风险表）。
+ * 模型档位（K8-3 更正）：per-run 个人 provider 配置的生成代码保留（按 `task.profile`
+ * 三档 PROFILE_MODELS 复用真配置的 providerRules、只改 `config.defaultModelSelection`，
+ * 生成失败 fail-closed 拒绝派单），但 **Windows 实测引擎不认 HOME/USERPROFILE/ZCODE_HOME
+ * 环境变量引导、读的是真实家目录**，所以不能依赖它强制选档。路由侧因此对非 cheap 任务
+ * 不再交给无头引擎（见 worker-router.ts 的认真度闸）。
  */
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";

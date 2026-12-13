@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createTask as createLedgerTask, migrate, recordSpend, setTaskState } from "../ledger/index.ts";
+import { createTask as createLedgerTask, migrate, recordSpend, setTaskState, type LedgerDb } from "../ledger/index.ts";
 import { beginStep, endStep, getArtifact, listMilestones, listSteps, putArtifact, updateMilestone } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { getTask } from "../ledger/records.ts";
@@ -3127,6 +3127,18 @@ test("跨 epoch 去重的反向：只有 30 条更新的 cancelled、没有 done
   }
 });
 
+/** 轮询到指定任务进入终态；超时返回最后状态，由断言报错（固定 sleep 在高负载下会压线）。 */
+async function waitForTerminal(db: LedgerDb, taskId: string, timeoutMs = 10_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let state = "";
+  while (Date.now() < deadline) {
+    state = getTask(db, taskId)?.state ?? "";
+    if (state === "done" || state === "failed") return state;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return state;
+}
+
 test("早退（maxSteps）：排队未启动的子任务 cancelled，在跑的子任务仍有终态", async () => {
   const f = fixture();
   try {
@@ -3146,7 +3158,7 @@ test("早退（maxSteps）：排队未启动的子任务 cancelled，在跑的�
         : null,
     });
     const { runId } = await h.rt.run({ sessionKey: `task:${h.parentId}`, message: "派 4 个再故意跑到上限" });
-    const result = await h.rt.waitForRun({ runId, timeoutMs: 5000 });
+    const result = await h.rt.waitForRun({ runId, timeoutMs: 10000 });
     assert.equal(result.status, "error");
     assert.match(result.error ?? "", /4 步还没收工/);
 
@@ -3157,11 +3169,10 @@ test("早退（maxSteps）：排队未启动的子任务 cancelled，在跑的�
     const queuedChild = children.find((c) => c.intent === "查 D");
     assert.ok(queuedChild);
     assert.equal(queuedChild!.state, "cancelled", "父提前退出时排队未启动的子任务要 cancelled");
-    // 等慢子任务落定：run.promise 的 finally 必须自己写终态。
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    // 等慢子任务落定：run.promise 的 finally 必须自己写终态（按条件轮询，不靠固定等待）。
     const runningChild = children.find((c) => c.intent === "查 A");
     assert.ok(runningChild);
-    const finalState = getTask(f.db.db, runningChild!.id)?.state;
+    const finalState = await waitForTerminal(f.db.db, runningChild!.id);
     assert.ok(finalState === "done" || finalState === "failed", `在跑的子任务要落终态，实际 ${finalState}`);
   } finally {
     f.cleanup();
@@ -3187,7 +3198,7 @@ test("早退（模型调用失败）：排队子任务 cancelled，在跑子任�
       },
     });
     const { runId } = await h.rt.run({ sessionKey: `task:${h.parentId}`, message: "派 4 个然后模型失败" });
-    const result = await h.rt.waitForRun({ runId, timeoutMs: 5000 });
+    const result = await h.rt.waitForRun({ runId, timeoutMs: 10000 });
     assert.equal(result.status, "error");
     assert.match(result.error ?? "", /模型 500/);
 
@@ -3198,10 +3209,9 @@ test("早退（模型调用失败）：排队子任务 cancelled，在跑子任�
     const queuedChild = children.find((c) => c.intent === "查 D");
     assert.ok(queuedChild);
     assert.equal(queuedChild!.state, "cancelled", "模型失败早退也要收口排队子任务");
-    await new Promise((resolve) => setTimeout(resolve, 2500));
     const runningChild = children.find((c) => c.intent === "查 A");
     assert.ok(runningChild);
-    const finalState = getTask(f.db.db, runningChild!.id)?.state;
+    const finalState = await waitForTerminal(f.db.db, runningChild!.id);
     assert.ok(finalState === "done" || finalState === "failed", `在跑子任务要有终态，实际 ${finalState}`);
   } finally {
     f.cleanup();

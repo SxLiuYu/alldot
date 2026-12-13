@@ -514,12 +514,12 @@ test("TEST-R2-05：单个共享 reply service 并发两请求 → 两个 request
           ? {
               sources: [{ source: "邮箱", status: "timeout", detail: "30 秒没回" }],
               state: "unknown",
-              answer: "查到的来源里没有待办，但邮箱（超时）没查成，所以我不能说『本来没有』或『都完成了』。",
+              answer: "查到的来源里没有还没做的事，但邮箱（超时）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
             }
           : {
               sources: [{ source: "微信", status: "timeout", detail: "30 秒没回" }],
               state: "unknown",
-              answer: "查到的来源里没有待办，但微信（超时）没查成，所以我不能说『本来没有』或『都完成了』。",
+              answer: "查到的来源里没有还没做的事，但微信（超时）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
             };
       if (token !== undefined) views.set(token, view);
       return view.answer ?? "";
@@ -567,7 +567,9 @@ test("TEST-R2-05：单个共享 reply service 并发两请求 → 两个 request
   if (!outB.ok) throw new Error("unreachable");
   assert.ok(outB.reply.includes("微信"), `B 的正文护栏要点名自己的来源：${outB.reply}`);
   assert.ok(!outB.reply.includes("邮箱"), `B 不能被 A 的来源串进来：${outB.reply}`);
-  assert.equal(CLAIMS_ALL_CLEAR_RE.test(outB.reply), false, `B 不得含全清断言：${outB.reply}`);
+  assert.ok(!outB.reply.includes("没有待办"), `模型原话不能留在正文：${outB.reply}`);
+  assert.ok(outB.reply.includes("没查成"), `要直说没查成：${outB.reply}`);
+  assert.ok(outB.reply.includes("剩下的事项可能不全"), `要说清剩下的事项可能不全：${outB.reply}`);
 });
 
 // CODE-04（07-r1 代码审查阻断）：坏 profile / provider 抛错不能击穿「永不抛」。
@@ -949,7 +951,7 @@ function todoRunnerStub(answer = "这四个来源里最近 7 天没有你的待�
 } {
   const view: Exclude<TodoView, null> = {
     sources: [{ source: "微信", status: "timeout" }],
-    answer: "查到的来源里没有待办，但微信（超时）没查成，所以我不能说『本来没有』或『都完成了』。",
+    answer: "查到的来源里没有还没做的事，但微信（超时）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
     state: "unknown",
   };
   const runner = {
@@ -995,8 +997,10 @@ test("D12 护栏（F2）：本次调过待办工具、有来源没查成、模�
   const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
   assert.equal(out.ok, true);
   if (!out.ok) throw new Error("unreachable");
-  assert.equal(CLAIMS_ALL_CLEAR_RE.test(out.reply), false, `非 ok 时最终文本不得含全清断言：${out.reply}`);
+  assert.ok(!out.reply.includes("全部完成"), `模型原话不能留在正文：${out.reply}`);
+  assert.ok(!out.reply.includes("查到的都完成了"), `模型原话不能留在正文：${out.reply}`);
   assert.ok(out.reply.includes("微信"), `要点名没查成的来源：${out.reply}`);
+  assert.ok(out.reply.includes("没查成"), `要直说没查成：${out.reply}`);
   assert.equal(CLAIMS_ALL_CLEAR_RE.test("全部完成"), true);
 });
 
@@ -1085,8 +1089,9 @@ test("R2-F2：收集器常用等价全清句也要命中（没有你的待办/�
     const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
     assert.equal(out.ok, true);
     if (!out.ok) throw new Error("unreachable");
-    assert.equal(CLAIMS_ALL_CLEAR_RE.test(out.reply), false, `「${phrase}」必须命中全清护栏：${out.reply}`);
+    assert.ok(!out.reply.includes(phrase), `「${phrase}」模型原话不能留在正文：${out.reply}`);
     assert.ok(out.reply.includes("微信"), `要点名没查成的来源：${out.reply}`);
+    assert.ok(out.reply.includes("没查成"), `要直说没查成：${out.reply}`);
   }
 });
 
@@ -1112,7 +1117,8 @@ test("05-r4 §4.1：词表外的同义全清句（都处理完了/没什么要�
     assert.equal(CLAIMS_ALL_CLEAR_RE.test(phrase), false, `反例前提：这句不该被词表命中：${phrase}`);
     assert.ok(!out.reply.includes(phrase), `词表外的同义全清句不能留在最终文本：${out.reply}`);
     assert.ok(out.reply.includes("微信"), `要点名没查成的来源：${out.reply}`);
-    assert.ok(out.reply.includes("没查全"), `给不出完整结论要直说：${out.reply}`);
+    assert.ok(out.reply.includes("没查成"), `给不出完整结论要直说：${out.reply}`);
+    assert.ok(out.reply.includes("剩下的事项可能不全"), `要说清剩下的事项可能不全：${out.reply}`);
   }
 });
 
@@ -1187,6 +1193,255 @@ test("10-复核 2-2：待办没查成但日程查成了 → 整段替换后日�
   assert.ok(out.reply.includes("日程"), `要带日程附录：${out.reply}`);
   assert.ok(out.reply.includes("评审会") && out.reply.includes("周会"), `日程内容不能丢：${out.reply}`);
   assert.ok(out.reply.includes("待办以上面的结论为准"), `附录要说明口径：${out.reply}`);
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// K1/K2/K8-1（设计包 §3）：护栏按结构化 state 决策。
+// ────────────────────────────────────────────────────────────────────────────
+
+const ALL_OK_SOURCES = [
+  { source: "邮箱", status: "ok" },
+  { source: "微信", status: "ok" },
+  { source: "企业微信", status: "ok" },
+  { source: "飞书", status: "ok" },
+];
+
+/** 只挂待办工具、collectionFor 恒返回给定视图的 runner（正文由护栏决定，run 返回值只当工具回喂）。 */
+function todoViewRunner(view: Exclude<TodoView, null>): ReplyToolRunner {
+  return {
+    tools: [{ type: "function", function: { name: "query_personal_todo" } }],
+    async run(): Promise<string> {
+      return view.answer ?? "";
+    },
+    collectionFor: () => view,
+  };
+}
+
+test("K1：四来源全 ok + 收集器还有剩余 + 模型说全清 → 用收集器清单（不回答全部完成）", async () => {
+  const db = makeDb();
+  const answer = "还剩 1 条个人待办（最近 7 天）：\n1. [邮箱 12-12 10:00] 麻烦你明天把周报发我";
+  const runner = todoViewRunner({ sources: ALL_OK_SOURCES, state: "remaining", answer });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("还剩 1 条"), `必须用收集器清单：${out.reply}`);
+  assert.ok(out.reply.includes("周报"), `清单内容不能丢：${out.reply}`);
+  assert.ok(!out.reply.includes("都处理完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("K8-1：清单原文含「都完成了」也不被全清正则换成兜底句（全 ok / 带非 ok 两种形状）", async () => {
+  const answer = "还剩 1 条个人待办（最近 7 天）：\n1. [邮箱 12-12 10:00] 确认报告是否都完成了";
+  const shapes: Array<Exclude<TodoView, null>["sources"]> = [
+    ALL_OK_SOURCES,
+    [
+      { source: "邮箱", status: "ok" },
+      { source: "微信", status: "ok" },
+      { source: "企业微信", status: "ok" },
+      { source: "飞书", status: "not_configured" },
+    ],
+  ];
+  for (const sources of shapes) {
+    const db = makeDb();
+    const runner = todoViewRunner({ sources, state: "remaining", answer });
+    const turns: ModelTurn[] = [
+      { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+      { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+    ];
+    let i = 0;
+    const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+    const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+    assert.equal(out.ok, true);
+    if (!out.ok) throw new Error("unreachable");
+    assert.ok(out.reply.includes("确认报告是否都完成了"), `清单原文要原样保留：${out.reply}`);
+    assert.ok(!out.reply.includes("这次待办没查全"), `不得被全清正则换成通用兜底句：${out.reply}`);
+  }
+});
+
+test("K2：unknown + 有来源没查成 → 收集器答案的「已确认完成 N 条」要到达用户", async () => {
+  const db = makeDb();
+  const answer =
+    "查到的来源里没有还没做的事，已确认完成 2 条；但飞书（没接上）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。";
+  const runner = todoViewRunner({
+    sources: [
+      { source: "邮箱", status: "ok" },
+      { source: "微信", status: "ok" },
+      { source: "企业微信", status: "ok" },
+      { source: "飞书", status: "not_configured" },
+    ],
+    state: "unknown",
+    answer,
+  });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("已确认完成 2 条"), `完成数不能被盖掉：${out.reply}`);
+  assert.ok(out.reply.includes("飞书（没接上）没查成"), `要点名没查成的来源：${out.reply}`);
+  assert.ok(out.reply.includes("剩下的事项可能不全"), `要说清剩下的事项可能不全：${out.reply}`);
+  assert.ok(!out.reply.includes("都处理完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("规则 3（坏视图）：四来源全 ok + remaining 但没有清单 → 说「还有剩余但没清单」，不编「没查成」", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({ sources: ALL_OK_SOURCES, state: "remaining" });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("收集器确认还有剩余事项"), `要说清还有剩余但没清单：${out.reply}`);
+  assert.ok(!out.reply.includes("没查成"), `没有来源失败时不能编「没查成」：${out.reply}`);
+  assert.ok(!out.reply.includes("都处理完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("规则 6（坏视图）：四来源全 ok + unknown → 说「没拿到可信结论」，不点名来源", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({ sources: ALL_OK_SOURCES, state: "unknown", answer: "某段不可信的答案" });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("这次待办没拿到可信结论"), `坏视图要说没拿到可信结论：${out.reply}`);
+  for (const name of ["邮箱", "微信", "企业微信", "飞书"]) {
+    assert.ok(!out.reply.includes(name), `坏视图不点名来源（${name}）：${out.reply}`);
+  }
+  assert.ok(!out.reply.includes("都处理完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("规则 8（矛盾视图）：有来源没查成 + 收集器 all_done → 不信收集器的全清", async () => {
+  const db = makeDb();
+  const answer = "查到的 1 条都已经做完了：\n1. 周报";
+  const runner = todoViewRunner({
+    sources: [{ source: "微信", status: "timeout", detail: "30 秒没回" }],
+    state: "all_done",
+    answer,
+  });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都做完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("这次待办没查全"), `矛盾视图不信全清：${out.reply}`);
+  assert.ok(!out.reply.includes("都做完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("规则 5（unknown + 非 ok + 无清单）：用安全的「没查全」句，不编完成数", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({
+    sources: [{ source: "微信", status: "timeout" }],
+    state: "unknown",
+  });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("这次待办没查全"), `没有清单时给安全兜底句：${out.reply}`);
+  assert.ok(out.reply.includes("微信"), `要点名没查成的来源：${out.reply}`);
+  assert.ok(out.reply.includes("没查成"), `要直说没查成：${out.reply}`);
+  assert.ok(!out.reply.includes("已确认完成"), `没有清单就不能编完成数：${out.reply}`);
+  assert.ok(!out.reply.includes("都处理完了"), `模型的全清原话不能留：${out.reply}`);
+});
+
+test("规则 9（state 缺失/非法）：有非 ok 走安全句，全 ok 走坏视图句", async () => {
+  const shapes: Array<{ label: string; view: Exclude<TodoView, null>; nonOk: boolean }> = [
+    {
+      label: "state 缺失 + 有非 ok",
+      view: { sources: [{ source: "微信", status: "timeout" }] },
+      nonOk: true,
+    },
+    {
+      label: "state 非法 + 全 ok",
+      view: {
+        sources: ALL_OK_SOURCES,
+        state: "bogus" as unknown as Exclude<TodoView, null>["state"],
+      },
+      nonOk: false,
+    },
+  ];
+  for (const shape of shapes) {
+    const db = makeDb();
+    const runner = todoViewRunner(shape.view);
+    const turns: ModelTurn[] = [
+      { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+      { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+    ];
+    let i = 0;
+    const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+    const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+    assert.equal(out.ok, true, shape.label);
+    if (!out.ok) throw new Error("unreachable");
+    if (shape.nonOk) {
+      assert.ok(out.reply.includes("这次待办没查全"), `${shape.label}：走安全兜底句 ${out.reply}`);
+    } else {
+      assert.ok(out.reply.includes("这次待办没拿到可信结论"), `${shape.label}：走坏视图句 ${out.reply}`);
+    }
+    assert.ok(!out.reply.includes("都处理完了"), `${shape.label}：模型原话不能留 ${out.reply}`);
+  }
+});
+
+test("K1 附录：全 ok + remaining 整段替换后，日程事实以工具直出附录保留", async () => {
+  const db = makeDb();
+  const answer = "还剩 1 条个人待办（最近 7 天）：\n1. [邮箱 12-12 10:00] 麻烦你明天把周报发我";
+  const scheduleResult = "2026-12-14（明天）有 2 个日程：\n10:00-11:00 评审会\n15:00-16:00 周会";
+  const runner: ReplyToolRunner = {
+    tools: [
+      { type: "function", function: { name: "query_schedule" } },
+      { type: "function", function: { name: "query_personal_todo" } },
+    ],
+    async run(name: string): Promise<string> {
+      if (name === "query_schedule") return scheduleResult;
+      return answer;
+    },
+    collectionFor: () => ({ sources: ALL_OK_SOURCES, state: "remaining", answer }),
+  };
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [
+        { id: "c1", name: "query_schedule", arguments: "{}" },
+        { id: "c2", name: "query_personal_todo", arguments: "{}" },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    { text: "明天 10 点有评审会，15 点周会。都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "明天有什么安排和待办", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(out.reply.includes("还剩 1 条"), `待办结论以收集器为准：${out.reply}`);
+  assert.ok(out.reply.includes("另外查到的（待办以上面的结论为准）"), `全 ok 形状也要带附录：${out.reply}`);
+  assert.ok(out.reply.includes("评审会") && out.reply.includes("周会"), `日程内容不能丢：${out.reply}`);
 });
 
 test("FUNC-R2-04：日程工具真实失败但模型回肯定答案 → 成功回复确定性点名「日程没查成」，且不误建任务", async () => {

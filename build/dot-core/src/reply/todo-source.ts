@@ -49,12 +49,17 @@ const ADDRESSEE_RE = /(请你|请把|麻烦你|麻烦把|需要你|你那边|你
 const ACTION_TODO_RE = /(发|交|提交|回复|确认|处理|跟进|准备|写|报|整理|安排|取消|改|补|传|签字|审批|核对|报销|预约|预定)/;
 const DUE_RE = /(今天|今晚|明天|后天|本周|这周|下周|月底|月初|周[一二三四五六日天]|星期[一二三四五六日天]|\d{1,2} ?点|\d{1,2} ?号|截止|之前|以前|尽快|马上|立刻)/;
 const DELIVERABLE_RE = /(周报|日报|月报|报表|材料|文件|合同|发票|文档|方案|清单|纪要|附件|表格|PPT|ppt)/;
-// OK/ok 只当独立词：前后是字母数字就不算（订单号/URL/base64 里的 ok 子串不算完成证据，
-// 2026-12-13 修：夹具里复现过「book、Aok3f9 这类子串经 E1 同线程 0.6 阈值把 open 待办整批误关」）。
-// 边界检查不放 DONE_RE 里：lookaround 会让 V8 放弃字面量优化、整体退回逐位置回溯，
-// 完成证据扫描（每行一次 test）实测从 ~1.9s 涨到 ~4.5s。改成「字面量 DONE_RE 保持快扫，
-// 命不中再走 containsStandaloneOk（全局字面量正则 + 字符码查边界）」，两个分支都是快路径。
-const DONE_RE = /(已完成|已处理|已发|已提交|已回复|已确认|搞定|办完了|做完了|收到|谢谢|感谢|辛苦了|好的)/;
+// 词表拆两张（K3）：硬完成词是真回执标志，整句命中即排除候选；客套词只说明礼貌成分，
+// 与完整请求同句时保留请求。OK/ok 只当独立词：前后是字母数字就不算（订单号/URL/base64 里的
+// ok 子串不算完成证据，2026-12-13 修：夹具里复现过「book、Aok3f9 这类子串经 E1 同线程 0.6
+// 阈值把 open 待办整批误关」）。
+// 边界检查不放正则里：lookaround 会让 V8 放弃字面量优化、整体退回逐位置回溯，完成证据扫描
+// （每行一次 test）实测从 ~1.9s 涨到 ~4.5s。改成「字面量正则保持快扫，命不中再走
+// containsStandaloneOk（全局字面量正则 + 字符码查边界）」，两个分支都是快路径。
+/** 硬完成词：真回执的标志，整句命中即排除候选（口径不变）。 */
+const HARD_DONE_RE = /(已完成|已处理|已发|已提交|已回复|已确认|搞定|办完了|做完了)/;
+/** 客套词：几乎总作礼貌成分出现；独立 ok 也归这一类。 */
+const POLITE_RE = /(收到|谢谢|感谢|辛苦了|好的)/;
 const OK_WORD_RE = /(?:OK|ok)/g;
 
 function isAlnumCode(code: number): boolean {
@@ -74,9 +79,11 @@ function containsStandaloneOk(text: string): boolean {
   return false;
 }
 
-/** 一行文本是不是完成/回执：中文词命中，或 ok 以独立词出现。 */
-function isDoneText(text: string): boolean {
-  return DONE_RE.test(text) || containsStandaloneOk(text);
+function hasHardDone(text: string): boolean {
+  return HARD_DONE_RE.test(text);
+}
+function hasPolite(text: string): boolean {
+  return POLITE_RE.test(text) || containsStandaloneOk(text);
 }
 const CHAT_RE = /(哈哈|在吗|吃饭|下班|早上好|晚安)/;
 
@@ -139,6 +146,22 @@ function isQuestionOnly(text: string): boolean {
   return !DUE_RE.test(t);
 }
 
+/** T2+T3+T4 的完整请求信号；judgeTodoRow 与证据资格共用，避免两套词表漂移。 */
+function requestSignals(text: string): { addressee: string; action: string; due: string } | null {
+  const addressee = firstMatch(ADDRESSEE_RE, text);
+  const action = firstMatch(ACTION_TODO_RE, text);
+  const due = firstMatch(DUE_RE, text) ?? firstMatch(DELIVERABLE_RE, text);
+  if (addressee === null || action === null || due === null) return null;
+  return { addressee, action, due };
+}
+
+/** 能不能进完成证据池。K8-2：算候选的客套混句不能自证完成。 */
+function isCompletionEvidenceText(text: string): boolean {
+  if (hasHardDone(text)) return true;
+  if (!hasPolite(text)) return false;
+  return requestSignals(text) === null;
+}
+
 /** 归一化正文：去空白与标点、转小写、取前 80 字（去重与完成判定的唯一口径）。 */
 export function normalizeCore(text: string): string {
   return text
@@ -193,7 +216,8 @@ export function dedupeKeyOf(text: string): string {
 
 /**
  * 六条确定性判定规则（全过才算一条待办）：
- * T1 有稳定 sourceRef；T2 指向我；T3 有动作；T4 有时限或交付物；T5 不是已完成/回执；T6 不是问句闲聊。
+ * T1 有稳定 sourceRef；T2 指向我；T3 有动作；T4 有时限或交付物；
+ * T5 整句含硬完成词才排除（客套词与完整请求同句时保留请求，K3）；T6 不是问句闲聊。
  * 任一条不满足返回 null（宁可漏报不许编造）。
  */
 export function judgeTodoRow(row: TodoRawRow): TodoCandidate | null {
@@ -201,17 +225,15 @@ export function judgeTodoRow(row: TodoRawRow): TodoCandidate | null {
   if (row.sourceRef.trim() === "" || text === "") return null; // T1
   if (CHAT_RE.test(text)) return null; // T6
   if (isQuestionOnly(text)) return null; // T6
-  const addressee = firstMatch(ADDRESSEE_RE, text); // T2
-  const action = firstMatch(ACTION_TODO_RE, text); // T3
-  const due = firstMatch(DUE_RE, text) ?? firstMatch(DELIVERABLE_RE, text); // T4
-  if (addressee === null || action === null || due === null) return null;
-  if (isDoneText(text)) return null; // T5（同一句既含请求又含已完成 → 排除）
+  const signals = requestSignals(text); // T2+T3+T4
+  if (signals === null) return null;
+  if (hasHardDone(text)) return null; // T5（只认硬完成词）
   return {
     ...row,
     text,
     title: text.slice(0, 60),
     snippet: text.slice(0, 120),
-    matched: { addressee, action, due },
+    matched: signals,
     dedupeKey: dedupeKeyOf(text),
     mergedRefs: [row.sourceRef],
     latestOccurredAt: row.occurredAt,
@@ -225,22 +247,23 @@ function refOf(c: TodoRawRow): string {
 }
 
 /** 近似重复的粗桶：归一化文本前 4 个字。Jaccard ≥ 0.8 的两段文本绝大多数前 4 字相同。
- *  桶内不再全扫——每个桶带一张 bigram 倒排索引，查询时按「缺失上界」取最稀有的若干
- *  bigram 拉候选，再验 Jaccard（见 gramsByRarity 的注释）。 */
+ *  桶内不再全扫——每个桶带一张 bigram 倒排索引，查询时按缺失上界做组合前缀探针
+ *  （见 probeByGroups）拉候选，再验 Jaccard。 */
 function bucketKeyOf(core: string): string {
   return core.slice(0, 4);
 }
 
 interface DedupeBucket {
-  /** bigram 倒排：近似重复候选对的预筛（上界可证，见 gramsByRarity）。 */
+  /** bigram 倒排：近似重复候选对的预筛（上界可证，见 probeByGroups）。 */
   bIndex: Map<string, Set<TodoCandidate>>;
   /**
-   * 桶内已索引条目 bigram 数的最小值（只减不增）。门控尾段的 pick 只服务「比 A 短」的
-   * 候选；模板+流水号这类数据全桶同长时 minGrams ≥ |A|，尾段整段跳过，省掉大批
-   * 逐条门控（10-复核后补：同形状负载下 2s 断言压线）。条目 re-add 时会带上更小的
-   * gram 数，minGrams 跟着下修，不会把真实存在的更短候选漏掉。
+   * minGrams 参与缺失上界 `mBound` 的计算（`bMin = max(minGrams, ⌈4a/5⌉)`）：桶内最短的
+   * 条目决定「比 A 短的候选」最多能有多短，进而收紧 A\B 的上界。条目 re-add 时会带上
+   * 更小的 gram 数，minGrams 跟着下修，不会把真实存在的更短候选漏掉。
    */
   minGrams: number;
+  /** 桶内已索引条目集合（主条目被更早一条替换后的 re-add 由 Set 去重）。探针用它算稀有池上限。 */
+  items: Set<TodoCandidate>;
 }
 
 /** 长度比是 Jaccard 的必要上界：min/max < 阈值 时不可能达到阈值。 */
@@ -252,13 +275,13 @@ function lengthRatioOk(a: number, b: number, threshold: number): boolean {
 
 /**
  * 全部 gram 按「桶内文档频率」升序排（最稀有在前）。两个用途：
- * 一、取前 k 个当候选预筛的 pick（k 见下面的上界推导）；二、整个顺序交给
+ * 一、整条稀有度序交给组合前缀探针分组（见 probeByGroups）；二、整个顺序交给
  * jaccardAtLeastOrdered，让近失配对尽早退出。
  *
- * 上界推导（为什么这不会漏掉该合并的对象）：长度比 ≥ 0.8 且 J ≥ 0.8 时，
+ * 上界推导（探针为什么不会漏掉该合并的对象）：长度比 ≥ 0.8 且 J ≥ 0.8 时，
  * |A∩B| ≥ 0.8(|A|+|B|-|A∩B|) ⟹ |A∩B| ≥ 0.8(|A|+|B|)/1.8 ⟹ |A\B| ≤ |A| - 0.8(|A|+|B|)/1.8。
  * 最坏在 |B| = 0.8|A|（A 是较长的一方）时取到 |A\B| ≤ 0.2|A|。
- * 所以取 k = ⌊0.2·|A|⌋+1 个**任意** gram，其中必有一个在 B 里；挑最稀有的是为了
+ * 所以「组数 > |A\B|」的分组里必有一组整体落在 B 里；挑最稀有的分组是为了
  * 让候选池尽量小（性能选择，正确性不依赖稀有性）。
  * 注意：这个上界只在「验算的相似度口径与预筛的 gram 类型一致（都是 bigram）」时成立——
  * 07-r2 R4-P1 证明过拿 4-gram 做预筛、拿 bigram 验算是会漏的，4-gram 路径已整体移除。
@@ -268,6 +291,69 @@ function gramsByRarity<T>(index: Map<string, Set<T>>, grams: Set<string>): strin
     .map((g) => ({ g, df: index.get(g)?.size ?? 0 }))
     .sort((a, b) => a.df - b.df)
     .map((s) => s.g);
+}
+
+/**
+ * 组合前缀探针：返回「至少完整包含一组 gram」的索引条目（未验算）。
+ *
+ * 无损性（设计包 §6.2）：`A\B` 至多 `mBound` 个 gram，其中 `zeroCount` 个（df=0，必然不在
+ * 任何候选里）先被剔出池并从预算扣掉，所以池内至多 `budget` 个缺失 gram；组互斥 ⇒ 至多
+ * `budget` 个组含缺失 gram；共 `budget + 1` 个组 ⇒ 至少一组整体落在 B 里。高频 gram
+ * （df > ⌈N/2⌉，过滤力≈0）排除出池不影响这个论证：池外的 gram 不进任何组，排除只会让组
+ * 更容易完整，不会漏。稀有池不够分组时按稀有度补足到 `groupCount` 个；稀有池为空时退化
+ * 成 `width = 1` 的逐 gram 扫描（仍是无损的旧形态）。
+ * 交叉方式是逐步交集式（按 postings 从短到长，交集为空即停）。
+ */
+function probeByGroups<T>(
+  index: Map<string, Set<T>>,
+  ordered: readonly string[],
+  mBound: number,
+  indexSize: number,
+): Set<T> {
+  const out = new Set<T>();
+  const a = ordered.length;
+  if (a === 0 || mBound < 0) return out;
+  const dfOf = (g: string): number => index.get(g)?.size ?? 0;
+  let zeroCount = 0;
+  const usable: string[] = [];
+  for (const g of ordered) {
+    const df = dfOf(g);
+    if (df === 0) zeroCount += 1;
+    else usable.push(g);
+  }
+  const budget = mBound - zeroCount;
+  if (budget < 0) return out;
+  const groupCount = Math.min(budget + 1, usable.length);
+  if (groupCount <= 0) return out;
+  const dfCap = Math.ceil(indexSize / 2);
+  let poolSize = 0;
+  while (poolSize < usable.length && dfOf(usable[poolSize]!) <= dfCap) poolSize += 1;
+  if (poolSize < groupCount) poolSize = groupCount; // 稀有池不够分组：按稀有度补足
+  const width = Math.floor(poolSize / groupCount); // ≥ 1
+  for (let gi = 0; gi < groupCount; gi += 1) {
+    const group = usable.slice(gi * width, (gi + 1) * width);
+    const lists: Array<Set<T>> = [];
+    let missing = false;
+    for (const g of group) {
+      const list = index.get(g);
+      if (list === undefined || list.size === 0) {
+        missing = true; // 防御性：组内任一 gram 没有 postings 时整组跳过（等价于该 gram ∈ A\B）
+        break;
+      }
+      lists.push(list);
+    }
+    if (missing) continue;
+    lists.sort((x, y) => x.size - y.size); // 从最短的 postings 起步
+    let acc: Set<T> = lists[0]!;
+    for (let i = 1; i < lists.length && acc.size > 0; i += 1) {
+      const other = lists[i]!;
+      const next = new Set<T>();
+      for (const item of acc) if (other.has(item)) next.add(item);
+      acc = next; // 空集即停（循环条件里已判）
+    }
+    for (const item of acc) out.add(item);
+  }
+  return out;
 }
 
 function indexInto<T>(index: Map<string, Set<T>>, grams: Set<string>, item: T): void {
@@ -287,11 +373,12 @@ function addToBucket(
   const key = bucketKeyOf(core);
   let bucket = buckets.get(key);
   if (bucket === undefined) {
-    bucket = { bIndex: new Map(), minGrams: bgrams.size };
+    bucket = { bIndex: new Map(), minGrams: bgrams.size, items: new Set() };
     buckets.set(key, bucket);
   } else if (bgrams.size < bucket.minGrams) {
     bucket.minGrams = bgrams.size;
   }
+  bucket.items.add(item);
   indexInto(bucket.bIndex, bgrams, item);
 }
 
@@ -307,17 +394,10 @@ function laterIso(a: string, b: string): string {
  * 保留 occurredAt 最早的一条为主条目（display 用最早那次），latestOccurredAt 记最新一次
  * （L3：完成证据必须晚于最新一次请求，旧回执不能关掉后来重复提出的新待办）。
  * 归一化文本与 Jaccard 只算一次，精确指纹走 Map、近似走前 4 字分桶（PERF-1）。
+ * 主条目选择规则（设计包 §6.3）：多候选同时满足 J ≥ 0.8 时，取**输入插入序最小**的那条。
+ * 旧规则是「稀有度序第一个命中的 pick 内 postings 插入序」，同样确定，但换了一条确定性规则
+ * （设计包 §11 第 14 条按行为变化交付）。
  */
-
-/**
- * 第二层预筛的 k1 上界（07-r2 §4.2 的长前缀形状靠它保持线性）：|B| ≥ |A| 且 J ≥ 0.8
- * 要求 |A\B| ≤ (1-t)/(1+t)·|A| = |A|/9（0.2/1.8 恰等于 1/9）。候选若连最稀有的这
- * |A|/9 个 gram 都一个不共享，且不比 A 短，Jaccard 数学上到不了 0.8，直接跳过。
- * 用整数除法：0.2/1.8 的浮点值略小于 1/9，floor 乘法在 |A| 为 9 的倍数时会少 1，
- * 导致 J 恰为 0.8 的等长合法重复漏合并（10-复核 2-1，a=9/18 两方向有复现）。
- */
-const k1TopPickCount = (gramCount: number): number => Math.max(1, Math.floor(gramCount / 9) + 1);
-
 export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCandidate[] {
   const out: TodoCandidate[] = [];
   const seenRefs = new Set<string>();
@@ -325,6 +405,10 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
   const buckets = new Map<string, DedupeBucket>();
   // R2-PERF-1：归一化文本与 bigram 集合只算一次并跟着候选缓存，比较时不再重建。
   const gramsOf = new Map<TodoCandidate, Set<string>>();
+  // 主条目选择用的插入序（01c R8：不给 TodoCandidate 加公共字段）。主条目被更早一条替换时
+  // 不重排序号，保持首次插入序。
+  const seqOf = new Map<TodoCandidate, number>();
+  let seq = 0;
   for (const c of candidates) {
     const ref = refOf(c);
     if (seenRefs.has(ref)) continue;
@@ -335,32 +419,23 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
     if (target === undefined) {
       const bucket = buckets.get(bucketKeyOf(core));
       if (bucket !== undefined) {
-        // bigram 稀有候选，0.2 是「长度比 ≥0.8 且 J ≥0.8」下 |A\B| 的可证上界（见 gramsByRarity 注释）。
         const ordered = gramsByRarity(bucket.bIndex, grams);
-        const picks = ordered.slice(0, Math.min(ordered.length, Math.max(1, Math.floor(grams.size / 5) + 1)));
-        const topPickCount = k1TopPickCount(grams.size);
-        // 已真核过的候选不重复核（一个候选会出现在多个 pick 的倒 postings 里）。
-        const checked = new Set<TodoCandidate>();
-        // gateShorter：这批 pick 只服务「比 A 短」的候选——|B| ≥ |A| 的真配对必在前 topPickCount
-        // 个 pick 的 postings 里（k1 上界），其余 pick 里遇到 ≥ 尺寸的直接跳过。
-        // 桶内没有比 A 短的候选时（模板+流水号数据全桶同长），门控尾段整段跳过。
-        const hasShorter = bucket.minGrams < grams.size;
-        const verify = (o: TodoCandidate, gateShorter: boolean): boolean => {
+        const a = grams.size;
+        // 缺失上界（与 findDoneEvidence 同式）：候选的 gram 数至少是 bMin，A\B 至多 mBound 个。
+        // 全整数运算：0.2/1.8 的浮点值略小于 1/9，floor 乘法在 |A| 为 9 的倍数时会少 1，
+        // 导致 J 恰为 0.8 的等长合法重复漏合并（10-复核 2-1，a=9/18 两方向有复现）。
+        const effMin = Math.max(bucket.minGrams, Math.floor((4 * a + 4) / 5));
+        const mBound = Math.floor((5 * a - 4 * effMin) / 9);
+        let bestSeq = Number.POSITIVE_INFINITY;
+        for (const o of probeByGroups(bucket.bIndex, ordered, mBound, bucket.items.size)) {
           const og = gramsOf.get(o);
-          if (og === undefined) return false;
-          if (gateShorter && og.size >= grams.size) return false;
-          if (checked.has(o)) return false;
-          checked.add(o);
-          if (!lengthRatioOk(og.size, grams.size, 0.8)) return false;
-          return jaccardAtLeastOrdered(ordered, og, 0.8);
-        };
-        for (let pi = 0; pi < picks.length && target === undefined; pi++) {
-          if (pi >= topPickCount && !hasShorter) break;
-          for (const o of bucket.bIndex.get(picks[pi]!) ?? []) {
-            if (verify(o, pi >= topPickCount)) {
-              target = o;
-              break;
-            }
+          if (og === undefined) continue;
+          if (!lengthRatioOk(og.size, a, 0.8)) continue;
+          if (!jaccardAtLeastOrdered(ordered, og, 0.8)) continue;
+          const oSeq = seqOf.get(o);
+          if (oSeq !== undefined && oSeq < bestSeq) {
+            target = o;
+            bestSeq = oSeq;
           }
         }
       }
@@ -374,6 +449,8 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
       out.push(created);
       byKey.set(created.dedupeKey, created);
       gramsOf.set(created, grams);
+      seqOf.set(created, seq);
+      seq += 1;
       addToBucket(buckets, core, created, grams);
       continue;
     }
@@ -396,8 +473,8 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
 
 /**
  * 完成证据（只有两种确定性证据；没有就保持 open，绝不因为「之后没再催」判完成）：
- * E1 同线程：同一 threadKey 里含 DONE_RE 且与该待办 Jaccard ≥ 0.6 的消息；
- * E2 跨线程：任意来源含 DONE_RE 且 Jaccard ≥ 0.8 的消息。
+ * E1 同线程：同一 threadKey 里含硬完成词（或只含客套词且请求信号不完整）且与该待办 Jaccard ≥ 0.6 的消息；
+ * E2 跨线程：任意来源含硬完成词（或只含客套词且请求信号不完整）且 Jaccard ≥ 0.8 的消息。
  * 完成证据也必须在窗口内（窗口外的完成消息看不到 → 保持 open，漏报可接受）。
  * 时间约束（F4/L3）：证据时间必须可解析且不早于待办**最新一次**出现；时间不明或更早的
  * 证据一律不算——旧回执不能把后来重复提出的新待办判成已完成。
@@ -411,11 +488,11 @@ interface PreparedDoneRow {
 
 interface PreparedDoneRows {
   rows: PreparedDoneRow[];
-  /** bigram 倒排：跨线程 Jaccard ≥0.8 的候选对预筛（上界可证，见 gramsByRarity）。 */
+  /** bigram 倒排：跨线程 Jaccard ≥0.8 的候选对预筛（上界可证，见 probeByGroups）。 */
   bIndex: Map<string, Set<PreparedDoneRow>>;
   /** 同线程先按 threadKey 取（E1 阈值 0.6，逐条验算）。 */
   threadIndex: Map<string, PreparedDoneRow[]>;
-  /** 证据行 bigram 数的最小值：没有更短的候选时门控尾段整段跳过（与 DedupeBucket.minGrams 同理）。 */
+  /** 证据行 bigram 数的最小值：参与缺失上界 `mBound` 的计算（与 DedupeBucket.minGrams 同理）。 */
   minGrams: number;
 }
 
@@ -430,7 +507,7 @@ function prepareDoneRows(rows: readonly TodoRawRow[]): PreparedDoneRows {
   const threadIndex = new Map<string, PreparedDoneRow[]>();
   let minGrams = Number.POSITIVE_INFINITY;
   rows.forEach((row, idx) => {
-    if (!isDoneText(row.text)) return;
+    if (!isCompletionEvidenceText(row.text)) return;
     const core = normalizeCore(row.text);
     const p: PreparedDoneRow = { row, at: Date.parse(row.occurredAt), grams: bigrams(core), idx };
     prepared.push(p);
@@ -455,29 +532,22 @@ export function findDoneEvidence(
   // 待办本身时间不明：没法证明哪条证据更晚，保守不判完成。
   if (!Number.isFinite(requestAt)) return null;
   const prepared = prepareDoneRows(rows);
-  // 跨线程：bigram 稀有候选（J≥0.8 的缺失上界 0.2）；同线程走 threadIndex 全量（E1 的 0.6 不走预筛）。
+  // 跨线程：bigram 稀有候选（J≥0.8 的缺失上界，见 probeByGroups）；同线程走 threadIndex
+  // 全量（E1 的 0.6 不走预筛——上界只对 J≥0.8 成立，0.65 相似度的同线程证据会被 0.8 上界漏掉）。
   const ordered = gramsByRarity(prepared.bIndex, coreGrams);
-  // 需要扫的 pick 数按「实际存在的候选尺寸」收紧：
-  // - ≥ 尺寸的候选只看前 k1 = ⌊a/9⌋+1 个（k1TopPickCount）；
-  // - 更短的候选（长度比 ≥0.8 才可能命中，最小可通过尺寸是 ⌈4a/5⌉）在 b ≥ effMin 时
-  //   |A\B| ≤ ⌊(5a-4b)/9⌋，所以 ⌊(5a-4·effMin)/9⌋+1 个 pick 必含一个共享 gram。
-  //   全整数运算：0.8/1.8 的浮点近似在 9 的倍数上会下偏（10-复核 2-1 的教训），比例上界
-  //   用 floor((4a+4)/5) = ⌈4a/5⌉ 的整数式，不碰浮点。
-  //   全部证据行都比待办长时（effMin ≥ a）只有 k1 生效。
-  const effMin = Math.max(prepared.minGrams, Math.floor((4 * coreGrams.size + 4) / 5));
-  const shorterBound = Math.floor((5 * coreGrams.size - 4 * effMin) / 9) + 1;
-  const scanPicks = Math.max(k1TopPickCount(coreGrams.size), Math.min(shorterBound, Math.floor(coreGrams.size / 5) + 1));
-  const picks = ordered.slice(0, Math.min(ordered.length, Math.max(1, scanPicks)));
-  const topPickCount = k1TopPickCount(coreGrams.size);
+  const a = coreGrams.size;
+  // 缺失上界：证据行至少 effMin 个 gram，A\B 至多 mBound 个（同 dedupeCandidates）。
+  // 全整数运算：比例上界用 floor((4a+4)/5) = ⌈4a/5⌉ 的整数式，不碰浮点（10-复核 2-1 的教训）。
+  const effMin = Math.max(prepared.minGrams, Math.floor((4 * a + 4) / 5));
+  const mBound = Math.floor((5 * a - 4 * effMin) / 9);
   const sameThread = prepared.threadIndex.get(item.threadKey) ?? [];
   // 命中先收集再按原行序取最早，保持「返回第一条命中」的既有语义；已真核过的候选不重复核。
   const hits = new Set<PreparedDoneRow>();
   const checked = new Set<PreparedDoneRow>();
-  const consider = (p: PreparedDoneRow, threadSame: boolean, gateShorter: boolean): void => {
+  const consider = (p: PreparedDoneRow, threadSame: boolean): void => {
     const r = p.row;
     if (refOf(r) === refOf(item)) return;
     if (!Number.isFinite(p.at) || p.at < requestAt) return;
-    if (gateShorter && !threadSame && p.grams.size >= coreGrams.size) return;
     if (checked.has(p)) return;
     checked.add(p);
     if (!lengthRatioOk(coreGrams.size, p.grams.size, 0.6)) return;
@@ -487,14 +557,11 @@ export function findDoneEvidence(
       if (jaccardAtLeastOrdered(ordered, p.grams, 0.8)) hits.add(p);
     }
   };
-  for (let pi = 0; pi < picks.length; pi++) {
-    // 门控尾段只服务「比 A 短」的跨线程候选；证据行没有更短的就整段跳过（同 dedupe 的 minGrams 修剪）。
-    if (pi >= topPickCount && prepared.minGrams >= coreGrams.size) break;
-    for (const p of prepared.bIndex.get(picks[pi]!) ?? []) {
-      consider(p, p.row.threadKey === item.threadKey, pi >= topPickCount);
-    }
+  for (const p of probeByGroups(prepared.bIndex, ordered, mBound, prepared.rows.length)) {
+    consider(p, p.row.threadKey === item.threadKey);
   }
-  for (const p of sameThread) consider(p, true, false);
+  // 同线程必须保留独立全扫（设计包 §6.2 边界 4）：不能挪进探针共用路径。
+  for (const p of sameThread) consider(p, true);
   if (hits.size === 0) return null;
   const first = [...hits].sort((a, b) => a.idx - b.idx)[0]!;
   return { source: first.row.source, sourceRef: first.row.sourceRef, at: first.row.occurredAt };
@@ -583,7 +650,11 @@ function listItems(items: readonly TodoCandidate[]): { lines: string[]; omitted:
 
 /**
  * 三态回答。`sourcesOk = 四个来源全部 ok`；open/done 是窗口内条目按 status 分。
- * 「全部完成 / 都完成了」只在 all_done 时出现；任一来源非 ok 时，末尾追加点名句。
+ * 分支口径（K2）：
+ *   - remaining：逐条列清单，非 ok 时在清单后追加点名句，done>0 再补「另外已确认完成 N 条」；
+ *   - unknown（open=0 但有来源非 ok）：给整段文案，done>0 时把「已确认完成 N 条」写进去；
+ *   - all_done / none：只在四个来源全 ok 时出现。
+ * unknown 文案里的「本来没有」「都完成了」是否定引用、不是断言。
  * 条目超过 20 条或超过字符预算时只列一部分，并明说「其余 N 条」。
  */
 export function deriveTodoAnswer(input: {
@@ -604,11 +675,13 @@ export function deriveTodoAnswer(input: {
     omitted > 0 ? [`（其余 ${omitted} 条没在这里逐条展开，都在最近 ${input.windowDays} 天里。）`] : [];
   if (input.open.length > 0) {
     const listed = listItems(input.open);
+    // S2：有来源没查成时清单只是查到的部分；若已有确认完成的条目，一并交代数量（AC4）。
+    const doneSuffix = !sourcesOk && input.done.length > 0 ? `另外已确认完成 ${input.done.length} 条。` : "";
     const lines = [
       `还剩 ${input.open.length} 条个人待办（最近 ${input.windowDays} 天）：`,
       ...listed.lines,
       ...omittedLine(listed.omitted),
-      ...(sourcesOk ? [] : [`注意：${bad}没查成，下面这些只是查到的部分。`]),
+      ...(sourcesOk ? [] : [`注意：${bad}没查成，下面这些只是查到的部分。${doneSuffix}`]),
       ...(lagLine === null ? [] : [lagLine]),
       TODO_TAIL,
     ];
@@ -632,10 +705,12 @@ export function deriveTodoAnswer(input: {
       answer: [`这四个来源里最近 ${input.windowDays} 天没有你的待办。`, windowLine, ...(lagLine === null ? [] : [lagLine]), TODO_TAIL].join("\n"),
     };
   }
+  // K2：unknown 也要把「已确认完成 N 条」带给用户（done=0 时不提，0 条没有信息量）。
+  const doneClause = input.done.length > 0 ? `已确认完成 ${input.done.length} 条；` : "";
   return {
     state: "unknown",
     answer: [
-      `查到的来源里没有待办，但${bad}没查成，所以我不能说『本来没有』或『都完成了』。`,
+      `查到的来源里没有还没做的事，${doneClause}但${bad}没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。`,
       TODO_TAIL,
     ].join("\n"),
   };
@@ -864,8 +939,9 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
   }
   const judged = allRows.map((row) => judgeTodoRow(row)).filter((c): c is TodoCandidate => c !== null);
   const items = dedupeCandidates(judged);
-  // 完成证据只可能在含 DONE_RE 的行里：先筛一遍，避免每个待办都全表扫（PERF-1）。
-  const doneRows = allRows.filter((r) => isDoneText(r.text));
+  // 完成证据只可能在「含硬完成词，或只含客套词且请求信号不完整」的行里：先筛一遍，
+  // 避免每个待办都全表扫（PERF-1）。
+  const doneRows = allRows.filter((r) => isCompletionEvidenceText(r.text));
   for (const item of items) {
     const evidence = findDoneEvidence(item, doneRows);
     if (evidence !== null) {

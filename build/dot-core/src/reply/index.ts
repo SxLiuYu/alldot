@@ -431,7 +431,8 @@ export interface ReplyServiceDeps {
   /**
    * 待办护栏（D12）。入参是**本次请求**的收集结果（只在本请求调过待办工具时非 null，
    * F4：不拿「收集器最近一次结果」做跨请求状态）；返回点名句或 null。
-   * 注意：F2 收口后护栏不再按模型措辞触发（改为有来源非 ok 时以收集器为底稿整段替换），
+   * 注意：F2 收口后护栏不再按模型措辞触发（改为按收集器 state 决策：remaining 一律用清单、
+   * unknown 有非 ok 时用收集器答案、all_done/none 全 ok 时保留模型正文），
    * 本字段当前不被服务读取，保留给既有调用方与测试（10-复核 2-4）；删除属单独的接口清理。
    */
   todoCaveat?: (collection: TodoCollectionView | null) => string | null;
@@ -451,8 +452,9 @@ export interface ReplyServiceDeps {
 }
 
 /**
- * 模型正文声称「没有待办 / 全做完了」的句式（D12 护栏）。任一命中且待办来源没全查成时，
- * 在末尾追加点名句——不许编「全部完成」（约束 6）。
+ * 识别模型肯定式全清措辞的辅助正则，供测试与诊断用，不是事实清单的裁决器。
+ * 待办护栏按结构化 state 决策后不再用它裁决正文（K8-1：它会把含「都完成了」否定引用的
+ * 权威文案也命中，留着当裁决器会把 K2 的完成数白修掉）。
  */
 export const CLAIMS_ALL_CLEAR_RE =
   /(全部完成|都完成了|都做完了|没有待办|没有要办的事|没有你的待办|(?:没有|暂无|无)[^，。；！？\n]{0,8}待办|(?:所有|全部)[^，。；！？\n]{0,6}待办[^，。；！？\n]{0,6}(?:已完成|完成|做完))/;
@@ -722,11 +724,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       return { ok: false, error: "model_empty", message, status: 502, elapsed_ms: elapsed, ...failureFields() };
     }
 
-    // D12 护栏（F1/F2 口径，系统级保证，不依赖模型转述自觉）：
-    // - 本次调过待办工具、且有来源没查成 → 不看模型措辞，待办结论一律以收集器为事实底稿
-    //   整段替换：收集器是「还剩哪些」就用它的清单，否则给一句安全的「没查全」。
-    //   全清正则不再作为触发条件（05-r4 §4.1：「都处理完了」「没什么要做的了」这类同义句
-    //   在词表外，按措辞触发永远追不完），只作为替换后文本的兜底检查。
+    // D12 护栏（F1/F2 口径，系统级保证，不依赖模型转述自觉）。本次调过待办工具时按结构化
+    // state 决策（K1/K2/K8-1，设计包 §3.2）：
+    // - remaining：一律用收集器清单（不看来源 ok 与否），没有清单时给安全的「还有剩余但没清单」句；
+    // - unknown：有来源非 ok 时用收集器答案（K2 的「已确认完成 N 条」由此到达用户），全 ok 却说不出结论给坏视图句；
+    // - all_done/none：全 ok 时保留模型正文（本批只保证 remaining/unknown 方向，边界见 §3.6），有非 ok 时不信全清；
+    // - 全清正则不再参与裁决（它会命中权威文案里的否定引用「都完成了」，留着会把 K2 的完成数白修掉）。
     // - 有来源 ok 但带 detail（企微快照滞后）→ 最终文本必须含滞后说明与「结论可能不全」。
     let replyText = cleaned.text;
     if (todoToolCalled) {
@@ -741,23 +744,45 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           : collection.sources.filter((s) => s.status === "ok" && typeof s.detail === "string" && s.detail !== "");
       const safeNonOkText = (): string =>
         `这次待办没查全：${nonOk.join("、")}没查成，所以我给不了完整结论。你稍后再问一次。`;
-      if (nonOk.length > 0) {
-        replyText =
-          collection !== null && collection.state === "remaining" && typeof collection.answer === "string" && collection.answer !== ""
-            ? collection.answer
-            : safeNonOkText();
-        // 收集器答案里万一还带全清字样（例如待办原文），再兜一层，保证不命中。
-        if (CLAIMS_ALL_CLEAR_RE.test(replyText)) replyText = safeNonOkText();
-        // 10-复核 2-2：整段替换会吞掉同一回答里非待办的事实（例如日程）。
-        // 用工具直出的成功结果补一节附录——不引用模型原话（原话正是被替换的原因），
-        // 待办结论仍以收集器为准。每个工具截 300 字，最多带 5 个，附录超不过正文上限的量级。
-        if (ordinaryResults.size > 0) {
-          const facts = [...ordinaryResults.entries()].slice(0, 5).map(([name, text]) => {
-            const one = text.replace(/\s+/g, " ").trim();
-            return `${toolSourceLabel(name)}：${one.length > 300 ? `${one.slice(0, 300)}…` : one}`;
-          });
-          replyText = `${replyText}\n\n另外查到的（待办以上面的结论为准）：\n${facts.join("\n")}`;
+      const unknownBadViewText =
+        "这次待办没拿到可信结论（收集器状态异常），我不能说『本来没有』或『都完成了』。请稍后再问一次。";
+      const remainingNoListText = "收集器确认还有剩余事项，但这次没返回清单，我不能替你下结论。请稍后再问一次。";
+      const hasAnswer =
+        collection !== null && typeof collection.answer === "string" && collection.answer.trim() !== "";
+      const state = collection?.state;
+      let replaced = false;
+      if (collection === null) {
+        // 规则 1：没有结构化结果 → 安全的「没查全」（nonOk 是伪来源名「待办」）。
+        replyText = safeNonOkText();
+        replaced = true;
+      } else if (state === "remaining") {
+        // 规则 2/3：一律以收集器清单为准；清单缺失是坏视图，不能编全清也不能编「没查成」。
+        replyText = hasAnswer ? collection.answer! : remainingNoListText;
+        replaced = true;
+      } else if (state === "unknown") {
+        // 规则 4/5/6：有非 ok 时用收集器答案；全 ok 却说不出结论是坏视图。
+        replyText = nonOk.length > 0 ? (hasAnswer ? collection.answer! : safeNonOkText()) : unknownBadViewText;
+        replaced = true;
+      } else if (state === "all_done" || state === "none") {
+        // 规则 7/8：全 ok 保留模型正文；有非 ok 时不信收集器的全清。
+        if (nonOk.length > 0) {
+          replyText = safeNonOkText();
+          replaced = true;
         }
+      } else {
+        // 规则 9：state 缺失或非法 → 有非 ok 给安全句，否则给坏视图句。
+        replyText = nonOk.length > 0 ? safeNonOkText() : unknownBadViewText;
+        replaced = true;
+      }
+      // 固定动作 2：整段替换且本次还有别的工具直出结果时补一节附录（不引用模型原话）。
+      // 10-复核 2-2：整段替换会吞掉同一回答里非待办的事实（例如日程）。每个工具截 300 字，
+      // 最多带 5 个，附录超不过正文上限的量级。
+      if (replaced && ordinaryResults.size > 0) {
+        const facts = [...ordinaryResults.entries()].slice(0, 5).map(([name, text]) => {
+          const one = text.replace(/\s+/g, " ").trim();
+          return `${toolSourceLabel(name)}：${one.length > 300 ? `${one.slice(0, 300)}…` : one}`;
+        });
+        replyText = `${replyText}\n\n另外查到的（待办以上面的结论为准）：\n${facts.join("\n")}`;
       }
       // R2-F1：逐来源核对 detail 是否真的被正文转述，而不是按「结论可能不全」整段跳过。
       // 模型只写了泛泛 caveat、没写来源和滞后原因时，这里仍要补上具体明细。

@@ -28,6 +28,7 @@ import {
   todoCaveatText,
   wecomLagDetail,
   type TodoCandidate,
+  type TodoCollection,
   type TodoRawRow,
   type TodoSourceName,
   type EmailLikeRow,
@@ -96,8 +97,10 @@ test("正文含「失败」二字不是完成/回执标记，照样算待办", (
   assert.equal(c.matched.due, "今天");
 });
 
-test("同一句既含请求又含「收到」→ 按 T5 排除", () => {
-  assert.equal(judgeTodoRow(row("麻烦你明天把材料发我，收到请回复")), null);
+test("同一句既含请求又含客套词「收到」→ 保留请求（只认硬完成词才排除，K3）", () => {
+  const c = judgeTodoRow(row("麻烦你明天把材料发我，收到请回复"));
+  assert.ok(c !== null, "客套词与完整请求同句时仍是待办候选");
+  assert.deepEqual(c.matched, { addressee: "麻烦你", action: "发", due: "明天" });
 });
 
 // ── 去重 3 条 ───────────────────────────────────────────────────────────────
@@ -177,7 +180,7 @@ function rawCand(text: string, sourceRef: string): TodoCandidate {
 
 test("10-复核 2-1：|A| 是 9 的倍数、J 恰 0.8 的等长同桶对要合并（k1 整数化，两个方向都验）", () => {
   // (1-0.8)/(1+0.8) 的浮点值略小于 1/9：旧实现 floor(9×0.111…) + 1 = 1（应为 2），
-  // 非共享 gram 又是桶内最稀有的（df=0 排最前），≥ 尺寸的候选被 gateShorter 全部跳过 → 漏合并。
+  // 非共享 gram 又是桶内最稀有的（df=0 排最前），旧实现的尺寸门控把 ≥|A| 的候选整段跳过 → 漏合并。
   const a9a = rawCand("abcdefghij", "wecom:c1/fp-a9-a");
   const a9b = rawCand("abcdefghik", "wecom:c1/fp-a9-b"); // 只换末字：|A\B|=1=9/9，J=8/10=0.8
   assert.ok(Math.abs(jaccard(normalizeCore(a9a.text), normalizeCore(a9b.text)) - 0.8) < 1e-12, "a=9 样本 J 要恰 0.8");
@@ -191,7 +194,7 @@ test("10-复核 2-1：|A| 是 9 的倍数、J 恰 0.8 的等长同桶对要合�
 });
 
 test("10-复核 2-1：findDoneEvidence 跨线程 J 恰 0.8 的同尺寸证据不被 k1 门控漏掉", () => {
-  // 证据行要含 DONE_RE：2026-12-13 起 ok 只当独立词，「qok」不再命中，改用中文完成词「搞定」
+  // 证据行要含硬完成词：2026-12-13 起 ok 只当独立客套词、不算硬完成，改用中文完成词「搞定」
   // 收尾——core 仍以 abcd 开头、18 个 bigram 与请求共享 16 个（q搞/搞定 是两个新 gram），J=16/20=0.8，等长 → 恰好落在 k1 边界上。
   const item = rawCand("abcdefghijklmnopqrs", "wecom:c1/fp-item");
   const evidence = row("abcdefghijklmnopq搞定", { sourceRef: "wecom:dc9/fp-ev", threadKey: "wecom:dc9" });
@@ -200,6 +203,106 @@ test("10-复核 2-1：findDoneEvidence 跨线程 J 恰 0.8 的同尺寸证据不
   assert.ok(found !== null, "J 恰 0.8 的同尺寸跨线程证据必须被找到");
   assert.equal(found.sourceRef, "wecom:dc9/fp-ev");
 });
+
+// ── 组合前缀探针（设计包 §6.2）的无损性回归 ─────────────────────────────────
+// 探针只换候选生成，验算/合并/阈值全不动。下面几条钉住「换生成方式没漏掉该合并的对」。
+
+test("探针无损：等长 a=45 与更短 b=40（J≈0.89）两个插入方向都合并", () => {
+  // 旧实现里更短的候选要走「门控尾段」，深位置的对只有扫到靠后的 pick 才到得了；
+  // 新探针按缺失上界 + 稀有池分组，两个方向都要找到（J ≥ 0.8 且长度比 ≥ 0.8）。
+  const base = "abcdefghijklmnopqrstuvwxyz0123456789xcvbnmasdf"; // 46 字、45 个互不相同的 bigram
+  const a = rawCand(base, "wecom:c1/a45");
+  const b = rawCand(base.slice(0, 41), "wecom:c1/b40"); // 41 字 → 40 个 bigram（B ⊂ A）
+  const j = jaccard(normalizeCore(a.text), normalizeCore(b.text));
+  assert.ok(j >= 0.8 && j < 0.9, `样本 J 要落在 [0.8, 0.9)：实际 ${j}`);
+  assert.equal(dedupeCandidates([a, b]).length, 1, "长在前、短在后要合并");
+  assert.equal(dedupeCandidates([b, a]).length, 1, "短在前、长在后也要合并");
+});
+
+test("探针不改阈值：同线程 J≈0.75 命中（E1 0.6），跨线程 J≈0.75 不命中（E2 0.8）", () => {
+  // 同一条证据行只换 threadKey：探针的 0.8 上界与同线程独立全扫的 0.6 阈值都不许被抬高或降低。
+  const item = cand("麻烦你明天把周报发我");
+  const sameThread = row("麻烦你明天把周报发我，已完成", { sourceRef: "wecom:c1/th" });
+  const crossThread = row("麻烦你明天把周报发我，已完成", { sourceRef: "wecom:dc9/th", threadKey: "wecom:dc9" });
+  const j = jaccard(normalizeCore(item.text), normalizeCore(sameThread.text));
+  assert.ok(j >= 0.6 && j < 0.8, `样本 J 要落在 [0.6, 0.8)：实际 ${j}`);
+  assert.ok(findDoneEvidence(item, [item, sameThread]) !== null, "同线程 0.6 阈值要命中");
+  assert.equal(findDoneEvidence(item, [item, crossThread]), null, "跨线程 0.8 阈值不许被降到 0.6");
+});
+
+test("探针主条目选择：多候选同时满足 J≥0.8 时取输入插入序最小的一条（设计包 §6.3）", () => {
+  // A 与 B 互不过 0.8（各自成为一条），C 同时命中两者：新规则取**先插入**的那条，
+  // 旧规则取「稀有度序第一个命中 pick 内 postings 插入序」。这里把新规则钉死。
+  const a = rawCand("abcdefghijklmnopqrst", "wecom:c1/multi-a");
+  const b = rawCand("abcdefghijklmnopqxyz", "wecom:c1/multi-b");
+  const c = rawCand("abcdefghijklmnopq", "wecom:c1/multi-c");
+  assert.ok(jaccard(normalizeCore(a.text), normalizeCore(b.text)) < 0.8, "A 与 B 必须各自成条");
+  assert.ok(jaccard(normalizeCore(a.text), normalizeCore(c.text)) >= 0.8, "C 要同时命中 A");
+  assert.ok(jaccard(normalizeCore(b.text), normalizeCore(c.text)) >= 0.8, "C 要同时命中 B");
+
+  const firstB = dedupeCandidates([b, a, c]);
+  assert.equal(firstB.length, 2, "A、B 两条，C 并进其中一条");
+  const mergedB = firstB.find((x) => x.mergedRefs.includes("wecom:c1/multi-c"));
+  assert.ok(mergedB !== undefined);
+  assert.equal(mergedB.text, b.text, "先插入的是 B：主条目就是 B");
+  assert.deepEqual([...mergedB.mergedRefs].sort(), ["wecom:c1/multi-b", "wecom:c1/multi-c"].sort());
+
+  const firstA = dedupeCandidates([a, b, c]);
+  assert.equal(firstA.length, 2);
+  const mergedA = firstA.find((x) => x.mergedRefs.includes("wecom:c1/multi-c"));
+  assert.ok(mergedA !== undefined);
+  assert.equal(mergedA.text, a.text, "先插入的是 A：主条目就是 A");
+});
+
+test("探针幸存者与同线程全扫重叠：命中只算一次、仍按原行序取最早", () => {
+  // 同一批证据行里，一条跨线程（J 恰 0.8，走探针）一条同线程（0.6 阈值，探针与全扫都会碰它）：
+  // `checked` 去重后仍按原行序返回第一条命中。
+  const item = rawCand("abcdefghijklmnopqrs", "wecom:c1/overlap-item");
+  const cross = row("abcdefghijklmnopq搞定", { sourceRef: "wecom:dc9/overlap-cross", threadKey: "wecom:dc9" });
+  const same = row("abcdefghijklmnopqrs已完成", { sourceRef: "wecom:c1/overlap-same" });
+  const forward = findDoneEvidence(item, [cross, same]);
+  assert.ok(forward !== null, "两条证据都命中时不能返回 null");
+  assert.equal(forward.sourceRef, "wecom:dc9/overlap-cross", "按原行序取最早（cross 在前）");
+  const backward = findDoneEvidence(item, [same, cross]);
+  assert.ok(backward !== null);
+  assert.equal(backward.sourceRef, "wecom:c1/overlap-same", "按原行序取最早（same 在前）");
+});
+
+test("探针稀有池：高频 gram 出池、稀有池不够分组时补足，真配对仍合并", () => {
+  // 桶里 9 条诱饵 + B 让公共前缀 gram 的 df 远高于 ⌈N/2⌉（被排除出池），A 只有 2 个稀有 gram
+  // 在池里、不够 groupCount → 按稀有度补足；补足进来的高频组是唯一能连上 B 的组。
+  const P = "abcdefghijklmnopq"; // 17 字 → 16 个 bigram
+  const decoys = Array.from({ length: 9 }, (_, i) =>
+    rawCand(`abcdefghijklmnop${String(i)}${String(i)}`, `wecom:c1/hf-decoy-${i}`),
+  );
+  const b = rawCand(`${P}xy`, "wecom:c1/hf-b");
+  const a = rawCand(`${P}rs`, "wecom:c1/hf-a");
+  const x = rawCand("abcdstrs", "wecom:c1/hf-x"); // 只带 rs，给 rs 一个 df=1 的来源
+  assert.ok(jaccard(normalizeCore(a.text), normalizeCore(b.text)) >= 0.8, "A 与 B 的样本要过 0.8");
+  const out = dedupeCandidates([...decoys, x, b, a]);
+  assert.equal(out.length, 11, "9 条诱饵 + X + B；A 要并进 B");
+  const merged = out.find((c) => c.mergedRefs.includes("wecom:c1/hf-a"));
+  assert.ok(merged !== undefined);
+  assert.ok(merged.mergedRefs.includes("wecom:c1/hf-b"));
+});
+
+test("探针稀有池为空：全部 gram 都高频时退化成 width=1 仍不漏", () => {
+  // 桶里 6 条长诱饵让 A 的每个 gram 的 df 都 > ⌈N/2⌉：稀有池为空 → poolSize 退到 groupCount、
+  // width=1，逐 gram 扫 postings。B 与 A 共享 18/19 个 gram（只靠高频 gram 连上）仍要合并。
+  const base = "abcdefghijklmnopqrst"; // 20 字 → 19 个 bigram
+  const decoys = Array.from({ length: 6 }, (_, i) =>
+    rawCand(`${base}${createHash("sha256").update(`hf2-${i}`).digest("hex")}`, `wecom:c1/hf2-decoy-${i}`),
+  );
+  const b = rawCand("abcdefghijklmnopqrsu", "wecom:c1/hf2-b"); // 只换末字：共享 18 个
+  const a = rawCand(base, "wecom:c1/hf2-a");
+  assert.ok(jaccard(normalizeCore(a.text), normalizeCore(b.text)) >= 0.8, "A 与 B 的样本要过 0.8");
+  const out = dedupeCandidates([...decoys, b, a]);
+  assert.equal(out.length, 7, "6 条诱饵 + 合并后的一条");
+  const merged = out.find((c) => c.mergedRefs.includes("wecom:c1/hf2-a"));
+  assert.ok(merged !== undefined, "A 不能被漏掉");
+  assert.ok(merged.mergedRefs.includes("wecom:c1/hf2-b"));
+});
+
 
 // ── 完成判定 4 条 ───────────────────────────────────────────────────────────
 
@@ -225,7 +328,7 @@ test("完成：没有证据就保持 open（短「周报已完成」重合不够
   assert.equal(findDoneEvidence(item, [item, evidence]), null);
 });
 
-test("完成 ok 独立词：订单号/URL/base64 里的 ok 子串不算完成证据，独立 ok 才算（2026-12-13 修）", () => {
+test("完成 ok 子串与客套：ok 子串不算证据；独立 ok 出现在完整请求句里也不再当完成证据（K3/K8-2）", () => {
   const item = cand("麻烦你明天把周报发我");
   // 三种「ok 只是子串」的证据行：长前缀同线程（E1 路径，0.6 阈值）+ 订单号 + URL。
   for (const text of [
@@ -236,16 +339,88 @@ test("完成 ok 独立词：订单号/URL/base64 里的 ok 子串不算完成证
     const evidence = row(text, { sourceRef: "wecom:c1/2" });
     assert.equal(findDoneEvidence(item, [item, evidence]), null, `ok 子串不该关掉待办：${text}`);
   }
-  // 独立的 ok（前后只有标点/空格/中文字）才算。
+  // 独立 ok 出现在完整请求句里不再当完成证据（K3/K8-2）：客套混句能成为候选，但不能自证完成。
   for (const text of ["麻烦你明天把周报发我 ok", "麻烦你明天把周报发我，OK！", "麻烦你明天把周报发我 好的 ok 了"]) {
     const evidence = row(text, { sourceRef: "wecom:c1/3" });
-    assert.ok(findDoneEvidence(item, [item, evidence]) !== null, `独立 ok 该算证据：${text}`);
+    assert.equal(findDoneEvidence(item, [item, evidence]), null, `客套混句不能自证完成：${text}`);
   }
-  // T5 侧同一口径：消息里只有 ok 子串时不排除候选，独立 ok 才排除。
+  // T5 侧同一口径：消息里只有 ok 子串时不排除候选。
   const withSub = judgeTodoRow(row("请你今天把发票报销单 Aok3f9 交给我"));
   assert.ok(withSub !== null, "ok 只是订单号子串时这条仍是待办候选");
+  // 客套混句带完整请求信号时成为候选（只认硬完成词才排除）。
   const standalone = judgeTodoRow(row("麻烦你把周报发我 ok"));
-  assert.equal(standalone, null, "独立 ok 是回执，不算待办");
+  assert.ok(standalone !== null, "客套词与完整请求同句时保留请求（K3）");
+  assert.deepEqual(standalone.matched, { addressee: "麻烦你", action: "报", due: "周报" });
+});
+
+// ── K3/K8-2：客套混句可成为候选，但不能自证完成 ─────────────────────────────
+
+test("K3：客套词与完整请求同句 → 均为候选，判定词齐全", () => {
+  const cases: Array<[string, { addressee: string; action: string; due: string }]> = [
+    ["好的，麻烦你明天把周报发我", { addressee: "麻烦你", action: "报", due: "明天" }],
+    ["麻烦你明天把材料发我，收到请回复", { addressee: "麻烦你", action: "发", due: "明天" }],
+    ["麻烦你把周报发我 ok", { addressee: "麻烦你", action: "报", due: "周报" }],
+  ];
+  for (const [text, matched] of cases) {
+    const c = judgeTodoRow(row(text));
+    assert.ok(c !== null, `客套混句应成为候选：${text}`);
+    assert.deepEqual(c.matched, matched, `判定词要齐全：${text}`);
+  }
+});
+
+test("K3：纯客套回复不算待办（客套回复不算待办，不回退）", () => {
+  for (const text of ["好的", "收到", "谢谢", "辛苦了", "ok"]) {
+    assert.equal(judgeTodoRow(row(text)), null, `纯客套不能算待办：${text}`);
+  }
+});
+
+test("K3/K8-2：客套候选 + 更晚的纯客套同线程消息 → 不能被当完成证据（仍 open）", () => {
+  const item = cand("好的，麻烦你明天把周报发我", { sourceRef: "wecom:c1/1", occurredAt: "2026-12-11T02:00:00.000Z" });
+  const replies = ["好的", "收到", "好的好的"].map((t, i) =>
+    row(t, { sourceRef: `wecom:c1/r${i}`, occurredAt: "2026-12-11T03:00:00.000Z" }),
+  );
+  assert.equal(findDoneEvidence(item, [item, ...replies]), null, "纯客套不能自证完成");
+});
+
+test("K3/K8-2 端到端：同文客套混句在企微与飞书各一条 → 只成一条 open，纯客套不关它", async () => {
+  const c = await collectPersonalTodos({
+    email: async () => ({ ok: true, items: [] }),
+    wechat: async () => ({ ok: true, items: [] }),
+    wecom: async () => ({
+      ok: true,
+      items: [
+        {
+          messageId: "1",
+          conversationId: "c1",
+          conversationName: "项目群",
+          sender: "老板",
+          isSelf: false,
+          sendTime: Date.parse("2026-12-11T02:00:00.000Z") / 1000,
+          text: "好的，麻烦你明天把周报发我",
+        },
+      ],
+    }),
+    feishu: async () => ({
+      ok: true,
+      items: [
+        {
+          chatId: "oc_1",
+          chatName: "项目群",
+          messageId: "9",
+          sender: "老板",
+          text: "好的，麻烦你明天把周报发我",
+          occurredAt: "2026-12-11T03:00:00.000Z",
+        },
+      ],
+    }),
+    windowDays: 7,
+    now: () => new Date("2026-12-12T00:00:00.000Z"),
+  });
+  assert.equal(c.items.length, 1, "两条同文只算一条");
+  assert.equal(c.open.length, 1, "仍是一条 open 待办");
+  assert.equal(c.done.length, 0, "客套混句不能自证完成");
+  assert.equal(c.state, "remaining");
+  assert.equal(c.items[0]!.doneEvidence, undefined, "没有完成证据");
 });
 
 test("完成：账本里 done 的条目被重新提一次（更晚的出现）→ 重新 open", () => {
@@ -321,6 +496,21 @@ test("三态 remaining：有 open 就逐条列，来源没全查成时说明只�
   assert.ok(!d.answer.includes("都完成了"), "没查全时不许说都完成");
 });
 
+test("三态 remaining + 非 ok + done>0：清单后补「另外已确认完成 2 条」（S2）", () => {
+  const d = deriveTodoAnswer({
+    sources: [...OK_SOURCES.slice(0, 3), { source: "wechat", label: "微信", status: "timeout" }],
+    open: [cand("麻烦你明天把周报发我")],
+    done: [cand("麻烦你明天把材料发我"), cand("麻烦你明天把合同发我")],
+    windowDays: 7,
+  });
+  assert.equal(d.state, "remaining");
+  assert.ok(d.answer.includes("还剩 1 条个人待办"), d.answer);
+  assert.ok(d.answer.includes("微信（超时）没查成"), d.answer);
+  assert.ok(d.answer.includes("只是查到的部分"), d.answer);
+  assert.ok(d.answer.includes("另外已确认完成 2 条"), d.answer);
+  assert.ok(!d.answer.includes("都完成了"), "有来源没查成时不许说都完成");
+});
+
 test("三态 unknown：open=0 但来源没全 ok → 不许说「本来没有」或「都完成了」", () => {
   const d = deriveTodoAnswer({
     sources: [...OK_SOURCES.slice(0, 3), { source: "feishu", label: "飞书", status: "not_configured" }],
@@ -331,6 +521,21 @@ test("三态 unknown：open=0 但来源没全 ok → 不许说「本来没有」
   assert.equal(d.state, "unknown");
   assert.ok(d.answer.includes("飞书（没接上）没查成"));
   assert.ok(d.answer.includes("不能说『本来没有』或『都完成了』"));
+  assert.ok(!d.answer.includes("已确认完成"), "0 条不提完成数");
+});
+
+test("三态 unknown + done=2：带上「已确认完成 2 条」与三件事（K2）", () => {
+  const d = deriveTodoAnswer({
+    sources: [...OK_SOURCES.slice(0, 3), { source: "feishu", label: "飞书", status: "not_configured" }],
+    open: [],
+    done: [cand("麻烦你明天把周报发我"), cand("麻烦你明天把材料发我")],
+    windowDays: 7,
+  });
+  assert.equal(d.state, "unknown");
+  assert.ok(d.answer.includes("飞书（没接上）没查成"), d.answer);
+  assert.ok(d.answer.includes("已确认完成 2 条"), d.answer);
+  assert.ok(d.answer.includes("剩下的事项可能不全"), d.answer);
+  assert.ok(d.answer.includes("不能说『本来没有』或『都完成了』"), d.answer);
 });
 
 const LAG_DETAIL = "快照滞后约 12 分钟，这之后的消息可能没看到";
@@ -435,6 +640,7 @@ test("待办工具：无参数、返回三态回答、lastCollection 每次 run 
   await runner.run("query_personal_todo", "{}");
   const view = runner.lastCollection();
   assert.ok(view !== null && view.sources.some((s) => s.status === "timeout"), "每次 run 都要刷新成这次的结果");
+  assert.ok(view !== null && view.sources.some((s) => s.source === "微信"), "reply 视图的 source 是中文 label（护栏兜底句点名可直接用）");
 });
 
 // ── F4/L3：完成证据的时间先后 + 重复请求保留最新实例 ─────────────────────────
@@ -620,6 +826,44 @@ test("R2-CODE-02/L3：新旧两个 ref 同时在窗口 → 按 latestOccurredAt 
 
 // ── PERF-1：上限形状的收集/落库耗时与工具回答收口 ───────────────────────────
 
+/**
+ * 墙钟用例的固定跑法（设计包 §6.4）：每个形状跑 3 次、取最小样本与阈值比。
+ * 阈值不动（2000ms）；语义断言每次都跑（不只最快那次）；每次新建临时目录与 SQLite，
+ * migrate 在计时外（与改动前的写法一致）。取最小值的理由：估计没有额外 CPU 争抢时的
+ * 实现成本——它只压掉背景负载这个放大器，不能代替实现优化（探针本身在 §6.2）。
+ * 失败信息列出 3 个原始耗时，便于区分「持续慢」与「瞬时负载」。
+ */
+const PERF_RUNS = 3;
+const PERF_LIMIT_MS = 2000;
+
+interface PerfRun {
+  dir: string;
+  db: LedgerDb;
+  collect: () => Promise<TodoCollection>;
+  check: (c: TodoCollection) => void;
+}
+
+async function perfCollect(label: string, makeRun: () => PerfRun): Promise<void> {
+  const samples: number[] = [];
+  for (let i = 0; i < PERF_RUNS; i += 1) {
+    const { dir, db, collect, check } = makeRun();
+    try {
+      const t0 = performance.now();
+      const c = await collect();
+      samples.push(performance.now() - t0);
+      check(c); // 语义断言每次都跑，不只最快那次
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const best = Math.min(...samples);
+  assert.ok(
+    best < PERF_LIMIT_MS,
+    `${label}：收集+落库要 <${PERF_LIMIT_MS}ms（${PERF_RUNS} 次取最小），实际 ${samples.map((s) => Math.round(s)).join(" / ")} ms`,
+  );
+}
+
 test("PERF-1：1150 条上限形状 → 收集+落库 <2s，回答 ≤8000 字符/≤4000 估算 token，明说「其余 N 条」", async () => {
   const now = new Date("2026-12-12T12:00:00Z");
   const text = (i: number): string => `${createHash("sha256").update(String(i)).digest("hex")} 麻烦你明天把材料发我`;
@@ -644,31 +888,32 @@ test("PERF-1：1150 条上限形状 → 收集+落库 <2s，回答 ≤8000 字�
       return { chatId: `c${i % 10}`, chatName: `c${i % 10}`, messageId: String(i), sender: "fake", text: text(i), occurredAt: now.toISOString() };
     });
 
-  const dir = mkdtempSync(join(tmpdir(), "dot-todo-perf-"));
-  const db = openLedger(join(dir, "dot.db"));
-  migrate(db);
-  try {
-    const t0 = performance.now();
-    const c = await collectPersonalTodos({
+  await perfCollect("1150 条上限形状", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dot-todo-perf-"));
+    const db = openLedger(join(dir, "dot.db"));
+    migrate(db);
+    return {
+      dir,
       db,
-      now: () => now,
-      email: async () => ({ ok: true, items: makeEmail(0, 50) }),
-      wechat: async () => ({ ok: true, items: makeWechat(50, 200) }),
-      wecom: async () => ({ ok: true, items: makeWecom(250, 400) }),
-      feishu: async () => ({ ok: true, items: makeFeishu(650, 500) }),
-    });
-    const elapsedMs = performance.now() - t0;
-    assert.equal(c.items.length, 1150, "条数不变：全部条目仍要保留");
-    assert.equal(c.open.length, 1150);
-    assert.ok(c.answer.length <= 8000, `工具回答要 ≤8000 字符，实际 ${c.answer.length}`);
-    const tokens = estimateMessageTokens([{ role: "tool", content: c.answer }]);
-    assert.ok(tokens <= 4000, `工具回答估算要 ≤4000 token，实际 ${tokens}`);
-    assert.match(c.answer, /其余 \d+ 条/, `要明说其余多少条：${c.answer.slice(0, 200)}`);
-    assert.ok(elapsedMs < 2000, `收集+落库要 <2s，实际 ${Math.round(elapsedMs)}ms`);
-  } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+      collect: () =>
+        collectPersonalTodos({
+          db,
+          now: () => now,
+          email: async () => ({ ok: true, items: makeEmail(0, 50) }),
+          wechat: async () => ({ ok: true, items: makeWechat(50, 200) }),
+          wecom: async () => ({ ok: true, items: makeWecom(250, 400) }),
+          feishu: async () => ({ ok: true, items: makeFeishu(650, 500) }),
+        }),
+      check: (c) => {
+        assert.equal(c.items.length, 1150, "条数不变：全部条目仍要保留");
+        assert.equal(c.open.length, 1150);
+        assert.ok(c.answer.length <= 8000, `工具回答要 ≤8000 字符，实际 ${c.answer.length}`);
+        const tokens = estimateMessageTokens([{ role: "tool", content: c.answer }]);
+        assert.ok(tokens <= 4000, `工具回答估算要 ≤4000 token，实际 ${tokens}`);
+        assert.match(c.answer, /其余 \d+ 条/, `要明说其余多少条：${c.answer.slice(0, 200)}`);
+      },
+    };
+  });
 });
 
 test("R2-PERF-1：同前缀 1150 条（不互相合并）→ 收集+落库 <2s", async () => {
@@ -712,26 +957,27 @@ test("R2-PERF-1：同前缀 1150 条（不互相合并）→ 收集+落库 <2s",
       occurredAt: now.toISOString(),
     }));
 
-  const dir = mkdtempSync(join(tmpdir(), "dot-todo-prefix-perf-"));
-  const db = openLedger(join(dir, "dot.db"));
-  migrate(db);
-  try {
-    const t0 = performance.now();
-    const c = await collectPersonalTodos({
+  await perfCollect("同前缀 1150 条", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dot-todo-prefix-perf-"));
+    const db = openLedger(join(dir, "dot.db"));
+    migrate(db);
+    return {
+      dir,
       db,
-      now: () => now,
-      email: async () => ({ ok: true, items: email(0, 50) }),
-      wechat: async () => ({ ok: true, items: wechat(50, 200) }),
-      wecom: async () => ({ ok: true, items: wecom(250, 400) }),
-      feishu: async () => ({ ok: true, items: feishu(650, 500) }),
-    });
-    const elapsedMs = performance.now() - t0;
-    assert.equal(c.items.length, 1150, "同前缀但正文不同，不能互相合并");
-    assert.ok(elapsedMs < 2000, `同前缀收集+落库要 <2s，实际 ${Math.round(elapsedMs)}ms`);
-  } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+      collect: () =>
+        collectPersonalTodos({
+          db,
+          now: () => now,
+          email: async () => ({ ok: true, items: email(0, 50) }),
+          wechat: async () => ({ ok: true, items: wechat(50, 200) }),
+          wecom: async () => ({ ok: true, items: wecom(250, 400) }),
+          feishu: async () => ({ ok: true, items: feishu(650, 500) }),
+        }),
+      check: (c) => {
+        assert.equal(c.items.length, 1150, "同前缀但正文不同，不能互相合并");
+      },
+    };
+  });
 });
 
 test("R2-PERF-1：大量完成证据行（1150 open + 1000 done）→ 收集+落库 <2s", async () => {
@@ -757,31 +1003,32 @@ test("R2-PERF-1：大量完成证据行（1150 open + 1000 done）→ 收集+落
       text: doneText(i),
     }));
 
-  const dir = mkdtempSync(join(tmpdir(), "dot-todo-done-perf-"));
-  const db = openLedger(join(dir, "dot.db"));
-  migrate(db);
-  try {
-    const t0 = performance.now();
-    const c = await collectPersonalTodos({
+  await perfCollect("1150 open + 1000 done", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dot-todo-done-perf-"));
+    const db = openLedger(join(dir, "dot.db"));
+    migrate(db);
+    return {
+      dir,
       db,
-      now: () => now,
-      ...emptySources(),
-      wechat: async () => ({ ok: true, items: wechat(1150) }),
-      wecom: async () => ({ ok: true, items: wecomDone(1000) }),
-    });
-    const elapsedMs = performance.now() - t0;
-    assert.equal(c.items.length, 1150, "1000 条完成证据行不应变成待办");
-    assert.ok(elapsedMs < 2000, `大量完成证据下收集+落库要 <2s，实际 ${Math.round(elapsedMs)}ms`);
-  } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+      collect: () =>
+        collectPersonalTodos({
+          db,
+          now: () => now,
+          ...emptySources(),
+          wechat: async () => ({ ok: true, items: wechat(1150) }),
+          wecom: async () => ({ ok: true, items: wecomDone(1000) }),
+        }),
+      check: (c) => {
+        assert.equal(c.items.length, 1150, "1000 条完成证据行不应变成待办");
+      },
+    };
+  });
 });
 
 test("05-r4 §4.2：长公共前缀+唯一单号（37 字/55 字前缀 × 1150 条）→ 收集+落库 <2s", async () => {
   const now = new Date("2026-12-12T12:00:00Z");
   // base64url 滤掉 o/k 再取 12 位：字母表大（撞出 J≥0.8 的假重复少），且随机后缀里
-  // 不可能出现 DONE_RE 的 "ok" 子串（不然 E1 会拿同线程另一条请求误当完成证据）。
+  // 不会拼出独立 ok（沿用旧夹具形状；K3/K8-2 后完整请求句里的独立 ok 已不作完成证据）。
   const sfx = (tag: string): string => createHash("sha256").update(tag).digest("base64url").replace(/[oOkK]/g, "").slice(0, 12);
   const p37 = "麻烦你明天下午三点前把第三季度的渠道复盘材料整理好发我和王总并抄送财务部门";
   const p55 = `${p37}留档编号归档备查审计追踪统一口径全程`;
@@ -824,35 +1071,36 @@ test("05-r4 §4.2：长公共前缀+唯一单号（37 字/55 字前缀 × 1150 �
     }));
 
   for (const [label, prefix, minItems] of [["37字前缀", p37, 1140], ["55字前缀", p55, 1100]] as const) {
-    const dir = mkdtempSync(join(tmpdir(), `dot-todo-longprefix-${prefix.length}-`));
-    const db = openLedger(join(dir, "dot.db"));
-    migrate(db);
-    try {
-      const t0 = performance.now();
-      const c = await collectPersonalTodos({
+    await perfCollect(label, () => {
+      const dir = mkdtempSync(join(tmpdir(), `dot-todo-longprefix-${prefix.length}-`));
+      const db = openLedger(join(dir, "dot.db"));
+      migrate(db);
+      return {
+        dir,
         db,
-        now: () => now,
-        email: async () => ({ ok: true, items: email(prefix, 0, 50) }),
-        wechat: async () => ({ ok: true, items: wechat(prefix, 50, 200) }),
-        wecom: async () => ({ ok: true, items: wecom(prefix, 250, 400) }),
-        feishu: async () => ({ ok: true, items: feishu(prefix, 650, 500) }),
-      });
-      const elapsedMs = performance.now() - t0;
-      // 55 字前缀下个别 base64url 后缀仍可能随机撞到 J≥0.8（那是判定本身的语义，不是漏保护），
-      // 所以这里只兜下限；37 字前缀实测一条不合并。
-      assert.ok(c.items.length >= minItems, `${label}：保留条数 ${c.items.length} 不应低于 ${minItems}`);
-      assert.ok(elapsedMs < 2000, `${label}：收集+落库要 <2s，实际 ${Math.round(elapsedMs)}ms`);
-    } finally {
-      db.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
+        collect: () =>
+          collectPersonalTodos({
+            db,
+            now: () => now,
+            email: async () => ({ ok: true, items: email(prefix, 0, 50) }),
+            wechat: async () => ({ ok: true, items: wechat(prefix, 50, 200) }),
+            wecom: async () => ({ ok: true, items: wecom(prefix, 250, 400) }),
+            feishu: async () => ({ ok: true, items: feishu(prefix, 650, 500) }),
+          }),
+        check: (c) => {
+          // 55 字前缀下个别 base64url 后缀仍可能随机撞到 J≥0.8（那是判定本身的语义，不是漏保护），
+          // 所以这里只兜下限；37 字前缀实测一条不合并。
+          assert.ok(c.items.length >= minItems, `${label}：保留条数 ${c.items.length} 不应低于 ${minItems}`);
+        },
+      };
+    });
   }
 });
 
 test("05-r4 §4.2：长公共前缀的完成证据行（1150 open + 1150 done 同前缀）→ 收集+落库 <2s", async () => {
   const now = new Date("2026-12-12T12:00:00Z");
-  // 后缀滤掉 o/k：DONE_RE 含 "ok"，随机后缀里撞出 ok 子串的行会被 E1 当成同线程完成
-  // 证据（长前缀下两条不同请求 J≈0.69 ≥ 0.6），把 open 误关——这是夹具要避开的坑。
+  // 后缀滤掉 o/k：沿用旧夹具形状，避免随机后缀拼出独立 ok。K3/K8-2 后完整请求句里的独立 ok
+  // 已不作完成证据，滤掉只为保持与旧基线同一批输入（耗时对比不受形状变化干扰）。
   const sfx = (tag: string): string => createHash("sha256").update(tag).digest("base64url").replace(/[oOkK]/g, "").slice(0, 12);
   const p55 = "麻烦你明天下午三点前把第三季度的渠道复盘材料整理好发我和王总并抄送财务部门留档编号归档备查审计追踪统一口径全程";
   const openText = (i: number): string => `${p55}${sfx(`o${i}`)}`;
@@ -876,27 +1124,28 @@ test("05-r4 §4.2：长公共前缀的完成证据行（1150 open + 1150 done �
       text: doneText(i),
     }));
 
-  const dir = mkdtempSync(join(tmpdir(), "dot-todo-longprefix-done-"));
-  const db = openLedger(join(dir, "dot.db"));
-  migrate(db);
-  try {
-    const t0 = performance.now();
-    const c = await collectPersonalTodos({
+  await perfCollect("1150 open + 1150 done 同前缀", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dot-todo-longprefix-done-"));
+    const db = openLedger(join(dir, "dot.db"));
+    migrate(db);
+    return {
+      dir,
       db,
-      now: () => now,
-      ...emptySources(),
-      wechat: async () => ({ ok: true, items: wechat(1150) }),
-      wecom: async () => ({ ok: true, items: wecomDone(1150) }),
-    });
-    const elapsedMs = performance.now() - t0;
-    // 后缀滤掉 o/k 后没有任何 open 被完成证据误关；条数下限兜的是 1150² 规模下
-    // 随机后缀撞出 J≥0.8 的合法合并（实测约 3 条）。
-    assert.ok(c.open.length + c.done.length >= 1140, `open 不该被长前缀完成证据整批误关：open=${c.open.length} done=${c.done.length}`);
-    assert.ok(elapsedMs < 2000, `长前缀完成证据下收集+落库要 <2s，实际 ${Math.round(elapsedMs)}ms`);
-  } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+      collect: () =>
+        collectPersonalTodos({
+          db,
+          now: () => now,
+          ...emptySources(),
+          wechat: async () => ({ ok: true, items: wechat(1150) }),
+          wecom: async () => ({ ok: true, items: wecomDone(1150) }),
+        }),
+      check: (c) => {
+        // 后缀滤掉 o/k 后没有任何 open 被完成证据误关；条数下限兜的是 1150² 规模下
+        // 随机后缀撞出 J≥0.8 的合法合并（实测约 3 条）。
+        assert.ok(c.open.length + c.done.length >= 1140, `open 不该被长前缀完成证据整批误关：open=${c.open.length} done=${c.done.length}`);
+      },
+    };
+  });
 });
 
 test("R2-PERF-1：出处单条限长、来源 detail 限长、第一条也受字符预算", () => {
