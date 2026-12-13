@@ -9,7 +9,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { main, parseArgv, buildMailDigest, computeWindow } from "./mail-digest.mjs";
+import { main, parseArgv, buildMailDigest, computeWindow, defaultRunEmail } from "./mail-digest.mjs";
 
 const NOW = new Date(2026, 11, 2, 15, 30, 0); // 本地 2026-12-02 15:30
 
@@ -403,4 +403,106 @@ test("markdown 标题写窗口，包含总计/每账号一行汇总/需要你看
   assert.match(md, /有附件/);
   assert.match(md, /## 失败账号/);
   assert.match(md, /imap_connect_failed/);
+});
+
+
+// ── 2026-12-14 本批：日报自己的预算 argv、错误映射与一次重试 ──────────────────
+
+test("defaultRunEmail：list/read 传 --budget-ms 57000（60s 外层），accounts 不传；deps 可注入", () => {
+  const seen = [];
+  const fake = (python, argv, options) => {
+    seen.push({ python, argv, options });
+    return { status: 0, stdout: '{"ok":true,"accounts":[]}' };
+  };
+  const base = ["--account", "a@example.com", "list", "--limit", "5"];
+  defaultRunEmail(base, { action: "list", helperPath: "/fake/email.py", spawnSync: fake });
+  assert.deepEqual(seen[0].argv, ["-I", "/fake/email.py", "--budget-ms", "57000", ...base]);
+  assert.equal(seen[0].options.timeout, 60000);
+  defaultRunEmail(["accounts"], { action: "accounts", helperPath: "/fake/email.py", spawnSync: fake });
+  assert.deepEqual(seen[1].argv, ["-I", "/fake/email.py", "accounts"]);
+  defaultRunEmail(["read", "--uid", "1"], { action: "read", helperPath: "/fake/email.py", timeoutMs: 4000, spawnSync: fake });
+  assert.equal(seen[2].argv[3], "1000");
+  assert.equal(seen[2].options.timeout, 4000);
+});
+
+test("defaultRunEmail：成功透传；退出码/坏输出/超时/启动失败四类错误码与文案，且不回显凭据", () => {
+  const base = ["--account", "a@example.com", "list"];
+  const deps = { action: "list", helperPath: "/fake/email.py" };
+  const good = { ok: true, action: "list", count: 0 };
+  assert.deepEqual(
+    defaultRunEmail(base, { ...deps, spawnSync: () => ({ status: 0, stdout: JSON.stringify(good) }) }),
+    good,
+  );
+  const failed = defaultRunEmail(base, { ...deps, spawnSync: () => ({ status: 3, stdout: "" }) });
+  assert.equal(failed.error, "helper_failed");
+  assert.match(failed.message, /helper 退出码 3/);
+  assert.match(failed.message, /a@example\.com/);
+  assert.match(failed.message, /列邮件/);
+  const noJson = defaultRunEmail(base, { ...deps, spawnSync: () => ({ status: 0, stdout: "not json" }) });
+  assert.equal(noJson.error, "bad_helper_output");
+  assert.match(noJson.message, /没回 JSON/);
+  const timeout = defaultRunEmail(base, {
+    ...deps,
+    spawnSync: () => ({ error: Object.assign(new Error("spawnSync ETIMEDOUT"), { code: "ETIMEDOUT" }), status: null, signal: "SIGTERM" }),
+  });
+  assert.equal(timeout.error, "timeout");
+  assert.match(timeout.message, /超过 60000 毫秒没结束/);
+  const spawn = defaultRunEmail(base, {
+    ...deps,
+    spawnSync: () => ({ error: Object.assign(new Error("ENOENT fake-password"), { code: "ENOENT" }) }),
+  });
+  assert.equal(spawn.error, "spawn_failed");
+  assert.equal(spawn.message.includes("fake-password"), false);
+  assert.match(spawn.message, /没启动起来/);
+});
+
+test("defaultRunEmail：spawnSync 抛错不回显原文；safeCall 的 catch 也不回显原文", () => {
+  const deps = { action: "list", helperPath: "/fake/email.py", spawnSync: () => { throw new Error("boom fake-password"); } };
+  const out = defaultRunEmail(["--account", "a@example.com", "list"], deps);
+  assert.equal(out.error, "spawn_failed");
+  assert.equal(out.message.includes("fake-password"), false);
+
+  const calls = [];
+  const runEmail = () => { calls.push(1); throw new Error("boom fake-password"); };
+  const data = buildMailDigest({ args: parseArgv(["--body-top", "0"]), now: NOW, runEmail });
+  assert.equal(data.ok, false);
+  assert.match(data.error, /邮箱 helper/);
+  assert.equal(data.error.includes("fake-password"), false);
+});
+
+test("buildMailDigest：list/read 瞬时故障只重试一次，明确失败与 accounts 不重试", () => {
+  const seq = [];
+  const lists = { "a@example.com": { ok: true, messages: [mail()] } };
+  const runEmail = (args) => {
+    seq.push(args);
+    const action = args.includes("list") ? "list" : args.includes("read") ? "read" : "accounts";
+    if (action === "accounts") return okAccounts(["a@example.com"]);
+    if (action === "list") {
+      return seq.filter((a) => a.includes("list")).length === 1
+        ? { ok: false, error: "imap_io_error", message: "连接断" }
+        : lists["a@example.com"];
+    }
+    return seq.filter((a) => a.includes("read")).length === 1
+      ? { ok: false, error: "imap_timeout", message: "卡住" }
+      : { ok: true, body: "摘要正文" };
+  };
+  const data = buildMailDigest({ args: parseArgv(["--body-top", "1"]), now: NOW, runEmail });
+  assert.equal(data.ok, true);
+  assert.equal(seq.filter((a) => a.includes("list")).length, 2);
+  assert.equal(seq.filter((a) => a.includes("read")).length, 2);
+  assert.equal(seq.filter((a) => a[0] === "accounts").length, 1);
+  assert.equal(data.messages[0].snippet, "摘要正文");
+  assert.equal(data.messages[0].snippet_error, undefined);
+
+  for (const error of ["imap_fetch_all_failed", "imap_fetch_failed", "imap_search_failed"]) {
+    const seen = [];
+    const failing = (args) => {
+      seen.push(args);
+      if (args[0] === "accounts") return okAccounts(["a@example.com"]);
+      return { ok: false, error, message: "明确失败" };
+    };
+    const out = buildMailDigest({ args: parseArgv(["--body-top", "0"]), now: NOW, runEmail: failing });
+    assert.equal(out.ok, false);
+    assert.equal(seen.filter((a) => a.includes("list")).length, 1, `${error} 不重试`);
+  }
 });

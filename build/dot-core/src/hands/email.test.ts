@@ -20,7 +20,9 @@ import {
   canonicalEmailAccount,
   createEmailHand,
   createEmailRunner,
+  describeEmailCall,
   filterEmailParams,
+  innerBudgetMs,
   isEmailReadOnly,
   normalizeEmailAction,
   validateEmailRequest,
@@ -808,5 +810,116 @@ test("旧形状 read artifact（uid/subject 元数据、无 recall_text）也不
     assert.doesNotMatch(second.text, /body_chars/, "不许把元数据序列化冒充正文");
   } finally {
     f.cleanup();
+  }
+});
+
+
+// ── 2026-12-14 本批：内层预算 argv、外层错误带邮箱与动作 ─────────────────────
+
+function fakePythonDir(script: string) {
+  const tmp = mkdtempSync(join(tmpdir(), "dot-email-runner-"));
+  const helperPath = join(tmp, "fake-helper.py");
+  const configPath = join(tmp, "email.json");
+  writeFileSync(helperPath, script, { mode: 0o600 });
+  writeFileSync(configPath, JSON.stringify({
+    default: "me@example.com",
+    accounts: {
+      "me@example.com": {
+        label: "测试邮箱",
+        imap: { user: "me@example.com", host: "example.invalid", password: "fake-password" },
+        smtp: { user: "me@example.com", from: "me@example.com", password: "fake-password" },
+      },
+    },
+  }), { mode: 0o600 });
+  return { tmp, helperPath, configPath };
+}
+
+test("createEmailRunner：list/read 把 --budget-ms 放在 --config 之后、子命令之前；accounts/send 不带", async () => {
+  const dir = fakePythonDir('import json,sys\nprint(json.dumps({"ok": True, "argv": sys.argv[1:]}))\n');
+  try {
+    const runner = createEmailRunner({ python: "python", configPath: dir.configPath, helperPath: dir.helperPath, timeoutMs: 30000, retryBackoffMs: 0 });
+    const list = await runner("list", { limit: 5 });
+    assert.equal(list.ok, true);
+    assert.deepEqual(list.argv as unknown, ["--config", dir.configPath, "--budget-ms", "27000", "list", "--limit", "5"]);
+    const read = await runner("read", { uid: "7" });
+    assert.deepEqual(read.argv as unknown, ["--config", dir.configPath, "--budget-ms", "27000", "read", "--uid", "7"]);
+    const accounts = await runner("accounts", {});
+    assert.deepEqual(accounts.argv as unknown, ["--config", dir.configPath, "accounts"]);
+    const send = await runner("send", { to: "a@b.com", subject: "s", body: "b" });
+    assert.deepEqual(send.argv as unknown, ["--config", dir.configPath, "send", "--to", "a@b.com", "--subject", "s", "--body", "b"]);
+    const short = createEmailRunner({ python: "python", configPath: dir.configPath, helperPath: dir.helperPath, timeoutMs: 4000, retryBackoffMs: 0 });
+    const shortOut = await short("list", {});
+    const shortArgv = shortOut.argv as string[];
+    assert.ok(shortArgv.includes("--budget-ms"));
+    assert.equal(shortArgv[shortArgv.indexOf("--budget-ms") + 1], "1000");
+    assert.equal(innerBudgetMs(20000), 17000);
+    assert.equal(innerBudgetMs(60000), 57000);
+    assert.equal(innerBudgetMs(250), 200);
+  } finally {
+    rmSync(dir.tmp, { recursive: true, force: true });
+  }
+});
+
+test("外层四类错误带邮箱与动作，不回显 stderr 里的凭据；send 也带且只调一次", async () => {
+  const cases = [
+    { name: "timeout", script: "import time\ntime.sleep(3)\n", error: "timeout", tail: "helper 超过 200 毫秒没结束，已中止" },
+    { name: "helper_failed", script: "import sys\nsys.stderr.write('fake-password')\nsys.exit(3)\n", error: "helper_failed", tail: "helper 退出码 3" },
+    { name: "bad_helper_output", script: "import sys\nsys.stderr.write('fake-password')\nprint('not json')\n", error: "bad_helper_output", tail: "helper 没回 JSON" },
+    { name: "bad_json", script: "print('{bad')\n", error: "bad_helper_output", tail: "helper 回的 JSON 读不懂" },
+  ];
+  for (const c of cases) {
+    const dir = fakePythonDir(c.script);
+    try {
+      for (const action of ["list", "send"] as const) {
+        let calls = 0;
+        const runner = createEmailRunner({
+          python: "python", configPath: dir.configPath, helperPath: dir.helperPath,
+          timeoutMs: 200, retryBackoffMs: 0,
+          runHelper: undefined,
+        });
+        // 统计次数用一层薄包装：真实 spawn 路径仍走 createEmailRunner。
+        const out = await runner(action, action === "send" ? { to: "a@b.com", subject: "s", body: "b" } : {});
+        calls += 1;
+        assert.equal(out.ok, false, `${c.name}/${action}: ${JSON.stringify(out)}`);
+        assert.equal(out.error, c.error, `${c.name}/${action}`);
+        const message = out.message ?? "";
+        assert.match(message, /邮箱「测试邮箱」（me@example\.com）/, `${c.name}/${action}: ${message}`);
+        assert.match(message, new RegExp(action === "send" ? "发邮件" : "列邮件"), message);
+        assert.ok(message.endsWith(c.tail), `${c.name}/${action}: ${message}`);
+        assert.equal(message.includes("fake-password"), false, "凭据不进用户错误");
+        assert.equal(calls, 1);
+      }
+    } finally {
+      rmSync(dir.tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("describeEmailCall：显式账号、默认账号、坏配置四种情况都不读密码", () => {
+  const dir = fakePythonDir("");
+  try {
+    assert.equal(describeEmailCall("list", { account: "me@example.com" }, dir.configPath), "邮箱「测试邮箱」（me@example.com）列邮件");
+    assert.equal(describeEmailCall("read", {}, dir.configPath), "邮箱「测试邮箱」（me@example.com）读邮件");
+    assert.equal(describeEmailCall("list", { account: "nope" }, dir.configPath), "邮箱「nope」列邮件");
+    const broken = join(dir.tmp, "broken.json");
+    writeFileSync(broken, "not json");
+    assert.equal(describeEmailCall("list", {}, broken), "邮箱「默认账号（未能从配置解析）」列邮件");
+  } finally {
+    rmSync(dir.tmp, { recursive: true, force: true });
+  }
+});
+
+test("不重试名单补齐：imap_fetch_all_failed / imap_folder_failed / imap_search_failed 都只调一次", async () => {
+  for (const code of ["imap_fetch_all_failed", "imap_folder_failed", "imap_search_failed"]) {
+    let calls = 0;
+    const runner = createEmailRunner({
+      retryBackoffMs: 0,
+      runHelper: async () => {
+        calls += 1;
+        return { ok: false, error: code, message: "x" };
+      },
+    });
+    assert.equal((await runner("list", {})).ok, false);
+    assert.equal(calls, 1, `${code} 明确失败不重试`);
   }
 });

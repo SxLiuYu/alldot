@@ -27,6 +27,9 @@ import {
   REPLY_RESERVE_MS,
   REPLY_TIMEOUT_MS,
   REPLY_SYSTEM_PROMPT,
+  REPLY_TRUNCATE_NOTE,
+  REPLY_TRUNCATE_ONLY,
+  truncateReplyText,
   toolSourceLabel,
   isToolFailureText,
   type ReplyToolRunner,
@@ -218,8 +221,9 @@ test("超 max_chars → truncated=true 且不超上限；提示词含两句规�
   assert.equal(out.ok, true);
   if (!out.ok) throw new Error("unreachable");
   assert.equal(out.truncated, true);
-  assert.equal(out.reply.length, 40, "截断后不得超过上限");
-  assert.equal(out.reply, "字".repeat(40));
+  assert.ok(out.reply.length <= 40, "截断后不得超过上限");
+  assert.equal(out.reply.length, REPLY_TRUNCATE_ONLY.length, "无句末标点时只发完整说明");
+  assert.equal(out.reply, REPLY_TRUNCATE_ONLY);
 
   const system = cap.calls[0]?.messages.find((m) => m.role === "system")?.content ?? "";
   assert.ok(system.includes("不要建任务"));
@@ -1753,4 +1757,130 @@ test("D9：不注入 extract 时不多调模型；注入后成功返回才提炼
   assert.equal(seen.length, 1);
   assert.equal(seen[0]?.via, "api");
   assert.equal(seen[0]?.replyText, "好。");
+});
+
+
+// ────────────────────────────────────────────────────────────────────────────
+// M4：超长按句子边界截断，保不住就只发完整说明。
+// ────────────────────────────────────────────────────────────────────────────
+
+test("M4 句界截断：中文多句取上限内最后一个完整句＋说明，不超上限、不切半句", () => {
+  const text = "第一句话。第二句话。第三句话还没说完".repeat(8);
+  const out = truncateReplyText(text, 60);
+  assert.equal(out.truncated, true);
+  assert.ok(out.text.length <= 60, `长度合规：${out.text.length}`);
+  assert.ok(out.text.endsWith(REPLY_TRUNCATE_NOTE), "以完整说明结尾");
+  const head = out.text.slice(0, -REPLY_TRUNCATE_NOTE.length);
+  assert.ok("第一句话。第二句话。".includes(head.slice(-6)) || /[。！？]$/.test(head), `不得切在半句：${head}`);
+  assert.equal(out.text.includes("…"), false);
+});
+
+test("M4 句界截断：英文句界可截；小数与列表序号不算句末", () => {
+  const decimal = truncateReplyText("比率是 3.5 左右，另外一句。后面还有很多内容没有完".repeat(6), 50);
+  assert.ok(decimal.text.length <= 50);
+  assert.ok(decimal.text.endsWith(REPLY_TRUNCATE_NOTE));
+  const list = truncateReplyText("1. 第一项，2. 第二项，后面还有很多内容没有完".repeat(6), 50);
+  assert.ok(list.text.length <= 50);
+  assert.ok(list.text.endsWith(REPLY_TRUNCATE_NOTE) || list.text === REPLY_TRUNCATE_ONLY);
+  const english = truncateReplyText("First sentence. Second sentence. Still more text here.".repeat(5), 40);
+  assert.ok(english.text.length <= 40);
+  assert.ok(/First sentence\. Second sentence\.|Second sentence\.$/.test(english.text.slice(0, -REPLY_TRUNCATE_NOTE.length)) || english.text.endsWith(REPLY_TRUNCATE_NOTE));
+});
+
+test("M4 句界截断：只有逗号/分号不拿分句当完整句；全无标点只发完整说明", () => {
+  const comma = truncateReplyText("这里只是一串逗号，分隔的片段；还有更多内容没有说完".repeat(10), 40);
+  assert.equal(comma.text, REPLY_TRUNCATE_ONLY, "逗号/分号不是完整句末");
+  const plain = truncateReplyText("字".repeat(100), 40);
+  assert.equal(plain.text, REPLY_TRUNCATE_ONLY);
+  assert.equal(plain.truncated, true);
+});
+
+test("M4 句界截断：换行列表保留整行，短开场句＋列表取最后一个可接受换行", () => {
+  const lines = Array.from({ length: 30 }, (_, i) => `第${i + 1}条事项需要跟进`).join("\n");
+  const out = truncateReplyText(lines, 200);
+  assert.notEqual(out.text, REPLY_TRUNCATE_ONLY, "列表不能退化成说明");
+  assert.ok(out.text.length <= 200);
+  assert.ok(out.text.endsWith(REPLY_TRUNCATE_NOTE));
+  const shortOpening = "开场说明。" + "\n" + lines;
+  const out2 = truncateReplyText(shortOpening, 200);
+  assert.notEqual(out2.text, REPLY_TRUNCATE_ONLY);
+  assert.ok(out2.text.includes("条事项需要跟进"));
+  const halfLine = "前半句，\n" + lines;
+  const out3 = truncateReplyText(halfLine, 200);
+  assert.notEqual(out3.text, REPLY_TRUNCATE_ONLY);
+  assert.ok(out3.text.endsWith(REPLY_TRUNCATE_NOTE));
+});
+
+test("M4 句界截断：行尾逗号/冒号/开括号不算弱边界，句末闭合符号被吞且不越界", () => {
+  const bad = "说明：\n" + "细节。".repeat(50);
+  const out = truncateReplyText(bad, 30);
+  assert.ok(out.text.length <= 30);
+  assert.ok(out.text.endsWith(REPLY_TRUNCATE_NOTE));
+  const quoted = truncateReplyText('他说"可以了"。'.repeat(20), 30);
+  assert.ok(quoted.text.length <= 30);
+  assert.ok(quoted.text.includes("。”") || quoted.text.endsWith(REPLY_TRUNCATE_NOTE));
+});
+
+test("M4 句界截断：切点落在 emoji 代理对前会前移，结果没有孤立代理项", () => {
+  const text = ("一段说明😀。后面继续。".repeat(12));
+  for (const max of [25, 40, 77]) {
+    const out = truncateReplyText(text, max);
+    assert.ok(out.text.length <= max, `${max} 长度合规`);
+    for (let i = 0; i < out.text.length; i += 1) {
+      const code = out.text.charCodeAt(i);
+      assert.equal(code >= 0xdc00 && code <= 0xdfff && !(i > 0 && out.text.charCodeAt(i - 1) >= 0xd800), false, `无孤立低代理：${max}`);
+    }
+  }
+});
+
+test("M4 句界截断：刚好等于上限不截断；小上限回空串或完整说明；【要办】保留前缀", () => {
+  const exact = "字".repeat(40);
+  assert.deepEqual(truncateReplyText(exact, 40), { text: exact, truncated: false });
+  assert.deepEqual(truncateReplyText("字".repeat(100), 10), { text: "", truncated: true });
+  assert.deepEqual(truncateReplyText("字".repeat(100), 16), { text: "", truncated: true });
+  assert.deepEqual(truncateReplyText("字".repeat(100), 20), { text: REPLY_TRUNCATE_ONLY, truncated: true });
+  const task = truncateReplyText("【要办】请你处理这个文件，内容还有很长".repeat(5), 40);
+  assert.ok(task.text.startsWith("【要办】"), `保留协议前缀：${task.text}`);
+  assert.ok(task.text.length <= 40);
+  assert.ok(task.text.includes("请让我分段回答") || task.text.endsWith(REPLY_TRUNCATE_NOTE));
+});
+
+test("M4 附录裁定：超过 300 字的工具结果按句界截断，带说明、无 …；无句末标点时只留说明", async () => {
+  const answer = "还剩 1 条个人待办（最近 7 天）：\n1. [邮箱 12-12] 明天把周报发我";
+  const build = async (scheduleResult: string) => {
+    const db = makeDb();
+    const runner: ReplyToolRunner = {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_personal_todo" } },
+      ],
+      async run(name: string): Promise<string> {
+        return name === "query_schedule" ? scheduleResult : answer;
+      },
+      collectionFor: () => ({ sources: ALL_OK_SOURCES, state: "remaining", answer }),
+    };
+    const turns: ModelTurn[] = [
+      { text: "", toolCalls: [{ id: "a", name: "query_schedule", arguments: "{}" }, { id: "b", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+      { text: "都处理完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+    ];
+    let i = 0;
+    const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+    const out = await reply({ intent: "明天有什么安排和待办", maxChars: 500, via: "feishu-ws" });
+    assert.equal(out.ok, true);
+    if (!out.ok) throw new Error("unreachable");
+    return { db, out };
+  };
+
+  const withEnd = await build("评审会在 10 点开始。" + "字".repeat(400));
+  assert.ok(withEnd.out.reply.includes("评审会在 10 点开始。"), `保留完整句：${withEnd.out.reply}`);
+  assert.ok(withEnd.out.reply.includes(REPLY_TRUNCATE_NOTE), "附录带截断说明");
+  assert.equal(withEnd.out.reply.includes("…"), false, "不再硬切加省略号");
+  assert.equal(withEnd.out.truncated, false, "附录截断不改模型正文 truncated");
+  const events = withEnd.db.prepare("SELECT payload_json FROM events WHERE type = 'reply_answered'").all() as Array<{ payload_json: string }>;
+  assert.equal((JSON.parse(events[0]!.payload_json) as { truncated: boolean }).truncated, false);
+
+  const noEnd = await build("字".repeat(400));
+  assert.ok(noEnd.out.reply.includes(REPLY_TRUNCATE_NOTE), `无句末标点只留说明：${noEnd.out.reply}`);
+  assert.equal(noEnd.out.reply.includes("字".repeat(300)), false);
+  assert.ok(noEnd.out.reply.includes("另外查到的（待办以上面的结论为准）"));
 });

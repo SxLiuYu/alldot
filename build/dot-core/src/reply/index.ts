@@ -263,11 +263,91 @@ function buildMessages(intent: string, context: string | undefined, systemPrompt
   ];
 }
 
+export const REPLY_TASK_HANDOFF_PREFIX = "【要办】";
+export const REPLY_TRUNCATE_NOTE = "（内容较长，已截断）";
+export const REPLY_TRUNCATE_ONLY = "内容较长，已截断；请让我分段回答。";
+
+const REPLY_CLOSERS = new Set([")", "]", "}", "\"", "'", "」", "』", "”", "’", "】"]);
+const WEAK_REJECT_END = /[，、；：,;:（(「『“[\-—]$/;
+
+function strongEndAt(text: string, i: number): number {
+  const ch = text[i];
+  if (ch === "。" || ch === "！" || ch === "？") return i + 1;
+  if (ch === "…") return i > 0 && text[i - 1] === "…" ? i + 1 : -1;
+  if (ch === "." || ch === "!" || ch === "?") {
+    const prev = i > 0 ? text[i - 1] : "";
+    if (prev === "" || /\d/.test(prev) || /\s/.test(prev)) return -1;
+    const next = i + 1 < text.length ? text[i + 1] : "";
+    if (next === "" || /\s/.test(next) || REPLY_CLOSERS.has(next)) return i + 1;
+  }
+  return -1;
+}
+
+/** 从上限往前找最近的完整句末；只落在标点之后，不切开句子。 */
+function lastStrongBoundary(text: string, budget: number): number {
+  for (let i = budget - 1; i >= 0; i -= 1) {
+    const end = strongEndAt(text, i);
+    if (end <= 0 || end > budget) continue;
+    let cut = end;
+    while (cut < budget && REPLY_CLOSERS.has(text[cut])) cut += 1;
+    return cut;
+  }
+  return -1;
+}
+
+/** 换行弱边界：整行是语义单元才算，半行（逗号/冒号/开括号结尾）不算。 */
+function lastWeakBoundary(text: string, budget: number): number {
+  for (let i = budget - 1; i >= 0; i -= 1) {
+    if (text[i] !== "\n") continue;
+    const start = text.lastIndexOf("\n", i - 1) + 1;
+    const line = text.slice(start, i).replace(/\s+$/, "");
+    if (line === "" || !WEAK_REJECT_END.test(line)) return i + 1;
+  }
+  return -1;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/**
+ * 超长时按句子边界截断，并补一句完整说明；上限内不截断。
+ * onlyText 给「只发完整说明」时用，附录路径传 REPLY_TRUNCATE_NOTE（无问答口吻）。
+ */
+export function truncateReplyText(
+  text: string,
+  maxChars: number,
+  onlyText: string = REPLY_TRUNCATE_ONLY,
+): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  const prefix = text.startsWith(REPLY_TASK_HANDOFF_PREFIX) ? REPLY_TASK_HANDOFF_PREFIX : "";
+  const only = prefix + onlyText;
+  if (maxChars < only.length) return { text: "", truncated: true };
+  const budget = maxChars - REPLY_TRUNCATE_NOTE.length;
+  const strong = lastStrongBoundary(text, budget);
+  const weak = lastWeakBoundary(text, budget);
+  let cut = -1;
+  if (strong >= 0 && (weak < 0 || strong >= weak || strong >= Math.floor(budget * 0.6))) cut = strong;
+  else if (weak >= 0) cut = weak;
+  else if (strong >= 0) cut = strong;
+  if (cut >= 0) {
+    // 切点不能落在 UTF-16 代理对中间。
+    if (cut > 0 && cut < text.length && isLowSurrogate(text.charCodeAt(cut)) && isHighSurrogate(text.charCodeAt(cut - 1))) cut -= 1;
+    const head = text.slice(0, cut).replace(/\s+$/, "");
+    const crossedPrefix = prefix === "" ? head.length > 0 : head.length > prefix.length && head.startsWith(prefix);
+    if (head !== "" && crossedPrefix) return { text: head + REPLY_TRUNCATE_NOTE, truncated: true };
+  }
+  return { text: only, truncated: true };
+}
+
 function cleanReply(raw: string, maxChars: number): { text: string; truncated: boolean } {
   const text = raw.trim();
   if (text.length === 0) return { text: "", truncated: false };
-  if (text.length > maxChars) return { text: text.slice(0, maxChars), truncated: true };
-  return { text, truncated: false };
+  return truncateReplyText(text, maxChars);
 }
 
 interface Classified {
@@ -780,7 +860,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       if (replaced && ordinaryResults.size > 0) {
         const facts = [...ordinaryResults.entries()].slice(0, 5).map(([name, text]) => {
           const one = text.replace(/\s+/g, " ").trim();
-          return `${toolSourceLabel(name)}：${one.length > 300 ? `${one.slice(0, 300)}…` : one}`;
+          // 主协调裁定（对齐 §六.1）：附录不再硬切，改用与模型正文同一套句界截断；上限仍是 300 字。
+          // 工具输出折叠空白后没有换行，弱边界不可达；没有句末标点时只留完整说明（不带问答口吻）。
+          return `${toolSourceLabel(name)}：${truncateReplyText(one, 300, REPLY_TRUNCATE_NOTE).text}`;
         });
         replyText = `${replyText}\n\n另外查到的（待办以上面的结论为准）：\n${facts.join("\n")}`;
       }

@@ -51,9 +51,39 @@ import tempfile
 import time
 
 DEFAULT_CONFIG = os.path.join(os.path.expanduser("~"), ".allbot", "dot", "email.json")
+
+
+def _env_int(name, default, minimum):
+    """读整数环境变量。未设/空串取 default；非数字或小于 minimum 取 minimum。
+    解析失败绝不能在导入期抛异常：helper 只往 stdout 写一行 JSON、退出码 0。"""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return minimum
+    return value if value >= minimum else minimum
+
+
 MAX_BODY_CHARS = 20_000
 MAX_LIST = 50
 DEFAULT_TIMEOUT = 20
+# --budget-ms 的下限。小于它就按它处理，不让内层时限短到连收尾都不够。
+MIN_BUDGET_MS = 200
+# 一次 FETCH 最多取多少封。limit 默认 20、上限 MAX_LIST=50，25 覆盖默认量；
+# 50 封最多两次 FETCH。运维开关：真实服务器整批被拒时设 1，回到逐封两段式路径。
+LIST_BATCH_SIZE = _env_int("ALLDOT_EMAIL_LIST_BATCH_SIZE", 25, 1)
+
+# list 的批量请求：头字段与 _LIST_FETCH 逐字相同，只在前面加 FLAGS。
+# 仍是 BODY.PEEK，不请求 RFC822，list 全程不标已读。
+_LIST_FETCH_BATCH = (
+    "(FLAGS BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)] "
+    "BODYSTRUCTURE)"
+)
+
+# 内层 Deadline 预留给打印 JSON 的时间，不从 I/O 预算里花掉。
+OUTPUT_RESERVE_S = 0.2
 
 # 亿邮(eYou) v8.15.2 防暴力限流（eyou-regulatory-mailroom/references/eyou-server-quirks.md）：
 # 短时间多次登录/并发开连接，后续 FETCH 会卡 30 秒甚至整体回 NO parser message-set failed。
@@ -65,9 +95,126 @@ _LOCK_STALE_SECONDS = 90.0
 
 
 class EmailError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, fields=None):
         super().__init__(message)
         self.code = code
+        self.fields = dict(fields or {})
+
+
+class _SessionFailure(EmailError):
+    """会话级失败：连接/预算/服务器断开。禁止被逐封 except 吞掉。"""
+
+
+# 网络步骤的错误上下文。cmd_accounts/cmd_send 不写它，兜底文案保持今天原文。
+_CTX = {"action": "", "account": "", "account_label": "", "account_address": "", "step": ""}
+
+_ACTION_LABELS = {"list": "列邮件", "read": "读邮件"}
+
+
+def _error_message(fields):
+    """邮箱「标签」（地址）动作没成：卡在「步骤」，原因是「原因」。
+    地址为空时用账号键；账号键也没有就不打空括号。"""
+    label = str(fields.get("account_label") or fields.get("account") or "默认账号")
+    address = str(fields.get("account_address") or fields.get("account") or "")
+    who = "邮箱「%s」" % label + ("（%s）" % address if address else "")
+    action = _ACTION_LABELS.get(fields.get("action", ""), fields.get("action", ""))
+    return "%s%s没成：卡在「%s」，原因是「%s」。" % (
+        who, action, fields.get("step") or "连接", fields.get("reason") or "程序内部错误",
+    )
+
+
+def _ctx_fields(step, reason):
+    out = {
+        "action": _CTX.get("action", ""),
+        "account": _CTX.get("account", ""),
+        "account_label": _CTX.get("account_label", ""),
+        "account_address": _CTX.get("account_address", ""),
+        "step": step,
+        "reason": reason,
+    }
+    return out
+
+
+def _err_ctx(code, reason, step=None, suffix=""):
+    """带上下文的结构化网络错误。原因只用固定词，不拼服务器原文。"""
+    step = step or _CTX.get("step") or "连接"
+    fields = _ctx_fields(step, reason)
+    raise EmailError(code, _error_message(fields) + suffix, fields)
+
+
+def _session_reason(exc):
+    if isinstance(exc, socket.timeout):
+        return "imap_timeout", "连接超时"
+    if isinstance(exc, imaplib.IMAP4.abort):
+        return "imap_io_error", "服务器断开连接"
+    if isinstance(exc, imaplib.IMAP4.error):
+        return "imap_io_error", "服务器断开连接"
+    return "imap_io_error", "连接中断"
+
+
+def _session_failure_from(exc, step=None, reason=None):
+    """把 socket/imaplib 异常归一成会话级 imap_timeout / imap_io_error。"""
+    code, default_reason = _session_reason(exc)
+    step = step or _CTX.get("step") or "取信"
+    fields = _ctx_fields(step, reason or default_reason)
+    raise _SessionFailure(code, _error_message(fields), fields)
+
+
+def _tagged_bad(exc, client, step, code, expected_states):
+    """服务器 tagged BAD：连接与会话状态没变，按步骤报「服务器拒绝」（不重试）；
+    只有 state 变了才算会话断开。abort 在调用处先单独捕获，不会走到这里。"""
+    if getattr(client, "state", None) not in expected_states:
+        _session_failure_from(exc, step)
+    _err_ctx(code, "服务器拒绝", step)
+
+
+def _deadline_failure(step=None):
+    step = step or _CTX.get("step") or "连接"
+    fields = _ctx_fields(step, "超过内层时限")
+    raise _SessionFailure("imap_timeout", _error_message(fields), fields)
+
+
+def _set_ctx(action, account_name, account, default_name):
+    _CTX.update({"action": action, "step": ""})
+    _CTX.update(_account_fields(account_name, account, default_name))
+
+
+class _Deadline:
+    """内层总时限。只在传了 --budget-ms 时创建；全程用 monotonic。"""
+
+    def __init__(self, budget_ms):
+        self.end = time.monotonic() + budget_ms / 1000.0
+
+    def usable(self):
+        return self.end - time.monotonic() - OUTPUT_RESERVE_S
+
+    def socket_timeout(self, configured):
+        return max(0.05, min(configured, self.usable()))
+
+
+def _parse_budget_ms(raw):
+    """读不懂就当没传：stdout 仍是一行 JSON、退出码 0，只往 stderr 写一行提示。"""
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        print(json.dumps({"warning": "bad_budget_ms"}), file=sys.stderr)
+        return None
+    return max(MIN_BUDGET_MS, value)
+
+
+def _begin_step(client, configured_timeout, deadline, step):
+    """每步 I/O 前写步骤；有预算时查剩余并收紧套接字超时。"""
+    _CTX["step"] = step
+    if deadline is None:
+        return
+    if deadline.usable() <= 0:
+        _deadline_failure(step)
+    try:
+        client.sock.settimeout(deadline.socket_timeout(configured_timeout))
+    except Exception:
+        pass
 
 
 def _err(code, message):
@@ -524,9 +671,16 @@ class _ImapSessionGuard:
         self.lock_path, self.login_path = _guard_paths(host)
         self.acquired = False
 
-    def acquire(self):
-        deadline = time.time() + _LOCK_WAIT_SECONDS
+    def acquire(self, deadline=None):
+        if deadline is None:
+            end = time.time() + _LOCK_WAIT_SECONDS
+        else:
+            if deadline.usable() <= 0:
+                _deadline_failure("连接")
+            end = time.monotonic() + min(_LOCK_WAIT_SECONDS, deadline.usable())
         while True:
+            if deadline is not None and deadline.usable() <= 0:
+                _deadline_failure("连接")
             try:
                 fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 os.write(fd, json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8"))
@@ -549,12 +703,14 @@ class _ImapSessionGuard:
                     except OSError:
                         pass
                     continue
-                if time.time() >= deadline:
-                    _err(
-                        "imap_busy",
-                        "别的邮箱操作还在连接同一邮箱（单连接串行保护）：稍等几秒再试，不要并发开连接",
-                    )
-                time.sleep(0.25)
+                if (time.monotonic() if deadline is not None else time.time()) >= end:
+                    if deadline is not None and deadline.usable() <= 0:
+                        _deadline_failure("连接")
+                    _err_ctx("imap_busy", "别的操作占着", "连接")
+                sleep_for = 0.25
+                if deadline is not None:
+                    sleep_for = min(sleep_for, max(0.0, deadline.usable()))
+                time.sleep(sleep_for)
 
     def release(self):
         if not self.acquired:
@@ -574,7 +730,7 @@ class _ImapSessionGuard:
         return False
 
 
-def _throttle_login(login_path):
+def _throttle_login(login_path, deadline=None):
     """两次登录之间至少 MIN_LOGIN_GAP 秒（实测 1 分钟约 12 次登录就触发亿邮限流）。"""
     last = 0.0
     try:
@@ -584,8 +740,15 @@ def _throttle_login(login_path):
     except Exception:
         last = 0.0
     wait = MIN_LOGIN_GAP - (time.time() - last)
+    if deadline is not None:
+        if deadline.usable() <= 0:
+            _deadline_failure("连接")
+        if wait > deadline.usable():
+            _err_ctx("imap_busy", "登录间隔保护", "连接")
     if wait > 0:
         time.sleep(wait)
+    if deadline is not None and deadline.usable() <= 0:
+        _deadline_failure("连接")
 
 
 def _mark_login(login_path):
@@ -596,37 +759,53 @@ def _mark_login(login_path):
         pass
 
 
-def _connect_imap(section):
+def _connect_imap(section, deadline=None):
     host = str(section.get("host") or "").strip()
     port = _int(section.get("port"), 993 if section.get("ssl", True) else 143)
     user = str(section.get("user") or "").strip()
     password = str(section.get("password") or "")
     timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
     _lock_path, login_path = _guard_paths(host)
-    _throttle_login(login_path)
+    _CTX["step"] = "连接"
+    _throttle_login(login_path, deadline)
+    connect_timeout = timeout if deadline is None else max(0.05, min(timeout, deadline.usable()))
     try:
+        if deadline is not None and deadline.usable() <= 0:
+            _deadline_failure("连接")
         if section.get("ssl", True):
-            client = imaplib.IMAP4_SSL(host, port, timeout=timeout)
+            client = imaplib.IMAP4_SSL(host, port, timeout=connect_timeout)
         else:
-            client = imaplib.IMAP4(host, port, timeout=timeout)
+            client = imaplib.IMAP4(host, port, timeout=connect_timeout)
+        _begin_step(client, timeout, deadline, "登录")
         client.login(user, password)
         _mark_login(login_path)
         # 网易 163/126 要求登录后先发 IMAP ID，否则 SELECT INBOX 会失败。
         if host.lower().endswith((".163.com", ".126.com")):
+            _begin_step(client, timeout, deadline, "登录")
             client.xatom(
                 "ID",
                 '("name" "alldot" "version" "1.0" "vendor" "alldot")',
             )
         return client
+    except _SessionFailure:
+        raise
     except (imaplib.IMAP4.error, OSError, socket.timeout) as exc:
-        # 只回类型名，不回原始异常文本：某些服务器会把用户名/密码回显在错误里。
-        _err("imap_connect_failed", "连 IMAP 失败（%s）" % type(exc).__name__)
+        # 只回固定原因，不回原始异常文本：某些服务器会把用户名/密码回显在错误里。
+        if isinstance(exc, socket.timeout):
+            reason = "连接超时"
+        elif isinstance(exc, imaplib.IMAP4.abort):
+            reason = "服务器断开连接"
+        elif isinstance(exc, OSError):
+            reason = "连接中断"
+        else:
+            reason = "服务器拒绝"
+        _err_ctx("imap_connect_failed", reason, _CTX.get("step") or "连接")
 
 
 def _fetch_uids(client, criterion):
     typ, data = client.search(None, criterion)
     if typ != "OK":
-        _err("imap_search_failed", "IMAP 搜索失败")
+        _err_ctx("imap_search_failed", "服务器拒绝", "搜索")
     return (data[0] or b"").decode("ascii", "ignore").split()
 
 
@@ -635,12 +814,17 @@ def _fetch_message(client, uid, mark_read):
     spec = "(RFC822)" if mark_read else "(BODY.PEEK[])"
     typ, data = client.fetch(uid, spec)
     if typ != "OK" or not data or not isinstance(data[0], tuple) or data[0][1] is None:
+        if typ != "OK":
+            reason = "服务器拒绝"
+        else:
+            reason = "数据读不懂"
         hint = ""
         if "message-set" in str(data):
             # 亿邮限流期的整体拒绝（连单封都回 NO parser message-set failed）：
             # 不是命令拼错，别换语法重试，等 5-10 分钟（见 eyou-server-quirks.md）。
             hint = "（单封也报这个错时，通常是账号处于限流状态，等 5-10 分钟再试，不要连续重试）"
-        _err("imap_fetch_failed", "IMAP 取邮件失败（uid %s）%s" % (uid, hint))
+        suffix = "IMAP 取邮件失败（uid %s）%s" % (uid, hint)
+        _err_ctx("imap_fetch_failed", reason, "取信", suffix=suffix)
     return email.message_from_bytes(data[0][1], policy=email.policy.default)
 
 
@@ -648,7 +832,7 @@ def _fetch_flags(client, uid):
     # 真实状态只认 IMAP 服务器的 FLAGS，不能用 RFC822 头里的 Flags（那是发件人塞的）。
     typ, data = client.fetch(uid, "(FLAGS)")
     if typ != "OK" or not data:
-        _err("imap_fetch_failed", "IMAP 取邮件状态失败（uid %s）" % uid)
+        _err_ctx("imap_fetch_failed", "服务器拒绝", "取信", suffix="IMAP 取邮件状态失败（uid %s）" % uid)
     for item in data:
         envelope = item[0] if isinstance(item, tuple) and item else item
         if _flags_seen(envelope):
@@ -680,10 +864,177 @@ def _summary(msg, uid, folder, seen, has_attachments=None):
     }
 
 
-def cmd_list(args, account_name, account, default_name):
+# 分组只认「序号 (」开头：imaplib._get_response 把 `* 3 FETCH (...)` 拼成 b'3 (...)'。
+# 字面量 item[1] 永不参与序号识别；没有序号的尾行归入当前组。
+_FETCH_SEQ_RE = re.compile(rb"^(\d+)\s+\(")
+
+
+def _envelope_of(item):
+    return item[0] if isinstance(item, tuple) and item else item
+
+
+def _group_fetch_items(data, requested):
+    """把一次批量 FETCH 的响应按请求序号分组。返回 ({seq: items}, 需单封回退的 seq 集合)。"""
+    groups = {}
+    malformed = set()
+    current = None
+    discard = False
+    for item in data or []:
+        envelope = _envelope_of(item)
+        match = _FETCH_SEQ_RE.match(envelope) if isinstance(envelope, bytes) else None
+        if match is not None:
+            seq = match.group(1).decode("ascii", "ignore")
+            if seq not in requested:
+                # 服务器回了没请求的序号：整项丢弃，直到下一个合法序号出现。
+                current, discard = None, True
+                continue
+            discard = False
+            if seq in groups and any(
+                isinstance(it, tuple) and len(it) > 1 and it[1] is not None for it in groups[seq]
+            ):
+                # 同一封出现两个头字面量：格式异常，整封走单封路径。
+                malformed.add(seq)
+            groups.setdefault(seq, []).append(item)
+            current = seq
+            continue
+        if discard or current is None:
+            continue
+        groups[current].append(item)
+    for seq, items in groups.items():
+        if not any(isinstance(it, tuple) and len(it) > 1 and it[1] is not None for it in items):
+            malformed.add(seq)
+    return groups, malformed
+
+
+def _flags_state(items):
+    """seen / unseen / absent。absent 表示服务器没回 FLAGS 字段，必须补取。
+    只看 BODY[ 或 BODYSTRUCTURE 之前的前段，避免结构文本里的 FLAGS 被误认。"""
+    found = False
+    for item in items:
+        envelope = _envelope_of(item)
+        if not isinstance(envelope, bytes):
+            continue
+        lowered = envelope.lower()
+        cuts = [p for p in (lowered.find(b"body["), lowered.find(b"bodystructure")) if p >= 0]
+        prefix = envelope[:min(cuts)] if cuts else envelope
+        match = _FLAGS_RE.search(prefix)
+        if match is None:
+            continue
+        found = True
+        if _SEEN_RE.search(match.group(1)) is not None:
+            return "seen"
+    return "unseen" if found else "absent"
+
+
+def _fetch_one_legacy(client, uid, folder, configured_timeout, deadline):
+    """今天的单封两段式路径（_LIST_FETCH → 必要时 BODY.PEEK[] → FLAGS）。
+    失败返回 None（计一次 fetch_failed）；会话级故障上抛。"""
+    try:
+        _begin_step(client, configured_timeout, deadline, "取信")
+        typ, data = client.fetch(uid, _LIST_FETCH)
+        if typ != "OK" or not data:
+            return None
+        header_item = next(
+            (item for item in data if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
+            None,
+        )
+        if header_item is None:
+            return None
+        attachments = _bodystructure_has_attachments(data)
+        if attachments is None:
+            _begin_step(client, configured_timeout, deadline, "取信")
+            typ, full = client.fetch(uid, "(BODY.PEEK[])")
+            if typ != "OK" or not full:
+                return None
+            full_item = next(
+                (item for item in full if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
+                None,
+            )
+            if full_item is None:
+                return None
+            msg = email.message_from_bytes(full_item[1], policy=email.policy.default)
+            attachments = _has_attachments(msg)
+        else:
+            msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
+        _begin_step(client, configured_timeout, deadline, "取信")
+        seen = _fetch_flags(client, uid)
+        uid_text = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
+        return _summary(msg, uid_text, folder, seen, has_attachments=attachments)
+    except _SessionFailure:
+        raise
+    except (socket.timeout, imaplib.IMAP4.abort, OSError) as exc:
+        raise _session_failure_from(exc, "取信")
+    except imaplib.IMAP4.error as exc:
+        if getattr(client, "state", None) != "SELECTED":
+            raise _session_failure_from(exc, "取信")
+        return None
+    except EmailError:
+        return None
+
+
+def _resolve_message(client, uid, folder, groups, malformed, configured_timeout, deadline):
+    """优先复用批量结果，只补确实缺的字段；整封缺失/格式异常才走单封路径。"""
+    seq = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
+    items = groups.get(seq)
+    if LIST_BATCH_SIZE == 1 or items is None or seq in malformed:
+        return _fetch_one_legacy(client, uid, folder, configured_timeout, deadline)
+    header_item = next(
+        (item for item in items if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
+        None,
+    )
+    if header_item is None:
+        return _fetch_one_legacy(client, uid, folder, configured_timeout, deadline)
+    state = _flags_state(items)
+    if state == "absent":
+        _begin_step(client, configured_timeout, deadline, "取信")
+        seen = _fetch_flags(client, uid)
+    else:
+        seen = state == "seen"
+    attachments = _bodystructure_has_attachments(items)
+    if attachments is None:
+        _begin_step(client, configured_timeout, deadline, "取信")
+        typ, full = client.fetch(uid, "(BODY.PEEK[])")
+        if typ != "OK" or not full:
+            return None
+        full_item = next(
+            (item for item in full if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
+            None,
+        )
+        if full_item is None:
+            return None
+        msg = email.message_from_bytes(full_item[1], policy=email.policy.default)
+        attachments = _has_attachments(msg)
+    else:
+        msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
+    return _summary(msg, seq, folder, seen, has_attachments=attachments)
+
+
+def _fetch_batch(client, seqs, configured_timeout, deadline):
+    """一次 FETCH 取一批。整批被拒/空结果返回空分组，让逐封层回退；会话故障上抛。"""
+    if LIST_BATCH_SIZE == 1:
+        return {}, set()
+    _begin_step(client, configured_timeout, deadline, "取信")
+    try:
+        typ, data = client.fetch(",".join(seqs), _LIST_FETCH_BATCH)
+    except _SessionFailure:
+        raise
+    except (socket.timeout, imaplib.IMAP4.abort, OSError) as exc:
+        raise _session_failure_from(exc, "取信")
+    except imaplib.IMAP4.error as exc:
+        if getattr(client, "state", None) != "SELECTED":
+            raise _session_failure_from(exc, "取信")
+        return {}, set()
+    if typ != "OK" or not data:
+        return {}, set()
+    return _group_fetch_items(data, set(seqs))
+
+
+def cmd_list(args, account_name, account, default_name, deadline=None):
+    _set_ctx("list", account_name, account, default_name)
     section, _host, _user, _password = _section(account, "imap")
     folder = args.folder or str(section.get("folder") or "INBOX")
     limit = min(max(1, args.limit), MAX_LIST)
+    configured_timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
     # 时间条件在连接邮箱前就校验，非法输入返回结构化错误，不碰 IMAP。
     criteria = []
     if getattr(args, "since", None):
@@ -696,80 +1047,94 @@ def cmd_list(args, account_name, account, default_name):
     client = None
     # 串行保护包住整个会话（连接→取数→关闭），同一 host 绝不并发两条 IMAP 连接。
     guard = _ImapSessionGuard(str(section.get("host") or "").strip())
-    guard.acquire()
+    guard.acquire(deadline)
     try:
-        client = _connect_imap(section)
-        typ, sel_data = client.select(folder, readonly=not args.unread_only)
+        client = _connect_imap(section, deadline)
+        _begin_step(client, configured_timeout, deadline, "选文件夹")
+        try:
+            typ, sel_data = client.select(folder, readonly=not args.unread_only)
+        except _SessionFailure:
+            raise
+        except imaplib.IMAP4.abort as exc:
+            raise _session_failure_from(exc, "选文件夹")
+        except (socket.timeout, OSError) as exc:
+            raise _session_failure_from(exc, "选文件夹")
+        except imaplib.IMAP4.error as exc:
+            # SELECT 被 tagged BAD 拒绝时 state 仍是登录后的 AUTH/已 SELECTED；变了才是会话断开。
+            _tagged_bad(exc, client, "选文件夹", "imap_folder_failed", ("AUTH", "SELECTED"))
         if typ != "OK":
-            _err("imap_folder_failed", "打不开邮箱文件夹 %s" % folder)
+            _err_ctx("imap_folder_failed", "服务器拒绝", "选文件夹")
         # EXISTS 计数留着判「搜索回空」可不可信：ALL 条件下信箱有信就绝不该空。
         exists = 0
         try:
             exists = int((sel_data[0] or b"0").decode("ascii", "ignore") or "0")
         except (TypeError, ValueError, IndexError, AttributeError):
             exists = 0
-        uids = _fetch_uids(client, criterion)
-        # 搜索空但信箱明明有信（ALL 一定该有结果）：多半是限流把 SEARCH 也拒了，
-        # 不能当「没有邮件」报出去（2026-12-10 审查：09:53 亿邮 count=0 实际 1057 封）。
+        _begin_step(client, configured_timeout, deadline, "搜索")
+        try:
+            uids = _fetch_uids(client, criterion)
+        except _SessionFailure:
+            raise
+        except imaplib.IMAP4.abort as exc:
+            raise _session_failure_from(exc, "搜索")
+        except (socket.timeout, OSError) as exc:
+            raise _session_failure_from(exc, "搜索")
+        except imaplib.IMAP4.error as exc:
+            # tagged BAD 时 state 仍是 SELECTED；变了才是会话断开。
+            _tagged_bad(exc, client, "搜索", "imap_search_failed", ("SELECTED",))
+        # 搜索空但信箱明明有信（ALL 一定该有结果）：不能当「没有邮件」报出去。
         if not uids and criterion == "ALL" and exists > 0:
             _err(
                 "imap_search_empty_suspect",
                 "IMAP 搜索回了空，但 %s 里有 %d 封信：这是取不到，不是没有邮件（可能在限流，等 5-10 分钟再试）" % (folder, exists),
             )
-        # 先按 UID 倒序（新邮件在前），逐封取主题/发件人；上限防刷屏。
+        # 先按 UID 倒序（新邮件在前），一次取一批；上限防刷屏。
         shown = []
         fetch_failed = 0
-        for uid in reversed(uids):
+        scan = list(reversed(uids))
+        pos = 0
+        while pos < len(scan):
             if len(shown) >= limit:
                 break
-            # 一封都没取到、失败次数已够一轮的量：剩下的信箱没必要再翻（全败基本是限流）。
+            # 一封都没取到、失败次数已够一轮的量：剩下的信箱没必要再翻。
             if not shown and fetch_failed >= limit:
                 break
-            try:
-                # 只读头 + BODYSTRUCTURE，不下载完整正文；BODY.PEEK 不标已读。
-                # FLAGS 单独 FETCH，seen 只认服务器真实状态。
-                typ, data = client.fetch(uid, _LIST_FETCH)
-                if typ != "OK" or not data:
+            take = min(LIST_BATCH_SIZE, limit - len(shown), len(scan) - pos)
+            if not shown:
+                take = min(take, limit - fetch_failed)
+            if take <= 0:
+                break
+            batch = scan[pos:pos + take]
+            pos += take
+            seqs = [u.decode("ascii", "ignore") if isinstance(u, bytes) else str(u) for u in batch]
+            groups, malformed = _fetch_batch(client, seqs, configured_timeout, deadline)
+            for uid in batch:
+                try:
+                    row = _resolve_message(client, uid, folder, groups, malformed, configured_timeout, deadline)
+                except _SessionFailure:
+                    raise
+                except (socket.timeout, imaplib.IMAP4.abort, OSError) as exc:
+                    raise _session_failure_from(exc, "取信")
+                except imaplib.IMAP4.error as exc:
+                    if getattr(client, "state", None) != "SELECTED":
+                        raise _session_failure_from(exc, "取信")
                     fetch_failed += 1
                     continue
-                header_item = next(
-                    (item for item in data if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
-                    None,
-                )
-                if header_item is None:
+                except EmailError:
                     fetch_failed += 1
                     continue
-                attachments = _bodystructure_has_attachments(data)
-                if attachments is None:
-                    # 服务器没回 BODYSTRUCTURE 或解析不出：只在这封上回退到完整正文，
-                    # 用 _has_attachments 兜底，保证 has_attachments 不退化。
-                    typ, full = client.fetch(uid, "(BODY.PEEK[])")
-                    if typ != "OK" or not full:
-                        fetch_failed += 1
-                        continue
-                    full_item = next(
-                        (item for item in full if isinstance(item, tuple) and len(item) > 1 and item[1] is not None),
-                        None,
-                    )
-                    if full_item is None:
-                        fetch_failed += 1
-                        continue
-                    msg = email.message_from_bytes(full_item[1], policy=email.policy.default)
-                    attachments = _has_attachments(msg)
+                if row is None:
+                    fetch_failed += 1
                 else:
-                    msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
-                seen = _fetch_flags(client, uid)
-                uid_text = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
-                shown.append(_summary(msg, uid_text, folder, seen, has_attachments=attachments))
-            except (EmailError, OSError, imaplib.IMAP4.error):
-                fetch_failed += 1
-                continue
+                    shown.append(row)
         # 取不到≠没有（2026-12-10 审查：FETCH 全被拒时旧代码吞异常回 ok:true count:0，
         # 巡检把 0 当「无新增」静默漏报）。一封都没拿到就报错，别回假空。
         if uids and not shown and fetch_failed > 0:
-            _err(
+            _err_ctx(
                 "imap_fetch_all_failed",
-                "IMAP 搜索到 %d 封但一封都没取到（FETCH 全失败，多半是限流）：这是取不到，不是没有新邮件；等 5-10 分钟再试，不要连续重试" % len(uids),
+                "逐封都被拒或读不懂",
+                "取信",
+                suffix="搜索到 %d 封，一封都没取到。" % len(uids),
             )
         return {
             "ok": True,
@@ -781,11 +1146,12 @@ def cmd_list(args, account_name, account, default_name):
             "messages": shown,
         }
     finally:
-        _close_imap(client)
+        _close_imap(client, deadline)
         guard.release()
 
 
-def cmd_read(args, account_name, account, default_name):
+def cmd_read(args, account_name, account, default_name, deadline=None):
+    _set_ctx("read", account_name, account, default_name)
     section, _host, _user, _password = _section(account, "imap")
     if not _uid_valid(args.uid):
         _err("bad_uid", "uid 必须是数字（先 list 拿到 uid）")
@@ -796,14 +1162,38 @@ def cmd_read(args, account_name, account, default_name):
     client = None
     # 串行保护包住整个会话（连接→取数→关闭），同一 host 绝不并发两条 IMAP 连接。
     guard = _ImapSessionGuard(str(section.get("host") or "").strip())
-    guard.acquire()
+    guard.acquire(deadline)
     try:
-        client = _connect_imap(section)
-        typ, _data = client.select(folder, readonly=peek)
+        client = _connect_imap(section, deadline)
+        configured_timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
+        _begin_step(client, configured_timeout, deadline, "选文件夹")
+        try:
+            typ, _data = client.select(folder, readonly=peek)
+        except _SessionFailure:
+            raise
+        except imaplib.IMAP4.abort as exc:
+            raise _session_failure_from(exc, "选文件夹")
+        except (socket.timeout, OSError) as exc:
+            raise _session_failure_from(exc, "选文件夹")
+        except imaplib.IMAP4.error as exc:
+            _tagged_bad(exc, client, "选文件夹", "imap_folder_failed", ("AUTH", "SELECTED"))
         if typ != "OK":
-            _err("imap_folder_failed", "打不开邮箱文件夹 %s" % folder)
-        msg = _fetch_message(client, args.uid.strip(), mark_read=not peek)
-        out = _summary(msg, args.uid.strip(), folder, _fetch_flags(client, args.uid.strip()))
+            _err_ctx("imap_folder_failed", "服务器拒绝", "选文件夹")
+        _begin_step(client, configured_timeout, deadline, "取信")
+        try:
+            msg = _fetch_message(client, args.uid.strip(), mark_read=not peek)
+            # 第二条 I/O 前重查预算并重设 socket：第一个 FETCH 慢成功时，
+            # 沿用第一次的超时会让 FLAGS 再等一段旧超时，越过外层时限（05-r2 S1）。
+            _begin_step(client, configured_timeout, deadline, "取信")
+            out = _summary(msg, args.uid.strip(), folder, _fetch_flags(client, args.uid.strip()))
+        except _SessionFailure:
+            raise
+        except imaplib.IMAP4.abort as exc:
+            raise _session_failure_from(exc, "取信")
+        except (socket.timeout, OSError) as exc:
+            raise _session_failure_from(exc, "取信")
+        except imaplib.IMAP4.error as exc:
+            _tagged_bad(exc, client, "取信", "imap_fetch_failed", ("SELECTED",))
         # _body_of 只算一次：正文可能很长，别为了 truncated 重复走一遍。
         body = _body_of(msg)
         out["body"] = body[:MAX_BODY_CHARS]
@@ -816,21 +1206,25 @@ def cmd_read(args, account_name, account, default_name):
             **out,
         }
     finally:
-        _close_imap(client)
+        _close_imap(client, deadline)
         guard.release()
 
 
-def _close_imap(client):
+def _close_imap(client, deadline=None):
     if client is None:
         return
-    try:
-        client.close()
-    except Exception:
-        pass
-    try:
-        client.logout()
-    except Exception:
-        pass
+    for name in ("close", "logout"):
+        if deadline is not None:
+            if deadline.usable() <= 0:
+                break
+            try:
+                client.sock.settimeout(max(0.05, min(1.0, deadline.usable())))
+            except Exception:
+                pass
+        try:
+            getattr(client, name)()
+        except Exception:
+            pass
 
 
 def cmd_accounts(cfg):
@@ -915,6 +1309,8 @@ def main():
     parser = argparse.ArgumentParser(description="alldot email helper")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="email.json 路径（默认 ~/.allbot/dot/email.json）")
     parser.add_argument("--account", default=None, help="账号键/provider/label；不写用 default 账号")
+    parser.add_argument("--budget-ms", default=None,
+                        help="本次 list/read 的总时限（毫秒）；不传则不设总时限，保持逐步套接字超时")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("accounts", help="列出已配置的邮箱账号（不连接邮箱）")
     p_list = sub.add_parser("list")
@@ -933,33 +1329,53 @@ def main():
     p_send.add_argument("--body", required=True)
     args = parser.parse_args()
 
+    budget_ms = _parse_budget_ms(getattr(args, "budget_ms", None))
+    deadline = None
     try:
         cfg = _load_config(args.config)
         if args.command == "accounts":
             out = cmd_accounts(cfg)
         else:
             account_name, account, default_name = _select_account(cfg, args.account)
+            if args.command == "list" or args.command == "read":
+                # 只有 list/read 建 Deadline；accounts/send 完全忽略这个参数。
+                if budget_ms is not None:
+                    deadline = _Deadline(budget_ms)
             if args.command == "list":
-                out = cmd_list(args, account_name, account, default_name)
+                out = cmd_list(args, account_name, account, default_name, deadline)
             elif args.command == "read":
-                out = cmd_read(args, account_name, account, default_name)
+                out = cmd_read(args, account_name, account, default_name, deadline)
             else:
                 out = cmd_send(args, account_name, account, default_name)
     except EmailError as exc:
-        out = {"ok": False, "error": exc.code, "message": str(exc)}
-    except socket.timeout:
+        out = {"ok": False, "error": exc.code, "message": str(exc), **exc.fields}
+    except socket.timeout as exc:
         # 网络层超时（imap.timeout 到点）：结构化报回来，让手知道是卡住不是坏参数。
-        out = {
-            "ok": False,
-            "error": "imap_timeout",
-            "message": "IMAP 操作超时（服务器没响应，可能是登录限流）：等几分钟再试，别连续重试",
-        }
+        fields = _ctx_fields(_CTX.get("step") or "连接", "连接超时") if _CTX.get("action") else {}
+        message = _error_message(fields) + "（socket.timeout）" if fields else "IMAP 操作超时（服务器没响应，可能是登录限流）：等几分钟再试，别连续重试"
+        out = {"ok": False, "error": "imap_timeout", "message": message, **fields}
     except (imaplib.IMAP4.abort, OSError) as exc:
-        out = {"ok": False, "error": "imap_io_error", "message": "IMAP 连接中断（%s）" % type(exc).__name__}
+        reason = "服务器断开连接" if isinstance(exc, imaplib.IMAP4.abort) else "连接中断"
+        if _CTX.get("action"):
+            fields = _ctx_fields(_CTX.get("step") or "连接", reason)
+            message = _error_message(fields) + "（%s）" % type(exc).__name__
+            out = {"ok": False, "error": "imap_io_error", "message": message, **fields}
+        else:
+            out = {"ok": False, "error": "imap_io_error", "message": "IMAP 连接中断（%s）" % type(exc).__name__}
     except imaplib.IMAP4.error as exc:
-        out = {"ok": False, "error": "imap_error", "message": "IMAP 报错（%s）" % type(exc).__name__}
+        if _CTX.get("action"):
+            fields = _ctx_fields(_CTX.get("step") or "连接", "服务器拒绝")
+            message = _error_message(fields) + "（%s）" % type(exc).__name__
+            out = {"ok": False, "error": "imap_error", "message": message, **fields}
+        else:
+            out = {"ok": False, "error": "imap_error", "message": "IMAP 报错（%s）" % type(exc).__name__}
     except Exception as exc:
-        out = {"ok": False, "error": "unexpected", "message": "邮箱操作失败（%s）" % type(exc).__name__}
+        if _CTX.get("action"):
+            fields = _ctx_fields(_CTX.get("step") or "连接", "程序内部错误")
+            message = _error_message(fields) + "（%s）" % type(exc).__name__
+            out = {"ok": False, "error": "unexpected", "message": message, **fields}
+        else:
+            out = {"ok": False, "error": "unexpected", "message": "邮箱操作失败（%s）" % type(exc).__name__}
     print(json.dumps(out, ensure_ascii=True))
 
 

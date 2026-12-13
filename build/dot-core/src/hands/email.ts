@@ -288,6 +288,67 @@ export interface EmailRunnerOptions extends EmailConfigLike {
   runHelper?: (args: string[]) => Promise<HelperOutcome>;
   /** 只读动作失败重试前的退避（毫秒）；测试传 0。默认 3 秒。 */
   retryBackoffMs?: number;
+  /** 测试用：替掉 Python helper 脚本路径，默认 build/tools/email.py。 */
+  helperPath?: string;
+}
+
+const EMAIL_ACTION_LABELS: Record<EmailAction, string> = {
+  accounts: "列账号",
+  list: "列邮件",
+  read: "读邮件",
+  send: "发邮件",
+};
+
+/**
+ * 内层预算：外层时限减 3 秒留给进程启动、打印 JSON 和管道刷新。
+ * 钳位只为小超时保证内层严格早于外层（timeoutMs ≥ 201 时成立）。
+ */
+export function innerBudgetMs(timeoutMs: number): number {
+  return Math.min(Math.max(1000, timeoutMs - 3000), Math.max(200, timeoutMs - 500));
+}
+
+function publicString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** 生成不凭据化的「邮箱＋动作」前缀。任何异常都回退，绝不读 password。 */
+export function describeEmailCall(
+  action: EmailAction,
+  params: EmailParams,
+  configPath: string = EMAIL_CREDENTIALS_PATH,
+): string {
+  const act = EMAIL_ACTION_LABELS[action] ?? action;
+  const fallback = `邮箱「默认账号（未能从配置解析）」${act}`;
+  const unresolved = `邮箱「默认账号（未能从配置解析）」${act}`;
+  try {
+    if (!existsSync(configPath)) return params.account ? `邮箱「${params.account}」${act}` : unresolved;
+    const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    const accounts = raw["accounts"];
+    if (accounts === null || typeof accounts !== "object" || Array.isArray(accounts)) {
+      return params.account ? `邮箱「${params.account}」${act}` : unresolved;
+    }
+    const bag = accounts as Record<string, unknown>;
+    const requested = (params.account ?? "").trim();
+    let name = requested !== "" ? canonicalEmailAccount(requested, configPath) : null;
+    if (name === null || name === undefined) {
+      const def = publicString(raw["default"]);
+      const first = Object.keys(bag)[0] ?? "";
+      name = def !== "" && bag[def] !== undefined ? def : first;
+    }
+    const account = name !== "" ? bag[name] : undefined;
+    if (account === null || typeof account !== "object") {
+      return requested !== "" ? `邮箱「${requested}」${act}` : unresolved;
+    }
+    const a = account as Record<string, unknown>;
+    const imap = a["imap"] !== null && typeof a["imap"] === "object" ? (a["imap"] as Record<string, unknown>) : {};
+    const smtp = a["smtp"] !== null && typeof a["smtp"] === "object" ? (a["smtp"] as Record<string, unknown>) : {};
+    const address = publicString(a["address"]) || publicString(smtp["from"]) || publicString(smtp["user"]) || publicString(imap["user"]) || "";
+    const label = publicString(a["label"]) || publicString(a["provider"]) || address || name || "";
+    if (label === "") return unresolved;
+    return `邮箱「${label}」${address !== "" ? `（${address}）` : ""}${act}`;
+  } catch {
+    return fallback;
+  }
 }
 
 /**
@@ -298,17 +359,26 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
   const python = opts.python ?? process.env.ALLDOT_EMAIL_PYTHON ?? "python";
   const configPath = opts.configPath ?? EMAIL_CREDENTIALS_PATH;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const helperPath = opts.helperPath ?? HELPER;
 
-  const defaultRun = (args: string[]): Promise<HelperOutcome> =>
-    new Promise((resolve) => {
+  /**
+   * 真实 spawn 路径。只有 list/read 追加 --budget-ms（进程级参数，放在子命令前）；
+   * 四类外层错误在这里加「邮箱＋动作」前缀，helper 自己回的结构化错误不加。
+   */
+  const spawnHelper = (action: EmailAction, params: EmailParams, args: string[]): Promise<HelperOutcome> => {
+    const who = () => describeEmailCall(action, params, configPath);
+    const argv = ["-I", helperPath, "--config", configPath];
+    if (action === "list" || action === "read") argv.push("--budget-ms", String(innerBudgetMs(timeoutMs)));
+    argv.push(...args);
+    return new Promise((resolve) => {
       let child;
       try {
-        child = spawn(python, ["-I", HELPER, "--config", configPath, ...args], {
+        child = spawn(python, argv, {
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         });
-      } catch (err) {
-        resolve({ ok: false, error: "spawn_failed", message: (err as Error).message });
+      } catch {
+        resolve({ ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` });
         return;
       }
       let out = "";
@@ -325,39 +395,40 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
       child.stderr?.on("data", (d: Buffer) => {
         if (err.length < 4096) err += String(d).slice(0, 4096 - err.length);
       });
-      child.on("error", (e) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ ok: false, error: "spawn_failed", message: e.message });
+      child.on("error", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` });
+        });
+        child.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (killed) {
+            resolve({ ok: false, error: "timeout", message: `${who()}：helper 超过 ${timeoutMs} 毫秒没结束，已中止` });
+            return;
+          }
+          if (code !== 0) {
+            resolve({ ok: false, error: "helper_failed", message: `${who()}：helper 退出码 ${code}` });
+            return;
+          }
+          const line = out.trim().split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{"));
+          if (line === undefined) {
+            resolve({ ok: false, error: "bad_helper_output", message: `${who()}：helper 没回 JSON` });
+            return;
+          }
+          try {
+            resolve(JSON.parse(line) as HelperOutcome);
+          } catch {
+            resolve({ ok: false, error: "bad_helper_output", message: `${who()}：helper 回的 JSON 读不懂` });
+          }
+        });
       });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (killed) {
-          resolve({ ok: false, error: "timeout", message: `邮箱 helper 超过 ${timeoutMs} 毫秒没结束，已中止` });
-          return;
-        }
-        if (code !== 0) {
-          resolve({ ok: false, error: "helper_failed", message: `邮箱 helper 退出码 ${code}` });
-          return;
-        }
-        const line = out.trim().split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{"));
-        if (line === undefined) {
-          resolve({ ok: false, error: "bad_helper_output", message: "邮箱 helper 没回 JSON" + (err ? `：${err.slice(0, 120)}` : "") });
-          return;
-        }
-        try {
-          resolve(JSON.parse(line) as HelperOutcome);
-        } catch {
-          resolve({ ok: false, error: "bad_helper_output", message: "邮箱 helper 回的 JSON 读不懂" });
-        }
-      });
-    });
+  };
 
-  const run = opts.runHelper ?? defaultRun;
   return async (action, params) => {
+    const run = opts.runHelper ?? ((a: string[]) => spawnHelper(action, params, a));
     // --account 是 argparse 的全局参数，必须放在子命令前面。
     const args: string[] = [];
     if (params.account !== undefined) args.push("--account", params.account);

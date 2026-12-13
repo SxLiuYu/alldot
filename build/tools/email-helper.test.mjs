@@ -5,14 +5,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, statSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { createEmailRunner } from "../dot-core/src/hands/email.ts";
 import { fileURLToPath } from "node:url";
 
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), "email.py");
 const CRLF = "\r\n";
 const WELCOME = `* OK [CAPABILITY IMAP4rev1] fake imap ready${CRLF}`;
+
+// Node runner 端到端用例走真实 spawn（不传自定义 env），这里先关掉登录间隔。
+process.env.ALLDOT_EMAIL_MIN_LOGIN_GAP = "0";
 
 // 三封邮件：1 已读、2 未读、3 未读但 RFC822 头里伪造了 Flags: \Seen。
 // 第 3 封专门钉住「seen 只能来自 FETCH FLAGS，不能来自 RFC822 头」这个 bug。
@@ -127,11 +131,14 @@ function messagesWithAttachments() {
 // 期望的格式回（见 Python 3.11 Lib/imaplib.py 的 _get_response）。
 // list 的 FETCH 请求头和 BODYSTRUCTURE；read/回退路径取完整正文（BODY.PEEK[]/RFC822）。
 class FakeImap {
-  constructor(messages = defaultMessages()) {
+  constructor(messages = defaultMessages(), opts = {}) {
     this.messages = messages;
+    this.opts = opts;
     this.events = [];
     this.server = createServer((sock) => this._onConnection(sock));
     this.connections = new Set();
+    this.acceptedConnections = 0;
+    this.connectionLog = [];
   }
 
   listen() {
@@ -149,18 +156,41 @@ class FakeImap {
     return new Promise((resolve) => this.server.close(resolve));
   }
 
+  _hit(name, ctx) {
+    const value = this.opts[name];
+    if (value === undefined) return false;
+    return typeof value === "function" ? value(ctx) : Boolean(value);
+  }
+
+  _status(name) {
+    const value = this.opts[name];
+    if (value === undefined || value === "OK") return { status: "OK", text: "" };
+    if (typeof value === "string") return { status: value, text: "" };
+    return { status: value.status || "OK", text: value.text || "" };
+  }
+
   _onConnection(sock) {
     this.connections.add(sock);
-    sock.setEncoding("latin1"); // 按字节数切 literal，避免 UTF-8 多字节串位
-    sock.write(WELCOME);
+    this.acceptedConnections += 1;
+    const index = this.acceptedConnections;
+    const log = { index, openedAtMs: Date.now(), closedAtMs: null, commands: [], closedBy: "open" };
+    this.connectionLog.push(log);
+    sock.setEncoding("latin1");
+    const bootCtx = { phase: "command", command: "", connection: index, commandIndex: 0, fetchIndex: 0, seqs: [], responsesSent: 0 };
+    if (!this._hit("noWelcome", bootCtx)) sock.write(WELCOME);
     let buf = "";
     let closed = false;
+    const delayedTimers = new Set();
+    let commandIndex = 0;
+    let fetchIndex = 0;
+    let responsesSent = 0;
 
     const reply = (text) => sock.write(text + CRLF);
+    const drop = () => { log.closedBy = "destroyed"; sock.destroy(); };
 
-    const finishFetch = (msg, spec, tag) => {
+    const finishSingle = (msg, seq, spec, tag) => {
       const lit = Buffer.from(msg.raw, "utf8");
-      const envelope = `* 1 FETCH (UID ${msg.uid} FLAGS (${msg.flags.join(" ")})`;
+      const envelope = `* ${seq} FETCH (UID ${msg.uid} FLAGS (${msg.flags.join(" ")})`;
       const wantsFlags = /(?:^|\(|\s)FLAGS(?:\s|\)|$)/i.test(spec);
       const wantsBody = /BODY\.PEEK\[\]|RFC822/i.test(spec);
       const wantsHeaders = /HEADER\.FIELDS/i.test(spec);
@@ -170,27 +200,21 @@ class FakeImap {
         return;
       }
       if (wantsHeaders && !wantsBody) {
-        // list：只回请求的那几个头 + BODYSTRUCTURE（不回正文）。
         const headerText = msg.raw.split(CRLF + CRLF)[0] + CRLF + CRLF;
         const headerLit = Buffer.from(headerText, "utf8");
         reply(`${envelope} BODY[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {${headerLit.length}}`);
         sock.write(headerLit);
-        const structure = msg.bodystructure
-          ? ` BODYSTRUCTURE ${msg.bodystructure}`
-          : ""; // 没给 bodystructure 的邮件故意不回，触发 helper 的回退路径。
+        const structure = msg.bodystructure ? ` BODYSTRUCTURE ${msg.bodystructure}` : "";
         reply(`${structure})`);
         reply(`${tag} OK FETCH done`);
         this.events.push({ type: "fetchHeaders", uid: msg.uid, structure: Boolean(msg.bodystructure) });
         return;
       }
-      // 信封行带 literal 长度；imaplib 读完 literal 再读 trailer 行。
-      // reply() 自带 CRLF，别在字符串里再拼一个，否则会多出空行混进 literal。
       reply(`${envelope} BODY[] {${lit.length}}`);
       sock.write(lit);
       reply(`)`);
       reply(`${tag} OK FETCH done`);
       this.events.push({ type: "fetchBody", uid: msg.uid, spec });
-      // read 用 RFC822（非 PEEK）：服务器据此把该邮件标记为已读。
       if (/RFC822/i.test(spec)) {
         this.events.push({ type: "markRead", uid: msg.uid });
         if (!msg.flags.includes("\\Seen")) msg.flags.push("\\Seen");
@@ -209,26 +233,49 @@ class FakeImap {
         const tag = line.slice(0, space);
         const rest = line.slice(space + 1);
         const upper = rest.toUpperCase();
+        const command = upper.split(/\s+/)[0];
+        commandIndex += 1;
+        if (command === "FETCH") fetchIndex += 1;
+        const seqMatch = command === "FETCH" ? /^FETCH\s+([\d,]+)\s+/i.exec(rest) : null;
+        const seqs = seqMatch ? seqMatch[1].split(",").map(Number) : [];
+        const ctx = { phase: "command", command, connection: index, commandIndex, fetchIndex, seqs, responsesSent };
+        log.commands.push(rest);
         this.events.push({ type: "command", line: rest });
+        if (this._hit("stallOn", ctx)) continue;
+        if (this._hit("dropOn", ctx)) { drop(); return; }
 
-        if (upper.startsWith("CAPABILITY")) {
+        if (command === "CAPABILITY") {
           reply("* CAPABILITY IMAP4rev1");
           reply(`${tag} OK CAPABILITY done`);
-        } else if (upper.startsWith("LOGIN")) {
-          reply(`${tag} OK LOGIN done`);
-        } else if (upper.startsWith("SELECT ") || upper.startsWith("EXAMINE ")) {
+        } else if (command === "LOGIN") {
+          const resp = this._status("loginResponse");
+          reply(`${tag} ${resp.status} ${resp.text || `LOGIN ${resp.status.toLowerCase()}`}`);
+        } else if (command === "ID") {
+          this.events.push({ type: "id", line: rest });
+          const resp = this._status("idResponse");
+          reply(`${tag} ${resp.status} ${resp.text || `ID ${resp.status.toLowerCase()}`}`);
+        } else if (command === "SELECT" || command === "EXAMINE") {
+          const resp = this._status("selectResponse");
+          if (resp.status !== "OK") {
+            reply(`${tag} ${resp.status} ${resp.text || `${command} ${resp.status.toLowerCase()}`}`);
+            continue;
+          }
           reply("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)");
           reply(`* ${this.messages.length} EXISTS`);
           reply("* 0 RECENT");
           reply(`${tag} OK [READ-WRITE] SELECT done`);
-        } else if (upper.startsWith("SEARCH")) {
-          // 支持 ALL / UNSEEN，以及和它们组合的 SINCE/BEFORE（按邮件 Date 头过滤）。
+        } else if (command === "SEARCH") {
+          const resp = this._status("searchResponse");
+          if (resp.status !== "OK") {
+            reply(`${tag} ${resp.status} ${resp.text || `SEARCH ${resp.status.toLowerCase()}`}`);
+            continue;
+          }
           const hasSince = upper.includes("SINCE ");
           const hasBefore = upper.includes("BEFORE ");
           const since = hasSince ? /SINCE\s+(\d{1,2}-[A-Za-z]{3}-\d{4})/.exec(rest)?.[1] : undefined;
           const before = hasBefore ? /BEFORE\s+(\d{1,2}-[A-Za-z]{3}-\d{4})/.exec(rest)?.[1] : undefined;
-          const parseImapDate = (s) => {
-            const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(s ?? "");
+          const parseImapDate = (str) => {
+            const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(str ?? "");
             if (!m) return undefined;
             const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
             const idx = months.indexOf(m[2][0].toUpperCase() + m[2].slice(1).toLowerCase());
@@ -246,35 +293,116 @@ class FakeImap {
               return (sinceMs === undefined || t >= sinceMs) && (beforeMs === undefined || t < beforeMs);
             })
             .map((m) => m.uid);
-          // 记录条件，供测试断言 SEARCH 命令里出现 SINCE/BEFORE。
           this.events.push({ type: "searchCriteria", line: rest });
           reply(`* SEARCH ${uidSet.join(" ")}`);
           reply(`${tag} OK SEARCH done`);
-        } else if (upper.startsWith("FETCH ")) {
-          const m = /^FETCH\s+(\d+)\s+(.+)$/i.exec(rest);
+        } else if (command === "FETCH") {
+          const resp = this._status("fetchResponse");
+          if (resp.status !== "OK") {
+            reply(`${tag} ${resp.status} ${resp.text || `FETCH ${resp.status.toLowerCase()}`}`);
+            continue;
+          }
+          const m = /^FETCH\s+([\d,]+)\s+(.+)$/i.exec(rest);
           if (!m) {
             reply(`${tag} BAD FETCH syntax`);
             continue;
           }
-          const msg = this.messages.find((x) => x.uid === Number(m[1]));
-          if (!msg) {
-            reply(`${tag} OK FETCH done`);
+          const seq = Number(m[1]);
+          const spec = m[2];
+          const multi = /,/.test(m[1]);
+          if (multi && this._hit("refuseBatch", ctx)) {
+            reply(`${tag} NO batch refused`);
             continue;
           }
-          finishFetch(msg, m[2], tag);
-        } else if (upper.startsWith("CLOSE")) {
-          reply(`${tag} OK CLOSE done`);
-        } else if (upper.startsWith("LOGOUT")) {
-          reply("* BYE logging out");
-          reply(`${tag} OK LOGOUT done`);
-          closed = true;
-          sock.end();
+          const refusedSingle = Array.isArray(this.opts.refuseSingleSeq)
+            ? this.opts.refuseSingleSeq.includes(seq)
+            : typeof this.opts.refuseSingleSeq === "function" && this.opts.refuseSingleSeq(seq, ctx);
+          if (!multi && refusedSingle) {
+            reply(`${tag} NO FETCH refused`);
+            continue;
+          }
+          const msg = this.messages.find((x) => x.uid === seq);
+          if (!multi) {
+            if (!msg) {
+              reply(`${tag} OK FETCH done`);
+              continue;
+            }
+            // delayOn 用来造「第一个 FETCH 慢成功」：原命令先不回，到点后再补完整响应。
+            const delayMs = this._hit("delayOn", ctx);
+            if (typeof delayMs === "number" && delayMs > 0) {
+              const timer = setTimeout(() => {
+                delayedTimers.delete(timer);
+                if (!closed && !sock.destroyed) finishSingle(msg, seq, spec, tag);
+              }, delayMs);
+              delayedTimers.add(timer);
+              continue;
+            }
+            finishSingle(msg, seq, spec, tag);
+            continue;
+          }
+          this.events.push({ type: "fetchBatch", seqs });
+          const targetSeqs = multi && this.opts.shuffleResponses === true ? [...seqs].reverse() : seqs;
+          for (const s of targetSeqs) {
+            if (Array.isArray(this.opts.skipSeq) && this.opts.skipSeq.includes(s)) continue;
+            const item = this.messages.find((x) => x.uid === s);
+            if (!item) continue;
+            const responseCtx = { ...ctx, phase: "response", responsesSent: responsesSent + 1 };
+            if (this._hit("dropOn", responseCtx)) { drop(); return; }
+            if (multi && Array.isArray(this.opts.malformedSeq) && this.opts.malformedSeq.includes(s)) {
+              reply(`* ${s} FETCH (FLAGS (${item.flags.join(" ")}))`);
+              responsesSent += 1;
+              continue;
+            }
+            const noFlags = multi && Array.isArray(this.opts.noFlagsInBatch) && this.opts.noFlagsInBatch.includes(s);
+            const noStructure = multi && Array.isArray(this.opts.missingStructureSeq) && this.opts.missingStructureSeq.includes(s);
+            const isSplit = multi && Array.isArray(this.opts.splitSeq) && this.opts.splitSeq.includes(s);
+            const isDouble = multi && Array.isArray(this.opts.doubleLiteralSeq) && this.opts.doubleLiteralSeq.includes(s);
+            if (isSplit) {
+              reply(`* ${s} FETCH (FLAGS (${item.flags.join(" ")}))`);
+              responsesSent += 1;
+            }
+            const envelope = `* ${s} FETCH (UID ${item.uid} ${noFlags ? "" : `FLAGS (${item.flags.join(" ")}) `}`;
+            const headerText = item.raw.split(CRLF + CRLF)[0] + CRLF + CRLF;
+            const headerLit = Buffer.from(headerText, "utf8");
+            reply(`${envelope}BODY[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {${headerLit.length}}`);
+            sock.write(headerLit);
+            const structure = item.bodystructure && !noStructure ? ` BODYSTRUCTURE ${item.bodystructure}` : "";
+            reply(`${structure})`);
+            this.events.push({ type: "fetchHeaders", uid: item.uid, structure: Boolean(item.bodystructure && !noStructure) });
+            responsesSent += 1;
+            if (isDouble) {
+              reply(`${envelope}BODY[HEADER.FIELDS (SUBJECT)] {${headerLit.length}}`);
+              sock.write(headerLit);
+              reply(")");
+              responsesSent += 1;
+            }
+          }
+          reply(`${tag} OK FETCH done`);
+        } else if (command === "CLOSE" || command === "LOGOUT") {
+          if (this.opts.refuseClose === true) continue;
+          if (command === "CLOSE") {
+            reply(`${tag} OK CLOSE done`);
+          } else {
+            reply("* BYE logging out");
+            reply(`${tag} OK LOGOUT done`);
+            closed = true;
+            log.closedBy = "client";
+            sock.end();
+          }
         }
       }
     });
 
-    sock.on("error", () => {});
-    sock.on("close", () => this.connections.delete(sock));
+    sock.on("error", () => { log.closedBy = "destroyed"; });
+    sock.on("close", () => {
+      for (const timer of delayedTimers) clearTimeout(timer);
+      delayedTimers.clear();
+      if (log.closedAtMs === null) {
+        log.closedAtMs = Date.now();
+        if (log.closedBy === "open") log.closedBy = "server";
+      }
+      this.connections.delete(sock);
+    });
   }
 }
 
@@ -357,7 +485,7 @@ class FakeSmtp {
   }
 }
 
-async function withHarness(fn, messages = defaultMessages()) {
+async function withHarness(fn, messages = defaultMessages(), opts = {}) {
   const tmp = mkdtempSync(join(tmpdir(), "dot-email-test-"));
   const home = join(tmp, "home");
   mkdirSync(home, { recursive: true });
@@ -368,7 +496,7 @@ async function withHarness(fn, messages = defaultMessages()) {
   let imap;
   let smtp;
   try {
-    imap = new FakeImap(messages);
+    imap = new FakeImap(messages, opts);
     smtp = new FakeSmtp();
     const [imapPort, smtpPort] = await Promise.all([imap.listen(), smtp.listen()]);
     const config = join(tmp, "email.json");
@@ -397,7 +525,8 @@ async function withHarness(fn, messages = defaultMessages()) {
 // 异步跑真实 python helper。用 spawn 而非 spawnSync：spawnSync 会阻塞 Node
 // 事件循环，同进程内的假 IMAP/SMTP server 就没法 accept 连接。
 // -I/-X utf8 隔离环境并固定 UTF-8 输出；HOME/USERPROFILE 指临时目录。
-function runHelper(helper, config, home, ...args) {
+// runHelperWith 是完整版（返回 stdout/stderr），runHelper 保持原签名只返回 out。
+function runHelperWith(helper, config, home, { args = [], env = {}, killAfterMs = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn("python", ["-I", "-X", "utf8", "-u", helper, "--config", config, ...args], {
       env: {
@@ -407,6 +536,7 @@ function runHelper(helper, config, home, ...args) {
         PYTHONPATH: "",
         // 登录间隔是给亿邮防限流的；假 IMAP 不限流，测试里关掉免得每次登录白等 3 秒。
         ALLDOT_EMAIL_MIN_LOGIN_GAP: "0",
+        ...env,
       },
     });
     let stdout = "";
@@ -414,7 +544,7 @@ function runHelper(helper, config, home, ...args) {
     const timer = setTimeout(() => {
       child.kill();
       reject(new Error(`helper 超时；stdout=${stdout}; stderr=${stderr}`));
-    }, 10_000);
+    }, killAfterMs);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => { stdout += d; });
@@ -432,12 +562,16 @@ function runHelper(helper, config, home, ...args) {
         return;
       }
       try {
-        resolve(JSON.parse(lines[0]));
+        resolve({ out: JSON.parse(lines[0]), stdout, stderr });
       } catch (err) {
         reject(new Error(`helper 输出不是合法 JSON：${stdout}；${err.message}`));
       }
     });
   });
+}
+
+async function runHelper(helper, config, home, ...args) {
+  return (await runHelperWith(helper, config, home, { args })).out;
 }
 
 // 直接加载 helper 模块，检查 list 路径只读头、不解码附件 payload。
@@ -477,7 +611,7 @@ test("list：seen 来自 FETCH FLAGS，RFC822 头里的 Flags 不算数；只取
     assert.equal(byUid[3].subject, "伪造头邮件");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0, "list 绝不能标已读");
     assert.ok(
-      imap.events.some((e) => e.type === "command" && /FETCH \d+ \(BODY\.PEEK\[HEADER\.FIELDS /i.test(e.line)),
+      imap.events.some((e) => e.type === "command" && /FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(e.line)),
       "list 必须用 BODY.PEEK[HEADER.FIELDS ...] 只取头",
     );
     assert.equal(
@@ -810,7 +944,7 @@ test("list：BODYSTRUCTURE 识别附件与纯文本，不下载正文、不标�
     const fetchCommands = commands.filter((line) => /^FETCH /i.test(line));
     // 同一条 FETCH 里既有 HEADER.FIELDS 又有 BODYSTRUCTURE，没有裸 BODY.PEEK[]。
     assert.ok(
-      fetchCommands.some((line) => /FETCH \d+ \(BODY\.PEEK\[HEADER\.FIELDS /i.test(line) && /BODYSTRUCTURE/i.test(line)),
+      fetchCommands.some((line) => /FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(line) && /BODYSTRUCTURE/i.test(line)),
       `list 应同时请求头和 BODYSTRUCTURE：${fetchCommands}`,
     );
     assert.equal(
@@ -878,4 +1012,535 @@ test("list BODYSTRUCTURE 用 attachment/filename 标记也算有附件", async (
     assert.equal(byUid["2"].has_attachments, false);
     assert.equal(imap.events.filter((e) => e.type === "fetchBody").length, 0, "不该回退");
   }, messages);
+});
+
+
+// ────────────────────────────────────────────────────────────────────────────
+// M1/M2/M3：批量取信、内层 Deadline、故障重连一次。
+// ────────────────────────────────────────────────────────────────────────────
+
+function manyMessages(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    uid: i + 1,
+    flags: i % 2 === 0 ? [] : ["\\Seen"],
+    bodystructure: PLAIN_STRUCTURE,
+    raw: [
+      `Subject: 邮件${i + 1}`,
+      `From: sender${i + 1}@example.com`,
+      "To: me@example.com",
+      "Date: Mon, 30 Nov 2026 10:00:00 +0800",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      `正文${i + 1}`,
+    ].join(CRLF),
+  }));
+}
+
+function fetchCommands(imap) {
+  return imap.events.filter((e) => e.type === "command" && /^FETCH /i.test(e.line)).map((e) => e.line);
+}
+
+function assertCtx(out, code, step, reason, action) {
+  assert.equal(out.ok, false, JSON.stringify(out));
+  assert.equal(out.error, code, JSON.stringify(out));
+  assert.equal(out.action, action, JSON.stringify(out));
+  assert.equal(out.step, step, JSON.stringify(out));
+  assert.equal(out.reason, reason, JSON.stringify(out));
+  assert.ok(out.account && out.account_label !== undefined && out.account_address !== undefined, "带账号字段");
+  assert.match(out.message, /卡在「/);
+  assert.match(out.message, /原因是「/);
+  assert.equal(JSON.stringify(out).includes("fake-password"), false, "凭据不进错误");
+}
+
+test("M1 黄金样本：默认三封的字段、顺序、已读、附件与旧行为逐项一致", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.count, 3);
+    assert.equal(out.fetch_failed, 0);
+    assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
+    const [three, two, one] = out.messages;
+    assert.deepEqual(
+      { uid: three.uid, subject: three.subject, from: three.from, to: three.to, date: three.date, seen: three.seen, has_attachments: three.has_attachments, message_id: three.message_id, in_reply_to: three.in_reply_to, folder: three.folder },
+      { uid: "3", subject: "伪造头邮件", from: ["eve@example.com"], to: ["me@example.com"], date: "Mon, 30 Nov 2026 12:00:00 +0800", seen: false, has_attachments: false, message_id: "", in_reply_to: "", folder: "INBOX" },
+    );
+    assert.equal(two.subject, "未读邮件");
+    assert.deepEqual(two.from, ["bob@example.com"]);
+    assert.equal(two.date, "Mon, 30 Nov 2026 11:00:00 +0800");
+    assert.equal(two.seen, false);
+    assert.equal(two.message_id, "");
+    assert.equal(two.in_reply_to, "");
+    assert.equal(one.subject, "已读邮件");
+    assert.deepEqual(one.from, ["alice@example.com"]);
+    assert.equal(one.date, "Mon, 30 Nov 2026 10:00:00 +0800");
+    assert.equal(one.seen, true);
+    assert.equal(one.message_id, "<mid-1@example.com>");
+    assert.equal(one.in_reply_to, "<parent-1@example.com>");
+    assert.equal(one.folder, "INBOX");
+  });
+});
+
+test("M1：5/20/50 封分别用 1/1/2 次批量 FETCH，FLAGS 合并在信封里，不逐封补取", async () => {
+  for (const [count, batchesExpected] of [[5, 1], [20, 1], [50, 2]]) {
+    await withHarness(async ({ config, home, helperCopy, imap }) => {
+      const out = await runHelper(helperCopy, config, home, "list", "--limit", String(count));
+      assert.equal(out.ok, true, out.message);
+      assert.equal(out.count, count);
+      const fetches = fetchCommands(imap);
+      const batches = fetches.filter((line) => /,/.test(line.split(" ")[1] ?? ""));
+      assert.equal(batches.length, batchesExpected, JSON.stringify(fetches.slice(0, 4)));
+      assert.ok(batches.every((line) => /FLAGS BODY\.PEEK\[HEADER\.FIELDS/.test(line)), JSON.stringify(batches));
+      assert.equal(fetches.filter((line) => /\(FLAGS\)/.test(line)).length, 0, "不该逐封补 FLAGS");
+      assert.equal(imap.events.filter((e) => e.type === "fetchHeaders").length, count);
+    }, manyMessages(60));
+  }
+});
+
+test("M1：批量结果与 ALLDOT_EMAIL_LIST_BATCH_SIZE=1 的逐封路径逐字段相等", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const batch = await runHelper(helperCopy, config, home, "list");
+    assert.equal(batch.ok, true, batch.message);
+    const before = fetchCommands(imap).length;
+    const { out: legacy } = await runHelperWith(helperCopy, config, home, {
+      args: ["list"],
+      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "1" },
+    });
+    assert.equal(legacy.ok, true, legacy.message);
+    assert.deepEqual(legacy, batch);
+    const fetches = fetchCommands(imap).slice(before);
+    assert.equal(fetches.length, 6, "三封各一次头 + 一次 FLAGS");
+    assert.ok(fetches.every((line) => !/,/.test(line.split(" ")[1] ?? "")));
+  });
+});
+
+test("M1：乱序响应仍按请求倒序输出，字段不串封", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
+    assert.deepEqual(out.messages.map((m) => m.subject), ["伪造头邮件", "未读邮件", "已读邮件"]);
+    assert.deepEqual(out.messages.map((m) => m.seen), [false, false, true]);
+  }, defaultMessages(), { shuffleResponses: true });
+});
+
+test("M1：漏回/格式异常/两个头字面量只让那一封逐封回退，成功不加 fetch_failed", async () => {
+  for (const opts of [{ skipSeq: [2] }, { malformedSeq: [2] }, { doubleLiteralSeq: [2] }]) {
+    await withHarness(async ({ config, home, helperCopy, imap }) => {
+      const out = await runHelper(helperCopy, config, home, "list");
+      assert.equal(out.ok, true, out.message);
+      assert.equal(out.count, 3);
+      assert.equal(out.fetch_failed, 0);
+      assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
+      assert.deepEqual(out.messages.map((m) => m.subject), ["伪造头邮件", "未读邮件", "已读邮件"]);
+      const singles = fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? ""));
+      assert.equal(singles.length, 2, `只回退一封（头 + FLAGS）：${JSON.stringify(singles)}`);
+    }, defaultMessages(), opts);
+  }
+});
+
+test("M1：同一封拆两条未标记 FETCH 合并成一组，不误判格式异常", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.count, 3);
+    assert.equal(out.fetch_failed, 0);
+    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 0);
+  }, defaultMessages(), { splitSeq: [2] });
+});
+
+test("M1：缺 FLAGS 只补那一封；缺 BODYSTRUCTURE 只那一封取完整正文，不重复取头", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.seen ?? out.messages.find((m) => m.uid === "2").seen, false);
+    const flagsFetches = fetchCommands(imap).filter((line) => /\(FLAGS\)/.test(line));
+    assert.equal(flagsFetches.length, 1);
+    assert.match(flagsFetches[0], /FETCH 2 /);
+  }, defaultMessages(), { noFlagsInBatch: [2] });
+
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    const bodies = fetchCommands(imap).filter((line) => /BODY\.PEEK\[\]/.test(line));
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0], /FETCH 2 /);
+    assert.equal(imap.events.filter((e) => e.type === "fetchHeaders").length, 3, "头不重复取");
+    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
+  }, defaultMessages(), { missingStructureSeq: [2] });
+});
+
+test("M1：整批被拒只退回逐封，不把一次拒绝计成邮件失败；结果与逐封一致", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.count, 3);
+    assert.equal(out.fetch_failed, 0);
+    assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
+    assert.equal(fetchCommands(imap).filter((line) => /NO batch|NO FETCH/.test(line)).length, 0, "命令事件不含应答");
+    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 6);
+  }, defaultMessages(), { refuseBatch: true });
+});
+
+test("M1：零成功时只碰 limit 封，fetch_failed 与旧的封顶口径一致", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["list", "--limit", "5"],
+      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "3" },
+    });
+    assert.equal(out.ok, false);
+    assert.equal(out.error, "imap_fetch_all_failed");
+    assert.match(out.message, /一封都没取到/);
+    assert.equal(JSON.stringify(out).includes("fake-password"), false);
+  }, manyMessages(20), {
+    malformedSeq: Array.from({ length: 20 }, (_, i) => i + 1),
+    refuseSingleSeq: () => true,
+  });
+});
+
+test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；退出码与单行 JSON 不变", async () => {
+  for (const value of ["0", "-5", "abc"]) {
+    await withHarness(async ({ config, home, helperCopy, imap }) => {
+      const { out } = await runHelperWith(helperCopy, config, home, {
+        args: ["list"],
+        env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: value },
+      });
+      assert.equal(out.ok, true, `${value}: ${out.message}`);
+      assert.equal(out.count, 3);
+      assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 6);
+    });
+  }
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["list"],
+      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "" },
+    });
+    assert.equal(out.ok, true);
+    assert.equal(fetchCommands(imap).filter((line) => /,/.test(line.split(" ")[1] ?? "")).length, 1);
+  });
+});
+
+test("M1：163 的 ID 命令仍在 LOGIN 之后、SELECT 之前，构造客户端不触网", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = `
+import importlib.util, sys, json
+spec = importlib.util.spec_from_file_location("h", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+calls = []
+class Fake:
+    state = "AUTH"
+    sock = type("S", (), {"settimeout": lambda self, t: None})()
+    def __init__(self, *a, **kw): calls.append("CTOR")
+    def login(self, u, p): calls.append("LOGIN")
+    def xatom(self, name, arg): calls.append("ID:" + str(name))
+    def select(self, folder, readonly=False): calls.append("SELECT"); self.state = "SELECTED"; return "OK", [b"3"]
+    def search(self, charset, criterion): calls.append("SEARCH"); return "OK", [b"1 2 3"]
+    def fetch(self, seqset, spec): calls.append("FETCH"); return "OK", []
+    def close(self): calls.append("CLOSE")
+    def logout(self): calls.append("LOGOUT")
+m.imaplib.IMAP4 = Fake
+m.imaplib.IMAP4_SSL = Fake
+m._ImapSessionGuard = lambda host: type("G", (), {"acquire": lambda self, deadline=None: None, "release": lambda self: None})()
+m._throttle_login = lambda path, deadline=None: None
+m._mark_login = lambda path: None
+class Args:
+    folder = None
+    limit = 20
+    unread_only = False
+    since = None
+    before = None
+try:
+    out = m.cmd_list(Args(), "a@example.com", {"imap": {"host": "imap.163.com", "user": "u", "password": "p"}}, "a@example.com")
+except m.EmailError as exc:
+    out = {"error": exc.code}
+print(json.dumps({"calls": calls, "error": out.get("error")}))
+`;
+    const raw = await runPythonCheck(helperCopy, script);
+    const parsed = JSON.parse(raw);
+    assert.deepEqual(parsed.calls.slice(0, 3), ["CTOR", "LOGIN", "ID:ID"]);
+    assert.deepEqual(parsed.calls.slice(0, 4), ["CTOR", "LOGIN", "ID:ID", "SELECT"]);
+  });
+});
+
+test("M2：FETCH 卡住在内层预算内返回 imap_timeout，带邮箱/步骤/原因，不是半份清单", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", "1000", "list"],
+    });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+    assert.equal(out.error, "imap_timeout");
+    assert.equal(JSON.stringify(out).includes("ok\":true"), false);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+});
+
+test("M2：read 的 FETCH、SELECT、SEARCH、欢迎行卡住都按步骤说清，凭据不进错误", async () => {
+  const cases = [
+    { args: ["--budget-ms", "1000", "read", "--uid", "2", "--peek"], opts: { stallOn: (c) => c.command === "FETCH" }, step: "取信" },
+    { args: ["--budget-ms", "1000", "list"], opts: { stallOn: (c) => c.command === "SELECT" || c.command === "EXAMINE" }, step: "选文件夹" },
+    { args: ["--budget-ms", "1000", "list"], opts: { stallOn: (c) => c.command === "SEARCH" }, step: "搜索" },
+    { args: ["--budget-ms", "1000", "list"], opts: { noWelcome: true }, step: "连接" },
+  ];
+  for (const item of cases) {
+    await withHarness(async ({ config, home, helperCopy }) => {
+      const { out } = await runHelperWith(helperCopy, config, home, { args: item.args });
+      assert.equal(out.error, item.step === "连接" ? "imap_connect_failed" : "imap_timeout", `${item.step}: ${JSON.stringify(out)}`);
+      assert.equal(out.step, item.step, JSON.stringify(out));
+      assert.ok(out.reason);
+      assert.equal(JSON.stringify(out).includes("fake-password"), false);
+    }, defaultMessagesFor(item.opts), item.opts);
+  }
+});
+
+// 05-r2 S1：只卡第一个 FETCH 的旧用例抓不到 read 的第二条 I/O。
+// 这里让第一个 FETCH 慢成功、第二个 FETCH 卡住，钉住「FLAGS 之前重查预算」的墙钟上界。
+test("M2 补测：read 第一个 FETCH 慢成功、第二个卡住时仍在预算内返回", async () => {
+  const budgetMs = 2000;
+  const firstFetchDelayMs = 1200;
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const startedAt = Date.now();
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", String(budgetMs), "read", "--uid", "2", "--peek"],
+    });
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(out.error, "imap_timeout", JSON.stringify(out));
+    assert.ok(["连接超时", "超过内层时限"].includes(out.reason), JSON.stringify(out));
+    assert.equal(out.step, "取信", JSON.stringify(out));
+    assert.equal(out.action, "read", JSON.stringify(out));
+    assert.ok(out.account && out.account_label !== undefined && out.account_address !== undefined, "带账号字段");
+    assert.ok(
+      imap.events.some((e) => e.type === "fetchBody" && e.uid === 2),
+      "第一个 FETCH 确实慢成功，不是直接卡死",
+    );
+    assert.ok(elapsedMs >= firstFetchDelayMs, `第一个 FETCH 的延迟确实发生：${elapsedMs}ms`);
+    assert.ok(
+      elapsedMs < budgetMs + 700,
+      `第二个 FETCH 不能沿用第一次的旧超时、越过 ${budgetMs}ms 预算：${elapsedMs}ms`,
+    );
+    assert.equal(JSON.stringify(out).includes("fake-password"), false);
+  }, defaultMessages(), {
+    delayOn: (c) => (c.command === "FETCH" && c.connection === 1 && c.fetchIndex === 1 ? firstFetchDelayMs : 0),
+    stallOn: (c) => c.command === "FETCH" && c.connection === 1 && c.fetchIndex === 2,
+  });
+});
+
+function defaultMessagesFor(opts) {
+  return defaultMessages();
+}
+
+test("M2：LOGIN 被 NO 且服务器回显密码样原文，输出只回固定原因", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assertCtx(out, "imap_connect_failed", "登录", "服务器拒绝", "list");
+    assert.equal(JSON.stringify(out).includes("fake-password"), false);
+  }, defaultMessages(), { loginResponse: { status: "NO", text: "fake-password rejected" } });
+});
+
+test("M2：收尾 CLOSE/LOGOUT 不回时仍按预算返回主结果，guard 不在关键路径卡死", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.count, 3);
+  }, defaultMessages(), { refuseClose: true });
+});
+
+test("M2：--budget-ms abc 不崩，stdout 一行 JSON，stderr 有 bad_budget_ms", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out, stderr } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "abc", "list"] });
+    assert.equal(out.ok, true, out.message);
+    assert.match(stderr, /"warning": "bad_budget_ms"/);
+  });
+});
+
+test("M2：不传预算时保持逐步超时语义，结果与传预算一致且错误也带三件事", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    configObj.imap.timeout = 1;
+    writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+    const plain = await runHelper(helperCopy, config, home, "list");
+    assertCtx(plain, "imap_connect_failed", "连接", "连接超时", "list");
+  }, defaultMessages(), { noWelcome: true });
+
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const plain = await runHelper(helperCopy, config, home, "list");
+    const withBudget = await runHelper(helperCopy, config, home, "--budget-ms", "5000", "list");
+    assert.deepEqual(withBudget, plain);
+  });
+});
+
+test("M2：登录间隔等不完报 imap_busy；等得完时两次登录戳至少差 3 秒", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    await runHelper(helperCopy, config, home, "list", "--limit", "1");
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", "1000", "list"],
+      env: { ALLDOT_EMAIL_MIN_LOGIN_GAP: "3" },
+    });
+    assertCtx(out, "imap_busy", "连接", "登录间隔保护", "list");
+    const stamp = join(tmpdir(), "alldot-email-127.0.0.1.login.json");
+    assert.ok(existsSync(stamp), "第一次登录确实写了时间戳");
+  });
+
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const first = await runHelper(helperCopy, config, home, "list", "--limit", "1");
+    assert.equal(first.ok, true, first.message);
+    const stamp = join(tmpdir(), "alldot-email-127.0.0.1.login.json");
+    const before = JSON.parse(readFileSync(stamp, "utf8")).login_ts;
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", "6000", "list", "--limit", "1"],
+      env: { ALLDOT_EMAIL_MIN_LOGIN_GAP: "3" },
+    });
+    assert.equal(out.ok, true, out.message);
+    const after = JSON.parse(readFileSync(stamp, "utf8")).login_ts;
+    assert.ok(after - before >= 3, `两次登录间隔至少 3 秒：${after - before}`);
+  });
+});
+
+test("M3 Python 级：第一次 FETCH 卡住返回 imap_timeout，不变成 imap_fetch_all_failed", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("M3 Python 级：批量响应中途断线 → imap_io_error，不返回半份清单", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assertCtx(out, "imap_io_error", "取信", "服务器断开连接", "list");
+    assert.equal(Object.prototype.hasOwnProperty.call(out, "messages"), false);
+  }, defaultMessages(), { dropOn: (c) => c.phase === "response" && c.responsesSent === 1 });
+});
+
+async function withRunnerHarness(fn, messages, opts) {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const runner = createEmailRunner({
+      python: "python",
+      configPath: config,
+      helperPath: helperCopy,
+      timeoutMs: 4000,
+      retryBackoffMs: 0,
+    });
+    await fn({ runner, imap, config, home, helperCopy });
+  }, messages, opts);
+}
+
+test("M3 端到端：第一次连接 FETCH 卡住、第二次正常 → 完整列表，恰好 2 次连接", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.count, 3);
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("M3 端到端：第一次批量中途断线、第二次正常 → 完整列表，恰好 2 次连接", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.count, 3);
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), { dropOn: (c) => c.connection === 1 && c.phase === "response" && c.responsesSent === 1 });
+});
+
+test("M3 端到端：两次都卡住 → imap_timeout 带步骤原因，恰好 2 次，无外层 timeout", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, false);
+    assert.equal(out.error, "imap_timeout", JSON.stringify(out));
+    assert.equal(out.step, "取信");
+    assert.ok(out.reason);
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+});
+
+test("M3 端到端：两次都断线 → imap_io_error；先卡住后断线 → 如实报第二次错误", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.error, "imap_io_error", JSON.stringify(out));
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), { dropOn: (c) => c.command === "FETCH" });
+
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.error, "imap_io_error", JSON.stringify(out));
+    assert.notEqual(out.error, "imap_timeout");
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), {
+    stallOn: (c) => c.command === "FETCH" && c.connection === 1,
+    dropOn: (c) => c.command === "FETCH" && c.connection === 2,
+  });
+});
+
+// ── r2 返工：SEARCH 回 NO 的上下文、tagged BAD 的归一与重试 ────────────────────
+
+test("M2：SEARCH 回 NO 报 imap_search_failed，带邮箱/步骤/原因，不再是旧文案", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"] });
+    assertCtx(out, "imap_search_failed", "搜索", "服务器拒绝", "list");
+    assert.match(out.message, /邮箱「/);
+    assert.match(out.message, /卡在「搜索」/);
+    assert.equal(JSON.stringify(out).includes("IMAP 搜索失败"), false);
+  }, defaultMessages(), { searchResponse: "NO" });
+});
+
+test("M2/M3：select/search/read 取信的 tagged BAD 按步骤报明确拒绝， reason=服务器拒绝、不当断开", async () => {
+  const cases = [
+    { args: ["list"], opts: { selectResponse: "BAD" }, code: "imap_folder_failed", step: "选文件夹", action: "list" },
+    { args: ["list"], opts: { searchResponse: "BAD" }, code: "imap_search_failed", step: "搜索", action: "list" },
+    { args: ["read", "--uid", "2", "--peek"], opts: { fetchResponse: "BAD" }, code: "imap_fetch_failed", step: "取信", action: "read" },
+  ];
+  for (const item of cases) {
+    await withHarness(async ({ config, home, helperCopy }) => {
+      const { out } = await runHelperWith(helperCopy, config, home, { args: item.args });
+      assertCtx(out, item.code, item.step, "服务器拒绝", item.action);
+      assert.equal(JSON.stringify(out).includes("服务器断开连接"), false, JSON.stringify(out));
+    }, defaultMessages(), item.opts);
+  }
+});
+
+test("M3 端到端：明确拒绝（BAD）不进入可重试集，恰好一次连接", async () => {
+  for (const [opts, code] of [
+    [{ selectResponse: "BAD" }, "imap_folder_failed"],
+    [{ searchResponse: "BAD" }, "imap_search_failed"],
+  ]) {
+    await withRunnerHarness(async ({ runner, imap }) => {
+      const out = await runner("list", { limit: 5 });
+      assert.equal(out.ok, false, JSON.stringify(out));
+      assert.equal(out.error, code, JSON.stringify(out));
+      assert.equal(out.reason, "服务器拒绝", JSON.stringify(out));
+      assert.equal(imap.acceptedConnections, 1, `${code} 不该重连`);
+    }, defaultMessages(), opts);
+  }
+});
+
+test("补测：BODYSTRUCTURE 文本里的 FLAGS (\\Seen) 不算服务器的真 FLAGS", async () => {
+  const messages = defaultMessages();
+  messages[1].bodystructure = '("text" "plain" ("FLAGS" "(\\Seen)") NIL NIL "7bit" 10 1)';
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.messages.find((m) => m.uid === "2").seen, false, "结构文本里的 FLAGS 不能当已读");
+    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
+  }, messages);
+});
+
+test("补测：--budget-ms 50 按 MIN_BUDGET_MS=200 钳位，不产生更短的内层时限", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "assert m.MIN_BUDGET_MS == 200",
+      "assert m._parse_budget_ms('50') == 200",
+      "assert m._parse_budget_ms('0') == 200",
+      "print('ok')",
+    ].join("\n");
+    assert.equal(await runPythonCheck(helperCopy, script), "ok");
+  });
+});
+
+test("补测：整批 FETCH 回 BAD 时逐封回退，最终 imap_fetch_all_failed，不归一成会话断开", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"] });
+    assertCtx(out, "imap_fetch_all_failed", "取信", "逐封都被拒或读不懂", "list");
+    assert.match(out.message, /一封都没取到/);
+    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
+  }, defaultMessages(), { fetchResponse: "BAD" });
 });

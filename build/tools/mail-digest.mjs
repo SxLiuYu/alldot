@@ -108,25 +108,48 @@ export function computeWindow({ days = 1, since = "", before = "", now = new Dat
   };
 }
 
+const DIGEST_ACTION_LABELS = { accounts: "列账号", list: "列邮件", read: "读邮件", send: "发邮件" };
+
+function innerBudgetMs(timeoutMs) {
+  return Math.min(Math.max(1000, timeoutMs - 3000), Math.max(200, timeoutMs - 500));
+}
+
+function callPrefix(args, action) {
+  const idx = args.indexOf("--account");
+  const account = idx >= 0 ? String(args[idx + 1] ?? "") : "";
+  return `邮箱「${account || "默认账号"}」${DIGEST_ACTION_LABELS[action] || action}`;
+}
+
 /** 默认实现：spawnSync 调 Python helper，只取 stdout 最后一条 JSON 行。 */
-function defaultRunEmail(args, deps = {}) {
+export function defaultRunEmail(args, deps = {}) {
   const python = deps.pythonPath || process.env.DOT_PYTHON || "python";
+  const helper = deps.helperPath || HELPER;
+  const spawnFn = deps.spawnSync || spawnSync;
+  const timeoutMs = deps.timeoutMs ?? 60_000;
+  const action = deps.action || "";
+  const who = () => callPrefix(args, action);
+  const argv = ["-I", helper];
+  if (action === "list" || action === "read") argv.push("--budget-ms", String(innerBudgetMs(timeoutMs)));
+  argv.push(...args);
   let result;
   try {
-    result = spawnSync(python, ["-I", HELPER, ...args], {
+    result = spawnFn(python, argv, {
       encoding: "utf8",
       windowsHide: true,
-      timeout: 60_000,
+      timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
     });
-  } catch (error) {
-    return { ok: false, error: "spawn_failed", message: error?.message || "邮箱 helper 启动失败" };
+  } catch {
+    return { ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` };
+  }
+  if (result?.error?.code === "ETIMEDOUT") {
+    return { ok: false, error: "timeout", message: `${who()}：helper 超过 ${timeoutMs} 毫秒没结束，已中止` };
   }
   if (result.error) {
-    return { ok: false, error: "spawn_failed", message: result.error.message };
+    return { ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` };
   }
   if (result.status !== 0) {
-    return { ok: false, error: "helper_failed", message: `邮箱 helper 退出码 ${result.status}` };
+    return { ok: false, error: "helper_failed", message: `${who()}：helper 退出码 ${result.status}` };
   }
   const lines = String(result.stdout ?? "")
     .trim()
@@ -135,28 +158,38 @@ function defaultRunEmail(args, deps = {}) {
     .filter(Boolean);
   const jsonLine = lines.reverse().find((line) => line.startsWith("{"));
   if (!jsonLine) {
-    return { ok: false, error: "bad_helper_output", message: "邮箱 helper 没回 JSON" };
+    return { ok: false, error: "bad_helper_output", message: `${who()}：helper 没回 JSON` };
   }
   try {
     return JSON.parse(jsonLine);
   } catch {
-    return { ok: false, error: "bad_helper_output", message: "邮箱 helper 回的 JSON 读不懂" };
+    return { ok: false, error: "bad_helper_output", message: `${who()}：helper 回的 JSON 读不懂` };
   }
 }
 
 /** helper 异常/ok:false 都转成结构化错误，不往外抛栈。 */
-function safeCall(runEmail, args) {
+function safeCall(runEmail, args, deps) {
   try {
-    const out = runEmail(args);
+    const out = runEmail(args, deps);
     if (out && typeof out === "object" && out.ok === true) return out;
     return {
       ok: false,
       error: out?.error || "helper_failed",
       message: out?.message || "邮箱 helper 没回有效结果",
     };
-  } catch (error) {
-    return { ok: false, error: "spawn_failed", message: error?.message || "邮箱 helper 调用失败" };
+  } catch {
+    return { ok: false, error: "spawn_failed", message: "邮箱 helper 调用失败" };
   }
+}
+
+const DIGEST_RETRYABLE = new Set(["timeout", "imap_timeout", "imap_connect_failed", "imap_io_error", "imap_busy"]);
+
+/** 日报自己的单层重试：只给 list/read，且最多一次，不额外等待。 */
+function safeCallOnce(runEmail, args, deps) {
+  const first = safeCall(runEmail, args, deps);
+  if (first.ok === true) return first;
+  if (!DIGEST_RETRYABLE.has(String(first.error))) return first;
+  return safeCall(runEmail, args, deps);
 }
 
 function errorInfo(out) {
@@ -203,7 +236,7 @@ function emptyData(args, window, error) {
  */
 export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunEmail } = {}) {
   const window = computeWindow({ ...args, now });
-  const accountsOut = safeCall(runEmail, ["accounts"]);
+  const accountsOut = safeCall(runEmail, ["accounts"], { action: "accounts" });
   if (accountsOut.ok !== true) {
     const info = errorInfo(accountsOut);
     return emptyData(args, window, `未配置邮箱账号：读取账号列表失败（${errorText(info)}）`);
@@ -222,13 +255,13 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
   const failures = [];
 
   for (const { token, meta } of targets) {
-    const out = safeCall(runEmail, [
+    const out = safeCallOnce(runEmail, [
       "--account", token,
       "list",
       "--since", window.since,
       "--before", window.before,
       "--limit", String(args.limit),
-    ]);
+    ], { action: "list" });
     const id = String(out.account || meta?.id || token);
     const label = String(out.account_label || meta?.label || id);
     const address = String(out.account_address || meta?.address || "");
@@ -279,13 +312,13 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
   const okAccounts = accounts.filter((a) => a.status === "ok");
   const unreadSorted = messages.filter((m) => !m.seen).sort((a, b) => dateValue(b) - dateValue(a));
   for (const message of unreadSorted.slice(0, args.bodyTop)) {
-    const out = safeCall(runEmail, [
+    const out = safeCallOnce(runEmail, [
       "--account", message.account,
       "read",
       "--uid", String(message.uid),
       "--folder", String(message.folder ?? ""),
       "--peek",
-    ]);
+    ], { action: "read" });
     if (out.ok !== true) {
       message.snippet_error = errorText(errorInfo(out));
       continue;
