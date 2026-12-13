@@ -66,3 +66,9 @@ Microsoft/
 
 # 治理内核组装产物（pack-governance 可复现，不入库）
 dist/
+
+# 根目录的临时产物和误建的保留名文件（2026-12-13）
+/nul
+/.dot-news-fetch-*.mjs
+/alldot-*.zip
+/众测*.zip
