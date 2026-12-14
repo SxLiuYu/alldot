@@ -19,9 +19,12 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { dispatchFeishuText, isTaskHandoff, CORRECTION_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
-import { appendHistoryTurn, buildFallbackNoticeText, historyContext } from "./feishu-ws-reply.mjs";
+import { isTaskHandoff } from "./feishu-reply-triage.mjs";
+import { appendHistoryTurn, historyContext } from "./feishu-ws-reply.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
+import { FeishuOutbox, resolveOutboxFilePath } from "./feishu-outbox.mjs";
+import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
+import { acquireInstanceLock, releaseInstanceLock, resolveLockFilePath } from "./feishu-single-instance.mjs";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -42,10 +45,24 @@ const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret,
 
 const log = (...a) => console.log(new Date().toISOString(), "[feishu-ws]", ...a);
 
-/** 每条消息一个回复标记：replyText 发出去就置位，后台异常据此决定释放占位还是算已完成。 */
-const replyState = new WeakMap();
+// 单实例：已有实例活着就不挂第二个长连接（12-13 本机同时起过三个，重复处理会重复答）。
+// 锁文件里的进程死了或心跳过期就接管；退出时删锁。
+const DEDUPE_FILE = resolveDedupeFilePath();
+const LOCK_FILE = resolveLockFilePath(undefined, DEDUPE_FILE);
+const instanceLock = acquireInstanceLock({ filePath: LOCK_FILE, log });
+if (!instanceLock.ok) {
+  log("已有实例在跑，本实例退出", instanceLock.reason);
+  process.exit(0);
+}
+setInterval(() => {
+  if (!instanceLock.heartbeat()) {
+    log("锁已被别的实例接管，本实例退出");
+    process.exit(0);
+  }
+}, 60_000);
+process.once("exit", () => releaseInstanceLock(LOCK_FILE, process.pid, log));
 
-/** 发消息给飞书。返回 true=发出去了 / false=发送异常（调用方好决定要不要回落），不抛错。 */
+/** 低层发送：只发一次，不重试。所有回复统一经 runner 的 state.send 调用它。 */
 async function replyText(message, text) {
   try {
     await client.im.v1.message.create({
@@ -57,8 +74,6 @@ async function replyText(message, text) {
       },
     });
     log("已回复", message.chat_id);
-    const state = replyState.get(message);
-    if (state) state.replied = true;
     return true;
   } catch (err) {
     log("回复失败", (err ?? "").toString().slice(0, 200));
@@ -99,57 +114,31 @@ const handleCardAction = createCardActionHandler({
   log: (line) => log(line),
 });
 
-/**
- * 处理一条飞书消息：原来的分流逻辑原样搬过来，只由后台执行器调用。
- * 回复文案、失败说明、错误处理都不动；这里不再直接挂在 SDK 事件上。
- */
-async function processFeishuMessage(msg) {
-  const msgType = msg.message_type ?? "";
-  // 文本消息才处理；其他类型（图/文件）先如实回一句。
-  let text = "";
-  try {
-    const content = JSON.parse(msg.content ?? "{}");
-    text = String(content.text ?? "").trim();
-  } catch {
-    text = "";
-  }
-  log("收到消息", `chat=${msg.chat_id} type=${msgType} text=${text.slice(0, 60)}`);
-  if (text === "") {
-    await replyText(msg, "这条消息我还没学会读（目前只认文字），先原样收下了。");
-    return;
-  }
-  try {
-    // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
-    // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
-    // D12 失败说明：桥的失败响应里带 failed_sources/todo_sources，按来源点名说清哪些没查成。
-    await dispatchFeishuText(
-      text,
-      {
-        status: () => replyStatus(msg),
-        direct: (t) => directAnswer(msg, t),
-        fallbackNotice: (payload) =>
-          replyText(
-            msg,
-            buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources),
-          ),
-        task: (t) => createTask(msg, t),
-        correction: () => replyText(msg, CORRECTION_NOTICE_TEXT),
-      },
-      { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
-    );
-  } catch (err) {
-    await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
-  }
-}
+// 发件箱在去重账同目录；正文会落盘，见 feishu-outbox.mjs 文件头注释。
+// 启动时把发件箱里还没补发完的 id 留给去重账（processing 不清），重启后靠发件箱补发，
+// 不重跑处理，避免建任务那条路重复建。
+const outbox = new FeishuOutbox({ filePath: resolveOutboxFilePath(undefined, DEDUPE_FILE), log });
+const dedupe = new FeishuDedupeStore({ filePath: DEDUPE_FILE, log, preserveProcessing: outbox.messageIds() });
+
+const processMessage = createMessageProcessor({
+  log,
+  reply: (msg, text) => replyText(msg, text),
+  onStatus: replyStatus,
+  onDirect: directAnswer,
+  onTask: createTask,
+  opts: { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
+});
 
 // 事件入口先按 message_id 占位（落盘、重启/重投都挡得住），耗时处理丢后台。
-// handler 同步返回，SDK 才能及时回执；后台异常由执行器接住并记日志。
+// handler 同步返回，SDK 才能及时回执；回复三次失败进发件箱，补发成功才记 done。
 const messageRunner = createFeishuMessageRunner({
-  dedupe: new FeishuDedupeStore({ filePath: resolveDedupeFilePath(), log }),
-  processMessage: processFeishuMessage,
-  replyState,
+  dedupe,
+  outbox,
+  processMessage,
   log,
+  sendOnce: (msg, text) => replyText(msg, text),
 });
+outbox.start({ sendOnce: (msg, text) => replyText(msg, text), dedupe, log });
 
 const eventDispatcher = new lark.EventDispatcher({}).register({
   "card.action.trigger": async (data) => handleCardAction(data),
@@ -157,7 +146,8 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
 });
 
 /** 直接查账本回「现在有哪些没做完 / 在跑什么」。只读，秒回。 */
-async function replyStatus(msg) {
+async function replyStatus(msg, state) {
+  const say = state?.send ?? ((text) => replyText(msg, text));
   const { openLedger } = await import("../dot-core/src/ledger/db.ts");
   const { listTasks } = await import("../dot-core/src/ledger/index.ts");
   let db = null;
@@ -174,9 +164,9 @@ async function replyStatus(msg) {
     if (running.length > 0) parts.push(`正在跑 ${running.length} 件：\n${running.map(short).join("\n")}`);
     if (waiting.length > 0) parts.push(`等你/停着 ${waiting.length} 件：\n${waiting.map(short).join("\n")}`);
     if (parts.length === 0) parts.push("现在没有没做完的事：在跑的 0 件，等你批/停着的 0 件。");
-    await replyText(msg, parts.join("\n——\n"));
+    await say(parts.join("\n——\n"));
   } catch (err) {
-    await replyText(msg, `查状态失败了：${String((err ?? "").toString()).slice(0, 100)}`);
+    await say(`查状态失败了：${String((err ?? "").toString()).slice(0, 100)}`);
   } finally {
     try {
       db?.close();
@@ -210,7 +200,8 @@ function directFailure(value) {
   return out;
 }
 
-async function directAnswer(msg, text) {
+async function directAnswer(msg, text, state) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
   const token = readBridgeToken();
   if (token === null) {
     log("直答失败：桥 token 读不到");
@@ -255,37 +246,58 @@ async function directAnswer(msg, text) {
   // 【要办】协议：这是要办的事，不硬答不回说明文，打回建任务（用户随后收到建任务那条「好，办完发你。」）。
   if (isTaskHandoff(reply)) return { fallback: true };
   // 回执发不出去也算直答没成（否则用户什么都没收到，活还被当成答过了）。
-  const sent = await replyText(msg, reply);
+  const sent = await say(reply);
   // 只记发出去了的那一轮：单聊才累积，群聊/失败/关闭历史时 appendHistoryTurn 自己返回 false。
   if (sent) appendHistoryTurn(historyStore, msg.chat_id, msg.chat_type, text, reply);
   return sent;
 }
 
-/** 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。 */
-async function createTask(msg, text) {
-  const { spawnSync } = await import("node:child_process");
+/**
+ * 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。
+ * 异步 spawn 取代 spawnSync：原来同步调用会占住事件循环最长 30 秒，别的消息的回执也发不出去。
+ * 任务建成就只发「好，办完发你。」；回执发失败由 runner 进发件箱补发，
+ * 绝不重跑这条处理（重跑会重复建任务）。
+ */
+async function createTask(msg, text, state) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  const { spawn } = await import("node:child_process");
   const repo = "C:/Users/user/Documents/研究/dot";
   const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
-  const r = spawnSync(
-    process.execPath,
-    [
-      "build/tools/run-dispatcher.mjs",
-      "dispatch",
-      intent,
-      "--workspace",
-      "C:/Users/user/Documents/练习",
-      "--profile",
-      "balanced",
-    ],
-    { cwd: repo, encoding: "utf8", timeout: 30_000, windowsHide: true },
-  );
+  const r = await new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      [
+        "build/tools/run-dispatcher.mjs",
+        "dispatch",
+        intent,
+        "--workspace",
+        "C:/Users/user/Documents/练习",
+        "--profile",
+        "balanced",
+      ],
+      { cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (d) => { stdout += d; });
+    child.stderr?.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => child.kill(), 30_000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ stdout, stderr: `${stderr}\n${String(err)}` });
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve({ stdout, stderr });
+    });
+  });
   const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
   const m = /task_[0-9a-f]+/.exec(out);
   if (m) {
     // 极简回执：不复读意图（「我去办：日程给我」读着怪），任务内容结果卡会带。
-    await replyText(msg, "好，办完发你。");
+    await say("好，办完发你。");
   } else {
-    await replyText(msg, `没建成：${out.slice(0, 140)}`);
+    await say(`没建成：${out.slice(0, 140)}`);
   }
 }
 

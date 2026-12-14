@@ -5,15 +5,19 @@
 //
 // 状态文件很小：{ version: 1, entries: { [message_id]: { status, at } } }。
 // 位置跟脚本里其他 dot 路径一致（~/.allbot/dot 下），可用 DOT_FEISHU_DEDUPE_FILE 覆盖，
-// 测试直接传 filePath 选项。写入一律「临时文件 + 改名」，读坏了当空的处理，不抛错。
+// 测试直接传 filePath 选项。写入走共用的「临时文件 + 改名」，读坏了当空的处理，不抛错。
 //
-// 「处理中」占位：收到消息先占位（claim），处理完改 done，发出回复前抛错则释放（release），
-// 让重投能重试；进程启动时清掉所有 processing 条目（重启后不存在还在跑的处理）。
+// 「处理中」占位：收到消息先占位（claim）。处理完只有「确实发出了回复」或「本来不需要回复」
+// 才改 done；三次发送都失败就进发件箱、占位保持 processing，由发件箱补发成功后再 done；
+// 回复前就抛错则 release 让重投能重试。进程启动时清掉 processing 占位，但发件箱里
+// 还有待发回复的 message_id 不清（重启后靠发件箱补发，不重跑处理、不重复建任务）。
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+
+import { writeJsonAtomic } from "./feishu-atomic-write.mjs";
 
 /** 已完成条目至少留 7 天（远超要求的 24 小时）。 */
 export const DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -76,10 +80,14 @@ export class FeishuDedupeStore {
     this.maxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_BYTES;
     this.log = typeof options.log === "function" ? options.log : null;
     this.entries = readState(this.filePath, this.log);
+    const preserve = options.preserveProcessing instanceof Set
+      ? options.preserveProcessing
+      : new Set(Array.isArray(options.preserveProcessing) ? options.preserveProcessing : []);
     // 重启后没有还在跑的处理：清掉 processing 占位，已完成的保留到 TTL 到期。
+    // 例外：发件箱里还有这条的待发回复，留着占位，由发件箱补发后再 done。
     let changed = false;
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (entry.status === "processing") {
+      if (entry.status === "processing" && !preserve.has(key)) {
         delete this.entries[key];
         changed = true;
       }
@@ -112,21 +120,10 @@ export class FeishuDedupeStore {
     return changed;
   }
 
-  /** 临时文件 + 改名，保证原子；写失败只记日志，进程内仍按内存状态去重。 */
+  /** 临时文件 + 改名（Windows 被占用时重试，仍失败退回直接写）；写失败只记日志，进程内仍按内存去重。 */
   write(now = Date.now()) {
     this.prune(now);
-    const body = JSON.stringify({ version: 1, entries: this.entries });
-    const tmp = `${this.filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
-    try {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      writeFileSync(tmp, body, "utf8");
-      renameSync(tmp, this.filePath);
-    } catch (err) {
-      this.log?.(`飞书去重：写状态失败，本次进程内仍按内存去重（${String(err).slice(0, 120)}）`);
-      try {
-        rmSync(tmp, { force: true });
-      } catch { /* 临时文件清不掉不影响 */ }
-    }
+    writeJsonAtomic(this.filePath, { version: 1, entries: this.entries }, this.log);
   }
 
   /** 处理前占位。true=拿到，false=已完成或别处正在处理，调用方应跳过。 */
@@ -160,11 +157,25 @@ export class FeishuDedupeStore {
 
 /**
  * 事件入口的执行器：handler 同步返回，耗时处理丢到后台。
+ *
+ * 每条消息给处理函数一个 state.send（带「立即、3 秒、10 秒」三次发送）：
+ * - 发出去了 → state.replied=true → done；
+ * - 三次全失败 → 进发件箱、占位保持 processing，发件箱补发成功后再 done（不重跑处理）；
+ * - 处理抛错且一条回复都没发 → release，让重投能重试；
+ * - 正常处理完但根本不需要回复 → done。
  * 后台异常一律接住并记日志；pending 期间的 ref'd 定时器保证进程不先退出。
- * replyState 是 WeakMap（key=message 对象）：replyText 成功时置 replied=true，
- * 执行器据此判断异常时该 release 还是 markDone。
  */
-export function createFeishuMessageRunner({ dedupe, processMessage, log = () => {}, replyState = null, keepProcessAlive = true } = {}) {
+export function createFeishuMessageRunner({
+  dedupe,
+  processMessage,
+  log = () => {},
+  replyState = null,
+  sendOnce = async () => true,
+  retryDelays = [0, 3000, 10_000],
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  outbox = null,
+  keepProcessAlive = true,
+} = {}) {
   const pending = new Set();
   let keepAliveTimer = null;
 
@@ -183,6 +194,54 @@ export function createFeishuMessageRunner({ dedupe, processMessage, log = () => 
     task.then(done, done);
   }
 
+  function makeSender(msg, state) {
+    state.send = async (text) => {
+      state.replyNeeded = true;
+      const body = String(text ?? "");
+      for (let i = 0; i < retryDelays.length; i += 1) {
+        const delay = retryDelays[i];
+        if (delay > 0) await sleep(delay);
+        let ok = false;
+        try {
+          ok = await sendOnce(msg, body);
+        } catch (err) {
+          log("回复发送异常", `第 ${i + 1} 次：${String(err).slice(0, 200)}`);
+        }
+        if (ok) {
+          state.replied = true;
+          return true;
+        }
+      }
+      state.failedTexts.push(body);
+      return false;
+    };
+    return state.send;
+  }
+
+  /** 收尾时按发送结果决定占位去向；发件箱非空就不 done。 */
+  function finish(rawId, msg, state, threw) {
+    if (rawId === "") return;
+    if (state.failedTexts.length > 0) {
+      if (outbox) {
+        for (const text of state.failedTexts) {
+          outbox.enqueue({ messageId: rawId, chatId: msg.chat_id, text });
+        }
+        log("回复三次发送失败，进发件箱待补发", `id=${rawId} 条数=${state.failedTexts.length}`);
+      } else {
+        log("回复三次发送失败且没有发件箱，释放占位", `id=${rawId}`);
+        dedupe.release(rawId);
+      }
+      // 占位保持 processing：不重跑处理，等发件箱补发成功再 done。
+      return;
+    }
+    if (!threw || state.replied) {
+      dedupe.markDone(rawId); // 发出过回复，或这条本来不需要回复
+      return;
+    }
+    dedupe.release(rawId); // 一条都没发出就抛错，让重投重试
+    log("处理抛错且没发过回复，释放占位", `id=${rawId}`);
+  }
+
   function handle(data) {
     const msg = data?.message ?? {};
     const rawId = typeof msg.message_id === "string" ? msg.message_id.trim() : "";
@@ -191,22 +250,25 @@ export function createFeishuMessageRunner({ dedupe, processMessage, log = () => 
       log("重复消息跳过", `id=${rawId}`);
       return undefined;
     }
-    const state = { replied: false };
+    const state = { replied: false, replyNeeded: false, failedTexts: [], send: null };
+    const send = makeSender(msg, state);
     if (replyState && typeof replyState.set === "function") replyState.set(msg, state);
     let settle;
     const task = new Promise((resolve) => { settle = resolve; });
     track(task);
     // 下一个 macrotask 才真正开始处理：handler 先返回给 SDK 回执，连同步的耗时代码也不挡。
     const run = async () => {
+      let threw = false;
       try {
-        await processMessage(msg);
-        if (rawId !== "") dedupe.markDone(rawId);
+        await processMessage(msg, send, state);
       } catch (err) {
+        threw = true;
         log("消息后台处理异常", String(err?.stack ?? err).slice(0, 500));
-        if (rawId !== "") {
-          if (state.replied) dedupe.markDone(rawId);
-          else dedupe.release(rawId);
-        }
+      }
+      try {
+        finish(rawId, msg, state, threw);
+      } catch (err) {
+        log("消息状态收尾异常", String(err?.stack ?? err).slice(0, 500));
       } finally {
         if (replyState && typeof replyState.delete === "function") replyState.delete(msg);
         settle();
