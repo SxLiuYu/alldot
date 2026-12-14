@@ -590,21 +590,22 @@ test("重试最多一次：两次都超时就如实报错，不许循环打登�
   assert.equal(calls, 2, "失败退避重试只许一次（eyou 怪癖：连续重试是在自己打限流）");
 });
 
-test("只读退避按账号连续失败递增：3 秒 → 10 秒 → 30 秒，成功清零，别的账号不串", async () => {
+test("只读退避按账号连续失败递增：3 秒 → 10 秒 → 30 秒 → 60 秒，成功清零，别的账号不串", async () => {
   resetEmailRetryBackoffForTests();
   try {
     const waits: number[] = [];
     const failing = createEmailRunner({
-      timeoutMs: 120_000,
+      timeoutMs: 180_000,
       retrySleep: async (ms) => { waits.push(ms); },
       runHelper: async () => ({ ok: false, error: "imap_timeout", message: "x" }),
     });
     await failing("list", { account: "a@x.com" });
     await failing("read", { account: "a@x.com", uid: "1" });
     await failing("list", { account: "a@x.com" });
+    await failing("read", { account: "a@x.com", uid: "1" });
     await failing("read", { account: "b@x.com", uid: "1" });
-    // 每次调用记一次连续失败（重试失败不额外跳档），账号 b 独立从 3 秒起。
-    assert.deepEqual(waits, [3_000, 10_000, 30_000, 3_000], "按账号记连续失败次数");
+    // 每次调用记一次连续失败（重试失败不额外跳档）；第四次起封顶 60 秒，账号 b 独立从 3 秒起。
+    assert.deepEqual(waits, [3_000, 10_000, 30_000, 60_000, 3_000], "按账号记连续失败次数，第四档到 60 秒");
 
     const succeeding = createEmailRunner({
       runHelper: async () => ({ ok: true, action: "list", messages: [] }),
@@ -898,12 +899,16 @@ function fakePythonDir(script: string) {
 test("createEmailRunner：list/read 把 --budget-ms 放在 --config 之后、子命令之前；accounts/send 不带", async () => {
   const dir = fakePythonDir('import json,sys\nprint(json.dumps({"ok": True, "argv": sys.argv[1:]}))\n');
   try {
-    const runner = createEmailRunner({ python: "python", configPath: dir.configPath, helperPath: dir.helperPath, timeoutMs: 30000, retryBackoffMs: 0 });
+    const runner = createEmailRunner({ python: "python", configPath: dir.configPath, helperPath: dir.helperPath, timeoutMs: 60000, retryBackoffMs: 0 });
     const list = await runner("list", { limit: 5 });
     assert.equal(list.ok, true);
-    assert.deepEqual(list.argv as unknown, ["--config", dir.configPath, "--budget-ms", "27000", "list", "--limit", "5"]);
+    assert.deepEqual(list.argv as unknown, ["--config", dir.configPath, "--budget-ms", "57000", "list", "--limit", "5"]);
     const read = await runner("read", { uid: "7" });
-    assert.deepEqual(read.argv as unknown, ["--config", dir.configPath, "--budget-ms", "27000", "read", "--uid", "7"]);
+    assert.deepEqual(read.argv as unknown, ["--config", dir.configPath, "--budget-ms", "57000", "read", "--uid", "7"]);
+    const defaultRunner = createEmailRunner({ python: "python", configPath: dir.configPath, helperPath: dir.helperPath, retryBackoffMs: 0 });
+    const defaultList = await defaultRunner("list", { limit: 5 });
+    assert.equal(defaultList.ok, true);
+    assert.deepEqual(defaultList.argv as unknown, ["--config", dir.configPath, "--budget-ms", "57000", "list", "--limit", "5"], "默认总超时 60 秒 → 内层 57 秒");
     const accounts = await runner("accounts", {});
     assert.deepEqual(accounts.argv as unknown, ["--config", dir.configPath, "accounts"]);
     const send = await runner("send", { to: "a@b.com", subject: "s", body: "b" });
