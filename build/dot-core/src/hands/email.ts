@@ -46,13 +46,17 @@ const HELPER = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "
  * （2026-12-09 真机 6 连超时）。30 秒保证 helper 先把 imap_timeout/imap_* 报回来。
  */
 const DEFAULT_TIMEOUT_MS = 30_000;
-/** 只读动作失败后的退避重试间隔（毫秒）；0 表示不等待（测试用）。 */
-const DEFAULT_RETRY_BACKOFF_MS = 3_000;
 /**
- * 只读动作（list/read）失败后值得重试一次的错误码：连接被卡/被砍的瞬时故障。
+ * 只读动作失败后的退避（毫秒）。同一账号连续失败：3 秒 → 10 秒 → 30 秒，
+ * 上限 60 秒；成功一次清零。按账号记在进程内存，重开进程从头算。
+ */
+const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
+const MAX_RETRY_BACKOFF_MS = 60_000;
+/**
+ * 只读动作（list/read）失败后值得重试的错误码：连接被卡/被砍的瞬时故障。
  * 不含 imap_fetch_failed / unknown_account / not_configured——那是服务端明确拒绝
  * 或配置问题，重试只是再打一次登录（亿邮防暴力限流会被打得更死，见
- * eyou-regulatory-mailroom/references/eyou-server-quirks.md）。最多重试 1 次，
+ * eyou-regulatory-mailroom/references/eyou-server-quirks.md）。每次调用最多重试 1 次，
  * 再失败就如实报错（怪癖文档：连续失败还重试是在自己打限流）。
  */
 const RETRYABLE_ERRORS: ReadonlySet<string> = new Set([
@@ -64,6 +68,25 @@ const RETRYABLE_ERRORS: ReadonlySet<string> = new Set([
 ]);
 const MAX_HELPER_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_LIST_LIMIT = 50;
+
+/** 进程内按账号记连续失败次数；测试可直接清掉，避免跨用例串扰。 */
+const retryFailures = new Map<string, number>();
+
+export function resetEmailRetryBackoffForTests(): void {
+  retryFailures.clear();
+}
+
+function retryAccountKey(params: EmailParams, out?: HelperOutcome): string {
+  const fromOut = typeof out?.account === "string" ? out.account.trim() : "";
+  const fromParams = typeof params.account === "string" ? params.account.trim() : "";
+  return fromOut || fromParams || "default";
+}
+
+function retryDelayMs(consecutiveFailures: number, disabledForTests: boolean): number {
+  if (disabledForTests) return 0;
+  const index = Math.min(Math.max(1, consecutiveFailures) - 1, RETRY_BACKOFF_MS.length - 1);
+  return Math.min(RETRY_BACKOFF_MS[index] ?? MAX_RETRY_BACKOFF_MS, MAX_RETRY_BACKOFF_MS);
+}
 /**
  * 结果 artifact 里 recall_text 的上限（字符）。
  * 正文进产物只为「续跑/去重命中时能把内容还给模型」，不是留档；
@@ -286,8 +309,10 @@ export interface HelperOutcome {
 export interface EmailRunnerOptions extends EmailConfigLike {
   /** 测试用：替掉整个 helper 调用，走不到 Python。 */
   runHelper?: (args: string[]) => Promise<HelperOutcome>;
-  /** 只读动作失败重试前的退避（毫秒）；测试传 0。默认 3 秒。 */
+  /** 只读动作失败重试前的退避；测试传 0 关掉等待，正常传不覆盖退避表。 */
   retryBackoffMs?: number;
+  /** 测试用：替掉 sleep 并记录等待毫秒，不真睡。 */
+  retrySleep?: (ms: number) => Promise<void>;
   /** 测试用：替掉 Python helper 脚本路径，默认 build/tools/email.py。 */
   helperPath?: string;
 }
@@ -365,10 +390,15 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
    * 真实 spawn 路径。只有 list/read 追加 --budget-ms（进程级参数，放在子命令前）；
    * 四类外层错误在这里加「邮箱＋动作」前缀，helper 自己回的结构化错误不加。
    */
-  const spawnHelper = (action: EmailAction, params: EmailParams, args: string[]): Promise<HelperOutcome> => {
+  const spawnHelper = (
+    action: EmailAction,
+    params: EmailParams,
+    args: string[],
+    attemptTimeoutMs: number,
+  ): Promise<HelperOutcome> => {
     const who = () => describeEmailCall(action, params, configPath);
     const argv = ["-I", helperPath, "--config", configPath];
-    if (action === "list" || action === "read") argv.push("--budget-ms", String(innerBudgetMs(timeoutMs)));
+    if (action === "list" || action === "read") argv.push("--budget-ms", String(innerBudgetMs(attemptTimeoutMs)));
     argv.push(...args);
     return new Promise((resolve) => {
       let child;
@@ -388,7 +418,7 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
       const timer = setTimeout(() => {
         killed = true;
         child.kill();
-      }, timeoutMs);
+      }, attemptTimeoutMs);
       child.stdout?.on("data", (d: Buffer) => {
         if (out.length < MAX_HELPER_OUTPUT_BYTES) out += String(d).slice(0, MAX_HELPER_OUTPUT_BYTES - out.length);
       });
@@ -406,7 +436,7 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
           settled = true;
           clearTimeout(timer);
           if (killed) {
-            resolve({ ok: false, error: "timeout", message: `${who()}：helper 超过 ${timeoutMs} 毫秒没结束，已中止` });
+            resolve({ ok: false, error: "timeout", message: `${who()}：helper 超过 ${attemptTimeoutMs} 毫秒没结束，已中止` });
             return;
           }
           if (code !== 0) {
@@ -428,7 +458,8 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
   };
 
   return async (action, params) => {
-    const run = opts.runHelper ?? ((a: string[]) => spawnHelper(action, params, a));
+    const deadline = Date.now() + timeoutMs;
+    const account = retryAccountKey(params);
     // --account 是 argparse 的全局参数，必须放在子命令前面。
     const args: string[] = [];
     if (params.account !== undefined) args.push("--account", params.account);
@@ -446,15 +477,36 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
     } else if (action === "send") {
       args.push("--to", String(params.to ?? ""), "--subject", String(params.subject ?? ""), "--body", String(params.body ?? ""));
     }
-    const first = await run(args);
-    // 只读动作的瞬时故障（超时/连接类）退避重试一次；send 永不重试（重发=重复邮件），
+    const run = (attemptTimeoutMs: number): Promise<HelperOutcome> => {
+      const helper = opts.runHelper ?? ((a: string[]) => spawnHelper(action, params, a, attemptTimeoutMs));
+      return helper(args);
+    };
+    const first = await run(Math.max(1, deadline - Date.now()));
+    if (first.ok === true) {
+      retryFailures.delete(account);
+      return first;
+    }
+    // 只读动作的瞬时故障退避重试一次；send 永不重试（重发=重复邮件），
     // 服务端明确拒绝（imap_fetch_failed 等）也不重试，见 RETRYABLE_ERRORS。
-    if (first.ok === true || !isEmailReadOnly(action)) return first;
+    if (!isEmailReadOnly(action)) return first;
     const code = typeof first.error === "string" ? first.error : "";
     if (!RETRYABLE_ERRORS.has(code)) return first;
-    const backoffMs = opts.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
-    if (backoffMs > 0) await new Promise((resolve) => setTimeout(resolve, backoffMs));
-    return run(args);
+    const failures = (retryFailures.get(account) ?? 0) + 1;
+    retryFailures.set(account, failures);
+    const waitMs = retryDelayMs(failures, opts.retryBackoffMs === 0);
+    // 等待本身不能吃掉剩余预算；不够就如实失败，不为了重试把调用方的时间烧光。
+    if (waitMs > deadline - Date.now()) return first;
+    if (waitMs > 0) {
+      if (opts.retrySleep !== undefined) await opts.retrySleep(waitMs);
+      else await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return first;
+    const second = await run(remaining);
+    // 重试失败仍算这次调用的失败，但不额外再跳一档：退避档按调用次数递进，
+    // 3/10/30 才都走得到。成功一次清零，下次从 3 秒起。
+    if (second.ok === true) retryFailures.delete(account);
+    return second;
   };
 }
 
