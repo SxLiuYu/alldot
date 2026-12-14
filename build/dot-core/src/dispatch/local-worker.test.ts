@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createTask as createLedgerTask, migrate, recordSpend, setTaskState, type LedgerDb } from "../ledger/index.ts";
+import { createTask as createLedgerTask, listApprovals, migrate, recordSpend, setTaskState, type LedgerDb } from "../ledger/index.ts";
 import { beginStep, endStep, getArtifact, listMilestones, listSteps, putArtifact, updateMilestone } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { getTask } from "../ledger/records.ts";
@@ -27,10 +27,13 @@ import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
 import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, sentinelActionForCall, buildDelegateToolDecl, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
 import { settleTask } from "./settle.ts";
-import { type HandCode } from "../hands/hand.ts";
+import { type HandCode, DOT_HAND_TOOL_NAMES } from "../hands/hand.ts";
+import { IdentityTable } from "../hands/identity.ts";
+import { IDENTITY_TRACKED_TOOLS, registerIdentityHook } from "../hands/index.ts";
 import { type HandToolSpec } from "../hands/hand-tool.ts";
 import { EXEC_TOOL_DESCRIPTION, EXEC_TOOL_NAME, EXEC_TOOL_PARAMETERS, runExecHand } from "../hands/exec.ts";
 import { checkRootAllowed, workspaceGateRefusal } from "../hands/files.ts";
+import { createTodoRulesHand } from "../hands/todo-rules.ts";
 import { listTasks } from "../ledger/index.ts";
 
 test("sentinelActionForCall：从参数里取 action/op/method 给 Sentinel 分类", () => {
@@ -987,6 +990,130 @@ test("本机工人：waitForRun 查一个不存在的 runId → error，不抛",
     const result = await rt.waitForRun({ runId: "local-999-nope", timeoutMs: 100 });
     assert.equal(result.status, "error");
     assert.match(result.error ?? "", /没有这个本地 run/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("todo_rules：工具表派生、系统提示词按工具名注入、身份钩子认它", async () => {
+  const f = fixture();
+  try {
+    assert.ok(DOT_HAND_TOOL_NAMES.includes("todo_rules"));
+    assert.ok(IDENTITY_TRACKED_TOOLS.has("todo_rules"));
+    const table = new IdentityTable();
+    const handlers: Array<(event: unknown, ctx: unknown) => unknown> = [];
+    registerIdentityHook(
+      {
+        on: (_name: string, fn: (event: unknown, ctx: unknown) => unknown) => { handlers.push(fn); },
+      } as never,
+      table,
+    );
+    handlers[0]?.({ toolName: "todo_rules", toolCallId: "call-tr" }, { sessionKey: "task:t1" });
+    assert.equal(table.peek("call-tr")?.taskId, "t1");
+
+    const taskId = createTask(f.db.db, { intent: "记录一条长期待办口径" });
+    const task = getTask(f.db.db, taskId);
+    assert.ok(task);
+    const { systemPrompt } = await import("./local-worker.ts");
+    const withTool = systemPrompt(f.db.db, task, ["practice", "todo_rules"]);
+    assert.match(withTool, /用户在陈述长期口径/);
+    assert.match(withTool, /文件写进去之后才回「已记下」，没写进去不许说记下了/);
+    const withoutTool = systemPrompt(f.db.db, task, ["practice", "files"]);
+    assert.doesNotMatch(withoutTool, /用户在陈述长期口径/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("本机工人：todo_rules 的 task_id 被铺平进 params 后仍能出卡", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "记一条长期口径", state: "running" });
+    const hand = createTodoRulesHand(
+      { db: f.db.db, config: f.config },
+      { rulesPath: join(f.practiceRoot, "todo-rules.json") },
+    );
+    const spec = {
+      name: "todo_rules",
+      description: "待办口径",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" } } },
+      run: (req: never, overrides?: never) => hand.run(req, overrides),
+    };
+    const { complete } = scripted([
+      {
+        text: "",
+        toolCalls: [{
+          id: "c1",
+          name: "todo_rules",
+          arguments: JSON.stringify({
+            action: "update",
+            task_id: taskId,
+            params: { add: { alwaysRemindTopics: [{ keywords: ["keyword-a"] }] } },
+          }),
+        }],
+      },
+      { text: "已出卡", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [spec as never],
+      maxSteps: 4,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "记长期口径" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(listApprovals(f.db.db).length, 1, "params 里带 task_id 不该被当成多余补丁字段");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("explore 工具表不含 todo_rules（show 会被只读闸门 deny）", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派一个只读调研" });
+    const hand = createTodoRulesHand(
+      { db: f.db.db, config: f.config },
+      { rulesPath: join(f.practiceRoot, "todo-rules.json") },
+    );
+    const spec = {
+      name: "todo_rules",
+      description: "待办口径",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" } } },
+      run: (req: never, overrides?: never) => hand.run(req, overrides),
+    };
+    let childTools: string[] = [];
+    let parentTurns = 0;
+    const complete: ModelComplete = async ({ tools }) => {
+      const names = (tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+      if (names.includes("delegate")) {
+        parentTurns += 1;
+        if (parentTurns === 1) {
+          return {
+            text: "",
+            toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "只看文件", agent: "explore", background: true }) }],
+          };
+        }
+        return { text: "收工", toolCalls: [] };
+      }
+      childTools = names;
+      return { text: "只读结论", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      extraHands: [spec as never],
+      maxSteps: 4,
+      backgroundNotifyWaitMs: 800,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派只读调研" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(childTools.includes("todo_rules"), false, `explore 不该拿到 todo_rules：${childTools.join(" / ")}`);
   } finally {
     f.cleanup();
   }

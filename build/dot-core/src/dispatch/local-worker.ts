@@ -64,6 +64,7 @@ import {
 } from "../context/tool-search.ts";
 import { executeSkillbook, SKILLBOOK_TOOL_DEFINITION, SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
 import { runPracticeHand, type HandDeps, type HandOutcome } from "../hands/hand.ts";
+import { TODO_RULES_TOOL_NAME } from "../hands/todo-rules.ts";
 import { checkRootAllowed, workspaceGateRefusal } from "../hands/files.ts";
 import { judgeTier } from "../gate/judge.ts";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
@@ -892,6 +893,15 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
       "发出去的话不用 markdown 排版（加粗、标题、列表符号都不用，聊天里是纯文本）；" +
       "说完结果就收，结尾不加「需要我帮你…吗」这类客服式问句，除非任务本身要求给选项。",
     "6) 按任务挑对手，不要一律用 practice：",
+    ...(toolNames.includes("todo_rules")
+      ? [
+          "   · 用户在陈述长期口径（以后 / 每次都 / 长期：什么事要提醒、什么不用提醒、哪个群先忽略）→ todo_rules：" +
+            "先 show 看现状，再 update 提交改动（会出请示卡）。出卡后本轮就结束，不要重复调用；" +
+            "批准后系统会重排任务，届时直接重发同一次 update，不要再 show；" +
+            "文件写进去之后才回「已记下」，没写进去不许说记下了。" +
+            "一次性的、带具体日期的提醒不写口径。show 的内容只用于核对改动，不要复述到给用户的回话里。",
+        ]
+      : []),
     "   · 打开网页、搜索、看页面内容、点网页上的按钮、填表单、截图 → clean_browser（不需要登录）或 logged_browser（要你已经登录的网站）",
     "   · 点桌面上别的程序、往别的程序里打字、看窗口 → desktop",
     "   · 读微信消息、按名字找会话、发微信 → wechat（发消息会出请示卡）",
@@ -1146,8 +1156,12 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
    * 连 docs 的 files read 都做不了，探查代理名存实亡。读动作（files read /
    * rg / git status）是 1 档照常放行，写动作由包装判档拦下。
    */
-  const readOnlyDecls: unknown[] = [...toolDecls];
-  const readOnlyNames: string[] = [...toolNames];
+  // explore 只读代理里不给 todo_rules：makeExploreJudge 会把 show 也判 deny，
+  // 手里的 adjustVerdict 降不回来；按设计「explore 里不要用」直接从工具面摘掉。
+  const readOnlyDecls: unknown[] = toolDecls.filter(
+    (t) => (t as { function?: { name?: string } }).function?.name !== TODO_RULES_TOOL_NAME,
+  );
+  const readOnlyNames: string[] = toolNames.filter((name) => name !== TODO_RULES_TOOL_NAME);
   /**
    * 「换只手也没用」的硬失败：权限不够、被拒、要人接管、任务已经不在。
    * 遇到这些就别再试别的工具了 —— 2026-11-25 真机：飞书报没权限之后，

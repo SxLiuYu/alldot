@@ -138,7 +138,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余六只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "practice", "wechat", "wecom"],
+      ["clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "practice", "todo_rules", "wechat", "wecom"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);
@@ -147,7 +147,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     };
     assert.equal(optionalOf("practice"), false, "practice 要默认可见（以前就是 optional:false）");
     assert.equal(optionalOf("dot_recall"), false, "dot_recall 也要默认可见，否则模型看不到它");
-    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email"]) {
+    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "todo_rules"]) {
       assert.equal(optionalOf(name), true, `${name} 只给本机工人用，保持 optional`);
     }
     const practiceTool = h.tools.find((t) => t.name === "practice");
@@ -236,6 +236,38 @@ test("整条链路：身份钩子 → 工具 execute → 会计账 → 文件真
       { sessionKey: `task:${taskId}` },
     ) as { prependSystemContext?: string } | undefined;
     assert.ok(injected?.prependSystemContext?.includes(taskId));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("todo_rules show 读的就是 <dotDir>/todo-rules.json", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  try {
+    const practiceRoot = join(h.dir, "练习");
+    mkdirSync(practiceRoot, { recursive: true });
+    writeDotConfig(h, { practice: { root: practiceRoot } });
+    mkdirSync(h.dotDir, { recursive: true });
+    writeFileSync(
+      join(h.dotDir, "todo-rules.json"),
+      JSON.stringify({ ignoreConversations: [{ source: "wecom", nameContains: "example-group" }] }),
+      "utf8",
+    );
+
+    const handle = registerDotCore(h.api, { home: h.dir, dotDir: h.dotDir, heartbeatIntervalMs: 0 });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    const taskId = createTask(handle.db, { intent: "看待办口径", source: "test", declared: {} }).id;
+    const tool = h.tools.find((t) => t.name === "todo_rules");
+    assert.ok(tool);
+
+    hookFor(h, "before_tool_call").handler(
+      { toolName: "todo_rules", params: { action: "show" }, toolCallId: "call-tr" },
+      { sessionKey: `task:${taskId}`, agentId: "agent-1", runId: "run-1" },
+    );
+    const result = await tool.execute("call-tr", { action: "show" });
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.match(JSON.stringify(result.content), /example-group/);
   } finally {
     h.cleanup();
   }

@@ -35,6 +35,14 @@ export {
 } from "./hand.ts";
 
 export {
+  TODO_RULES_TOOL_NAME,
+  TODO_RULES_TOOL_DESCRIPTION,
+  TODO_RULES_TOOL_PARAMETERS,
+  createTodoRulesHand,
+  createTodoRulesTool,
+} from "./todo-rules.ts";
+
+export {
   PRACTICE_MAX_WRITE_BYTES,
   PRACTICE_MAX_LIST_ENTRIES,
   PracticeError,
@@ -238,7 +246,7 @@ import { PRACTICE_TOOL_NAME } from "./hand.ts";
  * 必须一一对上：漏一个，那只手就永远拿不到 taskId、一律 identity_missing。
  * 2026-11-25 评审补上 "files"（原先漏了，files 手在真会话里拿不到身份）。
  */
-const IDENTITY_TRACKED_TOOLS = new Set<string>([
+export const IDENTITY_TRACKED_TOOLS = new Set<string>([
   PRACTICE_TOOL_NAME,
   "files",
   "exec",
@@ -249,6 +257,7 @@ const IDENTITY_TRACKED_TOOLS = new Set<string>([
   "wecom",
   "feishu",
   "email",
+  "todo_rules",
   "dot_recall",
 ]);
 

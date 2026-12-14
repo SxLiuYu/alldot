@@ -68,6 +68,10 @@ import {
   createEmailHand,
   createWechatHand,
   createWecomHand,
+  createTodoRulesHand,
+  TODO_RULES_TOOL_NAME,
+  TODO_RULES_TOOL_DESCRIPTION,
+  TODO_RULES_TOOL_PARAMETERS,
   runFilesHand,
   runExecHand,
   resolveWecomPaths,
@@ -264,6 +268,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     keepPath: opts.keepPath,
   });
   const configFile = opts.configPath ?? configPathIn(paths.dotDir);
+  // 手和读取器共用同一个路径表达式，避免一边改了另一边还在读旧文件。
+  const todoRulesPath = join(dirname(configFile), "todo-rules.json");
   let config = opts.config ?? loadConfig(configFile, { missingOk: true });
   const pluginConfig = api.pluginConfig;
   if (opts.config === undefined && isPlainObject(pluginConfig) && Object.keys(pluginConfig).length > 0) {
@@ -556,6 +562,19 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     };
   });
 
+  addHand(TODO_RULES_TOOL_NAME, () => {
+    const hand = createTodoRulesHand(handDeps, {
+      // 与读取器 createPersonalTodoToolRunner 共用 todoRulesPath。
+      rulesPath: todoRulesPath,
+    });
+    return {
+      name: TODO_RULES_TOOL_NAME,
+      description: TODO_RULES_TOOL_DESCRIPTION,
+      parameters: TODO_RULES_TOOL_PARAMETERS,
+      run: (req, overrides) => hand.run(req, overrides),
+    };
+  });
+
   const governor = registerBuiltinHooks(api, { db, config, notify, logger: log });
   log("info", "已注册内置工具钩子（工人会话里每个工具都过闸门并记账；process/subagents 等直接拒）");
 
@@ -670,7 +689,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const todoRunner = createPersonalTodoToolRunner({
     db,
     // 生产路径：~/.allbot/dot/todo-rules.json（config.json 同级；测试改 configPath 时也跟着换目录）。
-    rulesPath: join(dirname(configFile), "todo-rules.json"),
+    // 与 todo_rules 手共用同一个变量（上面 todoRulesPath），一边改了另一边不会还在读旧路径。
+    rulesPath: todoRulesPath,
     email: () => listEmailMessages({ since: todoSinceDate(), limit: 50 }),
     wechat: () =>
       fetchWechatRecentMessages({

@@ -59,13 +59,14 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   practice: { read: true, write: true, exec: false },
   dot_recall: { read: true, write: false, exec: false },
   skillbook: { read: true, write: false, exec: false },
+  todo_rules: { read: true, write: true, exec: false },
 };
 
 // ── 动作分类映射 ──────────────────────────────────────────────────────────────
 
 const READ_ACTIONS = new Set([
   "read", "list", "glob", "grep", "search", "view", "screenshot", "status",
-  "get", "fetch", "download", "check", "query", "find", "inspect", "snapshot",
+  "get", "fetch", "download", "check", "query", "find", "inspect", "snapshot", "show",
   "dot_recall", "skillbook",
 ]);
 
@@ -74,7 +75,7 @@ const EXEC_TOOLS = new Set(["exec", "terminal", "shell", "command", "bash"]);
 const WRITE_ACTIONS = new Set([
   "write", "edit", "create", "mkdir", "copy", "move", "delete", "remove",
   "rename", "upload", "submit", "send", "post", "put", "patch", "fill",
-  "type", "click", "press", "key", "input", "install", "uninstall",
+  "type", "click", "press", "key", "input", "install", "uninstall", "update",
 ]);
 
 function classifyAction(tool: string, action?: string): "read" | "write" | "exec" {

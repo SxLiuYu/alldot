@@ -88,6 +88,7 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "feishu",
   "email",
   "exec",
+  "todo_rules",
 ]);
 /**
  * 返回给模型的正文上限（A.10：手的输出由我们的代码截短）。

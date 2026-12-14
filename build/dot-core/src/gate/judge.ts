@@ -654,6 +654,11 @@ export function judgeTier(input: GateInput): TierVerdict {
   // 1) 改 dot 自己的配置/账本/口闸文件：直接拒，连问都不问。只读放行（5.6 档 1）。
   //    这一条必须排在 git 之前：否则 git checkout --/restore/add <dot 配置> 会按
   //    「本地 git 操作」2 档放行，等于绕开对 dot 自己的保护。
+  // 刻意例外：hands/todo-rules.ts 要写 ~/.allbot/dot/todo-rules.json，但它给闸门的
+  // GateInput 只有 { tool: "todo_rules", action }：固定路径由手注入、参数里没有路径。
+  // update 永远出卡靠那只手的 adjustVerdict 把 allow/snapshot 抬成 ask；
+  // approvalPolicy=always 只关掉自动同意和规则 3，不能当成「强制出卡」的实现。
+  // 不要把补丁/路径透传进 args，也不要把 todo_rules 加进 DENY 来「修」这条。
   if (!readOnly && (DOT_SELF_PATH_RE.test(protectedPaths) || DOT_SELF_TEXT_RE.test(labels))) {
     return v(6, "dot_self", "改这套系统自己的配置、账本或口闸文件，直接拒且记账", "deny", "unknown");
   }

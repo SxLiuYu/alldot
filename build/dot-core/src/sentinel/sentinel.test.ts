@@ -51,6 +51,21 @@ test("sentinel：exec 只允许 exec 类", () => {
   }
 });
 
+test("sentinel：todo_rules show 读、update 写；未知服务仍拒", () => {
+  const f = fixture();
+  try {
+    const show = f.sentinel.check("todo_rules", "show");
+    assert.equal(show.allowed, true);
+    assert.equal(show.category, "read");
+    const update = f.sentinel.check("todo_rules", "update");
+    assert.equal(update.allowed, true);
+    assert.equal(update.category, "write");
+    assert.equal(f.sentinel.check("unknown_service", "read").allowed, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("sentinel：未知服务默认拒绝", () => {
   const f = fixture();
   try {
