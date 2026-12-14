@@ -4,8 +4,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createServer } from "node:net";
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, statSync, readFileSync, existsSync } from "node:fs";
+import { createServer, connect as netConnect } from "node:net";
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, statSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createEmailRunner } from "../dot-core/src/hands/email.ts";
@@ -177,10 +177,21 @@ class FakeImap {
     this.connectionLog.push(log);
     sock.setEncoding("latin1");
     const bootCtx = { phase: "command", command: "", connection: index, commandIndex: 0, fetchIndex: 0, seqs: [], responsesSent: 0 };
-    if (!this._hit("noWelcome", bootCtx)) sock.write(WELCOME);
     let buf = "";
     let closed = false;
     const delayedTimers = new Set();
+    const welcomeDelayMs = this._hit("welcomeDelayMs", bootCtx);
+    if (!this._hit("noWelcome", bootCtx)) {
+      if (typeof welcomeDelayMs === "number" && welcomeDelayMs > 0) {
+        const timer = setTimeout(() => {
+          delayedTimers.delete(timer);
+          if (!closed && !sock.destroyed) sock.write(WELCOME);
+        }, welcomeDelayMs);
+        delayedTimers.add(timer);
+      } else {
+        sock.write(WELCOME);
+      }
+    }
     let commandIndex = 0;
     let fetchIndex = 0;
     let responsesSent = 0;
@@ -340,9 +351,12 @@ class FakeImap {
             finishSingle(msg, seq, spec, tag);
             continue;
           }
-          this.events.push({ type: "fetchBatch", seqs });
-          const targetSeqs = multi && this.opts.shuffleResponses === true ? [...seqs].reverse() : seqs;
+          this.events.push({ type: "fetchBatch", seqs, connection: index });
+          const stallAt = this.opts.stallAfterResponses;
+          const isStalled = () => Number.isInteger(stallAt) && responsesSent >= stallAt;
+          const targetSeqs = isStalled() ? [] : (multi && this.opts.shuffleResponses === true ? [...seqs].reverse() : seqs);
           for (const s of targetSeqs) {
+            if (isStalled()) break;
             if (Array.isArray(this.opts.skipSeq) && this.opts.skipSeq.includes(s)) continue;
             const item = this.messages.find((x) => x.uid === s);
             if (!item) continue;
@@ -366,6 +380,10 @@ class FakeImap {
             const headerLit = Buffer.from(headerText, "utf8");
             reply(`${envelope}BODY[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {${headerLit.length}}`);
             sock.write(headerLit);
+            this.events.push({
+              type: "headerLiteral", uid: item.uid, length: headerLit.length,
+              containsPoison: /^\* [A-Z]+\s/m.test(headerText),
+            });
             const structure = item.bodystructure && !noStructure ? ` BODYSTRUCTURE ${item.bodystructure}` : "";
             reply(`${structure})`);
             this.events.push({ type: "fetchHeaders", uid: item.uid, structure: Boolean(item.bodystructure && !noStructure) });
@@ -377,7 +395,7 @@ class FakeImap {
               responsesSent += 1;
             }
           }
-          reply(`${tag} OK FETCH done`);
+          if (!isStalled()) reply(`${tag} OK FETCH done`);
         } else if (command === "CLOSE" || command === "LOGOUT") {
           if (this.opts.refuseClose === true) continue;
           if (command === "CLOSE") {
@@ -485,6 +503,72 @@ class FakeSmtp {
   }
 }
 
+// 本地假 HTTP CONNECT 代理：只记录 authority，不记录凭据；tunnel 模式转发到指定本地端口。
+class FakeProxy {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.connections = 0;
+    this.authorities = [];
+    this.sockets = new Set();
+    this.server = createServer((sock) => this._onConnection(sock));
+  }
+
+  listen() {
+    return new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(0, "127.0.0.1", () => {
+        this.server.off("error", reject);
+        resolve(this.server.address().port);
+      });
+    });
+  }
+
+  close() {
+    for (const sock of this.sockets) sock.destroy();
+    this.sockets.clear();
+    return new Promise((resolve) => this.server.close(resolve));
+  }
+
+  _onConnection(sock) {
+    this.connections += 1;
+    this.sockets.add(sock);
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      sock.off("data", onData);
+      const requestLine = buf.slice(0, end).toString("latin1").split(CRLF)[0];
+      const match = /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/i.exec(requestLine);
+      const authority = match ? match[1] : "(bad-request)";
+      this.authorities.push(authority);
+      const rest = buf.slice(end + 4);
+      const mode = typeof this.opts.mode === "function" ? this.opts.mode(authority) : (this.opts.mode || "tunnel");
+      if (mode === "stall") return;
+      if (mode === "drop") { sock.destroy(); return; }
+      if (mode === "refuse") {
+        sock.write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      sock.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      const targetPort = Number(this.opts.targetPort ?? /:(\d+)$/.exec(authority)?.[1]);
+      if (!Number.isInteger(targetPort) || targetPort <= 0) { sock.destroy(); return; }
+      const upstream = netConnect({ host: "127.0.0.1", port: targetPort });
+      this.sockets.add(upstream);
+      upstream.on("connect", () => {
+        if (rest.length) upstream.write(rest);
+        sock.pipe(upstream);
+        upstream.pipe(sock);
+      });
+      upstream.on("error", () => sock.destroy());
+      sock.on("error", () => upstream.destroy());
+    };
+    sock.on("data", onData);
+    sock.on("error", () => {});
+    sock.on("close", () => this.sockets.delete(sock));
+  }
+}
+
 async function withHarness(fn, messages = defaultMessages(), opts = {}) {
   const tmp = mkdtempSync(join(tmpdir(), "dot-email-test-"));
   const home = join(tmp, "home");
@@ -493,6 +577,10 @@ async function withHarness(fn, messages = defaultMessages(), opts = {}) {
   // email 包；把 helper 复制到干净目录并用 -I 隔离运行，避免这个环境陷阱。
   const helperCopy = join(tmp, "email-helper.py");
   copyFileSync(HELPER, helperCopy);
+  // C3 的一次性标记目录隔离到本次临时目录；Node runner 的 spawn 继承 process.env。
+  const previousStateDir = process.env.ALLDOT_EMAIL_RETRY_STATE_DIR;
+  const stateDir = join(tmp, "retry-state");
+  process.env.ALLDOT_EMAIL_RETRY_STATE_DIR = stateDir;
   let imap;
   let smtp;
   try {
@@ -506,6 +594,8 @@ async function withHarness(fn, messages = defaultMessages(), opts = {}) {
         host: "127.0.0.1", port: imapPort, ssl: false,
         user: "test@example.com", password: "fake-password",
         folder: "INBOX", timeout: 5,
+        // 测试一律关掉代理，绝不连真实的 7890；C2 专用用例显式指向本地 FakeProxy。
+        proxy: false,
       },
       smtp: {
         host: "127.0.0.1", port: smtpPort, ssl: false,
@@ -514,10 +604,12 @@ async function withHarness(fn, messages = defaultMessages(), opts = {}) {
       },
     };
     writeFileSync(config, JSON.stringify(cfgObj), { mode: 0o600 });
-    await fn({ config, configObj: cfgObj, home, helperCopy, imap, imapPort, smtp, smtpPort, tmp });
+    await fn({ config, configObj: cfgObj, home, helperCopy, imap, imapPort, smtp, smtpPort, tmp, stateDir });
   } finally {
     if (imap) await imap.close();
     if (smtp) await smtp.close();
+    if (previousStateDir === undefined) delete process.env.ALLDOT_EMAIL_RETRY_STATE_DIR;
+    else process.env.ALLDOT_EMAIL_RETRY_STATE_DIR = previousStateDir;
     rmSync(tmp, { recursive: true, force: true });
   }
 }
@@ -536,6 +628,7 @@ function runHelperWith(helper, config, home, { args = [], env = {}, killAfterMs 
         PYTHONPATH: "",
         // 登录间隔是给亿邮防限流的；假 IMAP 不限流，测试里关掉免得每次登录白等 3 秒。
         ALLDOT_EMAIL_MIN_LOGIN_GAP: "0",
+        ALLDOT_EMAIL_RETRY_STATE_DIR: process.env.ALLDOT_EMAIL_RETRY_STATE_DIR ?? "",
         ...env,
       },
     });
@@ -575,9 +668,9 @@ async function runHelper(helper, config, home, ...args) {
 }
 
 // 直接加载 helper 模块，检查 list 路径只读头、不解码附件 payload。
-function runPythonCheck(helper, script) {
+function runPythonCheck(helper, script, extraArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn("python", ["-I", "-X", "utf8", "-c", script, helper], {
+    const child = spawn("python", ["-I", "-X", "utf8", "-c", script, helper, ...extraArgs], {
       env: { ...process.env, PYTHONPATH: "" },
     });
     let stdout = "";
@@ -774,7 +867,7 @@ test("异常统一返回 JSON（不泄露异常文本/密码）", async () => {
     // 指向一个没人监听的端口：连接失败也必须是 JSON，不能抛栈。
     const broken = join(dirname(config), "email-broken.json");
     writeFileSync(broken, JSON.stringify({
-      imap: { host: "127.0.0.1", port: 1, ssl: false, user: "u", password: "fake-password", folder: "INBOX", timeout: 2 },
+      imap: { host: "127.0.0.1", port: 1, ssl: false, user: "u", password: "fake-password", folder: "INBOX", timeout: 2, proxy: false },
     }));
     const failed = await runHelper(helperCopy, broken, home, "list");
     assert.equal(failed.ok, false);
@@ -1219,9 +1312,12 @@ test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；�
   });
 });
 
-test("M1：163 的 ID 命令仍在 LOGIN 之后、SELECT 之前，构造客户端不触网", async () => {
+test("M1：163 的 ID 命令仍在 LOGIN 之后、SELECT 之前，构造客户端不触网、不连代理", async () => {
   await withHarness(async ({ helperCopy }) => {
-    const script = `
+    const proxy = new FakeProxy({ mode: "tunnel" });
+    const proxyPort = await proxy.listen();
+    try {
+      const script = `
 import importlib.util, sys, json
 spec = importlib.util.spec_from_file_location("h", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
@@ -1250,15 +1346,19 @@ class Args:
     since = None
     before = None
 try:
-    out = m.cmd_list(Args(), "a@example.com", {"imap": {"host": "imap.163.com", "user": "u", "password": "p"}}, "a@example.com")
+    out = m.cmd_list(Args(), "a@example.com", {"imap": {"host": "imap.163.com", "user": "u", "password": "p", "proxy": "http://127.0.0.1:${proxyPort}"}}, "a@example.com")
 except m.EmailError as exc:
     out = {"error": exc.code}
 print(json.dumps({"calls": calls, "error": out.get("error")}))
 `;
-    const raw = await runPythonCheck(helperCopy, script);
+    const raw = await runPythonCheck(helperCopy, script, [String(proxyPort)]);
     const parsed = JSON.parse(raw);
     assert.deepEqual(parsed.calls.slice(0, 3), ["CTOR", "LOGIN", "ID:ID"]);
     assert.deepEqual(parsed.calls.slice(0, 4), ["CTOR", "LOGIN", "ID:ID", "SELECT"]);
+    assert.equal(proxy.connections, 0, "直连构造成功时不应触发代理");
+    } finally {
+      await proxy.close();
+    }
   });
 });
 
@@ -1543,4 +1643,882 @@ test("补测：整批 FETCH 回 BAD 时逐封回退，最终 imap_fetch_all_fail
     assert.match(out.message, /一封都没取到/);
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
   }, defaultMessages(), { fetchResponse: "BAD" });
+});
+
+// ── C1：逐地址共享预算建连（离线假 socket/select/时钟，不触网） ────────────────
+// 假时钟只在真正等待（timeout/slow_writable）时推进；断言「各次等待之和」而非墙钟。
+function c1StubScript(opts = {}) {
+  const {
+    addressCount = 3, rcList = [], soErrors = [], selectModes = [], budgetMs = null,
+    failCreateAt = -1, proxyPort = null, tlsHost = null, timeoutSec = 5,
+  } = opts;
+  return [
+    "import importlib.util, sys, json, socket, errno",
+    "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+    "fake_now = [1000.0]",
+    "m.time.monotonic = lambda: fake_now[0]",
+    `infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 993)) for _ in range(${addressCount})]`,
+    "m.socket.getaddrinfo = lambda *a, **kw: infos",
+    "made = []; attempts = []; waits = []; wrapped = []",
+    `rcList = ${JSON.stringify(rcList)}; soErrors = ${JSON.stringify(soErrors)}; selectModes = ${JSON.stringify(selectModes)}`,
+    "class FakeSock:",
+    "    def __init__(self, af, st, pr):",
+    "        self.i = len(made); made.append(self)",
+    "        raw = rcList[self.i] if self.i < len(rcList) else 0",
+    "        self.rc = errno.EINPROGRESS if raw == 'progr' else (errno.ECONNREFUSED if raw == 'refused' else raw)",
+    "        rawso = soErrors[self.i] if self.i < len(soErrors) else 0",
+    "        self.so = errno.ECONNREFUSED if rawso == 'refused' else (10060 if rawso == 'timeout' else rawso)",
+    "    def setblocking(self, flag): pass",
+    "    def connect_ex(self, sa): return self.rc",
+    "    def settimeout(self, t): self.last_timeout = t",
+    "    def getsockopt(self, level, opt): return self.so",
+    "    def close(self): pass",
+    "    def fileno(self): return 100 + self.i",
+    `failAt = ${failCreateAt}`,
+    "def fake_socket(af, st, pr):",
+    "    i = len(attempts); attempts.append(i)",
+    "    if i == failAt: raise OSError(errno.ECONNREFUSED, 'refused')",
+    "    return FakeSock(af, st, pr)",
+    "m.socket.socket = fake_socket",
+    "def fake_select(r, w, x, t):",
+    "    waits.append(t)",
+    "    i = len(waits) - 1",
+    "    mode = selectModes[i] if i < len(selectModes) else 'timeout'",
+    // 假时钟比请求的等待多走 1ms，避开 1.0-0.8-0.2 的浮点残差（真实机器也有调度开销）。
+    "    fake_now[0] = round(fake_now[0] + (t + 0.001 if mode in ('timeout', 'slow_writable', 'slow_except') else 0.01), 6)",
+    "    if mode in ('writable', 'slow_writable'): return [], w, []",
+    "    if mode in ('except', 'slow_except'): return [], [], x",
+    "    return [], [], []",
+    "m.select.select = fake_select",
+    `proxy = ("127.0.0.1", ${proxyPort}) if ${proxyPort !== null ? "True" : "False"} else None`,
+    `deadline = m._Deadline(${budgetMs}) if ${budgetMs !== null ? "True" : "False"} else None`,
+    `use_tls = ${tlsHost !== null ? "True" : "False"}`,
+    "ctx = type('C', (), {'wrap_socket': lambda self, s, server_hostname=None: (wrapped.append(server_hostname), s)[1]})()",
+    "client = type('K', (), {'ssl_context': ctx})()",
+    "control = m._ConnectControl('imap.example.com', 993, " + String(timeoutSec) + ", use_tls, deadline, proxy)",
+    "control.route = 'direct'",
+    "err = None",
+    "try:",
+    "    control.create_socket(client)",
+    "except BaseException as exc:",
+    "    err = type(exc).__name__",
+    "print(json.dumps({'waits': waits, 'made': len(made), 'err': err, 'sum': sum(waits),",
+    "                  'usable': round(deadline.usable(), 3) if deadline else None, 'wrapped': wrapped}))",
+  ].join("\n");
+}
+
+test("C1 离线：三个地址都超时时，在剩余预算内自己返回，等待之和不超预算", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 3, rcList: ["progr", "progr", "progr"], selectModes: ["timeout", "timeout", "timeout"], budgetMs: 1000,
+    })));
+    assert.equal(r.made, 1, `预算用完就不再开始下一个地址：${JSON.stringify(r)}`);
+    assert.ok(r.sum <= 1.0 + 1e-6, `等待之和 ${r.sum} 不得超过 1000ms 预算`);
+    assert.ok(r.err === "TimeoutError" || r.err === "timeout", `报连接超时：${r.err}`);
+  });
+});
+
+test("C1 离线：第一个地址被拒后用更小的剩余，不再用满配置超时", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 3, rcList: ["progr", "progr", "progr"], soErrors: ["refused", 0, 0],
+      selectModes: ["slow_except", "timeout", "timeout"], budgetMs: 4000, timeoutSec: 2,
+    })));
+    assert.equal(r.made, 2, "第二个地址确实被尝试");
+    assert.ok(r.waits[1] < r.waits[0], `第二个等待应更小：${JSON.stringify(r.waits)}`);
+    assert.ok(r.waits[1] < 5, "不能用配置里的 5 秒");
+    assert.ok(r.sum <= 4.0 + 1e-6, `各次等待之和 ${r.sum} 应受总预算约束`);
+  });
+});
+
+test("C1 离线：最后一个地址的错误作为直连主错误；同步硬错误不进 select", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const mixed = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 2, rcList: ["progr", "progr"], soErrors: ["refused", "timeout"],
+      selectModes: ["except", "timeout"], budgetMs: 2000,
+    })));
+    assert.equal(mixed.err, "TimeoutError", "最后一个地址超时，主错误按它归类");
+    const sync = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 2, rcList: ["refused", 0], budgetMs: 2000,
+    })));
+    assert.equal(sync.waits.length, 0, "connect_ex 同步返回硬错误时白等是不允许的");
+    assert.equal(sync.made, 2, "该地址失败后继续下一个");
+  });
+});
+
+test("C1 离线：socket 创建失败只跳过该地址，后面的地址仍被尝试", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 3, rcList: ["progr", "progr"], selectModes: ["timeout", "timeout"],
+      budgetMs: 3000, failCreateAt: 0, timeoutSec: 1,
+    })));
+    assert.ok(r.made >= 2, `第一个地址创建失败后后面的地址仍被尝试：${JSON.stringify(r)}`);
+    assert.ok(r.waits.length >= 1 && r.sum <= 3.0 + 1e-6);
+  });
+});
+
+test("C1 离线：代理开启时直连只用约 2/3 预算，代理仍有剩余可用", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 2, rcList: ["progr", "progr"], selectModes: ["timeout", "timeout"],
+      budgetMs: 3000, proxyPort: 9,
+    })));
+    assert.equal(r.made, 1);
+    assert.ok(r.waits[0] <= (3000 / 1000 - 0.2) * (2 / 3) + 1e-6, `直连等待 ${r.waits[0]} 应受 2/3 份额约束`);
+    assert.ok(r.usable > 0, `直连失败后代理仍应有剩余：${r.usable}`);
+  });
+});
+
+test("C1 离线：直连在 2/3 份额之后才成功会被主动放弃（AC7 边界钉死）", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 1, rcList: ["progr"], soErrors: [0], selectModes: ["slow_writable"],
+      budgetMs: 2000, proxyPort: 9,
+    })));
+    assert.equal(r.err, "TimeoutError", "超过直连份额后即使 TCP 可达也按连接超时放弃");
+  });
+});
+
+test("C1 离线：无预算直连仍走 create_connection，不建总 Deadline", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "calls = []",
+      "m.socket.create_connection = lambda addr, t: (calls.append([list(addr), t]), object())[1]",
+      "c = m._ConnectControl('imap.example.com', 993, 5, False, None, None)",
+      "c.route = 'direct'",
+      "s = c.create_socket(None)",
+      "print(json.dumps({'calls': calls}))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.deepEqual(r.calls, [[["imap.example.com", 993], 5]]);
+  });
+});
+
+test("C1 离线：TLS 在隧道/直连上都用 IMAP host 做 SNI，不引入 insecure 开关", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const r = JSON.parse(await runPythonCheck(helperCopy, c1StubScript({
+      addressCount: 1, rcList: [0], budgetMs: 2000, tlsHost: "imap.example.com",
+    })));
+    assert.deepEqual(r.wrapped, ["imap.example.com"]);
+    assert.equal(r.err, null);
+  });
+});
+
+test("C1 墙钟：noWelcome 在预算内自己返回；欢迎行延迟+CAPABILITY 沉默也按时返回", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const started = Date.now();
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    const elapsed = Date.now() - started;
+    assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
+    assert.ok(elapsed < 1700, `noWelcome 墙钟 ${elapsed}ms 应低于 1000+700`);
+  }, defaultMessages(), { noWelcome: true });
+
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const started = Date.now();
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "2000", "list"] });
+    const elapsed = Date.now() - started;
+    assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
+    assert.ok(elapsed < 2700, `欢迎行+CAPABILITY 墙钟 ${elapsed}ms 应低于 2000+700`);
+  }, defaultMessages(), { welcomeDelayMs: 1200, stallOn: (c) => c.command === "CAPABILITY" });
+});
+
+// ── C2：HTTP CONNECT 代理回退 ────────────────────────────────────────────────
+test("C2 离线：账号 > 顶层 > 默认，false 关闭，坏形态在触网前 bad_config 且不回显 URL", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "def r(sec, top=m._UNSET):",
+      "    try: return {'ok': m._resolve_imap_proxy(sec, top)}",
+      "    except m.EmailError as e: return {'err': e.code, 'msg': e.args[0]}",
+      "cases = [r({}), r({}, 'http://top.example:1234'),",
+      "         r({'proxy': 'http://acc.example'}, 'http://top.example'),",
+      "         r({'proxy': False}, 'http://top.example'),",
+      "         r({'proxy': 'http://host'}),",
+      "         r({'proxy': 'socks5://secret-host'}), r({'proxy': ''}),",
+      "         r({'proxy': 'http://u:p@secret-host'}), r({'proxy': 'http://h:70000'}),",
+      "         r({'proxy': 'http://h\\r\\nX'}), r({'proxy': 1})]",
+      "print(json.dumps(cases))",
+    ].join("\n");
+    const cases = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.deepEqual(cases[0].ok, ["127.0.0.1", 7890]);
+    assert.deepEqual(cases[1].ok, ["top.example", 1234]);
+    assert.deepEqual(cases[2].ok, ["acc.example", 80]);
+    assert.equal(cases[3].ok, null);
+    assert.deepEqual(cases[4].ok, ["host", 80]);
+    for (const item of cases.slice(5)) {
+      assert.equal(item.err, "bad_config", JSON.stringify(item));
+      assert.doesNotMatch(item.msg, /secret-host|u:p|70000/, "配置错误不回显 URL");
+    }
+  });
+});
+
+test("C2：账号 imap.proxy 写错不挡 send（解析只在 list/read）", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy, smtp }) => {
+    configObj.imap.proxy = "socks5://secret-host";
+    writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+    const sent = await runHelper(helperCopy, config, home, "send",
+      "--to", "friend@example.com", "--subject", "ok", "--body", "ok");
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    assert.equal(sent.sent, true);
+    assert.ok(smtp.events.some((e) => e.type === "DATA"));
+    assert.doesNotMatch(JSON.stringify(sent), /secret-host|bad_config/);
+  });
+});
+
+test("C2：直连欢迎行超时后经本地 FakeProxy 登录并取信，成功输出不加代理字段", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy, imapPort }) => {
+    const target = new FakeImap();
+    const targetPort = await target.listen();
+    const proxy = new FakeProxy({ mode: "tunnel", targetPort });
+    const proxyPort = await proxy.listen();
+    try {
+      configObj.imap.timeout = 1;
+      configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+      writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+      const { out, stderr } = await runHelperWith(helperCopy, config, home, {
+        args: ["--budget-ms", "5000", "list"], killAfterMs: 20_000,
+      });
+      assert.equal(out.ok, true, JSON.stringify(out));
+      assert.equal(out.count, 3);
+      assert.equal(proxy.connections, 1, "只走一次代理");
+      assert.deepEqual(proxy.authorities, [`127.0.0.1:${imapPort}`], "CONNECT 目标是配置里的 IMAP 地址");
+      assert.match(stderr, /"info": "imap_connection_route"[\s\S]*"route": "proxy"/);
+      assert.equal(Object.hasOwn(out, "proxy_attempted"), false, "成功 JSON 不加代理字段");
+      assert.equal(Object.hasOwn(out, "last_connection_route"), false);
+      assert.doesNotMatch(JSON.stringify(out) + stderr, /fake-password|secret/);
+      assert.equal(imapPort > 0, true);
+    } finally {
+      await proxy.close();
+      await target.close();
+    }
+  }, defaultMessages(), { noWelcome: true });
+});
+
+test("C2：LOGIN 被拒不走代理，带直连路由字段且不回显服务器原文", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    const proxy = new FakeProxy({ mode: "tunnel" });
+    const proxyPort = await proxy.listen();
+    try {
+      configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+      writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+      const { out } = await runHelperWith(helperCopy, config, home, {
+        args: ["--budget-ms", "1000", "list"],
+      });
+      assertCtx(out, "imap_connect_failed", "登录", "服务器拒绝", "list");
+      assert.equal(out.last_connection_route, "direct");
+      assert.equal(out.proxy_attempted, false);
+      assert.equal(proxy.connections, 0, "登录拒绝不换路");
+      assert.doesNotMatch(JSON.stringify(out), /fake-password/);
+    } finally {
+      await proxy.close();
+    }
+  }, defaultMessages(), { loginResponse: { status: "NO", text: "fake-password rejected" } });
+});
+
+test("C2（B1）：直连超时后经代理登录被拒，报错写明最后走代理，不再换路", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy, imap, imapPort }) => {
+    // 代理后面的目标服务器登录回 NO：构造经代理成功，失败发生在 LOGIN。
+    const target = new FakeImap(defaultMessages(), {
+      loginResponse: { status: "NO", text: "fake-password rejected" },
+    });
+    const targetPort = await target.listen();
+    const proxy = new FakeProxy({ mode: "tunnel", targetPort });
+    const proxyPort = await proxy.listen();
+    try {
+      configObj.imap.timeout = 1;
+      configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+      writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+      const { out, stderr } = await runHelperWith(helperCopy, config, home, {
+        args: ["--budget-ms", "3000", "list"], killAfterMs: 20_000,
+      });
+      assertCtx(out, "imap_connect_failed", "登录", "服务器拒绝", "list");
+      assert.equal(out.proxy_attempted, true, "这次确实走过代理");
+      assert.equal(out.last_connection_route, "proxy");
+      assert.match(out.message, /最后使用的连接方式：代理。/);
+      assert.doesNotMatch(out.message, /代理未能建立可用连接/, "代理已连上，只是登录被拒");
+      assert.match(stderr, /"info": "imap_connection_route"[\s\S]*"route": "proxy"/);
+      assert.equal(proxy.connections, 1, "代理只被尝试一次，登录失败不再换路");
+      assert.deepEqual(proxy.authorities, [`127.0.0.1:${imapPort}`], "CONNECT 目标是配置里的 IMAP 地址");
+      assert.equal(target.acceptedConnections, 1, "代理后只构造并登录一次");
+      assert.equal(imap.acceptedConnections, 1, "直连只尝试一次，没有第三次连接");
+      assert.doesNotMatch(JSON.stringify(out) + stderr, /fake-password/);
+    } finally {
+      await proxy.close();
+      await target.close();
+    }
+  }, defaultMessages(), { noWelcome: true });
+});
+
+test("C2：取信卡住只走 C3，失败 JSON 不带路由字段，代理零连接", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    const proxy = new FakeProxy({ mode: "tunnel" });
+    const proxyPort = await proxy.listen();
+    try {
+      configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+      writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+      const { out } = await runHelperWith(helperCopy, config, home, {
+        args: ["--budget-ms", "1000", "list"],
+      });
+      assert.equal(out.error, "imap_timeout");
+      assert.equal(out.step, "取信");
+      assert.equal(Object.hasOwn(out, "proxy_attempted"), false, "取信失败不带路由字段（F3）");
+      assert.equal(Object.hasOwn(out, "last_connection_route"), false);
+      assert.equal(proxy.connections, 0);
+    } finally {
+      await proxy.close();
+    }
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+});
+
+test("C2：代理拒绝/沉默时保留直连主错误，记最后路由，不拖长时间也不回显响应原文", async () => {
+  for (const mode of ["refuse", "stall", "drop"]) {
+    await withHarness(async ({ config, configObj, home, helperCopy }) => {
+      const proxy = new FakeProxy({ mode });
+      const proxyPort = await proxy.listen();
+      try {
+        configObj.imap.timeout = 1;
+        configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+        writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+        const started = Date.now();
+        const { out, stderr } = await runHelperWith(helperCopy, config, home, {
+          args: ["--budget-ms", "3000", "list"], killAfterMs: 20_000,
+        });
+        const elapsed = Date.now() - started;
+        assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
+        assert.equal(out.proxy_attempted, true);
+        assert.equal(out.last_connection_route, "proxy");
+        assert.match(out.message, /代理未能建立可用连接/);
+        assert.ok(elapsed < 3700, `${mode} 墙钟 ${elapsed}ms 应在预算+余量内`);
+        assert.equal(proxy.connections, 1);
+        assert.doesNotMatch(JSON.stringify(out) + stderr, /407|secret-host|fake-password|127\.0\.0\.1/);
+      } finally {
+        await proxy.close();
+      }
+    }, defaultMessages(), { noWelcome: true });
+  }
+});
+
+test("C2：无预算同样尝试代理，失败最多多一个配置超时（可判定上界）", async () => {
+  let directElapsedMs = 0;
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    configObj.imap.timeout = 1;
+    configObj.imap.proxy = false;
+    writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+    const started = Date.now();
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+    directElapsedMs = Date.now() - started;
+    assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
+    assert.equal(out.proxy_attempted, false);
+    assert.ok(directElapsedMs < 1700, `直连对照 ${directElapsedMs}ms`);
+  }, defaultMessages(), { noWelcome: true });
+
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    const proxy = new FakeProxy({ mode: "stall" });
+    const proxyPort = await proxy.listen();
+    try {
+      configObj.imap.timeout = 1;
+      configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
+      writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+      const started = Date.now();
+      const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+      const proxyElapsedMs = Date.now() - started;
+      assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
+      assert.equal(out.proxy_attempted, true, "r1-B1：无预算也要记代理尝试过");
+      assert.equal(out.last_connection_route, "proxy");
+      assert.ok(proxyElapsedMs < directElapsedMs + 1000 + 700,
+        `代理耗时 ${proxyElapsedMs}ms 对照直连 ${directElapsedMs}ms 超出上界`);
+      assert.equal(proxy.connections, 1);
+      assert.doesNotMatch(JSON.stringify(out), /fake-password|127\.0\.0\.1/);
+    } finally {
+      await proxy.close();
+    }
+  }, defaultMessages(), { noWelcome: true });
+});
+
+test("C2 离线：authority 含 CR/LF 不发 CONNECT；guard/预检失败不带路由字段", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json, socket, errno",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "sent = []",
+      "m.socket.getaddrinfo = lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 1))]",
+      "class S:",
+      "    def setblocking(self, f): pass",
+      "    def connect_ex(self, sa): return 0",
+      "    def settimeout(self, t): pass",
+      "    def recv(self, n): return b''",
+      "    def sendall(self, data): sent.append(data)",
+      "    def close(self): pass",
+      "    def fileno(self): return 1",
+      "m.socket.socket = lambda *a, **kw: S()",
+      "c = m._ConnectControl('imap.example.com\\r\\nX', 993, 1, False, None, ('127.0.0.1', 1))",
+      "c.route = 'proxy'",
+      "err = None",
+      "try: c.create_socket(None)",
+      "except BaseException as e: err = type(e).__name__",
+      "m._set_ctx('list', 'a', {'label': 'L', 'address': 'a@x', 'imap': {'user': 'u'}}, 'a')",
+      "pre = m._ctx_fields('连接', '超过内层时限')",
+      "m._ROUTE = None",
+      "try: m._err_ctx('imap_busy', '别的操作占着', '连接')",
+      "except m.EmailError as e: busy = e.fields",
+      "print(json.dumps({'sent': sent, 'err': err, 'pre': pre, 'busy': busy}))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.deepEqual(r.sent, [], "authority 非法时不发 CONNECT");
+    assert.equal(r.err, "OSError");
+    for (const fields of [r.pre, r.busy]) {
+      assert.equal(Object.hasOwn(fields, "proxy_attempted"), false);
+      assert.equal(Object.hasOwn(fields, "last_connection_route"), false);
+    }
+  });
+});
+
+test("C2 离线：TLS over CONNECT 的 SNI 用 IMAP host，不用代理 host", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json, socket",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "wrapped = []",
+      "m.socket.getaddrinfo = lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 1))]",
+      "class S:",
+      "    def setblocking(self, f): pass",
+      "    def connect_ex(self, sa): return 0",
+      "    def settimeout(self, t): pass",
+      "    def close(self): pass",
+      "    def fileno(self): return 1",
+      "m.socket.socket = lambda *a, **kw: S()",
+      "c = m._ConnectControl('imap.example.com', 993, 1, True, None, ('127.0.0.1', 1))",
+      "c.route = 'proxy'",
+      "c._proxy_tunnel = lambda s: s",
+      "class C:",
+      "    ssl_context = type('X', (), {'wrap_socket': lambda self, s, server_hostname=None: (wrapped.append(server_hostname), s)[1]})()",
+      "c.create_socket(C())",
+      "print(json.dumps({'wrapped': wrapped}))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.deepEqual(r.wrapped, ["imap.example.com"]);
+  });
+});
+
+// ── C3：卡住留线索，整批卡住后下一次改逐封 ──────────────────────────────────
+test("C3：整批完全沉默报出步骤/模式/最后响应类型，不给半份清单，标记已武装", async () => {
+  await withHarness(async ({ config, home, helperCopy, stateDir }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+    assert.equal(out.fetch_mode, "batch");
+    assert.equal(out.fetch_issued, true);
+    assert.equal(out.last_response_type, "NONE");
+    assert.equal(out.fetch_responses_seen, 0);
+    assert.equal(out.retry_fallback_armed, true);
+    assert.equal(Object.hasOwn(out, "messages"), false, "不能回半份清单");
+    assert.ok(existsSync(stateDir) && readdirSync(stateDir).some((f) => f.startsWith("alldot-email-retry-")));
+    assert.doesNotMatch(JSON.stringify(out), /fake-password|已读邮件|伪造头邮件/);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+});
+
+test("C3：整批回一封后卡住，只记类型与条数；标记内容无凭据与邮件内容", async () => {
+  await withHarness(async ({ config, home, helperCopy, stateDir }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+    assert.equal(out.fetch_mode, "batch");
+    assert.equal(out.last_response_type, "FETCH");
+    assert.equal(out.fetch_responses_seen, 1);
+    assert.match(out.message, /取信方式：整批/);
+    assert.match(out.message, /已安排下一次重试改用逐封取/);
+    const name = readdirSync(stateDir).find((f) => f.startsWith("alldot-email-retry-"));
+    assert.ok(name, "写了一次性标记");
+    const raw = readFileSync(join(stateDir, name), "utf8");
+    const marker = JSON.parse(raw);
+    assert.deepEqual(Object.keys(marker).sort(),
+      ["created", "expires", "fetch_mode", "first_error_code", "first_response_type", "v"].sort());
+    assert.doesNotMatch(raw, /fake-password|伪造头邮件|已读邮件|test@example\.com/);
+    assert.doesNotMatch(JSON.stringify(out), /伪造头邮件|未读邮件|已读邮件/);
+  }, defaultMessages(), { stallAfterResponses: 1 });
+});
+
+test("C3：头 literal 的毒行流经 read(size) 也不改变最后响应类型（socket 级）", async () => {
+  const messages = defaultMessages().map((m, i) => i === 2
+    ? { ...m, raw: m.raw.replace("Content-Type: text/plain; charset=utf-8", "Content-Type: text/plain; charset=utf-8\r\n* BYE fake-response") }
+    : m);
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(out.last_response_type, "FETCH", "毒行在 literal 里不能覆盖 FETCH");
+    assert.equal(out.fetch_responses_seen, 1);
+    const literal = imap.events.find((e) => e.type === "headerLiteral" && e.uid === 3);
+    assert.equal(literal?.containsPoison, true, "毒行确实写进了头 literal，流经了 read(size)");
+    assert.doesNotMatch(JSON.stringify(out), /fake-response/);
+  }, messages, { stallAfterResponses: 1 });
+});
+
+test("C3 离线：read(size) 的毒字节不参与提取，正向对照能记到真 BYE", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "ctl = m._ConnectControl('h', 993, 1, False, None, None)",
+      "class Base:",
+      "    def __init__(self, lines, poison): self.lines = list(lines); self.poison = poison; self.tagpre = 'A'",
+      "    def readline(self): return self.lines.pop(0)",
+      "    def read(self, size): return self.poison",
+      "    def send(self, data): return len(data)",
+      "C = type('C', (m._ConnectMixin, Base), {'_control': ctl})",
+      "m._fetch_trace_begin('batch'); m._DIAG['fetch_issued'] = True",
+      "c = C([b'* 3 FETCH (UID 3 FLAGS ()) BODY[HEADER.FIELDS (SUBJECT)] {21}\\r\\n', b' BODYSTRUCTURE text)\\r\\n'], b'* BYE fake-response\\r\\n')",
+      "c.readline(); c.read(21); c.readline()",
+      "poisoned = dict(m._DIAG)",
+      "m._fetch_trace_begin('batch'); m._DIAG['fetch_issued'] = True",
+      "d = C([b'* BYE fake-response\\r\\n'], b'')",
+      "d.readline()",
+      "print(json.dumps({'poisoned': poisoned, 'positive': m._DIAG}))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.equal(r.poisoned.last_response_type, "FETCH");
+    assert.equal(r.poisoned.fetch_responses_seen, 1);
+    assert.equal(r.positive.last_response_type, "BYE", "正向对照：真 BYE 必须被记下");
+  });
+});
+
+test("C3 端到端：第一次整批卡住、第二次逐封取 → 完整列表，恰好两次连接", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.count, 3);
+    assert.equal(imap.acceptedConnections, 2);
+    assert.equal(imap.events.some((e) => e.type === "fetchBatch" && e.connection === 2), false,
+      "第二个连接不能再发多序号 FETCH");
+    assert.ok(imap.events.some((e) => e.type === "fetchHeaders" && e.uid === 3), "逐封路径确实发生");
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("C3：两次 helper 的原始输出里，成功那次带 fetch_retry=single_after_batch", async () => {
+  await withHarness(async ({ config, home, helperCopy }) => {
+    const first = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(first.out.error, "imap_timeout");
+    const second = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(second.out.ok, true, JSON.stringify(second.out));
+    assert.equal(second.out.fetch_retry, "single_after_batch");
+    assert.equal(second.out.count, 3);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("C3 端到端：两次都卡住 → 第二次是 single，字段写明已改逐封，恰好两次", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, false);
+    assert.equal(out.error, "imap_timeout");
+    assert.equal(out.retried_with, "single");
+    assert.equal(out.previous_fetch_mode, "batch");
+    assert.equal(out.fetch_mode, "single");
+    assert.equal(out.fetch_issued, true);
+    assert.match(out.message, /已改用逐封取/);
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+});
+
+test("C3 端到端：第二次失败在取信之前，只带重入字段、不带 fetch_mode", async () => {
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.ok, false);
+    assert.equal(out.retried_with, "single");
+    assert.equal(out.previous_fetch_mode, "batch");
+    assert.equal(Object.hasOwn(out, "fetch_mode"), false);
+    assert.match(out.message, /本次未走到取信/);
+    assert.equal(imap.acceptedConnections, 2);
+  }, defaultMessages(), {
+    stallOn: (c) => (c.command === "FETCH" && c.connection === 1) || (c.command === "CAPABILITY" && c.connection === 2),
+  });
+});
+
+test("C3 离线：预算在发出 FETCH 前耗尽，记 fetch_issued=false 且不武装", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json, time",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "now = [5000.0]; m.time.monotonic = lambda: now[0]",
+      "class S: ",
+      "    def settimeout(self, t): pass",
+      "class C: state = 'SELECTED'; sock = S()",
+      "deadline = m._Deadline(200)",
+      "now[0] += 10",
+      "m._set_ctx('list', 'a', {'label': 'L', 'address': 'a@x', 'imap': {'user': 'u'}}, 'a')",
+      "fields = None",
+      "try: m._fetch_batch(C(), ['1', '2'], 5, deadline, None)",
+      "except m.EmailError as e: fields = e.fields; msg = str(e)",
+      "m._set_ctx('read', 'a', {'label': 'L', 'address': 'a@x', 'imap': {'user': 'u'}}, 'a')",
+      "read_fields = None",
+      "try: m._begin_step(C(), 5, deadline, '取信')",
+      "except m.EmailError as e: read_fields = e.fields",
+      "print(json.dumps({'fields': fields, 'msg': msg, 'read_fields': read_fields, 'armed': m._ARMED}))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.equal(r.fields.fetch_mode, "batch");
+    assert.equal(r.fields.fetch_issued, false);
+    assert.equal(r.fields.last_response_type, "NONE");
+    assert.match(r.msg, /请求尚未发出/);
+    assert.equal(Object.hasOwn(r.fields, "retry_fallback_armed"), false);
+    assert.equal(r.armed, null);
+    assert.equal(Object.hasOwn(r.read_fields, "fetch_mode"), false, "read 的跟踪尚未开始时不带取信诊断");
+  });
+});
+
+test("C3 离线：main 兜底路径也带齐诊断字段（r2-B2 的 sink 覆盖）", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json, io, contextlib, email",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "class S:",
+      "    def settimeout(self, t): pass",
+      "class C:",
+      "    state = 'SELECTED'; sock = S()",
+      "    def select(self, *a, **kw): return 'OK', [b'3']",
+      "    def search(self, *a, **kw): return 'OK', [b'1 2 3']",
+      "    def fetch(self, seqset, spec): raise RuntimeError('boom')",
+      "    def close(self): pass",
+      "    def logout(self): pass",
+      "class G:",
+      "    def acquire(self, deadline=None): pass",
+      "    def release(self): pass",
+      "m._load_config = lambda p: {}",
+      "m._select_account = lambda cfg, req: ('a', {'imap': {'host': 'h', 'user': 'u', 'password': 'p'}}, 'a')",
+      "m._ImapSessionGuard = lambda host: G()",
+      "m._throttle_login = lambda path, deadline=None: None",
+      "m._mark_login = lambda path: None",
+      "m._connect_imap = lambda section, deadline=None, imap_proxy=m._UNSET: C()",
+      "m.sys.argv = ['email.py', '--config', 'x', '--budget-ms', '2000', 'list']",
+      "buf = io.StringIO()",
+      "with contextlib.redirect_stdout(buf): m.main()",
+      "print(buf.getvalue().strip())",
+    ].join("\n");
+    const out = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.equal(out.ok, false);
+    assert.equal(out.error, "unexpected");
+    assert.equal(out.step, "取信");
+    assert.equal(out.fetch_mode, "batch");
+    assert.equal(out.fetch_issued, true);
+  });
+});
+
+test("C3：单封/read 卡住不写整批标记；整批标记消费后第三次回到批量", async () => {
+  await withHarness(async ({ config, home, helperCopy, stateDir, imap }) => {
+    const read = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", "1000", "read", "--uid", "2", "--peek"],
+    });
+    assert.equal(read.out.fetch_mode, "single");
+    assert.equal(read.out.fetch_issued, true);
+    assert.equal(Object.hasOwn(read.out, "retry_fallback_armed"), false);
+    assert.ok(!existsSync(stateDir) || readdirSync(stateDir).length === 0, "单封不写标记");
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const first = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(first.out.error, "imap_timeout", "第一次整批卡住");
+    const afterFirst = imap.events.length;
+    const second = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(second.out.ok, true, JSON.stringify(second.out));
+    assert.equal(second.out.fetch_retry, "single_after_batch");
+    const fetches2 = imap.events.slice(afterFirst)
+      .filter((e) => e.type === "command" && /^FETCH /i.test(e.line)).map((e) => e.line);
+    assert.ok(fetches2.length > 0 && fetches2.every((line) => !/^FETCH \d+,/.test(line)),
+      `第二次确实逐封：${JSON.stringify(fetches2)}`);
+    const afterSecond = imap.events.length;
+    const third = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(third.out.ok, true, JSON.stringify(third.out));
+    assert.equal(Object.hasOwn(third.out, "fetch_retry"), false, "标记消费后不再有 fetch_retry");
+    assert.ok(imap.events.slice(afterSecond).some((e) => e.type === "fetchBatch" && e.connection === 3),
+      "第三次同请求重新走批量");
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("C3：状态目录不可写时保留原始错误，retry_fallback_armed=false", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy, tmp }) => {
+    const badDir = join(tmp, "not-a-directory");
+    writeFileSync(badDir, "x");
+    const { out } = await runHelperWith(helperCopy, config, home, {
+      args: ["--budget-ms", "1000", "list"],
+      env: { ALLDOT_EMAIL_RETRY_STATE_DIR: badDir },
+    });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+    assert.equal(out.retry_fallback_armed, false);
+    assert.match(out.message, /临时目录不可写/);
+    assert.equal(configObj.imap.proxy, false);
+  }, defaultMessages(), { stallAfterResponses: 1 });
+});
+
+test("C3：不传预算时诊断仍出现；第二次逐封被拒保留 imap_fetch_all_failed", async () => {
+  await withHarness(async ({ config, configObj, home, helperCopy }) => {
+    configObj.imap.timeout = 1;
+    writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+    assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
+    assert.equal(out.fetch_mode, "batch", "诊断不随预算 opt-in");
+    assert.ok(["NONE", "FETCH"].includes(out.last_response_type));
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
+
+  await withRunnerHarness(async ({ runner, imap }) => {
+    const out = await runner("list", { limit: 5 });
+    assert.equal(out.error, "imap_fetch_all_failed", JSON.stringify(out));
+    assert.equal(out.retried_with, "single");
+    assert.equal(out.previous_fetch_mode, "batch");
+    assert.match(out.message, /一封都没取到/);
+    assert.equal(imap.acceptedConnections, 2, "不额外增加重试层");
+  }, defaultMessages(), {
+    stallOn: (c) => c.command === "FETCH" && c.connection === 1,
+    refuseSingleSeq: (_seq, ctx) => ctx.connection === 2,
+  });
+});
+
+// ── 复核 r1 阻断 F1/F2 的回归防线（设计 §7.3 / §7.4）────────────────────────
+test("C2（F1）：直连被拒进入代理；generic OSError/abort/gaierror/TLS/IMAP 错误不进代理", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const proxy = new FakeProxy({ mode: "tunnel" });
+    const proxyPort = await proxy.listen();
+    try {
+      const script = [
+        "import importlib.util, sys, json, socket, ssl",
+        "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+        "port = int(sys.argv[2])",
+        "cases = [('refused', 'ConnectionRefusedError'), ('generic_os', 'OSError'),",
+        "         ('abort', 'IMAP4.abort'), ('gaierror', 'gaierror'),",
+        "         ('tls', 'SSLError'), ('cert', 'CertificateError'),",
+        "         ('imap_error', 'IMAP4.error')]",
+        "results = []",
+        "for name, kind in cases:",
+        "    calls = []",
+        "    class FakeSock:",
+        "        def settimeout(self, t): pass",
+        "        def close(self): pass",
+        "    class FakeClient:",
+        "        sock = FakeSock()",
+        "        state = 'AUTH'",
+        "        def login(self, u, p): calls.append('LOGIN')",
+        "        def close(self): pass",
+        "        def logout(self): pass",
+        "    def make_exc():",
+        "        if kind == 'ConnectionRefusedError': return ConnectionRefusedError('refused')",
+        "        if kind == 'OSError': return OSError('generic')",
+        "        if kind == 'IMAP4.abort': return m.imaplib.IMAP4.abort('abort')",
+        "        if kind == 'gaierror': return socket.gaierror('dns')",
+        "        if kind == 'SSLError': return ssl.SSLError('tls')",
+        "        if kind == 'CertificateError': return ssl.CertificateError('cert')",
+        "        return m.imaplib.IMAP4.error('reject')",
+        "    def fake_build(control, configured_timeout):",
+        "        builds = [c for c in calls if isinstance(c, tuple) and c[0] == 'BUILD']",
+        "        calls.append(('BUILD', control.route, control.proxy))",
+        "        if not builds: raise make_exc()",
+        "        return FakeClient()",
+        "    m._build_tracked_client = fake_build",
+        "    m._report_proxy_route = lambda: calls.append('PROXY_REPORT')",
+        "    m._ImapSessionGuard = lambda host: type('G', (), {'acquire': lambda self, deadline=None: None, 'release': lambda self: None})()",
+        "    m._throttle_login = lambda path, deadline=None: None",
+        "    m._mark_login = lambda path: None",
+        "    m._ROUTE = None",
+        "    m._CTX['step'] = ''",
+        "    section = {'host': 'imap.example.com', 'port': 143, 'ssl': False,",
+        "               'user': 'u', 'password': 'fake-password', 'timeout': 5}",
+        "    try:",
+        "        m._connect_imap(section, None, ('127.0.0.1', port))",
+        "        outcome = 'ok'",
+        "    except m.EmailError as e:",
+        "        outcome = {'code': e.code, 'message': str(e)}",
+        "    builds = [list(c[1:]) for c in calls if isinstance(c, tuple) and c[0] == 'BUILD']",
+        "    results.append({'name': name, 'builds': builds,",
+        "                    'login': calls.count('LOGIN'),",
+        "                    'reported': 'PROXY_REPORT' in calls,",
+        "                    'route': m._ROUTE, 'outcome': outcome})",
+        "print(json.dumps(results))",
+      ].join("\n");
+      const rows = JSON.parse(await runPythonCheck(helperCopy, script, [String(proxyPort)]));
+      const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
+      const refused = byName.refused;
+      assert.deepEqual(refused.builds,
+        [["direct", ["127.0.0.1", proxyPort]], ["proxy", ["127.0.0.1", proxyPort]]],
+        `直连被拒必须再以 proxy 路由构造一次：${JSON.stringify(refused)}`);
+      assert.equal(refused.reported, true, "被拒后写出代理路由 info 行");
+      assert.deepEqual(refused.route, { proxy_attempted: true, last_connection_route: "proxy" });
+      assert.equal(refused.login, 1, "只有构造成功的路由登录一次");
+      assert.equal(refused.outcome, "ok");
+      for (const name of ["generic_os", "abort", "gaierror", "tls", "cert", "imap_error"]) {
+        const r = byName[name];
+        assert.deepEqual(r.builds, [["direct", ["127.0.0.1", proxyPort]]],
+          `${name} 不触发代理：${JSON.stringify(r)}`);
+        assert.equal(r.reported, false, `${name} 不写代理路由 info 行`);
+        assert.deepEqual(r.route, { proxy_attempted: false, last_connection_route: "direct" });
+        assert.equal(r.outcome.code, "imap_connect_failed", `${name}: ${JSON.stringify(r)}`);
+        assert.match(r.outcome.message, /最后使用的连接方式：直连。/);
+        assert.doesNotMatch(r.outcome.message, /fake-password/);
+        assert.equal(r.login, 0, `${name} 不应进入登录`);
+      }
+      assert.equal(proxy.connections, 0, "离线桩替换了构造，不应真的连代理");
+    } finally {
+      await proxy.close();
+    }
+  });
+});
+
+test("C3（F2）：过期的一次性标记不生效并被删除，第二次仍走整批", async () => {
+  await withHarness(async ({ config, home, helperCopy, imap, stateDir }) => {
+    const first = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(first.out.retry_fallback_armed, true, "第一次整批卡住写标记");
+    const name = readdirSync(stateDir).find((f) => f.startsWith("alldot-email-retry-"));
+    assert.ok(name, "标记文件存在");
+    const markerPath = join(stateDir, name);
+    const marker = JSON.parse(readFileSync(markerPath, "utf8"));
+    marker.expires = 1; // 固定改成过去时间，不依赖真实时钟也不等待 TTL
+    writeFileSync(markerPath, JSON.stringify(marker));
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(Object.hasOwn(out, "fetch_retry"), false, "过期标记不得切成逐封取");
+    assert.equal(Object.hasOwn(out, "retried_with"), false, "过期标记不得留下重入字段");
+    assert.equal(existsSync(markerPath), false, "过期标记被消费时删除");
+    assert.ok(imap.events.some((e) => e.type === "fetchBatch" && e.connection === 2), "第二次仍走整批取");
+    assert.doesNotMatch(JSON.stringify(out), /fake-password/);
+  }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" && c.connection === 1 });
+});
+
+test("C3（F2 离线）：一次性标记按账号/查询/文件夹/limit/动作隔离，不串也不误删", async () => {
+  await withHarness(async ({ helperCopy }) => {
+    const script = [
+      "import importlib.util, sys, json, os",
+      "spec = importlib.util.spec_from_file_location('h', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "sec = {'host': 'imap.example.com', 'port': 143, 'ssl': False, 'user': 'u'}",
+      "def ctx(account, criterion='ALL', folder='INBOX', limit=20, action='list'):",
+      "    return m._retry_marker_context(action, account, sec, folder, limit, criterion)",
+      "a = ctx('acct-A')",
+      "peers = {'account': ctx('acct-B'), 'query': ctx('acct-A', 'UNSEEN'),",
+      "         'folder': ctx('acct-A', 'ALL', 'Other'),",
+      "         'limit': ctx('acct-A', 'ALL', 'INBOX', 5),",
+      "         'action': ctx('acct-A', 'ALL', 'INBOX', 20, 'read')}",
+      "fps = [a['fingerprint']] + [p['fingerprint'] for p in peers.values()]",
+      "r = {'armed': m._arm_retry_fallback(a, 'imap_timeout', 'NONE', 'batch'),",
+      "     'fingerprints_unique': len(set(fps)) == len(fps)}",
+      "for key, peer in peers.items():",
+      "    r['consume_' + key] = m._consume_retry_marker(peer)",
+      "    r['a_survives_' + key] = os.path.exists(a['path'])",
+      "r['consume_self'] = m._consume_retry_marker(a)",
+      "r['a_removed'] = not os.path.exists(a['path'])",
+      "print(json.dumps(r))",
+    ].join("\n");
+    const r = JSON.parse(await runPythonCheck(helperCopy, script));
+    assert.equal(r.armed, true, "标记写入成功");
+    assert.equal(r.fingerprints_unique, true, "账号/查询/文件夹/limit/动作都进指纹");
+    for (const key of ["account", "query", "folder", "limit", "action"]) {
+      assert.equal(r["consume_" + key], false, `${key} 不同不得串标记`);
+      assert.equal(r["a_survives_" + key], true, `${key} 不同不得删掉别人的标记`);
+    }
+    assert.equal(r.consume_self, true, "同指纹可消费");
+    assert.equal(r.a_removed, true, "消费后标记被删除");
+  });
 });

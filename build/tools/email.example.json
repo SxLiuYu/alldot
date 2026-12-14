@@ -1,5 +1,7 @@
 {
   "_说明": "邮箱配置示例。复制到 ~/.allbot/dot/email.json 后填真实值；不要把真实密码提交到仓库。读取(IMAP)与发送(SMTP)分开配置，缺哪边那只动作就不可用。",
+  "_代理说明": "读取(IMAP)直连连不上时的代理：优先级 账号 imap.proxy > 顶层 imap_proxy > 内置默认 http://127.0.0.1:7890；写 false 关闭。只支持 HTTP CONNECT 的 http://host[:port]，不支持 https/socks5/代理认证。账号段出现 proxy 就覆盖顶层，包括 false。",
+  "imap_proxy": "http://127.0.0.1:7890",
   "imap": {
     "host": "imap.example.com",
     "port": 993,
@@ -7,7 +9,8 @@
     "user": "you@example.com",
     "password": "填写你的邮箱授权码或密码",
     "folder": "INBOX",
-    "timeout": 20
+    "timeout": 20,
+    "proxy": "http://127.0.0.1:7890"
   },
   "smtp": {
     "host": "smtp.example.com",

@@ -37,11 +37,14 @@ import email
 import email.header
 import email.policy
 import email.utils
+import errno
+import hashlib
 import html
 import imaplib
 import json
 import os
 import re
+import select
 import smtplib
 import socket
 import ssl
@@ -85,6 +88,19 @@ _LIST_FETCH_BATCH = (
 # 内层 Deadline 预留给打印 JSON 的时间，不从 I/O 预算里花掉。
 OUTPUT_RESERVE_S = 0.2
 
+# C2：直连连不上时改走 HTTP CONNECT 代理。默认指向本机，账号/顶层配置可覆盖或关闭。
+DEFAULT_IMAP_PROXY = "http://127.0.0.1:7890"
+PROXY_DIRECT_SHARE = 2.0 / 3.0
+# C3：整批卡住后留给下一次 helper 的一次性标记。
+RETRY_MARKER_TTL_S = 120
+RETRY_MARKER_VERSION = 1
+RETRY_STATE_DIR_ENV = "ALLDOT_EMAIL_RETRY_STATE_DIR"
+_UNSET = object()
+_RESPONSE_TYPE_ALLOWLIST = frozenset((
+    "OK", "NO", "BAD", "BYE", "PREAUTH", "FETCH", "EXISTS", "RECENT", "FLAGS",
+    "CAPABILITY", "SEARCH", "STATUS", "LIST", "LSUB", "NAMESPACE", "EXPUNGE", "CONTINUATION",
+))
+
 # 亿邮(eYou) v8.15.2 防暴力限流（eyou-regulatory-mailroom/references/eyou-server-quirks.md）：
 # 短时间多次登录/并发开连接，后续 FETCH 会卡 30 秒甚至整体回 NO parser message-set failed。
 # 这里的对策照 eyou_mail.py：同一 host 的 IMAP 会话用文件锁串行（绝不并发开连接），
@@ -107,20 +123,56 @@ class _SessionFailure(EmailError):
 
 # 网络步骤的错误上下文。cmd_accounts/cmd_send 不写它，兜底文案保持今天原文。
 _CTX = {"action": "", "account": "", "account_label": "", "account_address": "", "step": ""}
+# 连接路由、FETCH 诊断、重试标记：不写进 _CTX，只在 _set_ctx 复位。
+_ROUTE = None
+_DIAG = {}
+_ARMED = None
+_RETRY = {}
 
 _ACTION_LABELS = {"list": "列邮件", "read": "读邮件"}
 
 
 def _error_message(fields):
     """邮箱「标签」（地址）动作没成：卡在「步骤」，原因是「原因」。
-    地址为空时用账号键；账号键也没有就不打空括号。"""
+    地址为空时用账号键；账号键也没有就不打空括号。
+    追加句全部由 fields 里实际出现的键推导，不在 catch 里另拼诊断文案。"""
     label = str(fields.get("account_label") or fields.get("account") or "默认账号")
     address = str(fields.get("account_address") or fields.get("account") or "")
     who = "邮箱「%s」" % label + ("（%s）" % address if address else "")
     action = _ACTION_LABELS.get(fields.get("action", ""), fields.get("action", ""))
-    return "%s%s没成：卡在「%s」，原因是「%s」。" % (
+    message = "%s%s没成：卡在「%s」，原因是「%s」。" % (
         who, action, fields.get("step") or "连接", fields.get("reason") or "程序内部错误",
     )
+    mode = fields.get("fetch_mode")
+    if mode:
+        label_mode = "整批" if mode == "batch" else "单封"
+        if fields.get("fetch_issued") is True:
+            message += "（取信方式：%s；本次请求卡住前最后响应类型：%s。）" % (
+                label_mode, fields.get("last_response_type") or "NONE",
+            )
+        else:
+            message += "（取信方式：%s（请求尚未发出）；本次没有收到任何响应。）" % label_mode
+    if "retry_fallback_armed" in fields:
+        if fields["retry_fallback_armed"]:
+            message += "（已安排下一次重试改用逐封取。）"
+        else:
+            message += "（未能安排下一次改用逐封重试：临时目录不可写。）"
+    if fields.get("retried_with"):
+        if fields.get("step") == "取信":
+            if mode:
+                message += "（上一次整批取信卡住；本次重连重试已改用逐封取。）"
+            else:
+                message += "（上一次整批取信卡住；本次重连重试已设为逐封取（本次已进入取信步骤，但未发出取信请求）。）"
+        else:
+            message += "（上一次整批取信卡住；本次重连重试已设为逐封取（本次未走到取信）。）"
+    if fields.get("last_connection_route") == "proxy":
+        if fields.get("step") == "登录":
+            message += "（最后使用的连接方式：代理。）"
+        else:
+            message += "（直连失败后已尝试代理，代理未能建立可用连接；以上原因是直连时的错误。最后使用的连接方式：代理。）"
+    elif fields.get("last_connection_route") == "direct":
+        message += "（最后使用的连接方式：直连。）"
+    return message
 
 
 def _ctx_fields(step, reason):
@@ -132,6 +184,13 @@ def _ctx_fields(step, reason):
         "step": step,
         "reason": reason,
     }
+    if step in ("连接", "登录") and _ROUTE:
+        out.update(_ROUTE)
+    if step == "取信":
+        out.update(_DIAG)
+        if _ARMED is not None:
+            out["retry_fallback_armed"] = _ARMED
+    out.update(_RETRY)
     return out
 
 
@@ -175,8 +234,13 @@ def _deadline_failure(step=None):
 
 
 def _set_ctx(action, account_name, account, default_name):
+    global _ROUTE, _DIAG, _ARMED, _RETRY
     _CTX.update({"action": action, "step": ""})
     _CTX.update(_account_fields(account_name, account, default_name))
+    _ROUTE = None
+    _DIAG = {}
+    _ARMED = None
+    _RETRY = {}
 
 
 class _Deadline:
@@ -759,7 +823,508 @@ def _mark_login(login_path):
         pass
 
 
-def _connect_imap(section, deadline=None):
+def _resolve_imap_proxy(section, top_level=_UNSET):
+    """解析 imap 代理。账号 imap.proxy > 顶层 imap_proxy > 默认；false 关闭。
+    只支持 http://host[:port]，任何异常形态在触网前 bad_config，且不回显 URL。"""
+    if "proxy" in section:
+        raw = section.get("proxy")
+    elif top_level is not _UNSET:
+        raw = top_level
+    else:
+        raw = DEFAULT_IMAP_PROXY
+    if raw is False:
+        return None
+    bad = "imap 代理只支持 http://host[:port] 或 false（不回显配置内容；不支持认证/https/socks5）"
+    if not isinstance(raw, str) or not raw.strip():
+        _err("bad_config", bad)
+    text = raw.strip()
+    if re.search(r"[\s\r\n]", text):
+        _err("bad_config", bad)
+    match = re.fullmatch(r"http://([^/?#]+)/?", text, re.IGNORECASE)
+    if match is None:
+        _err("bad_config", bad)
+    authority = match.group(1)
+    if "@" in authority:
+        _err("bad_config", bad)
+    if authority.startswith("["):
+        inner = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::(\d+))?", authority)
+        if inner is None:
+            _err("bad_config", bad)
+        host, port_text = inner.group(1), inner.group(2)
+    else:
+        if authority.count(":") > 1:
+            _err("bad_config", bad)
+        if ":" in authority:
+            host, port_text = authority.rsplit(":", 1)
+        else:
+            host, port_text = authority, None
+        if not host or "[" in host or "]" in host:
+            _err("bad_config", bad)
+    if not host or re.search(r"[\r\n]", host):
+        _err("bad_config", bad)
+    if port_text is None:
+        port = 80
+    elif port_text.isdigit() and 1 <= int(port_text) <= 65535:
+        port = int(port_text)
+    else:
+        _err("bad_config", bad)
+    return host, port
+
+
+def _retry_state_dir():
+    raw = os.environ.get(RETRY_STATE_DIR_ENV)
+    return raw if raw and raw.strip() else tempfile.gettempdir()
+
+
+def _retry_fingerprint(action, account_name, section, folder, limit, criterion):
+    """不含密码、邮件内容，也不把原始账号写进文件名。"""
+    payload = {
+        "action": action,
+        "account": str(account_name),
+        "user": str(section.get("user") or ""),
+        "host": str(section.get("host") or ""),
+        "port": _int(section.get("port"), 993 if section.get("ssl", True) else 143),
+        "ssl": bool(section.get("ssl", True)),
+        "folder": str(folder),
+        "limit": int(limit),
+        "criterion": str(criterion),
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:32]
+
+
+def _retry_marker_context(action, account_name, section, folder, limit, criterion):
+    fingerprint = _retry_fingerprint(action, account_name, section, folder, limit, criterion)
+    return {
+        "fingerprint": fingerprint,
+        "path": os.path.join(_retry_state_dir(), "alldot-email-retry-%s.json" % fingerprint),
+    }
+
+
+def _cleanup_expired_retry_markers():
+    directory = _retry_state_dir()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        if not (name.startswith("alldot-email-retry-") and name.endswith(".json")):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and float(raw.get("expires", 0)) <= now:
+                os.unlink(path)
+        except Exception:
+            pass
+
+
+def _arm_retry_fallback(retry_ctx, first_error_code, first_response_type, fetch_mode):
+    """写一次性标记。成功 True，写失败 False（不覆盖原始 IMAP 错误）。"""
+    if not retry_ctx:
+        return None
+    try:
+        directory = _retry_state_dir()
+        os.makedirs(directory, exist_ok=True)
+        now = time.time()
+        payload = {
+            "v": RETRY_MARKER_VERSION,
+            "created": now,
+            "expires": now + RETRY_MARKER_TTL_S,
+            "first_error_code": str(first_error_code),
+            "first_response_type": str(first_response_type),
+            "fetch_mode": str(fetch_mode),
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".alldot-retry-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, retry_ctx["path"])
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        _cleanup_expired_retry_markers()
+        return True
+    except Exception:
+        return False
+
+
+def _consume_retry_marker(retry_ctx):
+    """第二个 helper 在连接前消费标记；匹配且未过期才返回 True。"""
+    if not retry_ctx:
+        return False
+    path = retry_ctx["path"]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return False
+    valid = (
+        isinstance(raw, dict)
+        and raw.get("v") == RETRY_MARKER_VERSION
+        and float(raw.get("expires", 0)) > time.time()
+    )
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    if valid:
+        _cleanup_expired_retry_markers()
+    return valid
+
+
+def _maybe_arm_batch_retry(retry_ctx, code):
+    """只有 list 的整批请求、且 FETCH 已发出才尝试武装；未尝试时 _ARMED 保持 None。"""
+    global _ARMED
+    if not retry_ctx:
+        return
+    if _DIAG.get("fetch_mode") != "batch" or _DIAG.get("fetch_issued") is not True:
+        return
+    _ARMED = _arm_retry_fallback(
+        retry_ctx, code, _DIAG.get("last_response_type") or "NONE", _DIAG.get("fetch_mode")
+    )
+
+
+def _fetch_trace_begin(mode):
+    global _DIAG
+    _DIAG = {
+        "fetch_mode": mode,
+        "fetch_issued": False,
+        "last_response_type": "NONE",
+        "fetch_responses_seen": 0,
+    }
+
+
+def _note_response_line(line, tagpre=""):
+    """只从响应起始行提取类型；literal 字节（read）绝不经过这里。"""
+    global _DIAG
+    if not _DIAG:
+        return
+    text = line.decode("ascii", "ignore") if isinstance(line, bytes) else str(line or "")
+    text = text.rstrip("\r\n")
+    word = None
+    unmarked = False
+    match = re.match(r"^\*\s*(?:\d+\s+)?([A-Za-z]+)", text)
+    if match is not None:
+        word = match.group(1).upper()
+        unmarked = True
+    elif text.startswith("+"):
+        word = "CONTINUATION"
+    elif tagpre:
+        match = re.match(r"^%s\d+\s+([A-Za-z]+)" % re.escape(str(tagpre)), text)
+        if match is not None:
+            word = match.group(1).upper()
+    if word is None:
+        return
+    _DIAG["last_response_type"] = word if word in _RESPONSE_TYPE_ALLOWLIST else "OTHER"
+    if word == "FETCH" and unmarked:
+        _DIAG["fetch_responses_seen"] += 1
+
+
+def _tracked_fetch(client, seqset, spec, mode, trace_started=False):
+    """替换全部 client.fetch 调用点；成功清掉 _DIAG，失败保留给失败 JSON。"""
+    global _DIAG
+    if not trace_started:
+        _fetch_trace_begin(mode)
+    _DIAG["fetch_issued"] = True
+    result = client.fetch(seqset, spec)
+    _DIAG = {}
+    return result
+
+
+class _ConnectMixin:
+    """受控客户端：连接阶段每次 I/O 前重设剩余超时，并以 readline 记录响应类型。"""
+
+    _control = None
+
+    def _create_socket(self, timeout):
+        return self._control.create_socket(self)
+
+    def readline(self):
+        self._control.before_io(self)
+        line = super().readline()
+        self._control.note_line(line, getattr(self, "tagpre", ""))
+        return line
+
+    def read(self, size):
+        self._control.before_io(self)
+        return super().read(size)
+
+    def send(self, data):
+        self._control.before_io(self)
+        return super().send(data)
+
+
+class _ConnectControl:
+    """逐地址共享预算的建连控制。DNS 在预算之外，从 getaddrinfo 返回后开始算。"""
+
+    def __init__(self, host, port, timeout, use_ssl, deadline, proxy):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.use_ssl = use_ssl
+        self.deadline = deadline
+        self.proxy = proxy
+        self.route = "direct"
+        self.direct_end = None
+        self.proxy_end = None
+        self.tracked = []
+        self.connect_phase = True
+
+    def note_track(self, sock):
+        self.tracked.append(sock)
+
+    def close_tracked(self):
+        for sock in self.tracked:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        self.tracked = []
+
+    def end_connect_phase(self):
+        self.connect_phase = False
+        self.tracked = []
+
+    def global_usable(self):
+        return self.deadline.usable() if self.deadline is not None else float("inf")
+
+    def route_remaining(self):
+        if self.route == "direct" and self.direct_end is not None:
+            return self.direct_end - time.monotonic()
+        if self.route == "proxy" and self.proxy_end is not None:
+            return self.proxy_end - time.monotonic()
+        return None
+
+    def address_wait(self):
+        candidates = [float(self.timeout), self.global_usable()]
+        remaining = self.route_remaining()
+        if remaining is not None:
+            candidates.append(remaining)
+        return min(candidates)
+
+    # io_timeout 与 address_wait 同口径：每次 I/O 前取三者最小值。
+    io_timeout = address_wait
+
+    def before_io(self, client):
+        if not self.connect_phase:
+            return
+        if self.deadline is None:
+            # 无预算直连保持 create_connection 的逐步超时语义，不动套接字；
+            # 无预算代理只有一条共享窗口，每次 I/O 前按该窗口剩余重设。
+            if self.route != "proxy" or self.proxy_end is None:
+                return
+            remaining = self.proxy_end - time.monotonic()
+        else:
+            remaining = self.global_usable()
+            route_remaining = self.route_remaining()
+            if route_remaining is not None:
+                remaining = min(remaining, route_remaining)
+        if remaining <= 0:
+            raise socket.timeout("connect timed out")
+        try:
+            client.sock.settimeout(remaining)
+        except Exception:
+            pass
+
+    def note_line(self, line, tagpre=""):
+        _note_response_line(line, tagpre)
+
+    def _close(self, sock):
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if sock in self.tracked:
+            self.tracked.remove(sock)
+
+    def _connect_addresses(self, infos):
+        last_error = None
+        for af, socktype, proto, _canon, sa in infos:
+            wait = self.address_wait()
+            if wait <= 0:
+                break
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                self.note_track(sock)
+                sock.setblocking(False)
+                rc = sock.connect_ex(sa)
+            except OSError as exc:
+                last_error = exc
+                self._close(sock)
+                continue
+            in_progress = (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "EALREADY", 10037), 10035)
+            if rc not in in_progress:
+                last_error = OSError(rc, os.strerror(rc))
+                self._close(sock)
+                continue
+            if rc != 0:
+                end = time.monotonic() + wait
+                while True:
+                    remaining = min(end - time.monotonic(), self.global_usable())
+                    route_remaining = self.route_remaining()
+                    if route_remaining is not None:
+                        remaining = min(remaining, route_remaining)
+                    if remaining <= 0:
+                        last_error = socket.timeout("connect timed out")
+                        self._close(sock)
+                        break
+                    try:
+                        _r, w, x = select.select([], [sock], [sock], remaining)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        last_error = exc
+                        self._close(sock)
+                        break
+                    if not w and not x:
+                        last_error = socket.timeout("connect timed out")
+                        self._close(sock)
+                        break
+                    try:
+                        so_error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    except OSError as exc:
+                        last_error = exc
+                        self._close(sock)
+                        break
+                    if so_error == 0:
+                        rc = 0
+                        break
+                    last_error = OSError(so_error, os.strerror(so_error))
+                    self._close(sock)
+                    break
+                if rc != 0:
+                    continue
+            io = self.io_timeout()
+            if io <= 0:
+                last_error = socket.timeout("connect timed out")
+                self._close(sock)
+                continue
+            try:
+                sock.setblocking(True)
+                sock.settimeout(io)
+            except OSError as exc:
+                last_error = exc
+                self._close(sock)
+                continue
+            return sock
+        raise last_error if last_error is not None else socket.timeout("no address attempted")
+
+    def _recv_byte(self, sock):
+        remaining = self.io_timeout()
+        if remaining <= 0:
+            raise socket.timeout("connect timed out")
+        sock.settimeout(remaining)
+        data = sock.recv(1)
+        if not data:
+            raise OSError("proxy closed")
+        return data
+
+    def _recv_line(self, sock, used):
+        buf = bytearray()
+        while used < 16384:
+            buf.extend(self._recv_byte(sock))
+            used += 1
+            if len(buf) >= 2 and buf[-2:] == b"\r\n":
+                return bytes(buf), used
+        raise OSError("proxy response header too large")
+
+    def _proxy_tunnel(self, sock):
+        try:
+            if re.search(r"[\r\n]", self.host):
+                raise OSError("invalid proxy authority")
+            authority = "[%s]:%d" % (self.host, self.port) if ":" in self.host else "%s:%d" % (self.host, self.port)
+            request = (
+                "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+                % (authority, authority)
+            )
+            sock.sendall(request.encode("ascii"))
+            used = 0
+            status, used = self._recv_line(sock, used)
+            parts = status.decode("ascii", "ignore").strip().split()
+            if len(parts) < 2 or not parts[0].upper().startswith("HTTP/") or not parts[1].isdigit():
+                raise OSError("bad proxy response")
+            if not 200 <= int(parts[1]) < 300:
+                raise OSError("proxy refused CONNECT")
+            while True:
+                line, used = self._recv_line(sock, used)
+                if line == b"\r\n":
+                    break
+            return sock
+        except Exception:
+            self._close(sock)
+            raise
+
+    def create_socket(self, client):
+        if self.route == "proxy":
+            if self.proxy is None:
+                raise OSError("proxy disabled")
+            proxy_host, proxy_port = self.proxy
+            infos = socket.getaddrinfo(proxy_host, proxy_port, 0, socket.SOCK_STREAM)
+            if self.deadline is None:
+                self.proxy_end = time.monotonic() + self.timeout
+            sock = self._proxy_tunnel(self._connect_addresses(infos))
+        elif self.deadline is None:
+            # 无预算直连：逐字保持 create_connection 的语义。
+            sock = socket.create_connection((self.host, self.port), self.timeout)
+            self.note_track(sock)
+        else:
+            infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+            if self.proxy is not None:
+                self.direct_end = time.monotonic() + PROXY_DIRECT_SHARE * max(0.0, self.deadline.usable())
+            sock = self._connect_addresses(infos)
+        if self.use_ssl:
+            try:
+                context = getattr(client, "ssl_context", None) or ssl.create_default_context()
+                return context.wrap_socket(sock, server_hostname=self.host)
+            except Exception:
+                self._close(sock)
+                raise
+        return sock
+
+
+def _build_tracked_client(control, configured_timeout):
+    base = imaplib.IMAP4_SSL if control.use_ssl else imaplib.IMAP4
+    cls = type("_AlldotIMAP4", (_ConnectMixin, base), {"_control": control})
+    client = cls(control.host, control.port, timeout=configured_timeout)
+    control.end_connect_phase()
+    return client
+
+
+def _proxy_qualifies(exc):
+    """只把登录前的 TCP 超时/被拒交给代理；DNS、TLS、IMAP 层错误不换路。"""
+    if isinstance(exc, (socket.gaierror, ssl.SSLError, imaplib.IMAP4.error)):
+        return False
+    return isinstance(exc, (socket.timeout, ConnectionRefusedError))
+
+
+def _raise_connect_failure(exc, step=None):
+    if isinstance(exc, socket.timeout):
+        reason = "连接超时"
+    elif isinstance(exc, imaplib.IMAP4.abort):
+        reason = "服务器断开连接"
+    elif isinstance(exc, imaplib.IMAP4.error):
+        reason = "服务器拒绝"
+    else:
+        reason = "连接中断"
+    _err_ctx("imap_connect_failed", reason, step or _CTX.get("step") or "连接")
+
+
+def _report_proxy_route():
+    try:
+        print(json.dumps({"info": "imap_connection_route", "route": "proxy"}), file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _connect_imap(section, deadline=None, imap_proxy=_UNSET):
+    global _ROUTE
     host = str(section.get("host") or "").strip()
     port = _int(section.get("port"), 993 if section.get("ssl", True) else 143)
     user = str(section.get("user") or "").strip()
@@ -772,10 +1337,34 @@ def _connect_imap(section, deadline=None):
     try:
         if deadline is not None and deadline.usable() <= 0:
             _deadline_failure("连接")
-        if section.get("ssl", True):
-            client = imaplib.IMAP4_SSL(host, port, timeout=connect_timeout)
-        else:
-            client = imaplib.IMAP4(host, port, timeout=connect_timeout)
+        proxy = imap_proxy
+        if proxy is _UNSET:
+            proxy = _resolve_imap_proxy(section)
+        control = _ConnectControl(host, port, connect_timeout, bool(section.get("ssl", True)), deadline, proxy)
+        try:
+            client = _build_tracked_client(control, connect_timeout)
+        except Exception as direct_exc:
+            if (
+                proxy is not None
+                and _proxy_qualifies(direct_exc)
+                and (deadline is None or deadline.usable() > 0)
+            ):
+                _report_proxy_route()
+                control.route = "proxy"
+                # 直连残留的 socket 不能带进代理路由（设计 §3.3）。
+                control.close_tracked()
+                try:
+                    client = _build_tracked_client(control, connect_timeout)
+                except Exception:
+                    control.close_tracked()
+                    _ROUTE = {"proxy_attempted": True, "last_connection_route": "proxy"}
+                    _raise_connect_failure(direct_exc)
+            else:
+                control.close_tracked()
+                _ROUTE = {"proxy_attempted": False, "last_connection_route": "direct"}
+                _raise_connect_failure(direct_exc)
+        # 构造成功的路由先落字段，登录被拒时也一样带正确路由。
+        _ROUTE = {"proxy_attempted": control.route == "proxy", "last_connection_route": control.route}
         _begin_step(client, timeout, deadline, "登录")
         client.login(user, password)
         _mark_login(login_path)
@@ -812,7 +1401,7 @@ def _fetch_uids(client, criterion):
 def _fetch_message(client, uid, mark_read):
     # BODY.PEEK 不标记已读；只有 read 显式要求时才标 \\Seen。
     spec = "(RFC822)" if mark_read else "(BODY.PEEK[])"
-    typ, data = client.fetch(uid, spec)
+    typ, data = _tracked_fetch(client, uid, spec, "single")
     if typ != "OK" or not data or not isinstance(data[0], tuple) or data[0][1] is None:
         if typ != "OK":
             reason = "服务器拒绝"
@@ -830,7 +1419,7 @@ def _fetch_message(client, uid, mark_read):
 
 def _fetch_flags(client, uid):
     # 真实状态只认 IMAP 服务器的 FLAGS，不能用 RFC822 头里的 Flags（那是发件人塞的）。
-    typ, data = client.fetch(uid, "(FLAGS)")
+    typ, data = _tracked_fetch(client, uid, "(FLAGS)", "single")
     if typ != "OK" or not data:
         _err_ctx("imap_fetch_failed", "服务器拒绝", "取信", suffix="IMAP 取邮件状态失败（uid %s）" % uid)
     for item in data:
@@ -931,7 +1520,7 @@ def _fetch_one_legacy(client, uid, folder, configured_timeout, deadline):
     失败返回 None（计一次 fetch_failed）；会话级故障上抛。"""
     try:
         _begin_step(client, configured_timeout, deadline, "取信")
-        typ, data = client.fetch(uid, _LIST_FETCH)
+        typ, data = _tracked_fetch(client, uid, _LIST_FETCH, "single")
         if typ != "OK" or not data:
             return None
         header_item = next(
@@ -943,7 +1532,7 @@ def _fetch_one_legacy(client, uid, folder, configured_timeout, deadline):
         attachments = _bodystructure_has_attachments(data)
         if attachments is None:
             _begin_step(client, configured_timeout, deadline, "取信")
-            typ, full = client.fetch(uid, "(BODY.PEEK[])")
+            typ, full = _tracked_fetch(client, uid, "(BODY.PEEK[])", "single")
             if typ != "OK" or not full:
                 return None
             full_item = next(
@@ -993,7 +1582,7 @@ def _resolve_message(client, uid, folder, groups, malformed, configured_timeout,
     attachments = _bodystructure_has_attachments(items)
     if attachments is None:
         _begin_step(client, configured_timeout, deadline, "取信")
-        typ, full = client.fetch(uid, "(BODY.PEEK[])")
+        typ, full = _tracked_fetch(client, uid, "(BODY.PEEK[])", "single")
         if typ != "OK" or not full:
             return None
         full_item = next(
@@ -1009,19 +1598,25 @@ def _resolve_message(client, uid, folder, groups, malformed, configured_timeout,
     return _summary(msg, seq, folder, seen, has_attachments=attachments)
 
 
-def _fetch_batch(client, seqs, configured_timeout, deadline):
+def _fetch_batch(client, seqs, configured_timeout, deadline, retry_ctx=None):
     """一次 FETCH 取一批。整批被拒/空结果返回空分组，让逐封层回退；会话故障上抛。"""
-    if LIST_BATCH_SIZE == 1:
+    if LIST_BATCH_SIZE == 1 or (retry_ctx and retry_ctx.get("force_single")):
         return {}, set()
+    seqset = ",".join(seqs)
+    mode = "batch" if "," in seqset else "single"
+    # begin 必须在 _begin_step 之前：预算在发出 FETCH 前耗尽时也要记下本次的模式。
+    _fetch_trace_begin(mode)
     _begin_step(client, configured_timeout, deadline, "取信")
     try:
-        typ, data = client.fetch(",".join(seqs), _LIST_FETCH_BATCH)
+        typ, data = _tracked_fetch(client, seqset, _LIST_FETCH_BATCH, mode, trace_started=True)
     except _SessionFailure:
         raise
     except (socket.timeout, imaplib.IMAP4.abort, OSError) as exc:
+        _maybe_arm_batch_retry(retry_ctx, _session_reason(exc)[0])
         raise _session_failure_from(exc, "取信")
     except imaplib.IMAP4.error as exc:
         if getattr(client, "state", None) != "SELECTED":
+            _maybe_arm_batch_retry(retry_ctx, _session_reason(exc)[0])
             raise _session_failure_from(exc, "取信")
         return {}, set()
     if typ != "OK" or not data:
@@ -1029,9 +1624,12 @@ def _fetch_batch(client, seqs, configured_timeout, deadline):
     return _group_fetch_items(data, set(seqs))
 
 
-def cmd_list(args, account_name, account, default_name, deadline=None):
+def cmd_list(args, account_name, account, default_name, deadline=None, imap_proxy=_UNSET):
+    global _RETRY
     _set_ctx("list", account_name, account, default_name)
     section, _host, _user, _password = _section(account, "imap")
+    # 代理配置在这里解析（触网前），send 不经过这里，账号 proxy 写错不会挡住发信。
+    proxy = _resolve_imap_proxy(section, imap_proxy)
     folder = args.folder or str(section.get("folder") or "INBOX")
     limit = min(max(1, args.limit), MAX_LIST)
     configured_timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
@@ -1044,12 +1642,19 @@ def cmd_list(args, account_name, account, default_name, deadline=None):
     if args.unread_only:
         criteria.append("UNSEEN")
     criterion = " ".join(criteria) if criteria else "ALL"
+    retry_ctx = _retry_marker_context("list", account_name, section, folder, limit, criterion)
     client = None
     # 串行保护包住整个会话（连接→取数→关闭），同一 host 绝不并发两条 IMAP 连接。
     guard = _ImapSessionGuard(str(section.get("host") or "").strip())
     guard.acquire(deadline)
+    force_single = False
     try:
-        client = _connect_imap(section, deadline)
+        # 同一个 host 的读+删在文件锁内，第二个进程在这里消费一次性标记。
+        force_single = _consume_retry_marker(retry_ctx)
+        if force_single:
+            _RETRY = {"retried_with": "single", "previous_fetch_mode": "batch"}
+        retry_ctx["force_single"] = force_single
+        client = _connect_imap(section, deadline, proxy)
         _begin_step(client, configured_timeout, deadline, "选文件夹")
         try:
             typ, sel_data = client.select(folder, readonly=not args.unread_only)
@@ -1100,6 +1705,9 @@ def cmd_list(args, account_name, account, default_name, deadline=None):
             if not shown and fetch_failed >= limit:
                 break
             take = min(LIST_BATCH_SIZE, limit - len(shown), len(scan) - pos)
+            if force_single:
+                # 只改本次局部开关：逐封走 _fetch_one_legacy，不改导入期 LIST_BATCH_SIZE。
+                take = 1
             if not shown:
                 take = min(take, limit - fetch_failed)
             if take <= 0:
@@ -1107,7 +1715,7 @@ def cmd_list(args, account_name, account, default_name, deadline=None):
             batch = scan[pos:pos + take]
             pos += take
             seqs = [u.decode("ascii", "ignore") if isinstance(u, bytes) else str(u) for u in batch]
-            groups, malformed = _fetch_batch(client, seqs, configured_timeout, deadline)
+            groups, malformed = _fetch_batch(client, seqs, configured_timeout, deadline, retry_ctx)
             for uid in batch:
                 try:
                     row = _resolve_message(client, uid, folder, groups, malformed, configured_timeout, deadline)
@@ -1136,7 +1744,7 @@ def cmd_list(args, account_name, account, default_name, deadline=None):
                 "取信",
                 suffix="搜索到 %d 封，一封都没取到。" % len(uids),
             )
-        return {
+        result = {
             "ok": True,
             "action": "list",
             **_account_fields(account_name, account, default_name),
@@ -1145,14 +1753,18 @@ def cmd_list(args, account_name, account, default_name, deadline=None):
             "fetch_failed": fetch_failed,
             "messages": shown,
         }
+        if force_single:
+            result["fetch_retry"] = "single_after_batch"
+        return result
     finally:
         _close_imap(client, deadline)
         guard.release()
 
 
-def cmd_read(args, account_name, account, default_name, deadline=None):
+def cmd_read(args, account_name, account, default_name, deadline=None, imap_proxy=_UNSET):
     _set_ctx("read", account_name, account, default_name)
     section, _host, _user, _password = _section(account, "imap")
+    proxy = _resolve_imap_proxy(section, imap_proxy)
     if not _uid_valid(args.uid):
         _err("bad_uid", "uid 必须是数字（先 list 拿到 uid）")
     folder = args.folder or str(section.get("folder") or "INBOX")
@@ -1164,7 +1776,7 @@ def cmd_read(args, account_name, account, default_name, deadline=None):
     guard = _ImapSessionGuard(str(section.get("host") or "").strip())
     guard.acquire(deadline)
     try:
-        client = _connect_imap(section, deadline)
+        client = _connect_imap(section, deadline, proxy)
         configured_timeout = _int(section.get("timeout"), DEFAULT_TIMEOUT)
         _begin_step(client, configured_timeout, deadline, "选文件夹")
         try:
@@ -1342,9 +1954,11 @@ def main():
                 if budget_ms is not None:
                     deadline = _Deadline(budget_ms)
             if args.command == "list":
-                out = cmd_list(args, account_name, account, default_name, deadline)
+                out = cmd_list(args, account_name, account, default_name, deadline,
+                               imap_proxy=cfg.get("imap_proxy", _UNSET))
             elif args.command == "read":
-                out = cmd_read(args, account_name, account, default_name, deadline)
+                out = cmd_read(args, account_name, account, default_name, deadline,
+                               imap_proxy=cfg.get("imap_proxy", _UNSET))
             else:
                 out = cmd_send(args, account_name, account, default_name)
     except EmailError as exc:
