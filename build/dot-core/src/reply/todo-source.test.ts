@@ -1442,3 +1442,138 @@ test("T7 收集器 30 秒预算：微信内部 28 秒先汇总成 partial，已�
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(unhandled, []);
 });
+
+// ── 用户自定义口径：三条规则、坏文件降级、忽略会话不产生完成证据（全假数据） ───
+
+const RULE_NOW = (): Date => new Date("2026-12-12T00:00:00.000Z");
+
+function ruleDeps(extra: Partial<Parameters<typeof collectPersonalTodos>[0]> = {}): Parameters<typeof collectPersonalTodos>[0] {
+  return {
+    now: RULE_NOW,
+    email: async () => ({ ok: true, items: [] }),
+    wechat: async () => ({ ok: true, items: [] }),
+    wecom: async () => ({ ok: true, items: [] }),
+    feishu: async () => ({ ok: true, items: [] }),
+    ...extra,
+  };
+}
+
+function ruleWecom(messageId: string, text: string, occurredAt: string, conversationName = "正常群"): WecomLikeRow {
+  return {
+    messageId,
+    conversationId: conversationName,
+    conversationName,
+    sender: "假联系人",
+    isSelf: false,
+    sendTime: Math.floor(Date.parse(occurredAt) / 1000),
+    text,
+  };
+}
+
+function ruleWechat(conversationName: string, line: number, text: string, occurredAt: string): WechatLikeRow {
+  return { conversationName, sender: "假联系人", text, occurredAt, line };
+}
+
+test("口径1 忽略会话：5.245 群既不生成待办，也不关掉别的会话里的同一件事", async () => {
+  const rows: WechatLikeRow[] = [
+    ruleWechat("正常群", 1, "麻烦你明天把假周报发我", "2026-12-11T02:00:00.000Z"),
+    ruleWechat("5.245 推送群", 1, "麻烦你明天把另一个假材料发我", "2026-12-11T02:30:00.000Z"),
+    ruleWechat("5.245 推送群", 2, "麻烦你明天把假周报发我，已完成", "2026-12-11T03:00:00.000Z"),
+  ];
+  const c = await collectPersonalTodos(ruleDeps({
+    wechat: async () => ({ ok: true, items: rows }),
+    rules: { ignoreConversations: [{ source: "wechat", nameContains: "5.245" }] },
+  }));
+  assert.equal(c.items.length, 1, "被忽略会话里的派活不进候选");
+  assert.equal(c.items[0]!.sourceRef, "wechat:正常群#L1");
+  assert.equal(c.items[0]!.status, "open", "被忽略会话里的完成回执也不能当证据");
+  assert.equal(c.items[0]!.doneEvidence, undefined);
+  assert.equal(c.done.length, 0);
+  assert.ok(!c.answer.includes("5.245"), c.answer);
+  assert.ok(!c.answer.includes("另一个假材料"), c.answer);
+});
+
+test("口径2 明确要求才提醒：舆情监测没有请求信号时不进待办，有请求信号时保留", async () => {
+  const rows = [
+    ruleWecom("a", "舆情监测周报", "2026-12-11T02:00:00.000Z"),
+    ruleWecom("b", "麻烦你明天把舆情监测周报发我", "2026-12-11T03:00:00.000Z"),
+  ];
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: rows }),
+    // 故意让两个规则都命中同一主题，确认「没有请求信号就不提醒」优先。
+    rules: {
+      explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+      alwaysRemindTopics: [{ keywords: ["舆情监测"] }],
+    },
+  }));
+  assert.equal(c.items.length, 1);
+  assert.ok(c.items[0]!.text.includes("麻烦你"), c.items[0]!.text);
+  assert.equal(c.items[0]!.status, "open");
+});
+
+test("口径3 总是提醒：党支部相关行没写成请求也进待办，关键词大小写不敏感", async () => {
+  const rows = [
+    ruleWecom("a", "党支部宣传委员名单", "2026-12-11T02:00:00.000Z"),
+    ruleWecom("b", "party branch 通知", "2026-12-11T03:00:00.000Z"),
+    ruleWecom("c", "党支部活动已完成", "2026-12-11T04:00:00.000Z"),
+  ];
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: rows }),
+    rules: { alwaysRemindTopics: [{ keywords: ["党支部", "PARTY"] }] },
+  }));
+  assert.equal(c.items.length, 2, "硬完成词那行仍不提醒");
+  const texts = c.items.map((i) => i.text);
+  assert.ok(texts.some((t) => t.includes("党支部宣传委员名单")));
+  assert.ok(texts.some((t) => t.includes("party branch")));
+  assert.ok(!texts.some((t) => t.includes("已完成")));
+  assert.ok(c.items.every((i) => i.matched.action === "总是提醒"));
+});
+
+test("规则文件不存在：读文件抛错时行为与没有规则完全一样", async () => {
+  const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
+  const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+  const withMissing = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: rows }),
+    rulesPath: "C:/fake/dot/todo-rules-missing.json",
+    readRulesFile: () => { throw new Error("ENOENT: no such file"); },
+  }));
+  assert.equal(withMissing.items.length, 1);
+  assert.equal(withMissing.items[0]!.text, baseline.items[0]!.text);
+  assert.equal(withMissing.answer, baseline.answer);
+});
+
+test("规则文件为空或格式不对：不崩，行为与没有规则一致", async () => {
+  const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
+  const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+  const badFiles = ["", "   ", "{oops", "[]", "null", '{"alwaysRemindTopics":"党支部"}'];
+  for (const bad of badFiles) {
+    const c = await collectPersonalTodos(ruleDeps({
+      wecom: async () => ({ ok: true, items: rows }),
+      rulesPath: "C:/fake/dot/todo-rules.json",
+      readRulesFile: () => bad,
+    }));
+    assert.equal(c.items.length, 1, `坏文件内容：${bad}`);
+    assert.equal(c.items[0]!.text, baseline.items[0]!.text, `坏文件内容：${bad}`);
+    assert.equal(c.answer, baseline.answer, `坏文件内容：${bad}`);
+  }
+});
+
+test("规则从文件读：示例内容生效（假读文件，不碰用户目录）", async () => {
+  const file = JSON.stringify({
+    version: 1,
+    ignoreConversations: [{ source: "wechat", nameContains: "5.245" }],
+    explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+    alwaysRemindTopics: [{ keywords: ["党支部"] }],
+  });
+  const rows: WechatLikeRow[] = [
+    ruleWechat("5.245 推送群", 1, "麻烦你明天把假材料发我", "2026-12-11T02:00:00.000Z"),
+    ruleWechat("党支部通知群", 1, "党支部组织委员名单", "2026-12-11T03:00:00.000Z"),
+  ];
+  const c = await collectPersonalTodos(ruleDeps({
+    wechat: async () => ({ ok: true, items: rows }),
+    rulesPath: "C:/fake/dot/todo-rules.json",
+    readRulesFile: () => file,
+  }));
+  assert.equal(c.items.length, 1);
+  assert.ok(c.items[0]!.text.includes("党支部"), c.items[0]!.text);
+});

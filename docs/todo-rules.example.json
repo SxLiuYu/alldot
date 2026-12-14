@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "ignoreConversations": [
+    { "source": "wechat", "nameContains": "5.245" }
+  ],
+  "explicitOnlyTopics": [
+    { "keywords": ["舆情监测"] }
+  ],
+  "alwaysRemindTopics": [
+    { "keywords": ["党支部"] }
+  ]
+}

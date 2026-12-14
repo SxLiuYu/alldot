@@ -656,6 +656,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     timeoutMs: config.reply.deadline_ms,
   });
   // 个人待办（D12）：四个来源的取数器在这里接线（窗口 7 天、每源条数上限是范围限制不是 token 闸）。
+  // 用户口径规则跟 config.json 同级：读不到/格式不对时收集器按没有规则处理，不影响查询。
   const todoSinceDate = (): string => new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
   const todoSinceSec = (): number => Math.floor(Date.now() / 1000) - 7 * 86400;
   const wecomTodoPaths = resolveWecomPaths(handDeps);
@@ -668,6 +669,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   };
   const todoRunner = createPersonalTodoToolRunner({
     db,
+    // 生产路径：~/.allbot/dot/todo-rules.json（config.json 同级；测试改 configPath 时也跟着换目录）。
+    rulesPath: join(dirname(configFile), "todo-rules.json"),
     email: () => listEmailMessages({ since: todoSinceDate(), limit: 50 }),
     wechat: () =>
       fetchWechatRecentMessages({
