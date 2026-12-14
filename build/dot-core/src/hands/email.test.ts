@@ -861,11 +861,13 @@ test("createEmailRunner：list/read 把 --budget-ms 放在 --config 之后、子
 });
 
 test("外层四类错误带邮箱与动作，不回显 stderr 里的凭据；send 也带且只调一次", async () => {
+  // 只有 timeout 那条用 200ms 制造超时；其余脚本很快退出，给足 10s 避免高负载下
+  // Python 冷启动压线被误杀成 timeout（断言和测的东西都不变）。
   const cases = [
-    { name: "timeout", script: "import time\ntime.sleep(3)\n", error: "timeout", tail: "helper 超过 200 毫秒没结束，已中止" },
-    { name: "helper_failed", script: "import sys\nsys.stderr.write('fake-password')\nsys.exit(3)\n", error: "helper_failed", tail: "helper 退出码 3" },
-    { name: "bad_helper_output", script: "import sys\nsys.stderr.write('fake-password')\nprint('not json')\n", error: "bad_helper_output", tail: "helper 没回 JSON" },
-    { name: "bad_json", script: "print('{bad')\n", error: "bad_helper_output", tail: "helper 回的 JSON 读不懂" },
+    { name: "timeout", script: "import time\ntime.sleep(3)\n", error: "timeout", tail: "helper 超过 200 毫秒没结束，已中止", timeoutMs: 200 },
+    { name: "helper_failed", script: "import sys\nsys.stderr.write('fake-password')\nsys.exit(3)\n", error: "helper_failed", tail: "helper 退出码 3", timeoutMs: 10_000 },
+    { name: "bad_helper_output", script: "import sys\nsys.stderr.write('fake-password')\nprint('not json')\n", error: "bad_helper_output", tail: "helper 没回 JSON", timeoutMs: 10_000 },
+    { name: "bad_json", script: "print('{bad')\n", error: "bad_helper_output", tail: "helper 回的 JSON 读不懂", timeoutMs: 10_000 },
   ];
   for (const c of cases) {
     const dir = fakePythonDir(c.script);
@@ -874,7 +876,7 @@ test("外层四类错误带邮箱与动作，不回显 stderr 里的凭据；sen
         let calls = 0;
         const runner = createEmailRunner({
           python: "python", configPath: dir.configPath, helperPath: dir.helperPath,
-          timeoutMs: 200, retryBackoffMs: 0,
+          timeoutMs: c.timeoutMs, retryBackoffMs: 0,
           runHelper: undefined,
         });
         // 统计次数用一层薄包装：真实 spawn 路径仍走 createEmailRunner。
