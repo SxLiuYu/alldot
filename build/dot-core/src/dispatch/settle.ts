@@ -9,10 +9,10 @@
  *    只读探测失败（side_effect=safe，如 files/list 列了工作区外的目录）不算致命，
  *    但写进 state_reason 留痕（2026-11-26：产物写出来了却因探测失败被判 failed）。
  * 4. 所有写类步骤都 succeeded/skipped 且至少一步 → done；
- * 5. 一步都没做 → 按意图和契约分流：明说要产出文件，或契约声明了交付物
- *    （file/check 等），仍 failed（`no_steps`）；两者都没要求的回复型任务
+ * 5. 一步都没做 → 按意图和契约分流：明说要产出文件，或契约在当前里程碑范围内
+ *    声明了交付物（file/check 等），仍 failed（`no_steps`）；两者都没要求的回复型任务
  *    （如「这几条口径记下了」）工人直接给结论算 done。
- *    零步骤当成功是错的，这句话只对有交付要求的活成立。
+ *    零步骤当成功是错的，这句话只对当前段有交付要求的活成立。
  * 6. 有任务契约时，交付物没交齐或硬约束没满足 → paused（2026-11-27 加）。
  *    前四条只看步骤，不看「答应的东西有没有交」；真机实测读到 20 步就收工、文件一个字没写，
  *    照样判 done。判定交给 src/plan/contract.ts 的 checkContract，这里只负责拦下。
@@ -277,6 +277,16 @@ function declaredWorkspaceOf(task: { declared_json: string }): string {
   return "";
 }
 
+/** 与 checkContract 同口径：当前里程碑 seq；没有里程碑或查不到就当全部交付物都在范围内。 */
+function currentMilestoneSeqOf(db: LedgerDb, task: { milestone_id: string | null }): number {
+  if (task.milestone_id == null) return Infinity;
+  try {
+    const row = db.prepare("SELECT seq FROM milestones WHERE id = ?").get(task.milestone_id) as { seq?: number } | undefined;
+    if (row?.seq != null) return row.seq;
+  } catch { /* 查不到就按全部在范围内 */ }
+  return Infinity;
+}
+
 /** 一句「像不像纯问答」：问句收尾或典型疑问词开头。
  *  只用来把 no_steps 的失败说明写得可行动，不参与判定。 */
 function looksLikePureQuestion(intent: string): boolean {
@@ -410,10 +420,15 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   }
 
   if (stepCount === 0) {
-    // 明说要产出文件，或契约里声明了交付物（file/check 等），零步骤就是没交东西，照旧 failed。
+    // 明说要产出文件，或契约在当前里程碑范围内声明了交付物，零步骤就是没交东西，照旧 failed。
     // 意图文字不提文件不代表不用交：交付要求也可能写在 declared_json.contract 里。
+    // 与 checkContract 一致，只算 milestone_seq <= 当前里程碑的交付物；未来段不算本段未交。
     // parseContract 对坏 declared_json 返回 null，按没有契约处理，不因此判失败。
-    const declaredDeliverables = parseContract(task)?.deliverables.length ?? 0;
+    const contract = parseContract(task);
+    const milestoneSeq = currentMilestoneSeqOf(db, task);
+    const declaredDeliverables = (contract?.deliverables ?? []).filter(
+      (d) => d.milestone_seq === undefined || d.milestone_seq <= milestoneSeq,
+    ).length;
     if (intentExpectsDeliverable(task.intent) || declaredDeliverables > 0) {
       // B17：no_steps 分支拿不到 opts.errorReason（settle.ts 上面的 early return 之后它必为
       // undefined，见施工单 2.2 第 1 条），用任务自己的 intent 与 declared workspace 拼原因。
@@ -539,7 +554,7 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   const benignNote = fatal.benign > 0 ? `；另有 ${fatal.benign} 步只读探测失败（不改东西，不影响产物）` : "";
   const reason =
     stepCount === 0
-      ? `${clipText(task.intent, 80)}：工人没调工具就给了结论（零步骤，意图没要求产出文件）`
+      ? `${clipText(task.intent, 80)}：工人没调工具就给了结论（零步骤，没有本段交付要求）`
       : `写类步骤都成功或跳过（共 ${counts.succeeded + counts.skipped} 步，` +
         `succeeded=${counts.succeeded}，skipped=${counts.skipped}）${benignNote}`;
   const after = setTaskState(db, taskId, "done", { reason, blocked_on: null, expect: ["running"] });

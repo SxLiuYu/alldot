@@ -24,6 +24,7 @@ import { registerDotCore } from "../../index.ts";
 import {
   beginStep,
   claimTask,
+  createMilestone,
   decideApproval,
   endStep,
   getLock,
@@ -862,6 +863,84 @@ test("settle：零步骤 + 没契约或契约解析失败 → done", () => {
     } finally {
       t.cleanup();
     }
+  }
+});
+
+test("settle：零步骤按当前里程碑圈定契约交付物（milestone_seq）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const declared = (seq: number) => ({
+      workspace: "D:/tmp/ws",
+      contract: {
+        version: 1,
+        goal: "分段交付",
+        constraints: [],
+        deliverables: [
+          {
+            id: `d${seq}`,
+            description: "这一段的交付物",
+            type: "file",
+            path: `docs/part${seq}.md`,
+            done_when: "文件存在",
+            milestone_seq: seq,
+          },
+        ],
+      },
+    });
+    for (const [label, seq, expected] of [
+      ["未来里程碑", 2, "done"],
+      ["当前里程碑", 1, "failed"],
+    ] as const) {
+      const taskId = createTask(t.db, { intent: "这几条口径记下了" });
+      const milestone = createMilestone(t.db, {
+        task_id: taskId,
+        seq: 1,
+        title: "第一段",
+        done_when: "记下口径",
+        state: "active",
+      });
+      t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify(declared(seq)), taskId);
+      setTaskState(t.db, taskId, "running", { milestone_id: milestone.id, expect: ["queued"] });
+
+      const report = settleTask(t.db, taskId);
+      assert.equal(report.outcome, expected, label);
+      assert.equal(report.stepCount, 0, label);
+      if (expected === "failed") assert.match(report.reason ?? "", /no_steps/, label);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：零步骤 + 契约只有硬约束没有交付物 → paused（行为不变，钉住）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "这几条口径记下了" });
+    const declared = {
+      workspace: "D:/tmp/ws",
+      contract: {
+        version: 1,
+        goal: "检查口径",
+        constraints: [
+          { id: "c1", description: "结果包含交付口径", check: "contains", value: "交付口径", severity: "hard" },
+        ],
+        deliverables: [],
+      },
+    };
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify(declared), taskId);
+    setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+
+    const report = settleTask(t.db, taskId);
+    assert.equal(report.outcome, "paused");
+    assert.equal(report.stepCount, 0);
+    const reason = getTask(t.db, taskId)?.state_reason ?? "";
+    assert.match(reason, /契约没完成/);
+    assert.match(reason, /c1/);
+    assert.doesNotMatch(reason, /no_steps/);
+  } finally {
+    t.cleanup();
   }
 });
 

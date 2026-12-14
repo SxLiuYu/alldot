@@ -426,6 +426,7 @@ def _account_public(name, account, default_name):
         "id": name,
         "label": label,
         "address": address,
+        "imap_host": str(imap.get("host") or "").strip(),
         "default": name == default_name,
     }
 

@@ -34,11 +34,11 @@ function helpers() {
   };
 }
 
-function okAccounts(ids = ["a@example.com", "b@example.com"]) {
+function okAccounts(ids = ["a@example.com", "b@example.com"], hosts = {}) {
   return {
     ok: true,
     action: "accounts",
-    accounts: ids.map((id) => ({ id, label: `${id} 邮箱`, address: id, default: id === ids[0] })),
+    accounts: ids.map((id) => ({ id, label: `${id} 邮箱`, address: id, imap_host: hosts[id] ?? "", default: id === ids[0] })),
   };
 }
 
@@ -511,8 +511,10 @@ test("buildMailDigest：list/read 瞬时故障只重试一次，明确失败与 
 test("多邮箱并行取信：慢邮箱悬着时其他邮箱的 list 已发出；失败写清邮箱名", async () => {
   const started = [];
   const resolvers = new Map();
+  const ids = ["a@example.com", "b@example.com", "c@example.com"];
+  const hosts = { "a@example.com": "imap-a", "b@example.com": "imap-b", "c@example.com": "imap-c" };
   const runEmail = (args) => {
-    if (args[0] === "accounts") return okAccounts(["a@example.com", "b@example.com", "c@example.com"]);
+    if (args[0] === "accounts") return okAccounts(ids, hosts);
     const action = args.includes("list") ? "list" : "read";
     const account = args[args.indexOf("--account") + 1];
     if (action === "list") {
@@ -540,4 +542,61 @@ test("多邮箱并行取信：慢邮箱悬着时其他邮箱的 list 已发出�
   assert.deepEqual(data.accounts.map((a) => a.status), ["ok", "ok", "error"]);
   assert.equal(data.failures.length, 1);
   assert.match(data.failures[0].message, /c@example\.com/);
+});
+
+test("默认运行：输出超过 8 MB 归 output_too_large，不误导成 helper 没启动", async () => {
+  const out = await defaultRunEmail(["--account", "a@example.com", "list"], {
+    action: "list",
+    helperPath: "/fake/email.py",
+    spawnSync: () => ({ error: Object.assign(new Error("spawn ENOBUFS"), { code: "ENOBUFS" }), status: null }),
+  });
+  assert.equal(out.error, "output_too_large");
+  assert.match(out.message, /输出超过 8 MB/);
+  assert.match(out.message, /a@example\.com/);
+});
+
+test("按 host 取信：同 host 串行不重叠，不同 host 并行有重叠（假 helper 记起止）", async () => {
+  const rows = [];
+  const releases = new Map();
+  const hosts = { "a1@x": "imap-a", "a2@x": "imap-a", "b1@x": "imap-b" };
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const runEmail = (args) => {
+    if (args[0] === "accounts") return okAccounts(Object.keys(hosts), hosts);
+    const account = args[args.indexOf("--account") + 1];
+    if (!args.includes("list")) return { ok: true, body: "摘要" };
+    const host = hosts[account];
+    rows.push({ account, host, event: "start", at: Date.now() });
+    return new Promise((resolve) => {
+      releases.set(account, () => {
+        rows.push({ account, host, event: "end", at: Date.now() });
+        resolve({ ok: true, messages: [] });
+      });
+    });
+  };
+
+  const pending = buildMailDigest({ args: parseArgv(["--body-top", "0"]), now: NOW, runEmail });
+  await tick();
+  assert.deepEqual(rows.filter((r) => r.event === "start").map((r) => r.account), ["a1@x", "b1@x"], "同 host 的第二个不启动");
+
+  releases.get("b1@x")(); // 另一个 host 先结束，同 host 的第二个仍不能启动
+  await tick();
+  assert.deepEqual(rows.filter((r) => r.event === "start").map((r) => r.account), ["a1@x", "b1@x"]);
+
+  releases.get("a1@x")(); // 同 host 前一个结束，后一个才启动
+  await tick();
+  assert.deepEqual(rows.filter((r) => r.event === "start").map((r) => r.account), ["a1@x", "b1@x", "a2@x"]);
+  releases.get("a2@x")();
+  const data = await pending;
+  assert.equal(data.ok, true);
+
+  const span = (account) => {
+    const start = rows.find((r) => r.account === account && r.event === "start").at;
+    const end = rows.find((r) => r.account === account && r.event === "end").at;
+    return [start, end];
+  };
+  const [a1s, a1e] = span("a1@x");
+  const [a2s] = span("a2@x");
+  const [b1s, b1e] = span("b1@x");
+  assert.ok(a1e <= a2s, "同 host 区间不重叠");
+  assert.ok(b1s >= a1s && b1e <= a1e, "不同 host 区间重叠");
 });
