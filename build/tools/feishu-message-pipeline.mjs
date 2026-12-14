@@ -1,6 +1,6 @@
 // 从 feishu-ws.mjs 拆出的消息处理主体：分流逻辑逐字保留，只把「发回飞书」统一收口。
 //
-// 每条回复都走 state.send（runner 绑定的发送函数，带有限重试、失败进发件箱）；
+// 每条回复都走 state.send（runner 绑定的发送函数，立即/3 秒/10 秒三次，三次失败后释放占位）；
 // 没有 state.send 时才退回注入的 reply(msg, text)。测试用假 onStatus/onDirect/onTask
 // 和假发送，不用 import 会读凭据、挂长连接的 feishu-ws.mjs。
 
@@ -34,7 +34,7 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
           status: () => onStatus(msg, state),
           direct: (t) => onDirect(msg, t, state),
         fallbackNotice: (payload) => {
-          // 桥已经生成了回答，只是发不回去：答案已在发件箱，别再发一条「没查成」造成一真一假。
+          // 桥已经生成了回答，只是发不回去：答案三次都发失败后会记日志并释放占位，别再发一条「没查成」造成一真一假。
           if (state?.failedTexts?.length > 0) return;
           return say(buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources));
         },
@@ -45,7 +45,7 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
       );
     } catch (err) {
       if (state?.failedTexts?.length > 0) {
-        log("消息处理异常，已有待补发正文，不追加说明", String(err).slice(0, 200));
+        log("消息处理异常，已有回复发送失败，不追加说明", String(err).slice(0, 200));
         return;
       }
       await say(`出错了：${String((err ?? "").toString()).slice(0, 140)}`);

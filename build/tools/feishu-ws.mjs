@@ -146,7 +146,7 @@ async function replyStatus(msg, state) {
     if (parts.length === 0) parts.push("现在没有没做完的事：在跑的 0 件，等你批/停着的 0 件。");
     await say(parts.join("\n——\n"));
   } catch (err) {
-    if (state?.failedTexts?.length > 0) return; // 回答已进发件箱，别再发失败说明
+    if (state?.failedTexts?.length > 0) return; // 回答三次都发不出去，runner 会释放占位，别再发失败说明
     await say(`查状态失败了：${String((err ?? "").toString()).slice(0, 100)}`);
   } finally {
     try {
