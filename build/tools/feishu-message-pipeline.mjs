@@ -7,7 +7,7 @@
 import { dispatchFeishuText, CORRECTION_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
 import { buildFallbackNoticeText } from "./feishu-ws-reply.mjs";
 
-export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, opts = {} } = {}) {
+export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, opts = {} } = {}) {
   return async function processFeishuMessage(msg, send, state) {
     const say = typeof send === "function" ? send : (text) => reply(msg, text);
     const msgType = msg.message_type ?? "";
@@ -19,11 +19,12 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
     } catch {
       text = "";
     }
-    log("收到消息", `chat=${msg.chat_id} type=${msgType} text=${text.slice(0, 60)}`);
+    log("收到消息", `chat=${msg.chat_id} chat_type=${msg.chat_type ?? ""} type=${msgType} text=${text.slice(0, 60)}`);
     if (text === "") {
       await say("这条消息我还没学会读（目前只认文字），先原样收下了。");
       return;
     }
+    const notReady = () => say("这个入口还没接命令");
     try {
       // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
       // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
@@ -39,6 +40,12 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
           return say(buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources));
         },
           task: (t) => onTask(msg, t, state),
+          cancel: (t, cmd) => (typeof onCancel === "function" ? onCancel(msg, t, state, cmd) : notReady()),
+          cancel_ambiguous: (t, cmd) => (typeof onCancelAmbiguous === "function" ? onCancelAmbiguous(msg, t, state, cmd) : notReady()),
+          task_status: (t, cmd) => (typeof onTaskStatus === "function" ? onTaskStatus(msg, t, state, cmd) : notReady()),
+          approvals: (t, cmd) => (typeof onApprovals === "function" ? onApprovals(msg, t, state, cmd) : notReady()),
+          commandNotReady: notReady,
+          log,
           correction: () => (typeof onCorrection === "function" ? onCorrection(msg, state) : say(CORRECTION_NOTICE_TEXT)),
         },
         opts,

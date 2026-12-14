@@ -22,6 +22,7 @@ import {
   openLedger,
   recordDecision,
   type ApprovalRow,
+  type DecidedBy,
   type LedgerDb,
 } from "../ledger/index.ts";
 
@@ -183,6 +184,7 @@ export function answerApproval(
   answer: "agree" | "reject",
   now: Date,
   ttlMs = DEFAULT_TTL_MS,
+  decidedBy: DecidedBy = "dsbot",
 ): AnswerResult {
   try {
     return withLedger(ledgerPath, false, (db) => {
@@ -227,7 +229,7 @@ export function answerApproval(
       }
 
       const decision = answer === "agree" ? "approved" : "rejected";
-      const changed = decideApproval(db, id, { decision, decidedBy: "dsbot" });
+      const changed = decideApproval(db, id, { decision, decidedBy });
       if (!changed) {
         return {
           ok: false,
@@ -236,7 +238,7 @@ export function answerApproval(
           message: `批单 ${id} 刚刚被别人点过，不重复记账`,
         } as const;
       }
-      recordDecisionFor(db, row, answer, "dsbot", null);
+      recordDecisionFor(db, row, answer, decidedBy, null);
       return { ok: true, decision: answer, title: row.title } as const;
     });
   } catch (err) {
@@ -248,7 +250,7 @@ function recordDecisionFor(
   db: LedgerDb,
   row: ApprovalRow,
   answer: "agree" | "reject",
-  decidedBy: "dsbot" | "system",
+  decidedBy: DecidedBy,
   note: string | null,
 ): void {
   try {

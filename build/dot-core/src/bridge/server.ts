@@ -25,7 +25,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -50,6 +50,15 @@ import { diskAdmission, readKeepState, type AdmissionDecision, type KeepView } f
 import { buildDoctor, type DoctorConfigError } from "./doctor.ts";
 import { buildDiagnostics } from "./diagnostics.ts";
 import { answerApproval, listApprovals } from "./approvals.ts";
+import {
+  classifyForwardApproval,
+  mapForwardResponse,
+  recordForwardDecision,
+  responseFromApprovalRow,
+  type DecideForward,
+  type ForwardKind,
+} from "./approval-forward.ts";
+import { buildApprovalCard } from "./feishu-card.ts";
 import { resumeAfterDecision } from "../dispatch/resume.ts";
 import { createFixEnvironment, runFixAction, type FixEnvironment } from "./fix.ts";
 import {
@@ -59,7 +68,7 @@ import {
   type McpContext,
 } from "./mcp.ts";
 import { buildApprovalNotice, DEFAULT_DSBOT_BOT, DEFAULT_NOTIFY_ERROR_PATH, DEFAULT_NOTIFY_OUTBOX_PATH, DsBotNotifier, joinApprovalText, splitApprovalText, type ApprovalNotice, type Notifier } from "./notify.ts";
-import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, startPushLoop } from "./push.ts";
+import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, shortTaskId, startPushLoop, type PushSend } from "./push.ts";
 import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
 import { renderStatusPage } from "./page.ts";
 import { resolveDotPaths, type DotPathOptions, type DotPaths } from "./paths.ts";
@@ -79,7 +88,7 @@ import {
   DEFAULT_TIMEOUT_MS,
 } from "./upstream.ts";
 import { readApproval, readArtifact, readLedgerView } from "./view.ts";
-import { openLedger } from "../ledger/index.ts";
+import { getApproval, openLedger, type DecidedBy } from "../ledger/index.ts";
 import { createVoiceUpstream, voiceStatus, type VoiceConfig, type VoiceUpstream } from "./voice.ts";
 import { createLocalVoiceUpstream } from "./local-voice.ts";
 import { ConfigError, defaultConfig, loadConfig } from "../config.ts";
@@ -109,6 +118,8 @@ export interface BridgeRuntimeState {
   lastError: string | null;
   /** 最近一次配置校验失败（loadConfig 抛的 ConfigError）；没有就是 null。 */
   configError: DoctorConfigError | null;
+  /** 审批转发开关与原因（写进 /health 与启动日志）。 */
+  approvalForward: { enabled: boolean; reason: string; ledgerMismatch: boolean };
 }
 
 export interface BridgeServiceOptions {
@@ -153,8 +164,18 @@ export interface BridgeServiceOptions {
   voice?: VoiceConfig;
   /** 测试可注入假语音上游。 */
   voiceUpstream?: VoiceUpstream;
-  /** 审批有效期；默认 30 分钟（只在 pending_until 缺失时兜底）。 */
+  /** 审批有效期；默认走 dot 配置的 approvals.ttl_hours（只在 pending_until 缺失时兜底）。 */
   approvalsTtlMs?: number;
+  /**
+   * 可选的审批 decide 转发。不传就不转发，现有 /api/approvals/answer 行为不变。
+   * 生产入口 build/dot-bridge/index.mjs 显式传入真实现。
+   */
+  decideForward?: DecideForward;
+  /**
+   * 测试可注入假应用机器人发送器；不传仍从 allbot.json 读凭据。
+   * 只用于 /api/approvals/resend 这类必须发卡片的路径，webhook 不能替代。
+   */
+  approvalCardSender?: PushSend;
   /**
    * 一键修的执行环境覆盖（测试注入假进程/假探针）。
    * 不给就按 paths 与仓库根构造真环境。
@@ -191,6 +212,12 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   const paths = resolveDotPaths(opts.pathOptions ?? {});
   /** 推送轮询的停止函数；没开推送时是 null。 */
   let stopPush: (() => void) | null = null;
+  /** 应用机器人发送器（审批卡重发只认它；webhook 发不了卡片）。 */
+  let appBotSender: ReturnType<typeof createFeishuAppBotSender> | null = null;
+  /** 当前推送通道（审批后台结果复用；没开推送时是 null）。 */
+  let pushSender: ReturnType<typeof createFeishuAppBotSender> | null = null;
+  /** 推送循环登记「本次运行已发」的入口；没开推送时是 null。 */
+  let markApprovalSent: ((key: string) => void) | null = null;
   const configFilePath = join(paths.dotDir, "config.json");
   // 手机接入与语音从 dot 配置读，显式参数优先（测试/内嵌用）。
   // 配置写错（ConfigError）不能静默吞掉：记进服务状态，/health 与 /api/doctor 都要看得见。
@@ -292,9 +319,27 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     downSince: null,
     lastError: null,
     configError,
+    approvalForward: { enabled: false, reason: "未初始化", ledgerMismatch: false },
   };
 
-  const approvalsTtlMs = opts.approvalsTtlMs ?? 30 * 60 * 1000;
+  const approvalsTtlMs = opts.approvalsTtlMs ?? dotCfg.approvals.ttl_hours * 3600 * 1000;
+  /** 网关可能用 DOT_CORE_LEDGER 覆盖账本；桥不认这个覆盖，分叉时禁转发。 */
+  const approvalForward: BridgeRuntimeState["approvalForward"] = (() => {
+    if (opts.decideForward === undefined) return { enabled: false, reason: "没注入 decideForward", ledgerMismatch: false };
+    const override = process.env["DOT_CORE_LEDGER"];
+    if (override !== undefined && override.trim() !== "" && resolve(override) !== resolve(paths.ledgerPath)) {
+      return { enabled: false, reason: "账本不一致", ledgerMismatch: true };
+    }
+    return { enabled: true, reason: "就绪", ledgerMismatch: false };
+  })();
+  if (!approvalForward.enabled) {
+    logger(`[dot-bridge] 审批转发：关（${approvalForward.reason}）；普通审批仍走本地`);
+  }
+  state.approvalForward = approvalForward;
+  const forwardDisabledMessage = (): string =>
+    approvalForward.ledgerMismatch
+      ? "审批转发已禁用（账本不一致）"
+      : `审批转发已禁用（${approvalForward.reason}）`;
   const fixEnv: FixEnvironment = createFixEnvironment({
     dotDir: paths.dotDir,
     ledgerPath: paths.ledgerPath,
@@ -502,6 +547,12 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       voice: voiceStatus(voice),
       // 配置写错时这里能看见；正常是 null（新增字段，不影响既有断言）。
       config_error: state.configError,
+      // 审批转发开关：漏注入或账本分叉时这里能看到。
+      approval_forward: {
+        enabled: approvalForward.enabled,
+        reason: approvalForward.reason,
+        ledger_mismatch: approvalForward.ledgerMismatch,
+      },
     });
   }
 
@@ -956,6 +1007,206 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     sendJson(res, 200, { ok: true, items: result.items });
   }
 
+  function parseDecidedBy(value: unknown): DecidedBy {
+    const text = optionalString(value);
+    return text !== undefined && ["dsbot", "feishu", "cli", "system"].includes(text)
+      ? (text as DecidedBy)
+      : "dsbot";
+  }
+
+  type ApprovalRowLocal = NonNullable<ReturnType<typeof getApproval>>;
+  type ForwardClassification = { ok: true; kind: ForwardKind } | { ok: false };
+
+  /** 严格读账本：打不开就抛，交给调用方回 503，不能把「忙」说成「没有这张卡」。 */
+  function readApprovalById(id: string): ReturnType<typeof getApproval> {
+    const db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+    try {
+      return getApproval(db, id);
+    } finally {
+      try { db.close(); } catch { /* 关不上不影响 */ }
+    }
+  }
+
+  function classifyForward(approval: ApprovalRowLocal): ForwardClassification {
+    let db: ReturnType<typeof openLedger> | null = null;
+    try {
+      db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+      return { ok: true, kind: classifyForwardApproval(db, approval) };
+    } catch {
+      return { ok: false };
+    } finally {
+      try { db?.close(); } catch { /* 关不上不影响 */ }
+    }
+  }
+
+  function recordDecisionIfNeeded(
+    result: { record?: { answer: "agree" | "reject"; decidedBy: DecidedBy } },
+    approval: NonNullable<ReturnType<typeof readApprovalById>>,
+  ): void {
+    if (result.record === undefined) return;
+    try {
+      const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
+      try {
+        recordForwardDecision(db, approval, result.record.answer, result.record.decidedBy);
+      } finally {
+        try { db.close(); } catch { /* 关不上就算了 */ }
+      }
+    } catch (err) {
+      logger(`[dot-bridge] 审批 ${approval.id} 的 decisions 追溯行没写成：${errorMessage(err)}`);
+    }
+  }
+
+  function patchIdOf(approval: NonNullable<ReturnType<typeof readApprovalById>>): string {
+    try {
+      const parsed: unknown = JSON.parse(approval.detail_json ?? "{}");
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const value = (parsed as Record<string, unknown>)["patch_id"];
+        if (typeof value === "string" && value.trim() !== "") return value.trim();
+      }
+    } catch { /* detail 坏了就没有 patch_id */ }
+    return "";
+  }
+
+  function deployOf(patchId: string): { type: "self_deploy_done" | "self_deploy_failed"; reason: string } | null {
+    let db: ReturnType<typeof openLedger> | null = null;
+    try {
+      db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+      const rows = db
+        .prepare("SELECT type, payload_json FROM events WHERE type IN ('self_deploy_done','self_deploy_failed') ORDER BY seq DESC LIMIT 20")
+        .all() as Array<{ type?: string; payload_json?: string }>;
+      for (const row of rows) {
+        if (row.type !== "self_deploy_done" && row.type !== "self_deploy_failed") continue;
+        try {
+          const parsed: unknown = JSON.parse(row.payload_json ?? "{}");
+          const rec = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : {};
+          if (rec["patch_id"] !== patchId) continue;
+          return {
+            type: row.type,
+            reason: typeof rec["reason"] === "string" && rec["reason"].trim() !== "" ? rec["reason"] : "账本没写原因",
+          };
+        } catch { /* 单条坏 JSON 跳过 */ }
+      }
+    } catch { /* 账本读不到就按没有事件处理 */ }
+    finally {
+      try { db?.close(); } catch { /* 关不上不影响 */ }
+    }
+    return null;
+  }
+
+  function deployText(
+    patchId: string,
+    missing = "已批准，没拿到上机结果，去账本核对",
+  ): string {
+    const event = patchId === "" ? null : deployOf(patchId);
+    if (event === null) return missing;
+    return event.type === "self_deploy_failed"
+      ? `补丁上机失败：${event.reason}`
+      : `补丁上机成功：${event.reason}`;
+  }
+
+  async function runForward(
+    approval: NonNullable<ReturnType<typeof readApprovalById>>,
+    kind: ForwardKind,
+    answer: "agree" | "reject",
+    decidedBy: DecidedBy,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const decision = answer === "agree" ? "approved" : "rejected";
+    try {
+      const response = await (opts.decideForward as DecideForward)({ id: approval.id, decision, decidedBy });
+      const result = mapForwardResponse({ response, approval, decision, decidedBy });
+      recordDecisionIfNeeded(result, approval);
+      return { status: result.status, body: result.body };
+    } catch (err) {
+      // 传输异常先读账本：已落账就按账本回，不许说「没生效」。
+      const row = readApprovalById(approval.id);
+      if (row !== null && row.status !== "pending") {
+        const result = responseFromApprovalRow(row, `网关没回成（${errorMessage(err)}），账本已有结论`, decidedBy);
+        recordDecisionIfNeeded(result, approval);
+        return result;
+      }
+      const title = approval.title;
+      if (kind === "agenda_create") {
+        return { status: 503, body: { ok: false, error: "gateway_unreachable", message: `网关没起：${errorMessage(err)}`, title } };
+      }
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error: "gateway_unreachable",
+          message: "网关没起，这个批准没有生效，等网关起来再点一次",
+          title,
+        },
+      };
+    }
+  }
+
+  function sendResult(res: ServerResponse, result: { status: number; body: Record<string, unknown> }): void {
+    sendJson(res, result.status, result.body);
+  }
+
+  async function answerLocally(
+    id: string,
+    answer: "agree" | "reject",
+    decidedBy: DecidedBy,
+    res: ServerResponse,
+    fallback = false,
+  ): Promise<void> {
+    const result = answerApproval(paths.ledgerPath, id, answer, now(), approvalsTtlMs, decidedBy);
+    if (result.ok) {
+      try {
+        const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
+        try {
+          const resume = resumeAfterDecision(db, id);
+          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${id} 收口：${resume.detail}`);
+        } finally {
+          try { db.close(); } catch { /* 关不上就算了 */ }
+        }
+      } catch (err) {
+        logger(`[dot-bridge] 审批 ${id} 收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
+      }
+      sendJson(res, 200, {
+        ok: true,
+        decision: result.decision,
+        title: result.title ?? "",
+        ...(fallback ? { fallback: true } : {}),
+      });
+      return;
+    }
+    sendJson(res, result.status, { ok: false, error: result.error, message: result.message, title: result.title ?? "" });
+  }
+
+  async function pushForwardOutcome(
+    approval: NonNullable<ReturnType<typeof readApprovalById>>,
+    result: { status: number; body: Record<string, unknown> },
+    patchId: string,
+  ): Promise<void> {
+    if (pushSender === null) return;
+    const body = result.body;
+    const message = typeof body["message"] === "string" ? body["message"] : "";
+    const error = typeof body["error"] === "string" ? body["error"] : "";
+    let text: string;
+    if (error === "deploy_failed") text = `补丁上机失败：${message}`;
+    else if (body["deployed"] === true) text = deployText(patchId);
+    else if (error === "already_decided") text = `这张单已经处理过了：${message}`;
+    else if (error === "gateway_unreachable" || error === "gateway_error") {
+      const row = readApprovalById(approval.id);
+      text = row === null || row.status === "pending"
+        ? "网关没起，这个批准没生效，请再点一次"
+        : deployText(patchId);
+    } else if (body["ok"] === true && body["decision"] === "agree") {
+      text = deployText(patchId);
+    } else {
+      text = `审批结果未知：${message || `HTTP ${result.status}`}`;
+    }
+    try {
+      await pushSender(text);
+    } catch (err) {
+      logger(`[dot-bridge] 审批 ${approval.id} 的结果推送失败：${errorMessage(err)}`);
+    }
+  }
+
   async function handleApprovalAnswer(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let body: unknown;
     try {
@@ -966,8 +1217,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     }
     const rec = bodyRecord(body);
     const id = optionalString(rec["id"]);
-    const answer = optionalString(rec["answer"]);
-    if (id === undefined || (answer !== "agree" && answer !== "reject")) {
+    const answerRaw = optionalString(rec["answer"]);
+    if (id === undefined || (answerRaw !== "agree" && answerRaw !== "reject")) {
       sendJson(res, 400, {
         ok: false,
         error: "bad_answer",
@@ -975,31 +1226,110 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       });
       return;
     }
-    const result = answerApproval(paths.ledgerPath, id, answer, now(), approvalsTtlMs);
+    const answer = answerRaw;
+    const decidedBy = parseDecidedBy(rec["by"] ?? rec["decided_by"]);
+    let approval: ApprovalRowLocal | null;
+    try {
+      approval = readApprovalById(id);
+    } catch (err) {
+      sendJson(res, 503, { ok: false, error: "ledger_unavailable", message: `账本读不了：${errorMessage(err)}` });
+      return;
+    }
+    if (approval === null) {
+      sendJson(res, 404, { ok: false, error: "not_found", message: `账本里没有批单 ${id}` });
+      return;
+    }
+
+    // 没注入 decideForward 时完全走老路径；注入时分类失败一律 503，不落本地账。
+    let kind: ForwardKind = null;
+    if (opts.decideForward !== undefined) {
+      const classified = classifyForward(approval);
+      if (!classified.ok) {
+        sendJson(res, 503, { ok: false, error: "classification_failed", message: "账本读不了，批单没能分类，先没有动账" });
+        return;
+      }
+      kind = classified.kind;
+    }
+    if (kind !== null) {
+      if (!approvalForward.enabled) {
+        sendJson(res, 503, {
+          ok: false,
+          error: "approval_forward_disabled",
+          message: `${forwardDisabledMessage()}，这个批准没有生效`,
+          title: approval.title,
+        });
+        return;
+      }
+      if (approval.status !== "pending") {
+        const stored = responseFromApprovalRow(approval, undefined, decidedBy);
+        recordDecisionIfNeeded(stored, approval);
+        sendResult(res, stored);
+        return;
+      }
+      const patchId = patchIdOf(approval);
+      if (kind === "self_patch" && answer === "agree" && patchId !== "" && pushSender !== null) {
+        // 慢路径：先回执，后台等网关；结果用明确文案推给用户。
+        sendJson(res, 200, { ok: true, decision: "agree", pending: true, title: approval.title });
+        void (async () => {
+          const result = await runForward(approval, kind, answer, decidedBy);
+          await pushForwardOutcome(approval, result, patchId);
+        })().catch((err) => logger(`[dot-bridge] 审批 ${id} 后台转发异常：${errorMessage(err)}`));
+        return;
+      }
+      const result = await runForward(approval, kind, answer, decidedBy);
+      // 5xx：自我优化卡不回落；agenda 卡库里仍 pending 才回落本地。
+      if (result.status >= 500 && kind === "agenda_create") {
+        let row: ApprovalRowLocal | null = null;
+        try { row = readApprovalById(id); } catch { /* 读不到就不冒然本地落账 */ }
+        if (row !== null && row.status === "pending") {
+          await answerLocally(id, answer, decidedBy, res, true);
+          return;
+        }
+      }
+      sendResult(res, result);
+      return;
+    }
+
+    await answerLocally(id, answer, decidedBy, res);
+  }
+
+  async function answerLinkLocally(
+    res: ServerResponse,
+    approvalId: string,
+    decision: "agree" | "reject",
+  ): Promise<void> {
+    const result = answerApproval(paths.ledgerPath, approvalId, decision, now(), approvalsTtlMs, "feishu");
     if (result.ok) {
-      // 桥只往 approvals / decisions 写结论；收口任务（同意→重排、拒绝/失效→终止）
-      // 走和网关 routes.ts 同一个 resumeAfterDecision，别在这里另写状态机。
-      // 幂等、有其他 pending 时继续等待都由它判；失败只记日志，不影响已落账的审批回执。
       try {
         const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
         try {
-          const resume = resumeAfterDecision(db, id);
-          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${id} 收口：${resume.detail}`);
+          const resume = resumeAfterDecision(db, approvalId);
+          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口：${resume.detail}`);
         } finally {
-          try {
-            db.close();
-          } catch {
-            // 关不上就算了，进程退出会释放。
-          }
+          try { db.close(); } catch { /* 进程退出会释放 */ }
         }
       } catch (err) {
-        logger(`[dot-bridge] 审批 ${id} 收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
+        logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
       }
-      // title：原单标题给卡片回调（结果卡显示批的是什么，2026-12-13 用户报「同意之后看不到批的内容」）。
-      sendJson(res, 200, { ok: true, decision: result.decision, title: result.title ?? "" });
+      sendHtml(res, 200, approvalResultHtml({
+        ok: true,
+        title: decision === "agree" ? "已同意" : "已拒绝",
+        detail: decision === "agree"
+          ? "alldot 接着往下做了，做完会再推给你一条结果。"
+          : "这一步不会执行。任务会停下或按别的做法继续。",
+      }));
       return;
     }
-    sendJson(res, result.status, { ok: false, error: result.error, message: result.message, title: result.title ?? "" });
+    const already = result.error === "already_decided";
+    sendHtml(
+      res,
+      already ? 200 : result.status,
+      approvalResultHtml({
+        ok: already,
+        title: already ? "已经处理过了" : "没能记下",
+        detail: already ? "这张单之前已经批过或拒过，不会重复记账。" : result.message,
+      }),
+    );
   }
 
   /**
@@ -1023,53 +1353,137 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     if (!verdict.ok) {
       const why =
         verdict.reason === "expired"
-          ? "这个链接已经过期了。去 alldot 界面的「审批」抽屉里处理，或者等下一条新的推送。"
-          : "这个链接不是 alldot 发的，或者已经失效（桥 token 换过）。请去 alldot 界面的「审批」抽屉里处理。";
+          ? "这个链接已经过期了。回一句「有什么要批的」重发一张新卡。"
+          : "这个链接已经失效（桥 token 换过）。回一句「有什么要批的」重发一张新卡。";
       sendHtml(res, verdict.reason === "expired" ? 410 : 403, approvalResultHtml({ ok: false, title: "链接不能用了", detail: why }));
       return;
     }
-    const result = answerApproval(paths.ledgerPath, approvalId, verdict.decision, now(), approvalsTtlMs);
-    if (result.ok) {
-      // 收口跟 /api/approvals/answer 完全一样：同一个 resumeAfterDecision，不另写状态机。
-      try {
-        const db = openLedger(paths.ledgerPath, { readOnly: false, busyTimeoutMs: 3000 });
-        try {
-          const resume = resumeAfterDecision(db, approvalId);
-          if (resume.action !== "left") logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口：${resume.detail}`);
-        } finally {
-          try {
-            db.close();
-          } catch {
-            /* 关不上算了，进程退出会释放 */
-          }
-        }
-      } catch (err) {
-        logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
-      }
-      sendHtml(
-        res,
-        200,
-        approvalResultHtml({
-          ok: true,
-          title: verdict.decision === "agree" ? "已同意" : "已拒绝",
-          detail:
-            verdict.decision === "agree"
-              ? "alldot 接着往下做了，做完会再推给你一条结果。"
-              : "这一步不会执行。任务会停下或按别的做法继续。",
-        }),
-      );
+    let linkedApproval: ApprovalRowLocal | null;
+    try {
+      linkedApproval = readApprovalById(approvalId);
+    } catch (err) {
+      sendHtml(res, 503, approvalResultHtml({ ok: false, title: "没记上", detail: `账本读不了：${errorMessage(err)}` }));
       return;
     }
-    const already = result.error === "already_decided";
-    sendHtml(
-      res,
-      already ? 200 : result.status,
-      approvalResultHtml({
-        ok: already,
-        title: already ? "已经处理过了" : "没能记下",
-        detail: already ? "这张单之前已经批过或拒过，不会重复记账。" : result.message,
-      }),
-    );
+    let linkKind: ForwardKind = null;
+    if (linkedApproval !== null && opts.decideForward !== undefined) {
+      const classified = classifyForward(linkedApproval);
+      if (!classified.ok) {
+        sendHtml(res, 503, approvalResultHtml({ ok: false, title: "没记上", detail: "账本读不了，批单没能分类，先没有动账" }));
+        return;
+      }
+      linkKind = classified.kind;
+    }
+    if (linkKind !== null && linkedApproval !== null) {
+      if (!approvalForward.enabled) {
+        sendHtml(res, 503, approvalResultHtml({ ok: false, title: "审批转发已禁用", detail: `${forwardDisabledMessage()}，这个批准没有生效` }));
+        return;
+      }
+      if (linkedApproval.status !== "pending") {
+        const stored = responseFromApprovalRow(linkedApproval, undefined, "feishu");
+        recordDecisionIfNeeded(stored, linkedApproval);
+        sendHtml(res, 200, approvalResultHtml({
+          ok: stored.body["ok"] === true,
+          title: String(stored.body["decision"] === "reject" ? "已拒绝" : stored.body["decision"] === "expired" ? "已过期" : "已同意"),
+          detail: "账本里已经有结论，不会重复记账。",
+        }));
+        return;
+      }
+      const decision = verdict.decision === "agree" ? "agree" : "reject";
+      const patchId = patchIdOf(linkedApproval);
+      if (linkKind === "self_patch" && decision === "agree" && patchId !== "" && pushSender !== null) {
+        sendHtml(res, 200, approvalResultHtml({ ok: true, title: "已提交，网关正在处理", detail: "结果出来会推给你，进度随时问我。" }));
+        void (async () => {
+          const result = await runForward(linkedApproval, linkKind, decision, "feishu");
+          await pushForwardOutcome(linkedApproval, result, patchId);
+        })().catch((err) => logger(`[dot-bridge] 审批 ${approvalId}（链接）后台转发异常：${errorMessage(err)}`));
+        return;
+      }
+      const result = await runForward(linkedApproval, linkKind, decision, "feishu");
+      if (result.status >= 500 && linkKind === "agenda_create") {
+        let row: ApprovalRowLocal | null = null;
+        try { row = readApprovalById(approvalId); } catch { /* 读不到就不冒然本地落账 */ }
+        if (row !== null && row.status === "pending") {
+          await answerLinkLocally(res, approvalId, decision);
+          return;
+        }
+      }
+      const body = result.body;
+      if (body["ok"] === true) {
+        sendHtml(res, 200, approvalResultHtml({
+          ok: true,
+          title: body["deployed"] === true ? "已同意，补丁已上机" : decision === "agree" ? "已同意" : "已拒绝",
+          detail: body["deployed"] === true ? "补丁已上机，结果会推给你。" : "账本已经记下了，结果会推给你。",
+        }));
+        return;
+      }
+      sendHtml(res, result.status, approvalResultHtml({
+        ok: false,
+        title: body["error"] === "deploy_failed" ? "上机失败" : "没能记下",
+        detail: String(body["message"] ?? "网关没回成"),
+      }));
+      return;
+    }
+    await answerLinkLocally(res, approvalId, verdict.decision);
+  }
+
+  /** POST /api/approvals/resend：把未过期、任务未终态的请示卡重发到配置私聊。 */
+  async function handleApprovalResend(res: ServerResponse): Promise<void> {
+    if (appBotSender === null) {
+      sendJson(res, 503, { ok: false, error: "push_not_ready", message: "推送没开，发不出来" });
+      return;
+    }
+    const result = listApprovals(paths.ledgerPath, now(), approvalsTtlMs);
+    if (!result.ok) {
+      sendJson(res, 503, { ok: false, error: "ledger_unavailable", message: result.error });
+      return;
+    }
+    let db: ReturnType<typeof openLedger> | null = null;
+    const candidates: ReturnType<typeof listApprovals>["items"] = [];
+    try {
+      db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+      for (const item of result.items) {
+        if (item.expired) continue;
+        if (item.taskId !== null && item.taskId !== "") {
+          const task = db.prepare("SELECT state FROM tasks WHERE id = ?").get(item.taskId) as { state?: string } | undefined;
+          if (task !== undefined && ["done", "failed", "cancelled"].includes(String(task.state))) continue;
+        }
+        candidates.push(item);
+        if (candidates.length >= 10) break;
+      }
+    } catch (err) {
+      sendJson(res, 503, { ok: false, error: "ledger_unavailable", message: errorMessage(err) });
+      return;
+    } finally {
+      try { db?.close(); } catch { /* 关不上不影响 */ }
+    }
+    if (candidates.length === 0) {
+      sendJson(res, 200, { ok: true, sent: 0 });
+      return;
+    }
+    let sent = 0;
+    for (const item of candidates) {
+      const cardWhat = item.taskId === null || item.taskId === ""
+        ? item.title
+        : `${item.title} #${shortTaskId(item.taskId)}`;
+      const card = buildApprovalCard({
+        approvalId: item.id,
+        tier: item.tier,
+        summary: item.summary,
+        what: cardWhat,
+        ...(item.proposal === null ? {} : { proposal: item.proposal }),
+      });
+      const r = await appBotSender(`要你批一下（第 ${item.tier} 档）：${item.title}`, card);
+      if (r.ok) {
+        sent += 1;
+        markApprovalSent?.(`approval:${item.id}`);
+      }
+    }
+    if (sent === 0) {
+      sendJson(res, 503, { ok: false, error: "send_failed", message: "推送没开，发不出来" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, sent });
   }
 
   async function handleMcp(
@@ -1242,6 +1656,15 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
+    if (path === "/api/approvals/resend") {
+      if (method !== "POST") {
+        sendEmpty(res, 405, { Allow: "POST" });
+        return;
+      }
+      await handleApprovalResend(res);
+      return;
+    }
+
     if (path === "/api/token/rotate") {
       if (method !== "POST") {
         sendEmpty(res, 405, { Allow: "POST" });
@@ -1400,13 +1823,14 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
           listeningPort = actualPort;
           const url = `http://${host}:${actualPort}`;
           logger(`[dot-bridge] listening on ${url}`);
+          logger(`[dot-bridge] 审批转发：${approvalForward.enabled ? "开" : `关（${approvalForward.reason}）`}`);
           // 推送到手机：只推「要你批」和「任务结果」。通道优先级（2026-12-09 用户定）：
           // 应用机器人（charlie，消息有头像有名字）> 飞书 webhook（兜底）> 微信（已弃用）。
           const nc = dotCfg.notify;
           const webhookSender =
             nc.feishu_webhook !== "" ? createFeishuWebhookSender(nc.feishu_webhook) : null;
-          let appBotSender: ReturnType<typeof createFeishuAppBotSender> | null = null;
-          if (nc.feishu_app_chat_id !== "") {
+          appBotSender = opts.approvalCardSender ?? null;
+          if (appBotSender === null && nc.feishu_app_chat_id !== "") {
             try {
               const allbot = JSON.parse(readFileSync(paths.configPath, "utf8")) as {
                 channels?: { feishu?: { appId?: unknown; appSecret?: unknown; domain?: unknown } };
@@ -1427,11 +1851,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
               appBotSender = null;
             }
           }
-          const pushSender: ReturnType<typeof createFeishuAppBotSender> | null =
+          pushSender =
             appBotSender !== null
               ? async (text, card) => {
                   // 审批卡片只走应用机器人；回落 webhook 时退回文本（webhook 兜底链路不变）。
-                  const r = await appBotSender(text, card);
+                  const r = await appBotSender!(text, card);
                   if (r.ok) return r;
                   if (webhookSender !== null) return webhookSender(text);
                   return r;
@@ -1443,7 +1867,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
                   : null;
           if (nc.enabled && pushSender !== null) {
             const linkBase = nc.approval_link_base.trim();
-            stopPush = startPushLoop({
+            const loop = startPushLoop({
               ledgerPath: paths.ledgerPath,
               sender: pushSender,
               seenPath: join(paths.dotDir, "state", "push-seen.jsonl"),
@@ -1458,6 +1882,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
               },
               ...(linkBase === "" ? {} : { link: { base: linkBase, secret: currentToken().token } }),
             });
+            stopPush = loop;
+            markApprovalSent = loop.markApprovalSent;
             logger(
               `[dot-bridge] 推送已开：${appBotSender !== null ? "应用机器人（charlie）" : nc.feishu_webhook !== "" ? "飞书 webhook" : "微信（不切桌面）"}，只推审批与任务结果` +
                 (appBotSender !== null && webhookSender !== null ? "（应用机器人失败自动回落 webhook）" : "") +
@@ -1480,6 +1906,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         /* 停推送失败不该挡住关服务 */
       }
       stopPush = null;
+      markApprovalSent = null;
+      pushSender = null;
       return new Promise((resolve, reject) => {
         server.closeAllConnections();
         server.close((err) => {

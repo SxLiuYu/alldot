@@ -801,8 +801,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
        *   第二张卡（补丁，detail 里有 patch_id）      → 备份、打补丁、跑测试，不过回滚
        * 拒绝一律什么都不做。
        */
-      onApprovalDecided: ({ decision, approval }) => {
-        if (decision !== "approved") return;
+      onApprovalDecided: async ({ decision, approval }) => {
+        if (decision !== "approved") return null;
         let detail: Record<string, unknown> = {};
         try {
           const parsed: unknown = JSON.parse(approval.detail_json ?? "{}");
@@ -810,10 +810,10 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             detail = parsed as Record<string, unknown>;
           }
         } catch {
-          return;
+          return null;
         }
         const proposalId = typeof detail["proposal_id"] === "string" ? detail["proposal_id"] : "";
-        if (proposalId === "") return;
+        if (proposalId === "") return null;
         const patchId = typeof detail["patch_id"] === "string" ? detail["patch_id"] : "";
         const pipeline = {
           db,
@@ -824,13 +824,18 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           logger: log,
         };
         if (patchId !== "") {
-          const res = deployReadyPatch(pipeline, patchId);
+          let res: { ok: boolean; reason: string; backupDir?: string | null; reloadRequested?: boolean };
+          try {
+            res = deployReadyPatch(pipeline, patchId);
+          } catch (err) {
+            res = { ok: false, reason: (err as Error).message };
+          }
           appendEvent(db, {
             type: res.ok ? "self_deploy_done" : "self_deploy_failed",
-            payload: { patch_id: patchId, reason: res.reason, backup: res.backupDir, reload: res.reloadRequested },
+            payload: { patch_id: patchId, reason: res.reason, backup: res.backupDir ?? null, reload: res.reloadRequested ?? null },
           });
           log(res.ok ? "info" : "warn", `自我优化补丁 ${patchId} 上机${res.ok ? "成功" : "失败"}：${res.reason}`);
-          return;
+          return { ok: res.ok, reason: res.reason };
         }
         const kindRaw = typeof detail["kind"] === "string" ? detail["kind"] : "code";
         const kind: "config" | "prompt" | "code" = kindRaw === "config" || kindRaw === "prompt" ? kindRaw : "code";
@@ -849,10 +854,11 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           risk: typeof detail["risk"] === "string" ? detail["risk"] : "",
           expectedGain: typeof detail["expectedGain"] === "string" ? detail["expectedGain"] : "",
         };
-        if (proposal.target === "" || proposal.proposedChange === "") return;
+        if (proposal.target === "" || proposal.proposedChange === "") return null;
         void generatePatchForProposal(pipeline, proposal)
           .then((r) => log(r.ok ? "info" : "warn", `提案 ${proposalId} 生成补丁${r.ok ? "成功" : "没成"}：${r.reason}`))
           .catch((err: unknown) => log("warn", `提案 ${proposalId} 生成补丁抛错：${(err as Error).message}`));
+        return null;
       },
       ...(say === undefined ? {} : { say }),
       // 只回答通道的大脑一侧（brain_reply → POST /dot/bridge/v1/reply）。

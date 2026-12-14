@@ -280,6 +280,19 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         },
       },
     },
+    feishu: {
+      type: "object",
+      additionalProperties: false,
+      description: "飞书长连接入口；只由 feishu-ws 读取，留空时命令白名单回落 notify.feishu_app_chat_id",
+      properties: {
+        command_chat_ids: {
+          type: "array",
+          items: { type: "string" },
+          default: D.feishu.command_chat_ids,
+          description: "允许执行新命令/带路径任务的私聊 chat_id（oc_ 开头）；空数组=用 notify.feishu_app_chat_id",
+        },
+      },
+    },
     notify: {
       type: "object",
       additionalProperties: false,

@@ -127,6 +127,15 @@ export {
 } from "./server.ts";
 
 export {
+  createGatewayApprovalDecideForward,
+  classifyForwardApproval,
+  mapForwardResponse,
+  recordForwardDecision,
+  type DecideForward,
+  type ForwardKind,
+} from "./approval-forward.ts";
+
+export {
   createBridgeRouteHandler,
   registerBridgeRoutes,
   mapAnswerToDecision,

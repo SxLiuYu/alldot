@@ -27,6 +27,7 @@
 import { join } from "node:path";
 import {
   createBridgeService,
+  createGatewayApprovalDecideForward,
   DEFAULT_PORT,
   DEFAULT_MIN_FREE_MB,
   readBridgeToken,
@@ -133,6 +134,8 @@ const service = createBridgeService({
   notifyErrorLogPath: args["notify-error-log"],
   minFreeMb,
   version: args.version,
+  // 生产入口必须显式注入；不传时桥会关掉转发并打 warn，普通审批走本地。
+  decideForward: createGatewayApprovalDecideForward({ paths: dotPaths }),
   ...(say === undefined ? {} : { say }),
   logger: (line) => console.error(line),
 });
@@ -161,6 +164,7 @@ try {
   console.log(`  token  ${service.paths.tokenPath}`);
   console.log(`  网关token ${service.paths.configPath}（只读）`);
   console.log(`  说人话改写 ${say === undefined ? "关（卡片逐字不动）" : "开"}`);
+  console.log(`  审批转发 ${service.state.approvalForward.enabled ? "开" : `关（${service.state.approvalForward.reason}）`}`);
   const tokenState = readBridgeToken(service.paths.tokenPath);
   if (tokenState.token === null) {
     console.error(`[dot-bridge] 警告：${tokenState.error}（${tokenState.path}）`);

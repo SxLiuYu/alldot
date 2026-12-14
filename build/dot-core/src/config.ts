@@ -232,6 +232,11 @@ export interface DotCoreConfig {
    */
   say: { enabled: boolean };
   /**
+   * 飞书长连接入口。command_chat_ids 是允许执行新命令/带路径任务的私聊 chat_id 白名单；
+   * 留空时回落 notify.feishu_app_chat_id。只由 feishu-ws 读取，不在别处消费。
+   */
+  feishu: { command_chat_ids: string[] };
+  /**
    * 推送到手机：把「要你批」和「任务结果」推出去。
    * 两条通道，填哪个用哪个，微信优先：wechat_python（helper 的 python）+ wechat_script；
    * 飞书只需 feishu_webhook。都没填就是关着。
@@ -415,6 +420,7 @@ export function defaultConfig(): DotCoreConfig {
     },
     practice: { root: null },
     say: { enabled: false },
+    feishu: { command_chat_ids: [] },
     notify: {
       enabled: false,
       feishu_webhook: "",
@@ -570,6 +576,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "context",
     "practice",
     "say",
+    "feishu",
     "notify",
     "self_improve",
     "proactive",
@@ -896,6 +903,16 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     if (s["enabled"] !== undefined) out.say.enabled = boolAt(`${path}.say.enabled`, s["enabled"]);
   }
 
+  if (root["feishu"] !== undefined) {
+    const f = objectAt(`${path}.feishu`, root["feishu"], ["command_chat_ids"]);
+    if (f["command_chat_ids"] !== undefined) {
+      // 白名单里的 id 去掉首尾空白、丢掉空串（feishu-ws 读到的是同一口径的结果）。
+      out.feishu.command_chat_ids = stringListAt(`${path}.feishu.command_chat_ids`, f["command_chat_ids"])
+        .map((id) => id.trim())
+        .filter((id) => id !== "");
+    }
+  }
+
   if (root["notify"] !== undefined) {
     const n = objectAt(`${path}.notify`, root["notify"], [
       "enabled",
@@ -1216,6 +1233,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     context: { ...config.context },
     practice: { ...config.practice },
     say: { ...config.say },
+    feishu: { command_chat_ids: [...config.feishu.command_chat_ids] },
     notify: { ...config.notify },
     self_improve: { ...config.self_improve },
     proactive: {
@@ -1261,6 +1279,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     context: { ...base.context, ...override.context },
     practice: { ...base.practice, ...override.practice },
     say: { ...base.say, ...override.say },
+    feishu: { ...base.feishu, ...override.feishu },
     notify: { ...base.notify, ...override.notify },
     self_improve: { ...base.self_improve, ...override.self_improve },
     proactive: {

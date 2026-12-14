@@ -14,6 +14,7 @@ import { join } from "node:path";
 import {
   createFeishuWebhookSender,
   pickPushEvents,
+  shortTaskId,
   startPushLoop,
   type PushEvent,
   type PushSend,
@@ -45,6 +46,13 @@ function eventSource(): { pick: () => PushEvent[]; set: (events: PushEvent[]) =>
 
 function ev(i: number): PushEvent {
   return { key: `approval:apv_test_${i}`, kind: "approval", text: `要你批一下 ${i}` };
+}
+
+/** 2026-12-14：结果正文前置 8 位短号；断言旧文案时先剥掉它，并确认短号没丢。 */
+function untagResult(text: string | undefined, taskId: string): string {
+  const tag = `#${shortTaskId(taskId)}\n`;
+  assert.ok(text?.startsWith(tag), `结果必须带短号 ${tag}：${text ?? ""}`);
+  return (text ?? "").slice(tag.length);
 }
 
 function lines(path: string): string[] {
@@ -130,7 +138,7 @@ test("pickPushEvents：配了公网入口就在审批推文里给同意/拒绝�
     const noLink = pickPushEvents(t.path, FIXED_NOW);
     const plain = noLink.find((e) => e.key === `approval:${approval.id}`);
     assert.ok(plain);
-    assert.match(plain.text, /审批」抽屉/);
+    assert.match(plain.text, /结果出来会推给你，进度随时问我/);
     assert.equal(plain.text.includes("/a/"), false);
 
     // 配了入口但没有密钥（桥 token 没配）也不给链接。
@@ -364,7 +372,7 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
     );
     // 说人话（2026-12-11）：完成推送就是正文，不再拼「做完了：意图」标题和「结论：」前缀；
     // 2026-12-14：连【alldot】前缀也去掉。
-    assert.match(out[0]?.text ?? "", /^最新是 auction_2026-12-07\.json/);
+    assert.match(untagResult(out[0]?.text, done), /^最新是 auction_2026-12-07\.json/);
     assert.equal(out[0]?.text.includes("做完了"), false, "完成推送不带「做完了：」");
     assert.equal(out[0]?.text.includes("结论："), false, "完成推送不带「结论：」");
   } finally {
@@ -473,7 +481,7 @@ test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单�
     const bodyOf = (id: string): string => {
       const hit = out.find((e) => e.key === `result:${id}`);
       assert.ok(hit, `任务 ${id} 要进候选`);
-      return hit.text;
+      return untagResult(hit.text, id);
     };
 
     assert.equal(bodyOf(short), shortText, "短结论全文照发");
@@ -488,8 +496,8 @@ test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单�
     assert.deepEqual(parts.map((e) => e.key), parts.map((_, i) => `result:${massive}:part:${i + 1}`));
     const rebuilt = parts.map((e, i) => {
       const prefix = `（${i + 1}/${parts.length} 段）\n`;
-      assert.ok(e.text.startsWith(prefix), `每段都要有连续序号：${e.key}`);
-      return e.text.slice(prefix.length);
+      assert.ok(untagResult(e.text, massive).startsWith(prefix), `每段都要有连续序号：${e.key}`);
+      return untagResult(e.text, massive).slice(prefix.length);
     }).join("");
     assert.equal(rebuilt, massiveText, "分段只能改消息包装，不能删任何正文");
     assert.match(parts[parts.length - 1]?.text ?? "", /最后一行：全部结束。$/);
@@ -516,7 +524,7 @@ test("pickPushEvents：失败任务带原因，取消的子任务一条都不冒
 
     const out = pickPushEvents(t.path, FIXED_NOW);
     assert.deepEqual(out.map((e) => e.key), [`result:${bad}`]);
-    assert.match(out[0]?.text ?? "", /^没做成：跑一遍体检/);
+    assert.match(untagResult(out[0]?.text, bad), /^没做成：跑一遍体检/);
     assert.match(out[0]?.text ?? "", /原因：工作区不存在/);
   } finally {
     t.cleanup();
@@ -784,6 +792,34 @@ test("startPushLoop：成功写 seen、不写死信", async () => {
     await oneTick();
     assert.equal(calls, 1, "成功后不再重推");
     assert.equal(existsSync(deadPath), false, "成功不写死信");
+  } finally {
+    teardown(dir, stop);
+  }
+});
+
+test("startPushLoop：markApprovalSent 登记的审批卡不再重复推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-mark-sent-"));
+  const src = eventSource();
+  let calls = 0;
+  const sender: PushSend = async () => {
+    calls += 1;
+    return { ok: true, detail: "已发" };
+  };
+  const stop = startPushLoop({
+    ledgerPath: join(dir, "unused.db"),
+    sender,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    pollSec: 1,
+    tickMs: 10,
+    log: () => {},
+    pickEvents: src.pick,
+  });
+  try {
+    const event = ev(1);
+    stop.markApprovalSent(event.key);
+    src.set([event]);
+    await oneTick();
+    assert.equal(calls, 0, "重发成功的卡已被登记，推送循环不该再推");
   } finally {
     teardown(dir, stop);
   }
@@ -1108,7 +1144,7 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
       clock.advance(TEN_MIN); // 换桶 → 新 key
       await oneTick();
       assert.equal(sent.length, 1, "跨桶后发一条");
-      assert.match(sent[0] ?? "", /还在跑：长任务/);
+      assert.match(sent[0] ?? "", new RegExp(`^还在跑：#${shortTaskId(id)} 长任务`));
       assert.equal(lines(seenPath).length, 1, "progress key 落进 seen");
 
       await oneTick();
@@ -1118,6 +1154,84 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
       clock.advance(TEN_MIN);
       await oneTick();
       assert.equal(sent.length, 2, "再跨桶再推一条（key 换桶号）");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pickPushEvents：顶层 paused 推一次原因，子任务 paused 不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const paused = createTask(t.db, {
+      intent: "等确认",
+      state: "paused",
+      state_reason: "等你确认目标文件夹",
+    });
+    setTimestamps(t.db, paused, isoAgo(600_000), isoAgo(95_000));
+    const parent = createTask(t.db, { intent: "父任务还在跑", state: "running" });
+    const child = createTask(t.db, {
+      intent: "子任务暂停",
+      state: "paused",
+      state_reason: "子任务原因",
+      source: "delegate",
+    });
+    t.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run(parent, child);
+    setTimestamps(t.db, child, isoAgo(30_000), isoAgo(20_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.deepEqual(out.map((e) => e.key), [`paused:${paused}:${isoAgo(95_000)}`]);
+    assert.equal(out[0]?.kind, "paused");
+    assert.equal(
+      out[0]?.text,
+      `#${shortTaskId(paused)} 停住了：等你确认目标文件夹。回 #${shortTaskId(paused)} 看详情`,
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("paused 推送：稳定期内不推；过了稳定期推一次，后续轮次靠 seen 去重", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-paused-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const sent: string[] = [];
+  const sender: PushSend = async (text) => {
+    sent.push(text);
+    return { ok: true, detail: "已发" };
+  };
+  try {
+    migrate(t.db);
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+    });
+    try {
+      await oneTick(); // 启动登记时还没有暂停任务
+      const paused = createTask(t.db, {
+        intent: "等确认",
+        state: "paused",
+        state_reason: "等你确认目标文件夹",
+      });
+      setTimestamps(t.db, paused, isoAgo(600_000), isoAgo(30_000));
+      assert.deepEqual(pickPushEvents(t.path, clock.now()), [], "刚暂停 30 秒还在稳定期，不推");
+
+      setTimestamps(t.db, paused, isoAgo(600_000), isoAgo(95_000));
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(sent.length, 1, "过了稳定期推一次");
+      assert.match(sent[0] ?? "", new RegExp(`^#${shortTaskId(paused)} 停住了：`));
+      await oneTick();
+      await oneTick();
+      assert.equal(sent.length, 1, "暂停原因跨轮只推一次");
     } finally {
       stop();
     }
@@ -1716,7 +1830,7 @@ test("失败推送：state_reason 和工人结论同时存在时只推 state_rea
     const out = pickPushEvents(t.path, FIXED_NOW);
     const hit = out.find((e) => e.key === `result:${bad}`);
     assert.ok(hit);
-    assert.match(hit.text, /^没做成：打扫目录/);
+    assert.match(untagResult(hit.text, bad), /^没做成：打扫目录/);
     assert.match(hit.text, /原因：没权限访问 D:\/locked/);
     assert.equal(hit.text.includes("好的，记下了"), false, `工人结论不该顶掉真实原因：${hit.text}`);
   } finally {
@@ -1768,10 +1882,10 @@ test("失败推送：state_reason 带任务原文时，原文在整条文案里�
     setTimestamps(t.db, truncated, isoAgo(600_000), isoAgo(260_000));
 
     const out2 = pickPushEvents(t.path, FIXED_NOW);
-    assert.equal(out2.find((e) => e.key === `result:${onlyIntent}`)?.text, "没做成：只剩原文");
-    assert.equal(out2.find((e) => e.key === `result:${noColon}`)?.text, "没做成：发邮件\n原因：发邮件给张三失败");
+    assert.equal(untagResult(out2.find((e) => e.key === `result:${onlyIntent}`)?.text, onlyIntent), "没做成：只剩原文");
+    assert.equal(untagResult(out2.find((e) => e.key === `result:${noColon}`)?.text, noColon), "没做成：发邮件\n原因：发邮件给张三失败");
     assert.equal(
-      out2.find((e) => e.key === `result:${truncated}`)?.text,
+      untagResult(out2.find((e) => e.key === `result:${truncated}`)?.text, truncated),
       `没做成：长原因\n原因：${"原因很长".repeat(65)}…`,
     );
   } finally {
@@ -1823,24 +1937,23 @@ test("子任务失败推送：state_reason 优先、剥任务原文、空值退�
       childResultWhenParentDone: true,
       childResultMaxPerParent: 4,
     });
-    const hit1 = out.find((e) => e.key === `result:child:${c1}`);
-    assert.ok(hit1);
-    assert.ok(hit1.text.startsWith(`（父任务 ${parent} 的子任务）没做成：子任务甲`), hit1.text);
-    assert.match(hit1.text, /原因：接口超时：重试两次仍失败/);
+    const hit1 = out.find((e) => e.text.includes("没做成：子任务甲"));
+    assert.ok(hit1, `子任务甲的失败要可见：${JSON.stringify(out.map((e) => e.text))}`);
     assert.equal(hit1.text.includes("好的，收到"), false, `子任务工人结论不该顶掉真实原因：${hit1.text}`);
+    assert.match(hit1.text, /原因：接口超时：重试两次仍失败/);
 
-    const hit2 = out.find((e) => e.key === `result:child:${c2}`);
+    const hit2 = out.find((e) => e.text.includes("没做成：子任务乙"));
     assert.ok(hit2);
     assert.match(hit2.text, /原因：一步都没做（no_steps）/);
     assert.equal(hit2.text.split(c2Intent).length - 1, 1, `子任务原文只出现一次：${hit2.text}`);
 
-    const hit3 = out.find((e) => e.key === `result:child:${c3}`);
+    const hit3 = out.find((e) => e.text.includes("没做成：子任务丙"));
     assert.ok(hit3);
     assert.match(hit3.text, /原因：子任务兜底结论$/);
 
-    const hit4 = out.find((e) => e.key === `result:child:${c4}`);
+    const hit4 = out.find((e) => e.text.includes("子任务做完了"));
     assert.ok(hit4);
-    assert.equal(hit4.text, `（父任务 ${parent} 的子任务）\n子任务做完了`);
+    assert.match(hit4.text, /^#[0-9a-f]{8}\n（父任务 .* 的子任务 #[0-9a-f]{8}）\n子任务做完了$/);
   } finally {
     t.cleanup();
   }
@@ -1866,10 +1979,10 @@ test("文案回归：做完的任务和审批卡除去掉前缀外与改动前�
     });
 
     const out = pickPushEvents(t.path, FIXED_NOW);
-    assert.equal(out.find((e) => e.key === `result:${done}`)?.text, "最新是 x.json");
+    assert.equal(untagResult(out.find((e) => e.key === `result:${done}`)?.text, done), "最新是 x.json");
     assert.equal(
       out.find((e) => e.key === `approval:${approval.id}`)?.text,
-      "要你批一下（第 2 档）：建日程需要批准：报送材料\n打开 alldot 界面的「审批」抽屉就能点同意或拒绝。",
+      `要你批一下（第 2 档）：建日程需要批准：报送材料 #${shortTaskId(waiting)}\n结果出来会推给你，进度随时问我。`,
     );
   } finally {
     t.cleanup();
@@ -1894,7 +2007,7 @@ test("零步骤 done 有结论：正文逐字等于工人回话，不带标题�
 
     const out = pickPushEvents(t.path, FIXED_NOW);
     assert.deepEqual(out.map((e) => e.key), [`result:${done}`]);
-    assert.equal(out[0]?.text, conclusion);
+    assert.equal(untagResult(out[0]?.text, done), conclusion);
     assert.equal(out[0]?.text.includes("做完了"), false);
     assert.equal(out[0]?.text.includes("原因"), false);
     assert.equal(out[0]?.text.includes(intent), false);
@@ -1951,13 +2064,13 @@ test("有步骤的 done 和 failed 文案逐字不变", () => {
     addStep(t.db, failed, 1, "failed");
 
     const out = pickPushEvents(t.path, FIXED_NOW);
-    assert.equal(out.find((e) => e.key === `result:${doneWithConclusion}`)?.text, "步骤任务的结论");
+    assert.equal(untagResult(out.find((e) => e.key === `result:${doneWithConclusion}`)?.text, doneWithConclusion), "步骤任务的结论");
     assert.equal(
-      out.find((e) => e.key === `result:${doneNoConclusion}`)?.text,
+      untagResult(out.find((e) => e.key === `result:${doneNoConclusion}`)?.text, doneNoConclusion),
       "做完了：带步骤但没结论\n原因：工人没写结论",
     );
     assert.equal(
-      out.find((e) => e.key === `result:${failed}`)?.text,
+      untagResult(out.find((e) => e.key === `result:${failed}`)?.text, failed),
       "没做成：会失败的带步骤任务\n原因：工作区不存在",
     );
   } finally {

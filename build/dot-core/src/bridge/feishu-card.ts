@@ -107,7 +107,9 @@ export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
 }
 
 /** 回调后把卡片换成的结果卡（不再有按钮，防重复点）。 */
-export type CardOutcome = "agreed" | "rejected" | "expired" | "already" | "not_found" | "bad_value" | "error";
+export type CardOutcome =
+  | "agreed" | "rejected" | "expired" | "already" | "not_found" | "bad_value" | "error"
+  | "pending" | "deploy_ok" | "deploy_failed";
 
 const OUTCOME_TEXT: Record<CardOutcome, { title: string; template: string }> = {
   agreed: { title: "已同意 ✓", template: "green" },
@@ -117,6 +119,9 @@ const OUTCOME_TEXT: Record<CardOutcome, { title: string; template: string }> = {
   not_found: { title: "账本里没有这张单", template: "red" },
   bad_value: { title: "看不懂这个按钮", template: "grey" },
   error: { title: "没能记下", template: "red" },
+  pending: { title: "已提交，等网关", template: "orange" },
+  deploy_ok: { title: "已同意，补丁已上机", template: "green" },
+  deploy_failed: { title: "上机失败", template: "red" },
 };
 
 export function buildDecisionCard(outcome: CardOutcome, detail: string): FeishuCard {
@@ -126,7 +131,7 @@ export function buildDecisionCard(outcome: CardOutcome, detail: string): FeishuC
     header: { title: { tag: "plain_text", content: t.title }, template: t.template },
     elements: [
       { tag: "div", text: { tag: "lark_md", content: detail } },
-      { tag: "note", elements: [{ tag: "plain_text", content: "进度在 alldot 界面看，有结果会再推一条。" }] },
+      { tag: "note", elements: [{ tag: "plain_text", content: "结果出来会推给你，进度随时问我。" }] },
     ],
   };
 }
@@ -169,10 +174,12 @@ export async function answerApprovalViaBridge(input: {
   bridgeBase: string;
   /** 桥 token；null = 没得调，直接报错。 */
   token: string | null;
+  /** 调用方身份；飞书卡片回调传 feishu，其余入口不传（桥按 dsbot 记）。 */
+  by?: string;
   fetchImpl?: typeof fetch;
 }): Promise<BridgeAnswerResult> {
   if (input.token === null || input.token === "") {
-    return { outcome: "error", title: "", detail: "桥 token 没配置（~/.allbot/dot/bridge-token），去 alldot 界面的「审批」抽屉处理。" };
+    return { outcome: "error", title: "", detail: "桥 token 没配，这个批准没落账。" };
   }
   const fetchImpl = input.fetchImpl ?? fetch;
   let res: Response;
@@ -180,10 +187,10 @@ export async function answerApprovalViaBridge(input: {
     res = await fetchImpl(`${input.bridgeBase.replace(/\/+$/, "")}/api/approvals/answer`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-dot-bridge-token": input.token },
-      body: JSON.stringify({ id: input.approvalId, answer: input.decision }),
+      body: JSON.stringify({ id: input.approvalId, answer: input.decision, ...(input.by === undefined ? {} : { by: input.by }) }),
     });
   } catch (err) {
-    return { outcome: "error", title: "", detail: `没联系上 alldot（${(err as Error).message}），稍后再点，或去界面批。` };
+    return { outcome: "error", title: "", detail: `没联系上 alldot，稍后再点一次（${(err as Error).message}）。` };
   }
   let body: unknown = null;
   try {
@@ -195,21 +202,33 @@ export async function answerApprovalViaBridge(input: {
   // 原单标题：桥的响应里带（answerApproval 从账本 approvals.title 读出）。
   const title = typeof rec["title"] === "string" ? (rec["title"] as string).trim() : "";
   if (rec["ok"] === true) {
+    if (rec["pending"] === true) {
+      return { outcome: "pending", title, detail: "已提交，网关正在处理；结果出来会推给你。" };
+    }
     const decision = rec["decision"];
+    if (rec["deployed"] === true) {
+      return { outcome: "deploy_ok", title, detail: "已同意，补丁已上机。" };
+    }
     if (decision === "agree")
       return {
         outcome: "agreed",
         title,
-        detail: "已记下：同意。alldot 接着往下做，做完会再推一条结果。",
+        detail: rec["fallback"] === true
+          ? "已记下：同意，网关起来后才会继续。"
+          : "已记下：同意。alldot 接着往下做，做完会再推一条结果。",
       };
     if (decision === "reject")
       return { outcome: "rejected", title, detail: "已记下：拒绝。这一步不会执行。" };
-    return { outcome: "expired", title, detail: "这张单已经超时，按拒绝记了。要继续就去界面重新发起。" };
+    return { outcome: "expired", title, detail: "这张单已经超时，按拒绝记了。要继续就重新发起。" };
   }
   const error = typeof rec["error"] === "string" ? rec["error"] : "";
   const message = typeof rec["message"] === "string" ? rec["message"] : `HTTP ${res.status}`;
+  if (error === "deploy_failed") return { outcome: "deploy_failed", title, detail: `补丁上机失败：${message}` };
   if (error === "already_decided") return { outcome: "already", title, detail: `${message}。不重复记账。` };
   if (error === "not_found") return { outcome: "not_found", title, detail: message };
+  if (error === "approval_forward_disabled" || error === "gateway_error") {
+    return { outcome: "error", title, detail: message };
+  }
   return { outcome: "error", title, detail: `桥回了：${message}` };
 }
 
@@ -221,10 +240,12 @@ export async function handleApprovalCardAction(input: {
   fetchImpl?: typeof fetch;
   /** 给结果卡带上原事由；不给就只有结论。 */
   summary?: string;
+  /** 调用方身份；飞书卡片回调传 feishu。 */
+  by?: string;
 }): Promise<{ value: CardActionValue | null; result: BridgeAnswerResult; card: FeishuCard }> {
   const value = parseCardActionValue(input.value);
   if (value === null) {
-    const result: BridgeAnswerResult = { outcome: "bad_value", title: "", detail: "按钮参数不对，没敢动账本。去 alldot 界面的「审批」抽屉处理。" };
+    const result: BridgeAnswerResult = { outcome: "bad_value", title: "", detail: "按钮参数不对，没敢动账本。回一句要批哪张单。" };
     return { value: null, result, card: buildDecisionCard(result.outcome, result.detail) };
   }
   const result = await answerApprovalViaBridge({
@@ -232,6 +253,7 @@ export async function handleApprovalCardAction(input: {
     decision: value.decision,
     bridgeBase: input.bridgeBase,
     token: input.token,
+    ...(input.by === undefined ? {} : { by: input.by }),
     ...(input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl }),
   });
   // 结果卡先亮原单标题再下结论（2026-12-13 用户：同意之后看不到批的是什么）。
@@ -270,6 +292,8 @@ export function createCardActionHandler(ctx: {
   updateCard?: (messageId: string, card: FeishuCard) => Promise<unknown>;
   log?: (line: string) => void;
   fetchImpl?: typeof fetch;
+  /** 飞书长连接固定传 feishu；不传时桥按 dsbot 记。 */
+  by?: string;
 }): (data: unknown) => Promise<CardCallbackResponse> {
   return async (data: unknown): Promise<CardCallbackResponse> => {
     const rec = data !== null && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
@@ -288,6 +312,7 @@ export function createCardActionHandler(ctx: {
       value: action["value"],
       bridgeBase: ctx.bridgeBase,
       token: ctx.readToken(),
+      ...(ctx.by === undefined ? {} : { by: ctx.by }),
       ...(ctx.fetchImpl === undefined ? {} : { fetchImpl: ctx.fetchImpl }),
     });
     ctx.log?.(

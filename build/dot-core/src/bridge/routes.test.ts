@@ -710,7 +710,10 @@ test("POST /tasks/<id>/resume：execution_state=none 的 agenda 显式 retry_cre
 test("审批落定会回调 onApprovalDecided（自我优化靠它接着生成补丁），幂等的第二次不叫", async () => {
   const seen: Array<{ approvalId: string; decision: string }> = [];
   const h = await startHarness({
-    onApprovalDecided: (input) => seen.push({ approvalId: input.approvalId, decision: input.decision }),
+    onApprovalDecided: (input) => {
+      seen.push({ approvalId: input.approvalId, decision: input.decision });
+      return null;
+    },
   });
   try {
     const first = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/approvals/${h.approvalId}/decide`, {
@@ -1488,5 +1491,70 @@ test("/profile POST 落盘并记 profile_changed 事件", async () => {
   } finally {
     await h.cleanup();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("POST /approvals/<id>/decide：decided 带上机结果，回调抛错也回明确原因", async () => {
+  let throwOnSecond = false;
+  const h = await startHarness({
+    onApprovalDecided: async () => {
+      if (throwOnSecond) throw new Error("部署器炸了");
+      return { ok: false, reason: "补丁上机失败：测试" };
+    },
+  });
+  try {
+    const first = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/approvals/${h.approvalId}/decide`, {
+      decision: "approved",
+    });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.json.decided, { ok: false, reason: "补丁上机失败：测试" });
+
+    const { approval } = createApproval(h.db, {
+      task_id: h.taskId,
+      tier: 5,
+      title: "第二张补丁卡",
+      detail: { question: "同意上机吗", proposal_id: "p_routes", patch_id: "patch_routes" },
+      subject_key: "routes-decided-throw",
+    });
+    throwOnSecond = true;
+    const second = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/approvals/${approval.id}/decide`, {
+      decision: "approved",
+    });
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json.decided, { ok: false, reason: "部署器炸了" });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST /tasks/<id>/cancel：父任务取消级联停子任务并撤销未决审批", async () => {
+  const h = await startHarness();
+  try {
+    const child = createTask(h.db, {
+      intent: "子任务还在跑",
+      parent_id: h.taskId,
+      state: "running",
+      declared: {},
+      source: "test",
+    });
+    const { approval } = createApproval(h.db, {
+      task_id: child.id,
+      tier: 2,
+      title: "子任务待批",
+      detail: { question: "同意吗" },
+      subject_key: "routes-cancel-child",
+    });
+
+    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks/${h.taskId}/cancel`, {
+      reason: "feishu_cancelled",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.child_count, 1);
+    assert.match(res.json.message, /当前这一步跑完就停/);
+    assert.equal(getTask(h.db, child.id)?.state, "cancelled");
+    assert.equal(getTask(h.db, child.id)?.state_reason, "feishu_cancelled");
+    assert.equal(getApproval(h.db, approval.id)?.status, "revoked");
+  } finally {
+    await h.cleanup();
   }
 });

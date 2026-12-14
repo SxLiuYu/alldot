@@ -1419,11 +1419,13 @@ function dotChatState() {
     const dead = result === 'expired' || result === 'already_decided';
     const gone = result === 'not_found';
     const done = result === 'done';
-    const frozen = dead || gone || done;
+    const pending = result === 'pending';
+    const frozen = dead || gone || done || pending;
     const expiresAt = it.expiresAt || plusMinutes(it.createdAt, 30);
     const remaining = dead ? APPROVAL_DEAD_NOTE
       : gone ? '这条不在了'
       : done ? '你已经答过了'
+      : pending ? '已提交，网关正在处理'
       : remainingText(expiresAt, o.now);
     const tier = typeof it.tier === 'number' ? it.tier : Number(it.tier);
     const cls = 'approval-card' + (frozen ? ' approval-dead' : '') + (done ? ' approval-done' : '');
@@ -2749,7 +2751,9 @@ async function answerApproval(id, answer) {
     try { body = await r.json(); } catch (e) { body = null; }
     ui.sending = false;
     if (r.ok && body && body.ok !== false) {
-      ui.result = body.decision === 'expired' ? 'expired' : 'done';
+      ui.result = body.pending === true
+        ? 'pending'
+        : body.decision === 'expired' ? 'expired' : 'done';
     } else if (body && (body.error === 'expired' || body.error === 'already_decided')) {
       ui.result = body.error;
     } else {

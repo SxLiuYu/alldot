@@ -13,6 +13,9 @@
 // 所以数据源词（企微/微信/邮件/邮箱/群消息）归查询侧判 direct；上一版把它们塞进动手词表判 task 是错方向，已还原。
 // 动手词仍先于查询词：「发邮件给老板」「帮我发个企微消息」照样判 task。
 
+// 命令先于一切旧分流：认出来的 kind 只走对应 handler，没接线也不退回建任务。
+import { parseFeishuCommand } from "./feishu-task-commands.mjs";
+
 /** 先拦「问 alldot 自己状态」的消息：直接读账本秒回，不建任务、不花模型 token。 */
 export const STATUS_RE = /(还没|未完成|没做完|进度|状态|做了什么|干了什么|在干嘛|在做什么)/;
 
@@ -55,6 +58,8 @@ export function isTaskHandoff(reply) {
  * opts.enableCorrectionShortCircuit 为 true 且命中纠正语（且不是动作/查询）才短路。
  */
 export function classifyFeishuText(text, opts = {}) {
+  const command = parseFeishuCommand(text);
+  if (command !== null) return command.kind;
   const t = String(text ?? "").trim();
   if (t === "") return "task";
   if (
@@ -84,6 +89,17 @@ export function classifyFeishuText(text, opts = {}) {
  */
 export async function dispatchFeishuText(text, handlers, opts = {}) {
   const kind = classifyFeishuText(text, opts);
+  if (["cancel", "cancel_ambiguous", "task_status", "approvals"].includes(kind)) {
+    const command = parseFeishuCommand(text);
+    if (typeof handlers[kind] === "function") {
+      await handlers[kind](text, command);
+      return { route: kind, fallback: false };
+    }
+    // 新入口没接线就明说没接，绝不静默退回建任务。
+    if (typeof handlers.log === "function") handlers.log("这个入口还没接命令", kind);
+    if (typeof handlers.commandNotReady === "function") await handlers.commandNotReady(kind, text);
+    return { route: kind, fallback: false, unhandled: true };
+  }
   if (kind === "correction") {
     if (typeof handlers.correction === "function") await handlers.correction();
     return { route: "correction", fallback: false };

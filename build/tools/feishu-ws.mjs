@@ -15,7 +15,7 @@
 //   把卡片换成「已同意/已拒绝」结果卡。桥 token 每次现读 ~/.allbot/dot/bridge-token，
 //   不打印、不缓存（token 会轮换）。幂等由账本保证：已决的单回 already_decided，不重复记账。
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -24,6 +24,18 @@ import { appendHistoryTurn, historyContext } from "./feishu-ws-reply.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
 import { runDispatch } from "./feishu-dispatch-spawn.mjs";
+import {
+  buildDispatchArgs,
+  findTaskByShort,
+  isPrivateCommandAllowed,
+  listCancelCandidates,
+  parseProfileFromText,
+  PRIVATE_ONLY_TEXT,
+  readCommandChatIds,
+  resolveWorkspaceFromText,
+} from "./feishu-task-commands.mjs";
+import { shortTaskId } from "../dot-core/src/bridge/push.ts";
+import { loadConfig } from "../dot-core/src/config.ts";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -69,6 +81,8 @@ async function replyText(message, text) {
 
 /** 桥地址：本机 8799（server.ts DEFAULT_PORT）。回调走 loopback，不出公网。 */
 const BRIDGE_BASE = process.env.DOT_BRIDGE_URL || "http://127.0.0.1:8799";
+/** 账本路径跟网关同口径：DOT_CORE_LEDGER 覆盖时飞书这边也查同一份。 */
+const LEDGER_PATH = process.env.DOT_CORE_LEDGER || join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 
 /**
  * 直答多轮上下文（D13）：只对单聊累积，默认最近 3 轮，DOT_REPLY_HISTORY_TURNS=0 关闭。
@@ -85,11 +99,54 @@ function readBridgeToken() {
   }
 }
 
+/** 命令白名单：和桥/网关用同一个 loadConfig；读失败只回落 notify.feishu_app_chat_id 并记日志。 */
+const commandChatIds = readCommandChatIds(join(homedir(), ".allbot", "dot", "config.json"), {
+  loadConfig,
+  readFileSync,
+  log,
+});
+const privateAllowed = (msg) => isPrivateCommandAllowed(msg, commandChatIds);
+
+async function withLedger(fn) {
+  const { openLedger } = await import("../dot-core/src/ledger/db.ts");
+  const db = openLedger(LEDGER_PATH, {
+    readOnly: true,
+    createDir: false,
+  });
+  try {
+    return await fn(db);
+  } finally {
+    try { db.close(); } catch { /* 关不上不影响 */ }
+  }
+}
+
+async function bridgeRequest(path, options = {}) {
+  const token = readBridgeToken();
+  if (token === null) return { status: 401, body: { ok: false, error: "bridge_token_missing" } };
+  try {
+    const res = await fetch(`${BRIDGE_BASE}${path}`, {
+      method: options.method ?? "GET",
+      headers: {
+        "Content-Type": "application/json",
+        "x-dot-bridge-token": token,
+      },
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15000),
+    });
+    let body = null;
+    try { body = await res.json(); } catch { body = null; }
+    return { status: res.status, body };
+  } catch (err) {
+    return { status: 503, body: { ok: false, error: "bridge_unreachable", message: String(err) } };
+  }
+}
+
 // 审批卡按钮回调：action.value 里带 { approvalId, decision }，落桥的审批接口后
 // 把卡片换成结果卡（已同意/已拒绝），重复点由账本回 already_decided、不重复执行。
 const handleCardAction = createCardActionHandler({
   bridgeBase: BRIDGE_BASE,
   readToken: readBridgeToken,
+  by: "feishu",
   updateCard: async (messageId, card) => {
     await client.im.v1.message.patch({
       path: { message_id: messageId },
@@ -108,6 +165,10 @@ const processMessage = createMessageProcessor({
   onStatus: replyStatus,
   onDirect: directAnswer,
   onTask: createTask,
+  onCancel: cancelTaskFromFeishu,
+  onCancelAmbiguous: cancelTaskWithoutNumber,
+  onTaskStatus: replyTaskStatus,
+  onApprovals: resendApprovals,
   opts: { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
 });
 
@@ -132,7 +193,7 @@ async function replyStatus(msg, state) {
   const { listTasks } = await import("../dot-core/src/ledger/index.ts");
   let db = null;
   try {
-    db = openLedger(join(homedir(), ".allbot", "dot", "ledger", "dot.db"), { readOnly: true, createDir: false });
+    db = openLedger(LEDGER_PATH, { readOnly: true, createDir: false });
     const running = listTasks(db, { state: ["running", "queued"], limit: 10 }).filter(
       (t) => t.parent_id === null || t.parent_id === undefined || t.parent_id === "",
     );
@@ -233,6 +294,107 @@ async function directAnswer(msg, text, state) {
   return sent;
 }
 
+function briefText(value, max = 20) {
+  const s = String(value ?? "").replace(/\s+/g, " ").trim();
+  return s.length <= max ? s : `${s.slice(0, max)}…`;
+}
+
+const STATE_LABEL = { revoked: "已撤销", rejected: "已拒绝", expired: "已过期", cancelled: "已取消" };
+const stateLabel = (value) => STATE_LABEL[String(value)] ?? String(value ?? "未知");
+
+/** 取消必须带号：短号定位任务（含子任务），再走桥的 /bridge/tasks/<id>/cancel。 */
+async function cancelTaskFromFeishu(msg, text, state, cmd) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  let found;
+  try {
+    found = await withLedger((db) => findTaskByShort(db, cmd.shortId));
+  } catch {
+    await say("账本读不了，稍后再试");
+    return;
+  }
+  if (!found.ok) { await say(found.message); return; }
+  const tag = `#${shortTaskId(found.taskId)}${found.isChild ? "（子任务）" : ""}`;
+  const r = await bridgeRequest(`/bridge/tasks/${encodeURIComponent(found.taskId)}/cancel`, {
+    method: "POST",
+    body: { reason: "feishu_cancelled" },
+  });
+  if (r.status === 200) {
+    const children = Number(r.body?.child_count) || 0;
+    await say(
+      `已叫停 ${tag}（${briefText(found.row.intent)}）。当前这一步跑完就停；子任务 ${children} 个已一并停。`,
+    );
+    return;
+  }
+  if (r.status === 409) {
+    let st = r.body?.state;
+    if (st === undefined) {
+      try { st = await withLedger((db) => db.prepare("SELECT state FROM tasks WHERE id = ?").get(found.taskId)?.state); } catch { /* 读不到就按未知 */ }
+    }
+    await say(`${tag} 已经是 ${stateLabel(st)}，不用取消`);
+    return;
+  }
+  if (r.status === 404) { await say("没这个任务号"); return; }
+  await say("没取消成：网关没响应，稍后再试");
+}
+
+/** 不带号只列候选，不动账本。候选查询把 parent_id IS NULL 下推到 SQL。 */
+async function cancelTaskWithoutNumber(msg, text, state) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  try {
+    const rows = await withLedger((db) =>
+      db.prepare(
+        "SELECT id, state, intent, parent_id FROM tasks WHERE parent_id IS NULL AND state IN ('queued','running','awaiting_approval','paused') ORDER BY updated_at DESC LIMIT 10",
+      ).all(),
+    );
+    await say(listCancelCandidates(rows));
+  } catch {
+    await say("账本读不了，稍后再试");
+  }
+}
+
+/** 查进度直读账本，只渲染目标任务那一张卡。 */
+async function replyTaskStatus(msg, text, state, cmd) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  let found;
+  try {
+    found = await withLedger((db) => findTaskByShort(db, cmd.shortId));
+  } catch {
+    await say("账本读不了，稍后再试");
+    return;
+  }
+  if (!found.ok) { await say(found.message); return; }
+  try {
+    const { readTaskView, renderProgressCard } = await import("../dot-core/src/ledger/task-view.ts");
+    const view = await withLedger((db) => readTaskView(db, found.taskId));
+    const tag = `#${shortTaskId(found.taskId)}${found.isChild ? "（子任务）" : ""}`;
+    const card = renderProgressCard(view);
+    await say(`${tag} ${view.stateLabel}\n${card}`);
+  } catch (err) {
+    if (err?.code === "task_not_found") await say(`没找到 #${cmd.shortId}`);
+    else await say("账本读不了，稍后再试");
+  }
+}
+
+/** 「有什么要批的」：重发请示卡，不改审批状态。 */
+async function resendApprovals(msg, text, state) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  const r = await bridgeRequest("/api/approvals/resend", { method: "POST", body: {} });
+  if (r.status === 200) {
+    const sent = Number(r.body?.sent) || 0;
+    await say(sent > 0 ? `已重发 ${sent} 张请示卡` : "现在没有要批的");
+    return;
+  }
+  if (r.body?.error === "push_not_ready" || r.body?.error === "send_failed") {
+    await say("推送没开，发不出来");
+    return;
+  }
+  await say(`没查到待批：${String(r.body?.message ?? `HTTP ${r.status}`).slice(0, 80)}`);
+}
+
 /**
  * 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。
  * 异步 spawn 取代 spawnSync：原来同步调用会占住事件循环最长 30 秒，别的消息的回执也发不出去。
@@ -245,17 +407,22 @@ async function createTask(msg, text, state) {
   const { spawn } = await import("node:child_process");
   const repo = "C:/Users/user/Documents/研究/dot";
   const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
+  const allowed = privateAllowed(msg);
+  const resolved = allowed
+    ? resolveWorkspaceFromText(text, {
+        realpathSync,
+        statSync,
+        homeDir: join(homedir(), ".allbot"),
+        appDataDir: process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"),
+        repoRoot: repo,
+      })
+    : { found: false };
+  if (resolved.found && resolved.ok !== true) { await say(resolved.message); return; }
+  const workspace = resolved.found ? resolved.workspace : "C:/Users/user/Documents/练习";
+  const profile = allowed ? parseProfileFromText(text) : "balanced";
   const r = await runDispatch({
     execPath: process.execPath,
-    args: [
-      "build/tools/run-dispatcher.mjs",
-      "dispatch",
-      intent,
-      "--workspace",
-      "C:/Users/user/Documents/练习",
-      "--profile",
-      "balanced",
-    ],
+    args: buildDispatchArgs(intent, workspace, profile),
     cwd: repo,
     spawn,
   });
@@ -264,8 +431,11 @@ async function createTask(msg, text, state) {
   const m = /task_[0-9a-f]+/.exec(out);
   if (m) {
     if (state) state.taskCreated = true; // 只在真建成后标记：回执丢了记 done，别重跑建任务
-    // 极简回执：不复读意图（「我去办：日程给我」读着怪），任务内容结果卡会带。
-    await say("好，办完发你。");
+    const short = shortTaskId(m[0]);
+    const where = resolved.found
+      ? `这次在 ${workspace} 干活；`
+      : `没指定目录，这次在 ${workspace} 干活；`;
+    await say(`好，办完发你（#${short}）。${where}结果回 #${short} 查，要停就回「取消 #${short}」。`);
   } else {
     await say(`没建成：${out.slice(0, 140)}`);
   }

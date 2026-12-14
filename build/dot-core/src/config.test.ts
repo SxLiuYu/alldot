@@ -184,6 +184,21 @@ test("dispatch.zcode_worker 灰度开关：缺省关、解析白名单放行、m
   assert.throws(() => parseConfig({ dispatch: { zcode_worker: "yes" } }), ConfigError);
 });
 
+test("feishu.command_chat_ids 顶层能被解析，不会让整份配置被拒", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "config.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ feishu: { command_chat_ids: [" oc_private_1 ", "oc_private_2"] }, notify: { enabled: true } }),
+      "utf8",
+    );
+    const cfg = loadConfig(path);
+    assert.deepEqual(cfg.feishu.command_chat_ids, ["oc_private_1", "oc_private_2"]);
+    assert.equal(cfg.notify.enabled, true, "写飞书白名单不能把推送开关一起弄丢");
+    assert.deepEqual(defaultConfig().feishu.command_chat_ids, []);
+  });
+});
+
 test("notify 推送通道能被解析：空串合法、poll_sec 有范围、写错键名报错", () => {
   // 空串 = 这条通道没配。之前这里用了不存在的 strAt，整份配置读失败、
   // 所有段悄悄回落缺省（手机接入、语音一起没生效），所以专门钉一条。

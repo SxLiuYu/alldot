@@ -33,6 +33,13 @@ function brief(text: string, max = BRIEF): string {
   return one.length > max ? `${one.slice(0, max)}…` : one;
 }
 
+/** 8 位任务短号：和状态清单、飞书回执用同一截法。child 前缀也取真任务号那一段。 */
+export function shortTaskId(taskId: string): string {
+  const s = String(taskId ?? "");
+  const at = s.indexOf("task_");
+  return at < 0 ? s.slice(0, 8) : s.slice(at + 5, at + 13);
+}
+
 /** 结果正文：去掉工具输出围栏和纯文本不需要的 markdown 符号，但不截断正文。
  *  平台单条装不下时由 resultEvents 分段，不在此处补省略号。 */
 function toPushBody(text: string): string {
@@ -209,7 +216,7 @@ function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, 
   const spent = sumSpend(db, t.id);
   const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
   return [
-    `还在跑：${brief(t.intent)}`,
+    `还在跑：#${shortTaskId(t.id)} ${brief(t.intent)}`,
     stepLine,
     lastLine,
     msLine,
@@ -245,7 +252,7 @@ function isNoChangeConclusion(conclusion: string): boolean {
 /** 一条要推给用户的事。key 是去重键，形如 approval:apv_x / result:task_x / progress:task_x:<桶号>。 */
 export interface PushEvent {
   key: string;
-  kind: "approval" | "result" | "progress" | "orphan_approval";
+  kind: "approval" | "result" | "progress" | "orphan_approval" | "paused";
   text: string;
   /** 审批专用的飞书 interactive 卡片（同意/拒绝按钮走 card.action.trigger 回调）。
    *  只有应用机器人通道发卡片；webhook 兜底和微信仍发 text，text 里保留一键链接。 */
@@ -256,8 +263,9 @@ export interface PushEvent {
  *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。 */
 function resultEvents(taskId: string, text: string): PushEvent[] {
   const t = text.trim();
+  const tag = `#${shortTaskId(taskId)}\n`;
   if (t.length <= PUSH_MESSAGE_CHARS) {
-    return [{ key: `result:${taskId}`, kind: "result", text: t }];
+    return [{ key: `result:${taskId}`, kind: "result", text: `${tag}${t}` }];
   }
   const parts: string[] = [];
   let start = 0;
@@ -279,7 +287,7 @@ function resultEvents(taskId: string, text: string): PushEvent[] {
   return parts.map((part, i): PushEvent => ({
     key: `result:${taskId}:part:${i + 1}`,
     kind: "result",
-    text: `（${i + 1}/${parts.length} 段）\n${part}`,
+    text: `${tag}（${i + 1}/${parts.length} 段）\n${part}`,
   }));
 }
 
@@ -385,7 +393,7 @@ function childAbandonedAtMs(
  *  key 用 `result:child:<childId>`（分段时带 `:part:N`），与父任务的 key 不撞。 */
 function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
   const body = toPushBody(conclusion);
-  const tag = `（父任务 ${parentId} 的子任务）`;
+  const tag = `（父任务 ${parentId} 的子任务 #${shortTaskId(t.id)}）`;
   if (t.state === "done" && body !== "") {
     return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
   }
@@ -425,9 +433,11 @@ export function pickPushEvents(
     }
     // 标题一行讲要干什么（审批单 title），正文一行讲影响什么（问句剥掉「允许这一步吗：」前缀）
     // （2026-12-11 说人话：请示话术不许原样搬上推送）。
-    const what = it.title.trim() !== "" ? it.title : it.summary;
+    // 2026-12-14：有任务号的卡带 8 位短号，方便回一句「取消 #xxxxxxxx」。
+    const what0 = it.title.trim() !== "" ? it.title : it.summary;
+    const what = it.taskId === null || it.taskId === "" ? what0 : `${what0} #${shortTaskId(it.taskId)}`;
     const why = it.summary.replace(/^允许这一步吗：\s*/, "").trim();
-    const whyLine = why !== "" && why !== what.trim() ? `\n${brief(why, 120)}` : "";
+    const whyLine = why !== "" && why !== what0.trim() ? `\n${brief(why, 120)}` : "";
     // 自我优化提案（detail_json 带 why/proposedChange）：正文拼「想改什么/为什么/风险」，
     // 不再把标题当正文重复一遍（2026-12-11 用户：收到的卡只有标题两遍）；
     // 普通工具审批（detail 是命令/路径那类）没有 proposal，走上面 whyLine 原路一个字不动。
@@ -438,14 +448,15 @@ export function pickPushEvents(
       kind: "approval",
       text:
         `要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${bodyBlock}\n` +
-        (links !== "" ? links : "打开 alldot 界面的「审批」抽屉就能点同意或拒绝。"),
+        (links !== "" ? links : "结果出来会推给你，进度随时问我。"),
       // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
       // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
       card: buildApprovalCard({
         approvalId: it.id,
         tier: it.tier,
         summary: it.summary,
-        what: it.title,
+        // 卡片也带短号：应用机器人只发卡、不发上面的 text（2026-12-14）。
+        what,
         ...(it.proposal == null ? {} : { proposal: it.proposal }),
       }),
     });
@@ -457,7 +468,7 @@ export function pickPushEvents(
     // 窗口内终态任务全取：按 updated_at 在 SQL 层过滤并排序。
     // 旧写法按 created_at 取前 20 条，昨天建今天完成的老任务/晚完成的父任务会被挤掉，result 永久丢失。
     const tasks = listTasks(db, {
-      state: ["done", "failed", "cancelled"],
+      state: ["done", "failed", "cancelled", "paused"],
       orderBy: "updated_at",
       updatedAfter: new Date(since).toISOString(),
       limit: 1000,
@@ -465,6 +476,21 @@ export function pickPushEvents(
     for (const t of tasks) {
       const at = Date.parse(t.updated_at);
       if (!Number.isFinite(at) || at < since) continue;
+      // 暂停单独一条：只推顶层任务一次，原因进正文，seen key 带 updated_at（每次暂停一次）。
+      if (t.state === "paused") {
+        if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
+        const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
+        if (parentId === "") {
+          const short = shortTaskId(t.id);
+          const reason = t.state_reason === null || t.state_reason.trim() === "" ? "没写原因" : brief(t.state_reason, CONCLUSION);
+          out.push({
+            key: `paused:${t.id}:${t.updated_at}`,
+            kind: "paused",
+            text: `#${short} 停住了：${reason}。回 #${short} 看详情`,
+          });
+        }
+        continue;
+      }
       // 只推用户关心的事（2026-12-08 定的口径，用户要求「推有用的，别刷屏」）：
       // - 取消不推：绝大多数是自己叫停的，推了只是噪音（曾经一天十几条）。
       // - 子任务不推：delegate 子任务终态一次能出二十几条，父任务完成时已经代表结果了。
@@ -829,8 +855,14 @@ function appendDeadLetter(path: string, e: PushEvent, attempts: number, now: Dat
   }
 }
 
-/** 起一轮轮询；返回 stop()。启动时只登记不发。 */
-export function startPushLoop(o: PushLoopOptions): () => void {
+export interface PushLoopHandle {
+  (): void;
+  /** 桥的 /api/approvals/resend 重发成功后登记，避免推送循环下一轮再推一遍。 */
+  markApprovalSent(key: string): void;
+}
+
+/** 起一轮轮询；返回 stop()（带 markApprovalSent）。启动时只登记不发。 */
+export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   const now = o.now ?? (() => new Date());
   const maxAttempts = Math.max(1, Math.floor(o.maxAttempts ?? 5));
   const delays = o.retryDelaysSec ?? RETRY_DELAYS_SEC;
@@ -926,8 +958,12 @@ export function startPushLoop(o: PushLoopOptions): () => void {
   }, o.tickMs ?? Math.max(5, Math.floor(o.pollSec)) * 1000);
   if (typeof timer.unref === "function") timer.unref();
 
-  return () => {
+  const stop = (() => {
     stopped = true;
     clearInterval(timer);
+  }) as PushLoopHandle;
+  stop.markApprovalSent = (key: string): void => {
+    approvalSent.add(key);
   };
+  return stop;
 }

@@ -79,6 +79,7 @@ import {
   listTasks,
   readTaskView,
   renderProgressCard,
+  revokeApproval,
   setTaskState,
   type LedgerDb,
   type TaskRow,
@@ -180,7 +181,7 @@ export interface BridgeRouteDeps {
     approvalId: string;
     decision: "approved" | "rejected";
     approval: ApprovalRow;
-  }) => void;
+  }) => { ok: boolean; reason: string } | null | Promise<{ ok: boolean; reason: string } | null>;
   /**
    * 只回答通道（brain_reply）的大脑一侧。不传 = `POST /reply` 回 503 reply_not_wired。
    * index.ts 注入 createReplyService(...)；桥本身永远不建任务、不记账。
@@ -631,19 +632,21 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     // 会话结束后没人会重调那个被拦的动作（审核实测过这条死路）。
     const resume = changed ? resumeAfterDecision(db, approvalId) : null;
     // 自我优化的第二段/第三段入口：审批一落定就交给 index.ts 那边决定要不要生成补丁、要不要上机。
-    // 放在这里是因为「点同意」只有这一个真实入口（聊天窗、页面、exe 最后都走这条路由）。
+    // 返回值放进 decided，桥据此告诉用户「上机成功/失败」，不再只记网关日志。
+    let decided: { ok: boolean; reason: string } | null = null;
     if (changed && deps.onApprovalDecided !== undefined) {
       try {
-        deps.onApprovalDecided({ approvalId, decision, approval: after ?? existing });
+        decided = await deps.onApprovalDecided({ approvalId, decision, approval: after ?? existing }) ?? null;
       } catch (err) {
-        // 回调出错不能影响审批本身的回执：审批已经记下了。
-        console.warn(`[dot-core] onApprovalDecided 抛错：${errorText(err)}`);
+        // 回调异常也要给明确失败原因，不能只 console.warn。
+        decided = { ok: false, reason: errorText(err) };
       }
     }
     sendJson(res, 200, {
       ok: true,
       changed,
       approval: after === null ? approvalSummary(existing) : approvalSummary(after),
+      decided,
       ...(resume === null
         ? {}
         : { resume: { action: resume.action, task_id: resume.taskId, detail: resume.detail } }),
@@ -1453,15 +1456,40 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       sendJson(res, 409, {
         ok: false,
         error: "not_cancellable",
+        state: existing.state,
         message: `任务 ${taskId} 已经是 ${existing.state}，不再改状态`,
       });
       return;
+    }
+    // 父任务取消时子任务不能继续烧 token；逐层递归到孙任务，未决审批也撤掉。
+    const visited = new Set<string>([taskId]);
+    const queue = [taskId];
+    let cancelledChildren = 0;
+    while (queue.length > 0) {
+      const parent = queue.shift() as string;
+      for (const child of listTasks(db, { parent_id: parent, limit: 1000 })) {
+        const childId = String(child.id);
+        // 先入队再判状态：已经终态的子任务不用取消，但它的后代仍要遍历到。
+        if (!visited.has(childId)) {
+          visited.add(childId);
+          queue.push(childId);
+        }
+        if (!["queued", "running", "awaiting_approval", "paused"].includes(String(child.state))) continue;
+        if (cancelTask(db, childId, reason) === null) continue;
+        cancelledChildren += 1;
+      }
+    }
+    for (const id of visited) {
+      for (const approval of listApprovals(db, { task_id: id, status: "pending", limit: 200 })) {
+        revokeApproval(db, approval.id, "任务已取消");
+      }
     }
     sendJson(res, 200, {
       ok: true,
       task: await taskSummary(db, row, say),
       task_id: row.id,
-      message: `已取消任务 ${row.id}`,
+      child_count: cancelledChildren,
+      message: `已取消任务 ${row.id}${cancelledChildren > 0 ? `；子任务 ${cancelledChildren} 个已一并停` : ""}。当前这一步跑完就停`,
     });
   }
 

@@ -321,3 +321,64 @@ test("createCardActionHandler：返回值形状锁死 { card: { type: \"raw\", d
   // 没给 updateCard 也要照常返回结果卡（返回值是卡片的落定状态，不能缺）。
   assert.match(JSON.stringify(data), /已同意/);
 });
+
+test("answerApprovalViaBridge：by 只在传了时进请求体", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const fake = (async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    return new Response('{"ok":true,"decision":"agree"}', { status: 200 });
+  }) as unknown as typeof fetch;
+  await answerApprovalViaBridge({
+    approvalId: "apv_by_1",
+    decision: "agree",
+    bridgeBase: "http://127.0.0.1:8799",
+    token: "t",
+    fetchImpl: fake,
+  });
+  await answerApprovalViaBridge({
+    approvalId: "apv_by_2",
+    decision: "agree",
+    bridgeBase: "http://127.0.0.1:8799",
+    token: "t",
+    by: "feishu",
+    fetchImpl: fake,
+  });
+  assert.deepEqual(calls[0], { id: "apv_by_1", answer: "agree" });
+  assert.deepEqual(calls[1], { id: "apv_by_2", answer: "agree", by: "feishu" });
+});
+
+test("answerApprovalViaBridge：pending / deployed / deploy_failed 各有明确结果卡", async () => {
+  const cases: Array<{ response: string; status: number; outcome: string; text: RegExp }> = [
+    {
+      response: '{"ok":true,"pending":true,"title":"补丁要上机"}',
+      status: 200,
+      outcome: "pending",
+      text: /已提交，网关正在处理/,
+    },
+    {
+      response: '{"ok":true,"deployed":true,"title":"补丁要上机"}',
+      status: 200,
+      outcome: "deploy_ok",
+      text: /已同意，补丁已上机/,
+    },
+    {
+      response: '{"ok":false,"error":"deploy_failed","message":"全量测试没过","title":"补丁要上机"}',
+      status: 200,
+      outcome: "deploy_failed",
+      text: /补丁上机失败：全量测试没过/,
+    },
+  ];
+  for (const c of cases) {
+    const fake = (async () => new Response(c.response, { status: c.status })) as unknown as typeof fetch;
+    const r = await answerApprovalViaBridge({
+      approvalId: "apv_card",
+      decision: "agree",
+      bridgeBase: "http://127.0.0.1:8799",
+      token: "t",
+      fetchImpl: fake,
+    });
+    assert.equal(r.outcome, c.outcome);
+    assert.match(r.detail, c.text);
+  }
+  assert.match(JSON.stringify(buildDecisionCard("deploy_failed", "上机失败")), /上机失败/);
+});

@@ -89,6 +89,9 @@
   "say": {
     "enabled": false
   },
+  "feishu": {
+    "command_chat_ids": []
+  },
   "notify": {
     "enabled": false,
     "feishu_webhook": "",

@@ -341,3 +341,45 @@ test("D12：老路径回 false → 失败说明收到空对象（老文案不变
   assert.deepEqual(r, { route: "direct", fallback: true });
   assert.deepEqual(got, [{}]);
 });
+
+test("新命令先于旧分流：取消/查进度/待批命中，普通句子照旧", () => {
+  assert.equal(classifyFeishuText("取消 #a1b2c3d4"), "cancel");
+  assert.equal(classifyFeishuText("停止当前任务"), "cancel_ambiguous");
+  assert.equal(classifyFeishuText("#a1b2c3d4 到哪了"), "task_status");
+  assert.equal(classifyFeishuText("有什么要批的"), "approvals");
+  assert.equal(classifyFeishuText("取消明天的会议"), "task", "带内容的取消仍是活");
+  assert.equal(classifyFeishuText("12345678"), "task", "裸数字不是命令");
+});
+
+test("形似取消不建任务，带号取消只走对应 handler", async () => {
+  const seen = [];
+  const { calls, handlers } = makeHandlers({
+    cancel: async (text, cmd) => seen.push({ text, cmd }),
+    cancel_ambiguous: async (text, cmd) => seen.push({ text, cmd }),
+  });
+  const r = await dispatchFeishuText("取消 #a1b2c3d4 现在", handlers);
+  assert.equal(r.route, "cancel_ambiguous");
+  assert.equal(r.unhandled, undefined);
+  assert.deepEqual(calls.task, []);
+  assert.equal(seen[0]?.cmd.mode, "usage");
+
+  const ok = await dispatchFeishuText("取消 #a1b2c3d4", handlers);
+  assert.deepEqual(ok, { route: "cancel", fallback: false });
+  assert.deepEqual(seen[1]?.cmd, { kind: "cancel", shortId: "a1b2c3d4" });
+  assert.equal(calls.task.length, 0);
+});
+
+test("新命令没接 handler 时明说没接，不退回建任务", async () => {
+  const logs = [];
+  const notices = [];
+  const { calls, handlers } = makeHandlers({
+    log: (...a) => logs.push(a),
+    commandNotReady: async (kind) => notices.push(kind),
+  });
+  const r = await dispatchFeishuText("待批", handlers);
+  assert.equal(r.route, "approvals");
+  assert.equal(r.unhandled, true);
+  assert.deepEqual(calls.task, []);
+  assert.deepEqual(notices, ["approvals"]);
+  assert.ok(logs.some((a) => a[0] === "这个入口还没接命令"));
+});

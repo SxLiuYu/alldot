@@ -485,6 +485,15 @@ test("approvalCardHtml：expired / already_decided 标灰并写「这条已过�
   assert.ok(decided.includes("disabled"), "答过的按钮要禁掉，不能重复记账");
 });
 
+test("approvalCardHtml：pending 显示「已提交，网关正在处理」，不显示成完成", () => {
+  const pending = CS.approvalCardHtml(APV_ITEM, { now: APV_NOW, result: "pending" });
+  assert.match(pending, /已提交，网关正在处理/);
+  assert.match(pending, /approval-dead/);
+  assert.match(pending, /disabled/);
+  assert.equal(pending.includes("你已经答过了"), false);
+  assert.equal(pending.includes("还剩 30 分钟"), false);
+});
+
 test("approvalErrorText：批失败分层说人话，不把 JSON 倒出来", () => {
   const raw = '{"ok":false,"error":"expired","message":"超时"}';
   const expired = CS.approvalErrorText({ status: 400, body: { error: "expired", message: raw } });
