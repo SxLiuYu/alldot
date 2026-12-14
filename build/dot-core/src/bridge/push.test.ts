@@ -182,6 +182,9 @@ test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 
     assert.ok(json.includes(`"approvalId":"${approval.id}"`), `卡片要带批单号：${json.slice(0, 300)}`);
     assert.ok(json.includes('"decision":"agree"'), "同意按钮带 decision=agree");
     assert.ok(json.includes('"decision":"reject"'), "拒绝按钮带 decision=reject");
+    // 卡片也要带 8 位任务短号：应用机器人只发卡、不发上面的 text（2026-12-14）。
+    const shortTag = `#${taskId.slice(5, 13)}`;
+    assert.ok(json.includes(shortTag), `卡片要带任务短号 ${shortTag}：${json.slice(0, 300)}`);
     // text 通道（webhook 兜底）保持原文案不变
     assert.match(hit.text, /要你批一下（第 2 档）/);
 

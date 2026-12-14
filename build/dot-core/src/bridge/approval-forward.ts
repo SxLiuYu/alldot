@@ -191,16 +191,21 @@ export function responseFromApprovalRow(
       return { status: 200, body: { ok: true, decision: "reject", title }, record: { answer: "reject", decidedBy } };
     case "expired":
       return { status: 200, body: { ok: true, decision: "expired", title }, record: { answer: "reject", decidedBy } };
-    default:
+    default: {
+      // 状态给用户看要成人话：已撤销（任务取消时撤的）不能原样甩出去。
+      // 用查表而不是字面量比较：这里的 row.status 类型比账本的实际取值窄。
+      const labels: Record<string, string> = { revoked: "已撤销", executed: "已执行过", failed: "没执行成" };
+      const label = labels[String(row.status)] ?? `已经是 ${String(row.status)}`;
       return {
         status: 200,
         body: {
           ok: false,
           error: "already_decided",
-          message: message ?? `批单 ${row.id} 已经是 ${row.status}，没有重复记账`,
+          message: message ?? `批单 ${row.id} ${label}，没有重复记账`,
           title,
         },
       };
+    }
   }
 }
 

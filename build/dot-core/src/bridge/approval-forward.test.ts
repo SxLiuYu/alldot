@@ -15,6 +15,7 @@ import {
   createTask,
   getApproval,
   openLedger,
+  revokeApproval,
   type ApprovalRow,
 } from "../ledger/index.ts";
 import {
@@ -630,6 +631,37 @@ test("DOT_CORE_LEDGER 与桥账本不一致：/api 和 /a/ 都回 503 且不落�
     await service.stop();
     if (previous === undefined) delete process.env.DOT_CORE_LEDGER;
     else process.env.DOT_CORE_LEDGER = previous;
+    fx.cleanup();
+  }
+});
+
+test("/a/ 链接页：已撤销的卡显示「已经处理过了」，不许显示成已同意", async () => {
+  const fx = makeFixture();
+  const id = addApproval(fx, {
+    subjectKey: "link:revoked_patch",
+    title: "被撤销的补丁卡",
+    detail: { question: "同意", proposal_id: "proposal_revoked", patch_id: "patch_revoked" },
+  });
+  const db = openLedger(fx.seeded.ledgerPath);
+  try {
+    revokeApproval(db, id, "任务已取消");
+  } finally {
+    db.close();
+  }
+  const service = start(fx, { decideForward: async () => ({ status: 200, body: { ok: true, changed: true } }) });
+  try {
+    const { url } = await service.start();
+    const q = approvalLinkQuery({ approvalId: id, decision: "agree", secret: fx.token as string, now: new Date() });
+    assert.ok(q);
+    const res = await fetch(`${url}/a/${id}${q}`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /已经处理过了/);
+    assert.match(html, /已撤销/);
+    assert.doesNotMatch(html, /已同意/);
+    assert.equal(readRow(fx, id)?.status, "revoked", "撤销状态不能被改回去");
+  } finally {
+    await service.stop();
     fx.cleanup();
   }
 });

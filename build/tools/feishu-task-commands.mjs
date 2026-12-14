@@ -35,6 +35,10 @@ export function parseFeishuCommand(text) {
   const cancel = new RegExp(`^(${CANCEL_VERBS})\\s*(任务)?\\s*#(${HEX_SHORT})$`).exec(t);
   if (cancel !== null) return { kind: "cancel", shortId: cancel[3] };
 
+  // 「把 #xxxx 取消」「把任务 #xxxx 停掉」：动词在后面的说法，认不出就会建成一条新任务。
+  const baCancel = new RegExp(`^把\\s*(任务)?\\s*#(${HEX_SHORT})\\s*(取消|取消掉|停掉|停了|停|终止|别做了|别跑了)$`).exec(t);
+  if (baCancel !== null) return { kind: "cancel", shortId: baCancel[2] };
+
   const noNumber = new RegExp(`^(${CANCEL_VERBS})\\s*(当前|这个|刚才那个|正在跑的)?任务$`).exec(t);
   if (noNumber !== null) return { kind: "cancel_ambiguous", mode: "list" };
 

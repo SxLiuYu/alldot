@@ -1019,7 +1019,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
 
   /** 严格读账本：打不开就抛，交给调用方回 503，不能把「忙」说成「没有这张卡」。 */
   function readApprovalById(id: string): ReturnType<typeof getApproval> {
-    const db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+    // busy 等待和 answerApproval 一样是 3 秒：分类多读两次，不能比原来更容易失败。
+    const db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 3000 });
     try {
       return getApproval(db, id);
     } finally {
@@ -1030,9 +1031,10 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   function classifyForward(approval: ApprovalRowLocal): ForwardClassification {
     let db: ReturnType<typeof openLedger> | null = null;
     try {
-      db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 2000 });
+      db = openLedger(paths.ledgerPath, { readOnly: true, createDir: false, busyTimeoutMs: 3000 });
       return { ok: true, kind: classifyForwardApproval(db, approval) };
-    } catch {
+    } catch (err) {
+      logger(`[dot-bridge] 审批 ${approval.id} 分类失败（不落账，回 503）：${errorMessage(err)}`);
       return { ok: false };
     } finally {
       try { db?.close(); } catch { /* 关不上不影响 */ }
@@ -1382,10 +1384,20 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       if (linkedApproval.status !== "pending") {
         const stored = responseFromApprovalRow(linkedApproval, undefined, "feishu");
         recordDecisionIfNeeded(stored, linkedApproval);
+        // 只有账本里真有一条同意/拒绝/过期的结论才写「已同意/已拒绝/已过期」；
+        // 已撤销、已执行这类没有结论可认的，一律写「已经处理过了」，不许显示成已同意。
+        const settled = stored.body["ok"] === true;
+        const decision = stored.body["decision"];
         sendHtml(res, 200, approvalResultHtml({
-          ok: stored.body["ok"] === true,
-          title: String(stored.body["decision"] === "reject" ? "已拒绝" : stored.body["decision"] === "expired" ? "已过期" : "已同意"),
-          detail: "账本里已经有结论，不会重复记账。",
+          ok: settled,
+          title: !settled
+            ? "已经处理过了"
+            : decision === "reject"
+              ? "已拒绝"
+              : decision === "expired"
+                ? "已过期"
+                : "已同意",
+          detail: settled ? "账本里已经有结论，不会重复记账。" : String(stored.body["message"] ?? "账本里已经有结论，不会重复记账。"),
         }));
         return;
       }

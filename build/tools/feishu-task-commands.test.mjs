@@ -44,6 +44,9 @@ test("parseFeishuCommand：命令表命中与不命中", () => {
     assert.deepEqual(parseFeishuCommand(`${verb}任务`), { kind: "cancel_ambiguous", mode: "list" }, verb);
   }
   assert.deepEqual(parseFeishuCommand("算了任务"), { kind: "cancel_ambiguous", mode: "list" });
+  assert.deepEqual(parseFeishuCommand("把 #a1b2c3d4 取消"), { kind: "cancel", shortId: "a1b2c3d4" });
+  assert.deepEqual(parseFeishuCommand("把任务 #a1b2c3d4 停掉"), { kind: "cancel", shortId: "a1b2c3d4" });
+  assert.equal(parseFeishuCommand("把 #a1b2c3d4 改成别的"), null, "「把」后面不是取消动词不算命令");
   assert.deepEqual(parseFeishuCommand("取消 #a1b2c3d4 现在"), { kind: "cancel_ambiguous", mode: "usage" });
   assert.deepEqual(parseFeishuCommand("#a1b2c3d4 进度"), { kind: "task_status", shortId: "a1b2c3d4" });
   assert.deepEqual(parseFeishuCommand("任务a1b2c3d4 详情"), { kind: "task_status", shortId: "a1b2c3d4" });
