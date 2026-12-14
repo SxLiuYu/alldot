@@ -1000,7 +1000,7 @@ test("Q19 列表失败 / 列表超时 / 顶层异常：对外只给固定人话�
   }
 });
 
-test("Q20 迟到结果不改最终结果：超时后 resolve / reject 旧调用，计数与条目不变，无未处理拒绝", async (t) => {
+test("Q20 迟到结果不改结论：两个超时会话一个迟到 resolve、一个迟到 reject，都被内部接住", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
   const unhandled: unknown[] = [];
   const onUnhandled = (e: unknown) => unhandled.push(e);
@@ -1009,31 +1009,106 @@ test("Q20 迟到结果不改最终结果：超时后 resolve / reject 旧调用�
   let rejectOld: ((e: unknown) => void) | undefined;
   try {
     const client = timedClient((name) => {
-      if (name === "假群甲") {
-        return new Promise((resolve, reject) => {
-          resolveOld = resolve;
-          rejectOld = reject;
-        });
-      }
+      if (name === "假群甲") return new Promise((resolve) => { resolveOld = resolve; });
+      if (name === "假群乙") return new Promise((_resolve, reject) => { rejectOld = reject; });
       return Promise.resolve(goodHistory(name));
     });
     const pending = fetchWechatRecentMessages({ enabled: true, client });
-    await drainTimers(t, 240); // 24 秒：首会话 cap=20000 已超时，其余四个已读成
+    await drainTimers(t, 240); // 24 秒：前两个会话 cap 已超时，其余三个已读成
     const res = await pending;
     if (!res.ok) throw new Error("其余会话读成了");
     const before = res.items.length;
     const beforeDetail = res.detail;
-    resolveOld?.(goodHistory("假群甲"));
-    rejectOld?.(new Error("迟到的拒绝"));
+    assert.equal(before, 3, "只有对照的第三个会话读到 1 条");
+    assert.equal(beforeDetail, "读了 5 个会话，其中 2 个没读成");
+    assert.ok(resolveOld !== undefined && rejectOld !== undefined, "两个超时会话都要留下触发器");
+    resolveOld(goodHistory("假群甲"));
+    rejectOld(new Error("迟到的拒绝"));
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
     const after = await pending;
     if (!after.ok) throw new Error("结果不该被迟到调用改写");
-    assert.equal(after.items.length, before);
+    assert.equal(after.items.length, before, "迟到 resolve 不能塞进已汇总的条目");
     assert.equal(after.detail, beforeDetail);
   } finally {
     process.off("unhandledRejection", onUnhandled);
     t.mock.timers.reset();
   }
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(unhandled, [], "迟到的拒绝已被内部 catch 接住");
+});
+
+test("Q21 部分失败且有会话没来得及读：detail 逐字带「另有 N 个会话没来得及读取」，已读行保留", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = {
+      callTool: async (tool: string, args: Record<string, unknown>) => {
+        if (tool === "wx_chats") {
+          return delayed(26_500, chatsJson([
+            { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+            { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+            { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+          ]));
+        }
+        return String(args["name"]) === "假群乙" ? never() : Promise.resolve(goodHistory(String(args["name"])));
+      },
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    if (!res.ok) throw new Error("已有会话读成，算 partial");
+    assert.equal(res.partial, true);
+    assert.equal(res.detail, "读了 2 个会话，其中 1 个没读成，另有 1 个会话没来得及读取");
+    assert.deepEqual(res.items.map((i) => i.conversationName), ["假群甲"]);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q22 所有会话消息结构都认不出：整源 unparsed，逐字点名会话，不冒充没有消息", async () => {
+  const client = threeChatClient((name) => jsonResult({ name, count: 1, since: "2026-12-07" }));
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  assert.equal(res.ok, false);
+  if (res.ok) throw new Error("unreachable");
+  assert.equal(res.status, "unparsed");
+  assert.equal(res.detail, "读了 3 个会话，消息结构都认不出：「假群甲」、「假群乙」、「假联系人丙」");
+});
+
+test("Q23 全部失败且有会话没来得及读：整源 failed，detail 逐字带「另有 1 个会话没来得及读取」", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = {
+      callTool: async (tool: string) => {
+        if (tool === "wx_chats") {
+          return delayed(26_000, chatsJson([
+            { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+            { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+            { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+          ]));
+        }
+        return never();
+      },
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    assert.equal(res.ok, false);
+    if (res.ok) throw new Error("unreachable");
+    assert.equal(res.status, "failed");
+    assert.equal(res.detail, "读了 2 个会话，都没读成：「假群甲」、「假群乙」，另有 1 个会话没来得及读取");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q24 单个会话 ts 超出 Date 范围：该会话算没读成，另两个会话行保留，异常原文不外泄", async () => {
+  const client = threeChatClient((name) =>
+    name === "假群乙" ? historyJson(name, [fakeMsg(1e20, "麻烦你明天把假材料发我")]) : goodHistory(name),
+  );
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("另两个会话读成了");
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 3 个会话，其中 1 个没读成");
+  assert.deepEqual(res.items.map((i) => i.conversationName), ["假群甲", "假联系人丙"]);
+  assert.ok(!JSON.stringify(res).includes("RangeError"), "内部异常原文不许外泄");
 });

@@ -1442,3 +1442,22 @@ test("T7 收集器 30 秒预算：微信内部 28 秒先汇总成 partial，已�
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(unhandled, []);
 });
+
+test("T8 只有 partial、有剩余、有已完成：完成数挂在 partial 句尾，整句逐字相等", () => {
+  const d = deriveTodoAnswer({
+    sources: PARTIAL_SOURCES,
+    open: [cand("麻烦你明天把周报发我")],
+    done: [cand("麻烦你明天把材料发我"), cand("麻烦你明天把合同发我")],
+    windowDays: 7,
+  });
+  assert.equal(d.state, "remaining");
+  assert.equal(
+    d.answer,
+    [
+      ITEM_HEAD,
+      ITEM_LINE,
+      "注意：微信只读到一部分（读了 5 个会话，其中 1 个没读成），下面这些只是查到的部分，结论可能不全。另外已确认完成 2 条。",
+      TAIL,
+    ].join("\n"),
+  );
+});

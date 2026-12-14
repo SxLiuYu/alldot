@@ -401,13 +401,19 @@ export async function fetchWechatRecentMessages(opts: WechatFetchOptions): Promi
         remaining - WECHAT_TODO_RESERVE_MS * (remainingChats - 1),
       );
       started += 1;
-      const outcome = await readOneChat(client, chat, opts, cap);
-      if (outcome.kind === "ok") {
-        succeeded += 1;
-        items.push(...outcome.items);
-      } else {
+      try {
+        const outcome = await readOneChat(client, chat, opts, cap);
+        if (outcome.kind === "ok") {
+          succeeded += 1;
+          items.push(...outcome.items);
+        } else {
+          failedNames.push(chat.name);
+          failedReasons.push(outcome.reason);
+        }
+      } catch {
+        // 单个会话解析/读取抛错（如 ts 超出 Date 范围）：只记它没读成，前面读到的行照留，继续读其余会话。
         failedNames.push(chat.name);
-        failedReasons.push(outcome.reason);
+        failedReasons.push("call");
       }
     }
 
