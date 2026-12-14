@@ -299,9 +299,11 @@ test("pickPushEvents：21 个新任务 + 1 个昨天建今天完成的老任务�
     for (let i = 0; i < 21; i++) {
       const id = createTask(t.db, { intent: `新任务${i}`, state: "done" });
       setTimestamps(t.db, id, isoAgo(600_000 - i * 1_000), isoAgo(600_000 - i * 1_000));
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: "完成" } });
     }
     const old = createTask(t.db, { intent: "昨天建今天完成", state: "done" });
     setTimestamps(t.db, old, isoAgo(24 * 3600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: old, type: "worker_conclusion", payload: { text: "完成" } });
 
     const out = pickPushEvents(t.path, FIXED_NOW);
     const results = out.filter((e) => e.kind === "result").map((e) => e.key);
@@ -318,6 +320,7 @@ test("pickPushEvents：父任务 + 21 个 delegate 子任务后父任务完成�
     migrate(t.db);
     const parent = createTask(t.db, { intent: "父任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(2 * 3600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: parent, type: "worker_conclusion", payload: { text: "完成" } });
     for (let i = 0; i < 21; i++) {
       const child = createTask(t.db, { intent: `子任务${i}`, state: "queued", source: "delegate" });
       // 子任务建在父任务之后、今天完成之前，旧写法按 created_at DESC 取 20 条会把父任务挤掉。
@@ -526,6 +529,7 @@ test("pickPushEvents：刚 done 的 30 秒内不推，等 90 秒稳住再推（�
     migrate(t.db);
     const id = createTask(t.db, { intent: "多里程碑任务", state: "done" });
     setTimestamps(t.db, id, isoAgo(60_000), isoAgo(30_000));
+    appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: "完成" } });
 
     assert.deepEqual(pickPushEvents(t.path, FIXED_NOW), [], "30 秒前的 done 还在闪，不推");
 
@@ -1866,6 +1870,95 @@ test("文案回归：做完的任务和审批卡除去掉前缀外与改动前�
     assert.equal(
       out.find((e) => e.key === `approval:${approval.id}`)?.text,
       "要你批一下（第 2 档）：建日程需要批准：报送材料\n打开 alldot 界面的「审批」抽屉就能点同意或拒绝。",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 2026-12-14：零步骤 done 只推工人的回话 ────────────────────────────────
+
+test("零步骤 done 有结论：正文逐字等于工人回话，不带标题、原因和任务原话", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const intent = "以后每周五把周报整理好了再发我";
+    const done = createTask(t.db, {
+      intent,
+      state: "done",
+      state_reason: `${intent}：一步都没做（no_steps）`,
+    });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    const conclusion = "好的，记下了";
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: conclusion } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.deepEqual(out.map((e) => e.key), [`result:${done}`]);
+    assert.equal(out[0]?.text, conclusion);
+    assert.equal(out[0]?.text.includes("做完了"), false);
+    assert.equal(out[0]?.text.includes("原因"), false);
+    assert.equal(out[0]?.text.includes(intent), false);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("零步骤 done 没结论：不产生推送事件", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const intent = "以后每周五把周报整理好了再发我";
+    const done = createTask(t.db, {
+      intent,
+      state: "done",
+      state_reason: `${intent}：一步都没做（no_steps）`,
+    });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+
+    assert.deepEqual(pickPushEvents(t.path, FIXED_NOW), []);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("有步骤的 done 和 failed 文案逐字不变", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const doneWithConclusion = createTask(t.db, { intent: "带步骤的完成", state: "done" });
+    setTimestamps(t.db, doneWithConclusion, isoAgo(600_000), isoAgo(300_000));
+    addStep(t.db, doneWithConclusion, 1, "succeeded");
+    appendEvent(t.db, {
+      task_id: doneWithConclusion,
+      type: "worker_conclusion",
+      payload: { text: "步骤任务的结论" },
+    });
+
+    const doneNoConclusion = createTask(t.db, {
+      intent: "带步骤但没结论",
+      state: "done",
+      state_reason: "工人没写结论",
+    });
+    setTimestamps(t.db, doneNoConclusion, isoAgo(600_000), isoAgo(290_000));
+    addStep(t.db, doneNoConclusion, 1, "succeeded");
+
+    const failed = createTask(t.db, {
+      intent: "会失败的带步骤任务",
+      state: "failed",
+      state_reason: "工作区不存在",
+    });
+    setTimestamps(t.db, failed, isoAgo(600_000), isoAgo(280_000));
+    addStep(t.db, failed, 1, "failed");
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.find((e) => e.key === `result:${doneWithConclusion}`)?.text, "步骤任务的结论");
+    assert.equal(
+      out.find((e) => e.key === `result:${doneNoConclusion}`)?.text,
+      "做完了：带步骤但没结论\n原因：工人没写结论",
+    );
+    assert.equal(
+      out.find((e) => e.key === `result:${failed}`)?.text,
+      "没做成：会失败的带步骤任务\n原因：工作区不存在",
     );
   } finally {
     t.cleanup();

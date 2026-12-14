@@ -534,6 +534,10 @@ export function pickPushEvents(
         out.push(...resultEvents(t.id, body));
         continue;
       }
+      // 零步骤 done：工人没调工具、直接回的那句话就是答复，上面已经按正文推出去了；
+      // 连结论都没有就没东西可推，不能再拼「做完了：<用户原话>／原因：…」重复一遍原话。
+      // 有步骤的 done 与 failed 仍走下面的标题 + 原因口径，一个字不改。
+      if (done && listSteps(db, t.id).length === 0) continue;
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
       const tail = failureReason(t.intent, t.state_reason, body);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
