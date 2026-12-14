@@ -25,6 +25,7 @@ import {
   innerBudgetMs,
   isEmailReadOnly,
   normalizeEmailAction,
+  resetEmailRetryBackoffForTests,
   validateEmailRequest,
   type HelperOutcome,
 } from "./email.ts";
@@ -587,6 +588,66 @@ test("重试最多一次：两次都超时就如实报错，不许循环打登�
   assert.equal(out.ok, false);
   assert.equal(out.error, "timeout");
   assert.equal(calls, 2, "失败退避重试只许一次（eyou 怪癖：连续重试是在自己打限流）");
+});
+
+test("只读退避按账号连续失败递增：3 秒 → 10 秒 → 30 秒，成功清零，别的账号不串", async () => {
+  resetEmailRetryBackoffForTests();
+  try {
+    const waits: number[] = [];
+    const failing = createEmailRunner({
+      timeoutMs: 120_000,
+      retrySleep: async (ms) => { waits.push(ms); },
+      runHelper: async () => ({ ok: false, error: "imap_timeout", message: "x" }),
+    });
+    await failing("list", { account: "a@x.com" });
+    await failing("read", { account: "a@x.com", uid: "1" });
+    await failing("list", { account: "a@x.com" });
+    await failing("read", { account: "b@x.com", uid: "1" });
+    // 每次调用记一次连续失败（重试失败不额外跳档），账号 b 独立从 3 秒起。
+    assert.deepEqual(waits, [3_000, 10_000, 30_000, 3_000], "按账号记连续失败次数");
+
+    const succeeding = createEmailRunner({
+      runHelper: async () => ({ ok: true, action: "list", messages: [] }),
+    });
+    assert.equal((await succeeding("list", { account: "a@x.com" })).ok, true);
+    await failing("list", { account: "a@x.com" });
+    assert.equal(waits.at(-1), 3_000, "成功一次后回到第一档");
+  } finally {
+    resetEmailRetryBackoffForTests();
+  }
+});
+
+test("退避等待超过调用方剩余预算时不等待、不重试，如实返回失败", async () => {
+  resetEmailRetryBackoffForTests();
+  try {
+    const waits: number[] = [];
+    const prime = createEmailRunner({
+      timeoutMs: 120_000,
+      retrySleep: async (ms) => { waits.push(ms); },
+      runHelper: async () => ({ ok: false, error: "imap_timeout", message: "x" }),
+    });
+    await prime("list", {});
+    await prime("list", {});
+    assert.deepEqual(waits, [3_000, 10_000]);
+
+    let calls = 0;
+    let slept = 0;
+    const short = createEmailRunner({
+      timeoutMs: 5_000,
+      retrySleep: async () => { slept += 1; },
+      runHelper: async () => {
+        calls += 1;
+        return { ok: false, error: "imap_timeout", message: "x" };
+      },
+    });
+    const out = await short("list", {});
+    assert.equal(out.ok, false);
+    assert.equal(out.error, "imap_timeout");
+    assert.equal(slept, 0, "预算不够时不等待");
+    assert.equal(calls, 1, "预算不够时不重试");
+  } finally {
+    resetEmailRetryBackoffForTests();
+  }
 });
 
 test("服务端明确拒绝不重试：imap_fetch_failed / unknown_account 只调一次", async () => {

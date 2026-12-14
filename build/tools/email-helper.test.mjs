@@ -20,7 +20,8 @@ process.env.ALLDOT_EMAIL_MIN_LOGIN_GAP = "0";
 
 // 三封邮件：1 已读、2 未读、3 未读但 RFC822 头里伪造了 Flags: \Seen。
 // 第 3 封专门钉住「seen 只能来自 FETCH FLAGS，不能来自 RFC822 头」这个 bug。
-// bodystructure 是假服务器给 list 的 BODYSTRUCTURE；默认都是纯文本无附件。
+// bodystructure 是假服务器给 list 的 BODYSTRUCTURE，默认都是纯文本无附件。
+// 精确附件标记来自它；厂商样本 multipart/alternative 里藏附件也靠它识别。
 const PLAIN_STRUCTURE = '("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1)';
 
 function defaultMessages() {
@@ -129,7 +130,7 @@ function messagesWithAttachments() {
 // 极简 IMAP4rev1 服务器：只实现 helper 用到的 CAPABILITY/LOGIN/SELECT/
 // EXAMINE/SEARCH/FETCH/CLOSE/LOGOUT。FETCH 的信封和 literal 完全按 imaplib
 // 期望的格式回（见 Python 3.11 Lib/imaplib.py 的 _get_response）。
-// list 的 FETCH 请求头和 BODYSTRUCTURE；read/回退路径取完整正文（BODY.PEEK[]/RFC822）。
+// list 的 FETCH 请求头和 BODYSTRUCTURE；read 用 BODY.PEEK[] + UID STORE。
 class FakeImap {
   constructor(messages = defaultMessages(), opts = {}) {
     this.messages = messages;
@@ -243,15 +244,17 @@ class FakeImap {
         if (space < 0) continue;
         const tag = line.slice(0, space);
         const rest = line.slice(space + 1);
-        const upper = rest.toUpperCase();
-        const command = upper.split(/\s+/)[0];
+        const uidMode = /^UID\s+/i.test(rest);
+        const cmdRest = uidMode ? rest.replace(/^UID\s+/i, "") : rest;
+        const upper = cmdRest.toUpperCase();
+        let command = upper.split(/\s+/)[0];
         commandIndex += 1;
         if (command === "FETCH") fetchIndex += 1;
-        const seqMatch = command === "FETCH" ? /^FETCH\s+([\d,]+)\s+/i.exec(rest) : null;
+        const seqMatch = command === "FETCH" ? /^FETCH\s+([\d,]+)\s+/i.exec(cmdRest) : null;
         const seqs = seqMatch ? seqMatch[1].split(",").map(Number) : [];
-        const ctx = { phase: "command", command, connection: index, commandIndex, fetchIndex, seqs, responsesSent };
+        const ctx = { phase: "command", command, uidMode, connection: index, commandIndex, fetchIndex, seqs, responsesSent };
         log.commands.push(rest);
-        this.events.push({ type: "command", line: rest });
+        this.events.push({ type: "command", line: rest, uidMode });
         if (this._hit("stallOn", ctx)) continue;
         if (this._hit("dropOn", ctx)) { drop(); return; }
 
@@ -313,12 +316,12 @@ class FakeImap {
             reply(`${tag} ${resp.status} ${resp.text || `FETCH ${resp.status.toLowerCase()}`}`);
             continue;
           }
-          const m = /^FETCH\s+([\d,]+)\s+(.+)$/i.exec(rest);
+          const m = /^FETCH\s+([\d,]+)\s+(.+)$/i.exec(cmdRest);
           if (!m) {
             reply(`${tag} BAD FETCH syntax`);
             continue;
           }
-          const seq = Number(m[1]);
+          const uid = Number(m[1]);
           const spec = m[2];
           const multi = /,/.test(m[1]);
           if (multi && this._hit("refuseBatch", ctx)) {
@@ -326,32 +329,33 @@ class FakeImap {
             continue;
           }
           const refusedSingle = Array.isArray(this.opts.refuseSingleSeq)
-            ? this.opts.refuseSingleSeq.includes(seq)
-            : typeof this.opts.refuseSingleSeq === "function" && this.opts.refuseSingleSeq(seq, ctx);
+            ? this.opts.refuseSingleSeq.includes(uid)
+            : typeof this.opts.refuseSingleSeq === "function" && this.opts.refuseSingleSeq(uid, ctx);
           if (!multi && refusedSingle) {
             reply(`${tag} NO FETCH refused`);
             continue;
           }
-          const msg = this.messages.find((x) => x.uid === seq);
+          const msg = this.messages.find((x) => x.uid === uid);
           if (!multi) {
             if (!msg) {
               reply(`${tag} OK FETCH done`);
               continue;
             }
+            const seqNo = this.messages.indexOf(msg) + 1;
             // delayOn 用来造「第一个 FETCH 慢成功」：原命令先不回，到点后再补完整响应。
             const delayMs = this._hit("delayOn", ctx);
             if (typeof delayMs === "number" && delayMs > 0) {
               const timer = setTimeout(() => {
                 delayedTimers.delete(timer);
-                if (!closed && !sock.destroyed) finishSingle(msg, seq, spec, tag);
+                if (!closed && !sock.destroyed) finishSingle(msg, seqNo, spec, tag);
               }, delayMs);
               delayedTimers.add(timer);
               continue;
             }
-            finishSingle(msg, seq, spec, tag);
+            finishSingle(msg, seqNo, spec, tag);
             continue;
           }
-          this.events.push({ type: "fetchBatch", seqs, connection: index });
+          this.events.push({ type: "fetchBatch", uids: seqs, connection: index });
           const stallAt = this.opts.stallAfterResponses;
           const isStalled = () => Number.isInteger(stallAt) && responsesSent >= stallAt;
           const targetSeqs = isStalled() ? [] : (multi && this.opts.shuffleResponses === true ? [...seqs].reverse() : seqs);
@@ -360,10 +364,11 @@ class FakeImap {
             if (Array.isArray(this.opts.skipSeq) && this.opts.skipSeq.includes(s)) continue;
             const item = this.messages.find((x) => x.uid === s);
             if (!item) continue;
+            const seqNo = this.messages.indexOf(item) + 1;
             const responseCtx = { ...ctx, phase: "response", responsesSent: responsesSent + 1 };
             if (this._hit("dropOn", responseCtx)) { drop(); return; }
             if (multi && Array.isArray(this.opts.malformedSeq) && this.opts.malformedSeq.includes(s)) {
-              reply(`* ${s} FETCH (FLAGS (${item.flags.join(" ")}))`);
+              reply(`* ${seqNo} FETCH (UID ${item.uid} FLAGS (${item.flags.join(" ")}))`);
               responsesSent += 1;
               continue;
             }
@@ -372,10 +377,10 @@ class FakeImap {
             const isSplit = multi && Array.isArray(this.opts.splitSeq) && this.opts.splitSeq.includes(s);
             const isDouble = multi && Array.isArray(this.opts.doubleLiteralSeq) && this.opts.doubleLiteralSeq.includes(s);
             if (isSplit) {
-              reply(`* ${s} FETCH (FLAGS (${item.flags.join(" ")}))`);
+              reply(`* ${seqNo} FETCH (UID ${item.uid} FLAGS (${item.flags.join(" ")}))`);
               responsesSent += 1;
             }
-            const envelope = `* ${s} FETCH (UID ${item.uid} ${noFlags ? "" : `FLAGS (${item.flags.join(" ")}) `}`;
+            const envelope = `* ${seqNo} FETCH (UID ${item.uid} ${noFlags ? "" : `FLAGS (${item.flags.join(" ")}) `}`;
             const headerText = item.raw.split(CRLF + CRLF)[0] + CRLF + CRLF;
             const headerLit = Buffer.from(headerText, "utf8");
             reply(`${envelope}BODY[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {${headerLit.length}}`);
@@ -396,6 +401,29 @@ class FakeImap {
             }
           }
           if (!isStalled()) reply(`${tag} OK FETCH done`);
+        } else if (command === "STORE") {
+          const sm = /^STORE\s+([\d,]+)\s+([+-]FLAGS)\s+(.+)$/i.exec(cmdRest);
+          if (!sm) {
+            reply(`${tag} BAD STORE syntax`);
+            continue;
+          }
+          const uid = Number(sm[1]);
+          const adding = sm[2].toUpperCase() === "+FLAGS";
+          const flags = sm[3].replace(/^\(/, "").replace(/\)$/, "").split(/\s+/).filter(Boolean);
+          const item = this.messages.find((x) => x.uid === uid);
+          if (!item) {
+            reply(`${tag} OK STORE done`);
+            continue;
+          }
+          for (const flag of flags) {
+            const at = item.flags.indexOf(flag);
+            if (adding && at < 0) item.flags.push(flag);
+            if (!adding && at >= 0) item.flags.splice(at, 1);
+          }
+          const seqNo = this.messages.indexOf(item) + 1;
+          reply(`* ${seqNo} FETCH (UID ${item.uid} FLAGS (${item.flags.join(" ")}))`);
+          reply(`${tag} OK STORE done`);
+          if (adding && flags.includes("\\Seen")) this.events.push({ type: "markRead", uid: item.uid });
         } else if (command === "CLOSE" || command === "LOGOUT") {
           if (this.opts.refuseClose === true) continue;
           if (command === "CLOSE") {
@@ -704,13 +732,13 @@ test("list：seen 来自 FETCH FLAGS，RFC822 头里的 Flags 不算数；只取
     assert.equal(byUid[3].subject, "伪造头邮件");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0, "list 绝不能标已读");
     assert.ok(
-      imap.events.some((e) => e.type === "command" && /FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(e.line)),
-      "list 必须用 BODY.PEEK[HEADER.FIELDS ...] 只取头",
+      imap.events.some((e) => e.type === "command" && /UID FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(e.line)),
+      "list 必须用 UID FETCH + BODY.PEEK[HEADER.FIELDS ...] 只取头",
     );
     assert.equal(
-      imap.events.some((e) => e.type === "command" && /FETCH \d+ \(BODY\.PEEK\[\]\)/.test(e.line)),
+      imap.events.some((e) => e.type === "command" && /UID FETCH \d+ \(BODY\.PEEK\[\]\)/.test(e.line)),
       false,
-      "BODYSTRUCTURE 可用时不能下载完整正文",
+      "list 任何情况下都不能下载完整正文",
     );
   });
 });
@@ -827,12 +855,44 @@ test("read --peek：取正文但不标已读，随后 list 仍是未读（监控
       "peek 绝不能标已读",
     );
     assert.ok(
-      imap.events.some((e) => e.type === "command" && /FETCH 2 \(BODY\.PEEK\[\]\)/.test(e.line)),
+      imap.events.some((e) => e.type === "command" && /UID FETCH 2 \(BODY\.PEEK\[\]\)/.test(e.line)),
       "peek 必须用 BODY.PEEK[]",
     );
     const after = await runHelper(helperCopy, config, home, "list");
     assert.equal(after.messages.find((m) => m.uid === "2").seen, false, "peek 后仍是未读");
   });
+});
+
+test("真 UID：list 用 UID SEARCH/UID FETCH，read 按 UID 取信且删除后不错封", async () => {
+  // UID 与序号故意错开：旧代码把 SEARCH 的序号当 uid，这里会取错信。
+  const messages = defaultMessages().map((m) => ({ ...m, uid: m.uid + 100 }));
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const list = await runHelper(helperCopy, config, home, "list");
+    assert.equal(list.ok, true, list.message);
+    assert.deepEqual(list.messages.map((m) => m.uid), ["103", "102", "101"]);
+
+    const beforeRead = commandLines(imap);
+    assert.ok(beforeRead.some((line) => /^UID SEARCH /i.test(line)), `搜索必须用 UID SEARCH：${beforeRead}`);
+    assert.ok(beforeRead.some((line) => /^UID FETCH /i.test(line)), `取信必须用 UID FETCH：${beforeRead}`);
+    assert.equal(beforeRead.some((line) => /^UID STORE /i.test(line)), false, "list 不写标记");
+
+    const read = await runHelper(helperCopy, config, home, "read", "--uid", "102", "--peek");
+    assert.equal(read.uid, "102");
+    assert.match(read.body, /这是未读邮件正文/);
+    assert.equal(commandLines(imap).some((line) => /^UID STORE /i.test(line)), false, "peek 不写标记");
+
+    const marked = await runHelper(helperCopy, config, home, "read", "--uid", "101");
+    assert.match(marked.body, /这是已读邮件正文/);
+    assert.ok(
+      commandLines(imap).some((line) => /^UID STORE 101 \+FLAGS/i.test(line)),
+      "非 peek 必须用 UID STORE 标已读",
+    );
+
+    imap.messages = imap.messages.filter((m) => m.uid !== 102);
+    const afterDelete = await runHelper(helperCopy, config, home, "read", "--uid", "101", "--peek");
+    assert.equal(afterDelete.uid, "101");
+    assert.match(afterDelete.body, /这是已读邮件正文/, "删掉旧序号 2 后仍按 UID 101 取到原信");
+  }, messages);
 });
 
 test("list/read 继承 Message-ID 与 In-Reply-To；缺失时是空字符串不是 null", async () => {
@@ -1007,7 +1067,7 @@ test("read 附件清单：metadata 文件名/大小/类型，无附件空数组�
     assert.equal(typeof withAttachment.attachments[0].size, "number");
     assert.ok(withAttachment.attachments[0].size > 0, "附件大小是字节数");
     // 只读元数据：FETCH 命令里不能出现 BODY.PEEK[1] 之类的单附件抓取。
-    const fetches = imap.events.filter((e) => e.type === "command" && /^FETCH /.test(e.line)).map((e) => e.line);
+    const fetches = imap.events.filter((e) => e.type === "command" && /^(?:UID )?FETCH /i.test(e.line)).map((e) => e.line);
     assert.ok(fetches.some((line) => /BODY\.PEEK\[\]/.test(line)));
     assert.equal(fetches.some((line) => /BODY\.PEEK\[\d+\]/.test(line)), false, "不能单独 FETCH 附件内容");
 
@@ -1023,89 +1083,118 @@ test("read 附件清单：metadata 文件名/大小/类型，无附件空数组�
   }, messagesWithAttachments());
 });
 
-// ── R12：list 只取头 + BODYSTRUCTURE，不下载完整正文 ─────────────────────────
+// ── R12：list 取头 + FLAGS + BODYSTRUCTURE，附件标记优先用精确结构 ──────────
 
-test("list：BODYSTRUCTURE 识别附件与纯文本，不下载正文、不标已读", async () => {
+test("list：请求带 BODYSTRUCTURE，附件标记取精确值（multipart/alternative 里藏附件也算）", async () => {
+  // 真机样本：Apple Mail 顶层 multipart/alternative，附件在内部；只按 Content-Type 估会漏标。
+  const messages = [
+    {
+      uid: 1,
+      flags: [],
+      bodystructure: '("mixed" ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) ("application" "pdf" ("name" "report.pdf") NIL NIL "base64" 100) "mixed")',
+      raw: [
+        "Subject: Apple Mail 带附件",
+        "From: carol@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 13:00:00 +0800",
+        'Content-Type: multipart/alternative; boundary="ALT"',
+        "",
+        "--ALT",
+        "Content-Type: text/plain",
+        "",
+        "正文带附件。",
+        "--ALT",
+        'Content-Type: application/pdf; name="report.pdf"',
+        'Content-Disposition: attachment; filename="report.pdf"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        "JVBERi0xLjQK",
+        "--ALT--",
+      ].join(CRLF),
+    },
+    {
+      uid: 2,
+      flags: [],
+      bodystructure: PLAIN_STRUCTURE,
+      raw: [
+        "Subject: 无附件",
+        "From: dan@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 14:00:00 +0800",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "这封没有附件。",
+      ].join(CRLF),
+    },
+  ];
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     const byUid = Object.fromEntries(out.messages.map((m) => [m.uid, m]));
-    assert.equal(byUid["1"].has_attachments, true, "multipart 带附件 → true");
+    assert.equal(byUid["1"].has_attachments, true, "BODYSTRUCTURE 里的内嵌附件要算 true");
     assert.equal(byUid["2"].has_attachments, false, "纯文本 → false");
 
-    const commands = imap.events.filter((e) => e.type === "command").map((e) => e.line);
-    const fetchCommands = commands.filter((line) => /^FETCH /i.test(line));
-    // 同一条 FETCH 里既有 HEADER.FIELDS 又有 BODYSTRUCTURE，没有裸 BODY.PEEK[]。
-    assert.ok(
-      fetchCommands.some((line) => /FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(line) && /BODYSTRUCTURE/i.test(line)),
-      `list 应同时请求头和 BODYSTRUCTURE：${fetchCommands}`,
-    );
-    assert.equal(
-      fetchCommands.some((line) => /FETCH \d+ \(BODY\.PEEK\[\]\)/.test(line)),
-      false,
-      "BODYSTRUCTURE 可用时不该回退下载完整正文",
-    );
-    assert.equal(
-      fetchCommands.some((line) => /FETCH \d+ \(RFC822\)/.test(line)),
-      false,
-      "list 不能用 RFC822（会标已读）",
-    );
+    const fetches = fetchCommands(imap);
+    const batch = fetches.find((line) => /^UID FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(line));
+    assert.ok(batch, `list 应用 UID FETCH 取 FLAGS + 头 + BODYSTRUCTURE：${fetches}`);
+    assert.match(batch, /BODYSTRUCTURE/i, "list 请求里必须有 BODYSTRUCTURE");
+    assert.equal(fetches.some((line) => /BODY\.PEEK\[\]|RFC822/.test(line)), false, "list 不许请求整封正文");
     assert.equal(imap.events.filter((e) => e.type === "fetchBody").length, 0, "没有正文 FETCH");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0, "list 不标已读");
-  }, messagesWithAttachments());
-});
-
-test("list BODYSTRUCTURE 缺失：逐封回退到 BODY.PEEK[]，has_attachments 仍正确", async () => {
-  // 两封邮件都不给 bodystructure：假服务器不回 BODYSTRUCTURE，helper 必须对每封回退。
-  const messages = messagesWithAttachments().map((m) => ({ ...m, bodystructure: undefined }));
-  await withHarness(async ({ config, home, helperCopy, imap }) => {
-    const out = await runHelper(helperCopy, config, home, "list");
-    assert.equal(out.ok, true, out.message);
-    const byUid = Object.fromEntries(out.messages.map((m) => [m.uid, m]));
-    assert.equal(byUid["1"].has_attachments, true, "回退后仍能识别 multipart 附件");
-    assert.equal(byUid["2"].has_attachments, false, "回退后纯文本仍是 false");
-
-    const fetchBody = imap.events.filter((e) => e.type === "fetchBody");
-    assert.equal(fetchBody.length, 2, "两封都走了回退路径");
-    assert.ok(fetchBody.every((e) => /BODY\.PEEK\[\]/.test(e.spec)), "回退必须用 BODY.PEEK[]");
-    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0, "回退也不能标已读");
-    assert.equal(imap.events.filter((e) => e.type === "fetchHeaders").length, 2, "回退前先试了头+BODYSTRUCTURE");
   }, messages);
 });
 
-test("list BODYSTRUCTURE 只有部分邮件缺失：回退只影响那封", async () => {
-  const messages = messagesWithAttachments();
-  messages[1].bodystructure = undefined; // 只有第 2 封（纯文本）缺 BODYSTRUCTURE
+test("list：BODYSTRUCTURE 解析不出时不下载整封，按 Content-Type 估", async () => {
+  const messages = [
+    {
+      uid: 1,
+      flags: [],
+      bodystructure: undefined,
+      raw: [
+        "Subject: 整封就是一个文件",
+        "From: carol@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 13:00:00 +0800",
+        'Content-Type: application/pdf; name="report.pdf"',
+        "",
+        "%PDF-1.4",
+      ].join(CRLF),
+    },
+    {
+      uid: 2,
+      flags: [],
+      bodystructure: undefined,
+      raw: [
+        "Subject: 多段但不是 mixed",
+        "From: dan@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 14:00:00 +0800",
+        'Content-Type: multipart/alternative; boundary="ALT"',
+        "",
+        "--ALT",
+        "Content-Type: text/plain",
+        "",
+        "正文",
+        "--ALT",
+        "Content-Type: text/html",
+        "",
+        "<p>正文</p>",
+        "--ALT--",
+      ].join(CRLF),
+    },
+  ];
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     const byUid = Object.fromEntries(out.messages.map((m) => [m.uid, m]));
-    assert.equal(byUid["1"].has_attachments, true);
-    assert.equal(byUid["2"].has_attachments, false);
-
-    const fetchBody = imap.events.filter((e) => e.type === "fetchBody");
-    assert.equal(fetchBody.length, 1, "只有缺 BODYSTRUCTURE 那封回退");
-    assert.equal(fetchBody[0].uid, 2);
-    const fetchHeaders = imap.events.filter((e) => e.type === "fetchHeaders");
-    assert.equal(fetchHeaders.length, 2);
-    assert.deepEqual(fetchHeaders.map((e) => e.structure), [false, true], "倒序取信：先 uid 2（无结构），再 uid 1（有结构）");
+    assert.equal(byUid["1"].has_attachments, true, "单段 application/pdf 按有附件估");
+    assert.equal(byUid["2"].has_attachments, false, "multipart/alternative 按无附件估");
+    assert.equal(fetchCommands(imap).some((line) => /BODY\.PEEK\[\]|RFC822/.test(line)), false, "缺结构也不下载整封");
+    assert.equal(imap.events.filter((e) => e.type === "fetchBody").length, 0);
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
   }, messages);
 });
 
-test("list BODYSTRUCTURE 用 attachment/filename 标记也算有附件", async () => {
-  const messages = messagesWithAttachments();
-  // 服务器用 Content-Disposition: attachment 而不是 name 参数。
-  messages[0].bodystructure = '("mixed" ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) ("application" "octet-stream" NIL NIL NIL "base64" 100 ("attachment" ("filename" "data.bin"))) "mixed")';
-  await withHarness(async ({ config, home, helperCopy, imap }) => {
-    const out = await runHelper(helperCopy, config, home, "list");
-    assert.equal(out.ok, true, out.message);
-    const byUid = Object.fromEntries(out.messages.map((m) => [m.uid, m]));
-    assert.equal(byUid["1"].has_attachments, true, "attachment/filename 标记应识别");
-    assert.equal(byUid["2"].has_attachments, false);
-    assert.equal(imap.events.filter((e) => e.type === "fetchBody").length, 0, "不该回退");
-  }, messages);
-});
 
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1130,7 +1219,11 @@ function manyMessages(n) {
 }
 
 function fetchCommands(imap) {
-  return imap.events.filter((e) => e.type === "command" && /^FETCH /i.test(e.line)).map((e) => e.line);
+  return imap.events.filter((e) => e.type === "command" && /^(?:UID )?FETCH /i.test(e.line)).map((e) => e.line);
+}
+
+function commandLines(imap) {
+  return imap.events.filter((e) => e.type === "command").map((e) => e.line);
 }
 
 function assertCtx(out, code, step, reason, action) {
@@ -1180,7 +1273,7 @@ test("M1：5/20/50 封分别用 1/1/2 次批量 FETCH，FLAGS 合并在信封里
       assert.equal(out.ok, true, out.message);
       assert.equal(out.count, count);
       const fetches = fetchCommands(imap);
-      const batches = fetches.filter((line) => /,/.test(line.split(" ")[1] ?? ""));
+      const batches = fetches.filter((line) => /,/.test(line.split(" ")[2] ?? ""));
       assert.equal(batches.length, batchesExpected, JSON.stringify(fetches.slice(0, 4)));
       assert.ok(batches.every((line) => /FLAGS BODY\.PEEK\[HEADER\.FIELDS/.test(line)), JSON.stringify(batches));
       assert.equal(fetches.filter((line) => /\(FLAGS\)/.test(line)).length, 0, "不该逐封补 FLAGS");
@@ -1202,7 +1295,7 @@ test("M1：批量结果与 ALLDOT_EMAIL_LIST_BATCH_SIZE=1 的逐封路径逐字�
     assert.deepEqual(legacy, batch);
     const fetches = fetchCommands(imap).slice(before);
     assert.equal(fetches.length, 6, "三封各一次头 + 一次 FLAGS");
-    assert.ok(fetches.every((line) => !/,/.test(line.split(" ")[1] ?? "")));
+    assert.ok(fetches.every((line) => !/,/.test(line.split(" ")[2] ?? "")));
   });
 });
 
@@ -1225,7 +1318,7 @@ test("M1：漏回/格式异常/两个头字面量只让那一封逐封回退，�
       assert.equal(out.fetch_failed, 0);
       assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
       assert.deepEqual(out.messages.map((m) => m.subject), ["伪造头邮件", "未读邮件", "已读邮件"]);
-      const singles = fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? ""));
+      const singles = fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[2] ?? ""));
       assert.equal(singles.length, 2, `只回退一封（头 + FLAGS）：${JSON.stringify(singles)}`);
     }, defaultMessages(), opts);
   }
@@ -1237,26 +1330,25 @@ test("M1：同一封拆两条未标记 FETCH 合并成一组，不误判格式�
     assert.equal(out.ok, true, out.message);
     assert.equal(out.count, 3);
     assert.equal(out.fetch_failed, 0);
-    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 0);
+    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[2] ?? "")).length, 0);
   }, defaultMessages(), { splitSeq: [2] });
 });
 
-test("M1：缺 FLAGS 只补那一封；缺 BODYSTRUCTURE 只那一封取完整正文，不重复取头", async () => {
+test("M1：缺 FLAGS 只补那一封；不再因缺结构下载正文，也不重复取头", async () => {
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     assert.equal(out.seen ?? out.messages.find((m) => m.uid === "2").seen, false);
     const flagsFetches = fetchCommands(imap).filter((line) => /\(FLAGS\)/.test(line));
     assert.equal(flagsFetches.length, 1);
-    assert.match(flagsFetches[0], /FETCH 2 /);
+    assert.match(flagsFetches[0], /UID FETCH 2 /);
   }, defaultMessages(), { noFlagsInBatch: [2] });
 
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     const bodies = fetchCommands(imap).filter((line) => /BODY\.PEEK\[\]/.test(line));
-    assert.equal(bodies.length, 1);
-    assert.match(bodies[0], /FETCH 2 /);
+    assert.equal(bodies.length, 0, "任何情况下都不下载整封");
     assert.equal(imap.events.filter((e) => e.type === "fetchHeaders").length, 3, "头不重复取");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
   }, defaultMessages(), { missingStructureSeq: [2] });
@@ -1270,7 +1362,7 @@ test("M1：整批被拒只退回逐封，不把一次拒绝计成邮件失败；
     assert.equal(out.fetch_failed, 0);
     assert.deepEqual(out.messages.map((m) => m.uid), ["3", "2", "1"]);
     assert.equal(fetchCommands(imap).filter((line) => /NO batch|NO FETCH/.test(line)).length, 0, "命令事件不含应答");
-    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 6);
+    assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[2] ?? "")).length, 6);
   }, defaultMessages(), { refuseBatch: true });
 });
 
@@ -1299,7 +1391,7 @@ test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；�
       });
       assert.equal(out.ok, true, `${value}: ${out.message}`);
       assert.equal(out.count, 3);
-      assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[1] ?? "")).length, 6);
+      assert.equal(fetchCommands(imap).filter((line) => !/,/.test(line.split(" ")[2] ?? "")).length, 6);
     });
   }
   await withHarness(async ({ config, home, helperCopy, imap }) => {
@@ -1308,7 +1400,7 @@ test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；�
       env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "" },
     });
     assert.equal(out.ok, true);
-    assert.equal(fetchCommands(imap).filter((line) => /,/.test(line.split(" ")[1] ?? "")).length, 1);
+    assert.equal(fetchCommands(imap).filter((line) => /,/.test(line.split(" ")[2] ?? "")).length, 1);
   });
 });
 
@@ -1332,6 +1424,7 @@ class Fake:
     def select(self, folder, readonly=False): calls.append("SELECT"); self.state = "SELECTED"; return "OK", [b"3"]
     def search(self, charset, criterion): calls.append("SEARCH"); return "OK", [b"1 2 3"]
     def fetch(self, seqset, spec): calls.append("FETCH"); return "OK", []
+    def uid(self, command, *args): calls.append("UID:" + str(command)); return "OK", [b"1 2 3"] if str(command) == "SEARCH" else []
     def close(self): calls.append("CLOSE")
     def logout(self): calls.append("LOGOUT")
 m.imaplib.IMAP4 = Fake
@@ -1608,6 +1701,17 @@ test("M3 端到端：明确拒绝（BAD）不进入可重试集，恰好一次�
       assert.equal(imap.acceptedConnections, 1, `${code} 不该重连`);
     }, defaultMessages(), opts);
   }
+});
+
+test("补测：RFC822 头里的 Flags (\\Seen) 不算服务器的真 FLAGS", async () => {
+  const messages = defaultMessages();
+  messages[1].raw = messages[1].raw.replace("Date:", "Flags: \\Seen\r\nDate:");
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.messages.find((m) => m.uid === "2").seen, false, "头里的假 FLAGS 不能当已读");
+    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
+  }, messages);
 });
 
 test("补测：BODYSTRUCTURE 文本里的 FLAGS (\\Seen) 不算服务器的真 FLAGS", async () => {
@@ -2284,6 +2388,9 @@ test("C3 离线：main 兜底路径也带齐诊断字段（r2-B2 的 sink 覆盖
       "    def select(self, *a, **kw): return 'OK', [b'3']",
       "    def search(self, *a, **kw): return 'OK', [b'1 2 3']",
       "    def fetch(self, seqset, spec): raise RuntimeError('boom')",
+      "    def uid(self, command, *a, **kw):",
+      "        if str(command).upper() == 'SEARCH': return 'OK', [b'1 2 3']",
+      "        raise RuntimeError('boom')",
       "    def close(self): pass",
       "    def logout(self): pass",
       "class G:",
@@ -2328,8 +2435,8 @@ test("C3：单封/read 卡住不写整批标记；整批标记消费后第三次
     assert.equal(second.out.ok, true, JSON.stringify(second.out));
     assert.equal(second.out.fetch_retry, "single_after_batch");
     const fetches2 = imap.events.slice(afterFirst)
-      .filter((e) => e.type === "command" && /^FETCH /i.test(e.line)).map((e) => e.line);
-    assert.ok(fetches2.length > 0 && fetches2.every((line) => !/^FETCH \d+,/.test(line)),
+      .filter((e) => e.type === "command" && /^(?:UID )?FETCH /i.test(e.line)).map((e) => e.line);
+    assert.ok(fetches2.length > 0 && fetches2.every((line) => !/^UID FETCH \d+,/.test(line)),
       `第二次确实逐封：${JSON.stringify(fetches2)}`);
     const afterSecond = imap.events.length;
     const third = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
