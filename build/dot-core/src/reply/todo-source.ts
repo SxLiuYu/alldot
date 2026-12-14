@@ -15,7 +15,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 import type { LedgerDb } from "../ledger/index.ts";
 import { listTodoItems, upsertTodoItem, type TodoItemRow } from "../ledger/index.ts";
@@ -69,6 +69,9 @@ export const TODO_SOURCE_TIMEOUTS: Readonly<Record<TodoSourceName, number>> = Ob
   wechat: 30_000,
 });
 
+/** 规则文件大小上限：默认读取器读前先看大小，超过就不读，避免请求路径同步读大文件。 */
+export const TODO_RULES_MAX_BYTES = 1024 * 1024;
+
 const SOURCE_ORDER: readonly TodoSourceName[] = ["email", "wechat", "wecom", "feishu"];
 
 // ── 判定规则（T1–T6，全部确定性） ───────────────────────────────────────────
@@ -114,6 +117,13 @@ function hasPolite(text: string): boolean {
   return POLITE_RE.test(text) || containsStandaloneOk(text);
 }
 const CHAT_RE = /(哈哈|在吗|吃饭|下班|早上好|晚安)/;
+/** 只用于判断「整行是不是客套回执」：去掉这些词和标点后还有字就不算纯回执。 */
+const POLITE_STRIP_RE = /(?:收到|谢谢|感谢|辛苦了|好的|OK|ok)/g;
+
+function isPoliteReceiptOnly(text: string): boolean {
+  if (!hasPolite(text)) return false;
+  return text.replace(POLITE_STRIP_RE, "").replace(/[\s\p{P}\p{S}]/gu, "") === "";
+}
 
 /** 一条来源原始行（各来源取数器先映射成这个形状）。 */
 export interface TodoRawRow {
@@ -216,7 +226,7 @@ export function normalizeTodoRules(value: unknown): NormalizedTodoRules {
       if (!isPlainJsonObject(item)) continue;
       const source = item["source"];
       const nameContains = item["nameContains"];
-      if (typeof source !== "string" || TODO_SOURCE_LABELS[source as TodoSourceName] === undefined) continue;
+      if (typeof source !== "string" || !Object.hasOwn(TODO_SOURCE_LABELS, source)) continue;
       if (typeof nameContains !== "string" || nameContains.trim() === "") continue;
       out.ignoreConversations.push({
         source: source as TodoSourceName,
@@ -236,17 +246,36 @@ export function normalizeTodoRules(value: unknown): NormalizedTodoRules {
   return out;
 }
 
-/** 文件不存在、为空、JSON 坏掉都回空规则；收集器照常跑。 */
+/**
+ * 文件不存在、为空、JSON 坏掉、太大都回空规则；收集器照常跑。
+ * 读不出/解析不出时打一条警告，警告只带路径，不带文件内容。
+ */
 function resolveTodoRules(deps: PersonalTodoDeps): NormalizedTodoRules {
+  const path = deps.rulesPath;
   try {
     if (deps.rules !== undefined) return normalizeTodoRules(deps.rules);
-    if (deps.rulesPath === undefined || deps.rulesPath === "") return emptyRules();
-    const read = deps.readRulesFile ?? ((path: string) => readFileSync(path, "utf8"));
-    const text = read(deps.rulesPath);
-    if (text.trim() === "") return emptyRules();
-    const parsed: unknown = JSON.parse(text);
+    if (path === undefined || path === "") return emptyRules();
+    let text: string;
+    if (deps.readRulesFile !== undefined) {
+      text = deps.readRulesFile(path);
+    } else {
+      try {
+        if (statSync(path).size > TODO_RULES_MAX_BYTES) {
+          (deps.ruleWarning ?? console.warn)(`待办规则文件超过 1 MB，未读取，按没有规则处理（${path}）`);
+          return emptyRules();
+        }
+      } catch {
+        // stat 失败交给下面的 readFileSync 统一报一次，避免重复警告。
+      }
+      text = readFileSync(path, "utf8");
+    }
+    // 编辑器的 UTF-8 BOM 不是 JSON 的一部分，先剥掉再解析。
+    const cleaned = text.replace(/^\uFEFF/, "");
+    if (cleaned.trim() === "") return emptyRules();
+    const parsed: unknown = JSON.parse(cleaned);
     return normalizeTodoRules(parsed);
   } catch {
+    (deps.ruleWarning ?? console.warn)(`待办规则文件读不出或格式不对，按没有规则处理（${path ?? ""}）`);
     return emptyRules();
   }
 }
@@ -265,9 +294,9 @@ function isIgnoredConversation(row: TodoRawRow, rules: NormalizedTodoRules): boo
   );
 }
 
-/** 「总是提醒」只放宽请求信号；硬完成词、纯提问、闲聊仍按原口径排除。 */
+/** 「总是提醒」只放宽请求信号；完成词/闲聊词不再误伤，纯客套回执与纯提问仍排除。 */
 function canRuleRemind(text: string): boolean {
-  return !hasHardDone(text) && !CHAT_RE.test(text) && !isQuestionOnly(text);
+  return !isPoliteReceiptOnly(text) && !isQuestionOnly(text);
 }
 
 /** 规则命中的条目仍走同一套去重/判完成/落库，只是 matched 的三个展示位写明来源是规则。 */
@@ -743,7 +772,10 @@ function fmtWhen(iso: string): string {
 
 function itemLine(n: number, item: TodoCandidate): string {
   const where = `${TODO_SOURCE_LABELS[item.source]} ${fmtWhen(item.occurredAt)}`;
-  const why = `判定：指向我「${item.matched.addressee}」+ 动作「${item.matched.action}」+ 时限/交付物「${item.matched.due}」`;
+  const isRuleReminder = item.matched.addressee === "规则" && item.matched.action === "总是提醒";
+  const why = isRuleReminder
+    ? "判定：规则主题命中（总是提醒）"
+    : `判定：指向我「${item.matched.addressee}」+ 动作「${item.matched.action}」+ 时限/交付物「${item.matched.due}」`;
   // 出处太多会把一行撑爆（PERF-1）：最多列 6 个、单条限长，其余用「等 N 处」交代。
   const refsShown = item.mergedRefs.slice(0, 6).map((r) => clip(r, TODO_REF_MAX_CHARS));
   const more = item.mergedRefs.length > refsShown.length ? `等 ${item.mergedRefs.length} 处` : "";
@@ -969,6 +1001,8 @@ export interface PersonalTodoDeps {
   rulesPath?: string;
   /** 注入读文件（测试模拟缺文件/坏文件）；默认 readFileSync。 */
   readRulesFile?: (path: string) => string;
+  /** 规则文件读不出/格式不对时的警告回调；默认 console.warn。只传路径，不传文件内容。 */
+  ruleWarning?: (message: string) => void;
 }
 
 function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[] {
@@ -1121,15 +1155,15 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
       continue;
     }
     if (row.sourceRef.trim() === "" || text === "") continue;
-    // 明确要求才提醒：先用现有请求信号把这类主题拦住，连「总是提醒」也不能把它捞回来。
-    if (matchesTopic(text, explicitKeywords) && requestSignals(text) === null) continue;
-    const candidate = judgeTodoRow(row);
-    if (candidate !== null) {
-      judged.push(candidate);
+    const alwaysHit = matchesTopic(text, alwaysKeywords);
+    // 党支部优先：先处理「总是提醒」，再让「只有明确要求时才提醒」拦掉没有请求信号的其余行。
+    if (alwaysHit && canRuleRemind(text)) {
+      judged.push(ruleReminderCandidate(row, text));
       continue;
     }
-    // 总是提醒：没过六条判定（通常是缺请求信号）的主题行也进待办，仍受硬完成词/问句/闲聊约束。
-    if (matchesTopic(text, alwaysKeywords) && canRuleRemind(text)) judged.push(ruleReminderCandidate(row, text));
+    if (matchesTopic(text, explicitKeywords) && requestSignals(text) === null) continue;
+    const candidate = judgeTodoRow(row);
+    if (candidate !== null) judged.push(candidate);
   }
   const items = dedupeCandidates(judged);
   // 完成证据只可能在「含硬完成词，或只含客套词且请求信号不完整」的行里：先筛一遍，

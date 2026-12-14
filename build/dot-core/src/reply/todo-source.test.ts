@@ -7,7 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -29,6 +29,7 @@ import {
   normalizeCore,
   todoCaveatText,
   wecomLagDetail,
+  TODO_RULES_MAX_BYTES,
   type TodoCandidate,
   type TodoCollection,
   type TodoRawRow,
@@ -1474,88 +1475,153 @@ function ruleWechat(conversationName: string, line: number, text: string, occurr
   return { conversationName, sender: "假联系人", text, occurredAt, line };
 }
 
-test("口径1 忽略会话：5.245 群既不生成待办，也不关掉别的会话里的同一件事", async () => {
+test("口径1 忽略会话：高重合完成句也不能当完成证据，被忽略会话的派活也不进候选", async () => {
+  const request = "麻烦你明天把本周的党建舆情监测宣传材料整理好发给我";
+  const doneText = `${request}，已完成`;
+  assert.ok(jaccard(normalizeCore(request), normalizeCore(doneText)) >= 0.8, "这组夹具要真的高重合");
   const rows: WechatLikeRow[] = [
-    ruleWechat("正常群", 1, "麻烦你明天把假周报发我", "2026-12-11T02:00:00.000Z"),
-    ruleWechat("5.245 推送群", 1, "麻烦你明天把另一个假材料发我", "2026-12-11T02:30:00.000Z"),
-    ruleWechat("5.245 推送群", 2, "麻烦你明天把假周报发我，已完成", "2026-12-11T03:00:00.000Z"),
+    ruleWechat("正常群", 1, request, "2026-12-11T02:00:00.000Z"),
+    ruleWechat("5.245 推送群", 1, "麻烦你明天把党委材料发我", "2026-12-11T02:30:00.000Z"),
+    ruleWechat("5.245 推送群", 2, doneText, "2026-12-11T03:00:00.000Z"),
   ];
+  const withoutRule = await collectPersonalTodos(ruleDeps({ wechat: async () => ({ ok: true, items: rows }) }));
+  const openItem = withoutRule.items.find((i) => i.text === request);
+  assert.ok(openItem !== undefined);
+  assert.equal(openItem.status, "done", "不加规则时这条高重合回执要真的把请求关掉");
+
   const c = await collectPersonalTodos(ruleDeps({
     wechat: async () => ({ ok: true, items: rows }),
     rules: { ignoreConversations: [{ source: "wechat", nameContains: "5.245" }] },
   }));
   assert.equal(c.items.length, 1, "被忽略会话里的派活不进候选");
-  assert.equal(c.items[0]!.sourceRef, "wechat:正常群#L1");
-  assert.equal(c.items[0]!.status, "open", "被忽略会话里的完成回执也不能当证据");
+  assert.equal(c.items[0]!.text, request);
+  assert.equal(c.items[0]!.status, "open", "被忽略会话里的完成回执不能当证据");
   assert.equal(c.items[0]!.doneEvidence, undefined);
   assert.equal(c.done.length, 0);
   assert.ok(!c.answer.includes("5.245"), c.answer);
-  assert.ok(!c.answer.includes("另一个假材料"), c.answer);
+  assert.ok(!c.answer.includes("党委材料"), c.answer);
 });
 
-test("口径2 明确要求才提醒：舆情监测没有请求信号时不进待办，有请求信号时保留", async () => {
+test("口径2 明确要求才提醒：没有请求信号的舆情监测不进待办，有请求信号才保留", async () => {
   const rows = [
     ruleWecom("a", "舆情监测周报", "2026-12-11T02:00:00.000Z"),
     ruleWecom("b", "麻烦你明天把舆情监测周报发我", "2026-12-11T03:00:00.000Z"),
   ];
   const c = await collectPersonalTodos(ruleDeps({
     wecom: async () => ({ ok: true, items: rows }),
-    // 故意让两个规则都命中同一主题，确认「没有请求信号就不提醒」优先。
-    rules: {
-      explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
-      alwaysRemindTopics: [{ keywords: ["舆情监测"] }],
-    },
+    rules: { explicitOnlyTopics: [{ keywords: ["舆情监测"] }] },
   }));
   assert.equal(c.items.length, 1);
   assert.ok(c.items[0]!.text.includes("麻烦你"), c.items[0]!.text);
   assert.equal(c.items[0]!.status, "open");
 });
 
+test("党支部优先：同时命中显式与总是提醒时，没有请求信号也保留；判定行换成规则文案", async () => {
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: [ruleWecom("a", "党支部舆情监测工作通知", "2026-12-11T02:00:00.000Z")] }),
+    rules: {
+      explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+      alwaysRemindTopics: [{ keywords: ["党支部"] }],
+    },
+  }));
+  assert.equal(c.items.length, 1);
+  assert.equal(c.items[0]!.text, "党支部舆情监测工作通知");
+  assert.ok(c.answer.includes("判定：规则主题命中（总是提醒）"), c.answer);
+  assert.ok(!c.answer.includes("指向我「规则」"), c.answer);
+});
+
 test("口径3 总是提醒：党支部相关行没写成请求也进待办，关键词大小写不敏感", async () => {
   const rows = [
     ruleWecom("a", "党支部宣传委员名单", "2026-12-11T02:00:00.000Z"),
     ruleWecom("b", "party branch 通知", "2026-12-11T03:00:00.000Z"),
-    ruleWecom("c", "党支部活动已完成", "2026-12-11T04:00:00.000Z"),
   ];
   const c = await collectPersonalTodos(ruleDeps({
     wecom: async () => ({ ok: true, items: rows }),
     rules: { alwaysRemindTopics: [{ keywords: ["党支部", "PARTY"] }] },
   }));
-  assert.equal(c.items.length, 2, "硬完成词那行仍不提醒");
+  assert.equal(c.items.length, 2);
   const texts = c.items.map((i) => i.text);
-  assert.ok(texts.some((t) => t.includes("党支部宣传委员名单")));
+  assert.ok(texts.includes("党支部宣传委员名单"));
   assert.ok(texts.some((t) => t.includes("party branch")));
-  assert.ok(!texts.some((t) => t.includes("已完成")));
   assert.ok(c.items.every((i) => i.matched.action === "总是提醒"));
 });
 
-test("规则文件不存在：读文件抛错时行为与没有规则完全一样", async () => {
+test("总是提醒不受完成词和闲聊词误伤；纯客套回执仍不提醒", async () => {
+  const rows = [
+    ruleWecom("a", "党支部下班前把材料交一下", "2026-12-11T02:00:00.000Z"),
+    ruleWecom("b", "党支部活动通知已发布", "2026-12-11T03:00:00.000Z"),
+    ruleWecom("c", "收到", "2026-12-11T04:00:00.000Z"),
+    ruleWecom("d", "好的，收到", "2026-12-11T05:00:00.000Z"),
+  ];
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: rows }),
+    rules: { alwaysRemindTopics: [{ keywords: ["党支部", "收到"] }] },
+  }));
+  assert.equal(c.items.length, 2, "完成词/闲聊词不再误伤，纯客套回执仍排除");
+  const texts = c.items.map((i) => i.text);
+  assert.ok(texts.includes("党支部下班前把材料交一下"));
+  assert.ok(texts.includes("党支部活动通知已发布"));
+  assert.ok(!texts.some((t) => t === "收到" || t === "好的，收到"));
+  assert.equal(c.items.find((i) => i.text.includes("已发布"))?.status, "open");
+});
+
+test("规则文件不存在：按没有规则运行，并打一条不带文件内容的警告", async () => {
   const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
   const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+  const warnings: string[] = [];
   const withMissing = await collectPersonalTodos(ruleDeps({
     wecom: async () => ({ ok: true, items: rows }),
     rulesPath: "C:/fake/dot/todo-rules-missing.json",
     readRulesFile: () => { throw new Error("ENOENT: no such file"); },
+    ruleWarning: (message) => warnings.push(message),
   }));
   assert.equal(withMissing.items.length, 1);
   assert.equal(withMissing.items[0]!.text, baseline.items[0]!.text);
   assert.equal(withMissing.answer, baseline.answer);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes("按没有规则处理"), warnings[0]);
+  assert.ok(!warnings[0]!.includes("ENOENT"), warnings[0]);
 });
 
-test("规则文件为空或格式不对：不崩，行为与没有规则一致", async () => {
+test("规则文件为空或格式不对：不崩，行为与没有规则一致；只有解析失败才警告", async () => {
   const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
   const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
-  const badFiles = ["", "   ", "{oops", "[]", "null", '{"alwaysRemindTopics":"党支部"}'];
-  for (const bad of badFiles) {
+  const badFiles: Array<[string, boolean]> = [
+    ["", false],
+    ["   ", false],
+    ["{oops", true],
+    ["[]", false],
+    ["null", false],
+    ['{"alwaysRemindTopics":"党支部"}', false],
+  ];
+  for (const [bad, shouldWarn] of badFiles) {
+    const warnings: string[] = [];
     const c = await collectPersonalTodos(ruleDeps({
       wecom: async () => ({ ok: true, items: rows }),
       rulesPath: "C:/fake/dot/todo-rules.json",
       readRulesFile: () => bad,
+      ruleWarning: (message) => warnings.push(message),
     }));
     assert.equal(c.items.length, 1, `坏文件内容：${bad}`);
     assert.equal(c.items[0]!.text, baseline.items[0]!.text, `坏文件内容：${bad}`);
     assert.equal(c.answer, baseline.answer, `坏文件内容：${bad}`);
+    assert.equal(warnings.length, shouldWarn ? 1 : 0, `警告条数：${bad}`);
   }
+});
+
+test("坏 JSON 的警告不带文件内容", async () => {
+  const secret = "TOPSECRET-DO-NOT-LOG";
+  const warnings: string[] = [];
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")] }),
+    rulesPath: "C:/fake/dot/todo-rules.json",
+    readRulesFile: () => `{ "note": "${secret}", oops`,
+    ruleWarning: (message) => warnings.push(message),
+  }));
+  assert.equal(c.items.length, 1);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes("格式不对"), warnings[0]);
+  assert.ok(!warnings[0]!.includes(secret), warnings[0]);
 });
 
 test("规则从文件读：示例内容生效（假读文件，不碰用户目录）", async () => {
@@ -1573,7 +1639,100 @@ test("规则从文件读：示例内容生效（假读文件，不碰用户目�
     wechat: async () => ({ ok: true, items: rows }),
     rulesPath: "C:/fake/dot/todo-rules.json",
     readRulesFile: () => file,
+    ruleWarning: () => {},
   }));
   assert.equal(c.items.length, 1);
   assert.ok(c.items[0]!.text.includes("党支部"), c.items[0]!.text);
+});
+
+test("UTF-8 BOM：剥掉开头 BOM 后规则照常生效", async () => {
+  const file = `\uFEFF${JSON.stringify({ alwaysRemindTopics: [{ keywords: ["党支部"] }] })}`;
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: [ruleWecom("a", "党支部名单", "2026-12-11T02:00:00.000Z")] }),
+    rulesPath: "C:/fake/dot/todo-rules.json",
+    readRulesFile: () => file,
+    ruleWarning: () => {},
+  }));
+  assert.equal(c.items.length, 1);
+  assert.equal(c.items[0]!.text, "党支部名单");
+});
+
+test("来源字段写错：原型链上的键不通过校验，规则不生效", async () => {
+  const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
+  const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({ ok: true, items: rows }),
+    rules: { ignoreConversations: [{ source: "toString" as unknown as "wechat", nameContains: "正常群" }] },
+  }));
+  assert.equal(c.items.length, 1);
+  assert.equal(c.answer, baseline.answer);
+});
+
+test("关键词不是字符串：坏条目跳过，同一条里的有效关键词仍生效", async () => {
+  const c = await collectPersonalTodos(ruleDeps({
+    wecom: async () => ({
+      ok: true,
+      items: [
+        ruleWecom("a", "党支部名单", "2026-12-11T02:00:00.000Z"),
+        ruleWecom("b", "123", "2026-12-11T03:00:00.000Z"),
+      ],
+    }),
+    rulesPath: "C:/fake/dot/todo-rules.json",
+    readRulesFile: () => JSON.stringify({ alwaysRemindTopics: [{ keywords: ["党支部", 123, null] }] }),
+    ruleWarning: () => {},
+  }));
+  assert.equal(c.items.length, 1);
+  assert.equal(c.items[0]!.text, "党支部名单");
+});
+
+test("规则为 null 或空对象：行为与没有规则完全一样", async () => {
+  const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
+  const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+  for (const rules of [null, {}] as const) {
+    const c = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }), rules }));
+    assert.equal(c.items.length, 1);
+    assert.equal(c.answer, baseline.answer);
+  }
+});
+
+test("邮箱按文件夹忽略：folder 命中 nameContains 时邮件不进待办", async () => {
+  const items: EmailLikeRow[] = [{
+    uid: "1",
+    subject: "麻烦你明天把周报发我",
+    from: ["假联系人"],
+    date: "2026-12-11",
+    accountLabel: "假账号",
+    folder: "广告",
+  }];
+  const withoutRule = await collectPersonalTodos(ruleDeps({ email: async () => ({ ok: true, items }) }));
+  assert.equal(withoutRule.items.length, 1, "没有规则时邮件主题照常进待办");
+  const c = await collectPersonalTodos(ruleDeps({
+    email: async () => ({ ok: true, items }),
+    rules: { ignoreConversations: [{ source: "email", nameContains: "广告" }] },
+  }));
+  assert.equal(c.items.length, 0);
+  assert.equal(c.state, "none");
+});
+
+test("规则文件超过 1 MB：默认读取器不读，按没有规则处理并打警告", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-todo-rules-size-"));
+  const path = join(dir, "todo-rules.json");
+  const warnings: string[] = [];
+  try {
+    writeFileSync(path, "x".repeat(TODO_RULES_MAX_BYTES + 1), "utf8");
+    const rows = [ruleWecom("a", "麻烦你明天把周报发我", "2026-12-11T02:00:00.000Z")];
+    const baseline = await collectPersonalTodos(ruleDeps({ wecom: async () => ({ ok: true, items: rows }) }));
+    const c = await collectPersonalTodos(ruleDeps({
+      wecom: async () => ({ ok: true, items: rows }),
+      rulesPath: path,
+      ruleWarning: (message) => warnings.push(message),
+    }));
+    assert.equal(c.items.length, 1);
+    assert.equal(c.answer, baseline.answer);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]!.includes("超过 1 MB"), warnings[0]);
+    assert.ok(!warnings[0]!.includes("x".repeat(100)), warnings[0]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
