@@ -744,18 +744,124 @@ test("settle：有契约但交付物没交 → paused，不判 done", () => {
   }
 });
 
-test("settle：一步都没做 → failed（零步骤不算成功）", () => {
+test("settle：零步骤 + 明说要产出文件 → failed（有/无工作区都一样）", () => {
+  for (const [label, declared] of [
+    ["有工作区", JSON.stringify({ workspace: "D:/tmp/ws" })],
+    ["无工作区", "{}"],
+  ]) {
+    const t = makeTempDb();
+    try {
+      migrate(t.db);
+      const taskId = createTask(t.db, { intent: "把结论写进 docs/result.md" });
+      t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(declared, taskId);
+      setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+
+      const report = settleTask(t.db, taskId);
+      assert.equal(report.outcome, "failed", label);
+      assert.equal(report.stepCount, 0, label);
+      assert.equal(getTask(t.db, taskId)?.state, "failed", label);
+      assert.match(report.reason ?? "", /no_steps/, label);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+test("settle：零步骤 + 没明说要产出文件 → done（有/无工作区都一样，返回同现有 done）", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const taskId = createTask(t.db, { intent: "工人什么都没干" });
+    // 参照组：走老路径的一步成功任务，用来对齐返回的键、账本状态和 blocked_on。
+    const refId = createTask(t.db, { intent: "写 result.txt" });
+    setTaskState(t.db, refId, "running", { expect: ["queued"] });
+    succeededStep(t.db, refId, 0, 1);
+    const ref = settleTask(t.db, refId);
+
+    for (const [label, declared] of [
+      ["有工作区", JSON.stringify({ workspace: "D:/tmp/ws" })],
+      ["无工作区", "{}"],
+    ]) {
+      const taskId = createTask(t.db, { intent: "这几条口径记下了" });
+      t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(declared, taskId);
+      setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+
+      const report = settleTask(t.db, taskId);
+      assert.equal(report.outcome, "done", label);
+      assert.equal(report.state, "done", label);
+      assert.equal(report.stepCount, 0, label);
+      assert.deepEqual(Object.keys(report).sort(), Object.keys(ref).sort(), label);
+      assert.match(report.reason ?? "", /没调工具就给了结论/, label);
+      const row = getTask(t.db, taskId);
+      assert.equal(row?.state, ref.state, label);
+      assert.equal(row?.state_reason, report.reason, label);
+      assert.equal(row?.blocked_on_json, getTask(t.db, refId)?.blocked_on_json, label);
+      const doneEvents = t.db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'task_state_changed' AND task_id = ? AND json_extract(payload_json, '$.to') = 'done'")
+        .get(taskId) as { n?: number };
+      assert.equal(Number(doneEvents?.n ?? 0), 1, `${label}：只写一条 done 结论事件`);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("settle：零步骤 + 意图不提文件但契约声明交付物（file/check）→ failed", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "这几条口径记下了" });
+    const declared = {
+      workspace: "D:/tmp/ws",
+      contract: {
+        version: 1,
+        goal: "交付口径清单",
+        constraints: [],
+        deliverables: [
+          {
+            id: "notes",
+            description: "口径清单",
+            type: "file",
+            path: "docs/notes.txt",
+            min_bytes: 20,
+            content_forbid: "待补",
+            done_when: "文件存在且不是占位",
+          },
+          { id: "verify", description: "跑一遍校验", type: "check", tool: "exec", cmd: "node --test", done_when: "退出码 0" },
+        ],
+      },
+    };
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify(declared), taskId);
     setTaskState(t.db, taskId, "running", { expect: ["queued"] });
 
     const report = settleTask(t.db, taskId);
     assert.equal(report.outcome, "failed");
-    assert.ok((getTask(t.db, taskId)?.state_reason ?? "").includes("no_steps"));
+    assert.equal(report.stepCount, 0);
+    assert.equal(getTask(t.db, taskId)?.state, "failed");
+    assert.match(report.reason ?? "", /no_steps/);
   } finally {
     t.cleanup();
+  }
+});
+
+test("settle：零步骤 + 没契约或契约解析失败 → done", () => {
+  for (const [label, declared] of [
+    ["无契约", JSON.stringify({ workspace: "D:/tmp/ws" })],
+    ["坏 declared_json", "{不是 JSON"],
+  ]) {
+    const t = makeTempDb();
+    try {
+      migrate(t.db);
+      const taskId = createTask(t.db, { intent: "这几条口径记下了" });
+      t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(declared, taskId);
+      setTaskState(t.db, taskId, "running", { expect: ["queued"] });
+
+      const report = settleTask(t.db, taskId);
+      assert.equal(report.outcome, "done", label);
+      assert.equal(report.stepCount, 0, label);
+      assert.equal(getTask(t.db, taskId)?.state, "done", label);
+    } finally {
+      t.cleanup();
+    }
   }
 });
 
@@ -865,7 +971,7 @@ test("settle：no_steps reason 带任务意图与声明的 workspace，不用 er
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const taskId = createTask(t.db, { intent: "帮我改桌面上的报告" });
+    const taskId = createTask(t.db, { intent: "帮我改桌面上的报告.md" });
     t.db
       .prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
       .run(JSON.stringify({ workspace: "D:/tmp/report-ws" }), taskId);
@@ -887,12 +993,12 @@ test("settle：no_steps 的说明可行动（纯问答 / 没工作区各有下�
   const t = makeTempDb();
   try {
     migrate(t.db);
-    const qa = createTask(t.db, { intent: "今天星期几？" });
+    const qa = createTask(t.db, { intent: "写一份 docs/report.md，今天星期几？" });
     setTaskState(t.db, qa, "running", { expect: ["queued"] });
     settleTask(t.db, qa);
     assert.match(getTask(t.db, qa)?.state_reason ?? "", /纯问答/);
 
-    const noWs = createTask(t.db, { intent: "把报告整理成 PDF" });
+    const noWs = createTask(t.db, { intent: "把报告整理成 PDF 文件" });
     setTaskState(t.db, noWs, "running", { expect: ["queued"] });
     settleTask(t.db, noWs);
     assert.match(getTask(t.db, noWs)?.state_reason ?? "", /先在设置里填工作区/);
@@ -1376,7 +1482,7 @@ test("补偿扫描保留 approved 路径：任务回 queued 且 epoch+1（不回
     setTaskState(t.db, taskId, "awaiting_approval", { expect: ["queued"] });
     decideApproval(t.db, approvalId, { decision: "approved", decidedBy: "dsbot" });
 
-    // fake runtime 会立刻把 requeue 后的 queued 任务认领并结算（没有 step 会被判 failed），
+    // fake runtime 会立刻把 requeue 后的 queued 任务认领并结算；这个回复型意图零步骤时会收口 done，
     // 所以状态不再停在 queued。用事件证明 approved 分支走过：requeue + epoch 没有重复 bump。
     await makeDispatcher(t.db, testConfig(), fakeRuntime()).tickOnce();
     const task = getTask(t.db, taskId);
