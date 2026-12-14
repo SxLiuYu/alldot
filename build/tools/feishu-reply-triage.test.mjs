@@ -260,14 +260,47 @@ test("isTaskHandoff 只认【要办】前缀", () => {
   assert.equal(isTaskHandoff(null), false);
 });
 
-// ── D2 纠正语短路（默认关）────────────────────────────────────────────────────
+// ── D2 纠正语短路（U2 2026-12-15 拍板后默认开）────────────────────────────────
 
-test("D2：开关关着（默认）时纠正语走原路，行为与今天一致", async () => {
+test("D2：默认就开：纠正语不建任务不直答（不用传 opts）", async () => {
+  let correctionCalls = 0;
+  const { calls, handlers } = makeHandlers({
+    correction: async () => {
+      correctionCalls += 1;
+    },
+  });
+  for (const text of ["不是我的活", "不用你办", "跟你无关", "没事了"]) {
+    assert.equal(classifyFeishuText(text), "correction", text);
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "correction", fallback: false }, text);
+  }
+  assert.equal(correctionCalls, 4);
+  assert.equal(calls.direct.length, 0, "纠正语不直答");
+  assert.equal(calls.task.length, 0, "纠正语不建任务");
+});
+
+test("D2：短应答只有整条消息就这几个字才算纠正（2026-12-14 22:16「不用」被建任务）", async () => {
+  const { calls, handlers } = makeHandlers({
+    correction: async () => {},
+  });
+  for (const text of ["不用", "不用了", "算了", "先这样", "别管了", "知道了", "好的", "OK", " 不用 "]) {
+    assert.equal(classifyFeishuText(text), "correction", text);
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "correction", fallback: false }, text);
+  }
+  assert.equal(calls.task.length, 0, "短应答不再被兜底建成任务");
+  // 长句里的「不用」不算：动词短语是活，不能因为带否定词就吞掉。
+  for (const text of ["不用发邮件了", "算了还是发吧", "帮我把报告不用了"]) {
+    assert.notEqual(classifyFeishuText(text), "correction", text);
+  }
+});
+
+test("D2：显式传 false 可以关掉（应急口子）", async () => {
   const { calls, handlers } = makeHandlers();
-  const r = await dispatchFeishuText("不是我的活", handlers);
-  assert.deepEqual(r, { route: "task", fallback: false }, "默认关：纠正语仍按兜底建任务");
+  const r = await dispatchFeishuText("不是我的活", handlers, { enableCorrectionShortCircuit: false });
+  assert.deepEqual(r, { route: "task", fallback: false }, "显式关：纠正语仍按兜底建任务");
   assert.deepEqual(calls.task, ["不是我的活"]);
-  assert.equal(calls.correction, undefined, "开关关着不许碰纠正 handler");
+  assert.equal(calls.correction, undefined, "关着不许碰纠正 handler");
 });
 
 test("D2：开关打开且命中纠正语 → 只回一句，不直答不建任务", async () => {
@@ -288,21 +321,20 @@ test("D2：开关打开且命中纠正语 → 只回一句，不直答不建任�
   assert.equal(calls.task.length, 0, "纠正语不建任务");
 });
 
-test("D2：开关打开但句子里带动作/查询词 → 不短路（活不能丢）", async () => {
-  const opts = { enableCorrectionShortCircuit: true };
-  assert.equal(classifyFeishuText("帮我发邮件，不是我的活", opts), "task", "有动作词仍判 task");
-  assert.equal(classifyFeishuText("日程不是我的活", opts), "direct", "有查询词仍判 direct");
-  const { calls, handlers } = makeHandlers({ correction: async () => assert.fail("不许短路") });
-  await dispatchFeishuText("帮我发邮件，不是我的活", handlers, opts);
-  assert.equal(calls.task.length, 1);
-});
-
 test("D2：纠正 handler 没挂时不抛，route 仍是 correction", async () => {
   const { calls, handlers } = makeHandlers();
   delete handlers.correction;
   const r = await dispatchFeishuText("没事了", handlers, { enableCorrectionShortCircuit: true });
   assert.deepEqual(r, { route: "correction", fallback: false });
   assert.equal(calls.task.length, 0);
+});
+
+test("D2：带动作/查询词的句子不短路（活不能丢），默认开也如此", async () => {
+  assert.equal(classifyFeishuText("帮我发邮件，不是我的活"), "task", "有动作词仍判 task");
+  assert.equal(classifyFeishuText("日程不是我的活"), "direct", "有查询词仍判 direct");
+  const { calls, handlers } = makeHandlers({ correction: async () => assert.fail("不许短路") });
+  await dispatchFeishuText("帮我发邮件，不是我的活", handlers);
+  assert.equal(calls.task.length, 1);
 });
 
 // ── D12 失败点名：桥给的来源清单原样交给失败说明 ──────────────────────────────

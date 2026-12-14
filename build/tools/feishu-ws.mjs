@@ -169,7 +169,8 @@ const processMessage = createMessageProcessor({
   onCancelAmbiguous: cancelTaskWithoutNumber,
   onTaskStatus: replyTaskStatus,
   onApprovals: resendApprovals,
-  opts: { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
+  // U2 2026-12-15 拍板「都做」后默认开；应急关闭用 DOT_FEISHU_CORRECTION=0。
+  opts: { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" ? true : process.env.DOT_FEISHU_CORRECTION === "0" ? false : undefined },
 });
 
 // 事件入口先按 message_id 占位（落盘、重启/重投都挡得住），耗时处理丢后台。

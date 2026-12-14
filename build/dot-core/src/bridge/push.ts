@@ -52,6 +52,23 @@ function toPushBody(text: string): string {
     .trim();
 }
 
+/** 失败任务的结论像不像「失败自辩/道歉」：像就仍走「没做成」+ 原因口径；
+ *  不像（是正常答复或确认话）就当正文直接推。判据取保守正反例：
+ *  - 正例（自辩/认错）：「请放行」「还没做成」「失败了」「无法完成」「很抱歉」；
+ *  - 反例（确认话）：「好的，记下了」「后续按这个口径处理」。
+ *  2026-12-14 15:16 真机翻车：失败任务 + 正常确认结论被套上「没做成：」帽子。 */
+function looksLikeFailureApology(text: string): boolean {
+  return /请放行|还没做成|没做成|失败了|失败：|无法完成|没法完成|做不到|很抱歉|抱歉[，,]。?$|请再给|请重新派/.test(text);
+}
+
+/** 失败任务的结论有没有足够信息量当正文直接推：真机翻车那条是 190 字的口径确认话
+ *  （三条 bullet）；测试里的兜底短句「工人兜底结论」「好的，收到」没头没尾，直接推
+ *  用户看不懂，仍走「没做成：」标题把 state_reason 带出来。长度是最保守的判据：
+ *  真要短的确认话（「好的，记下了」这种 8 字）随长度阈值漏过，走原因口径也不亏。 */
+function isSubstantialConclusion(text: string): boolean {
+  return text.trim().length >= 30;
+}
+
 /**
  * 失败原因口径：state_reason 优先，工人结论兜底。
  * settle.ts 有两处会把任务原文放在最前面（no_steps 与「一步都没成功」，都是
@@ -555,7 +572,6 @@ export function pickPushEvents(
       // 工具输出围栏不当正文；清理后保留完整结果，单条装不下就分段。
       const body = toPushBody(resultText);
       // 完成且有正文：正文本身就是结论，直接推正文；正文为空才退回标题式。
-      // 失败照旧「没做成：」标题 +「原因：」正文；原因按 CONCLUSION 截断，做完的正文不截断。
       if (done && body !== "") {
         out.push(...resultEvents(t.id, body));
         continue;
@@ -564,6 +580,16 @@ export function pickPushEvents(
       // 连结论都没有就没东西可推，不能再拼「做完了：<用户原话>／原因：…」重复一遍原话。
       // 有步骤的 done 与 failed 仍走下面的标题 + 原因口径，一个字不改。
       if (done && listSteps(db, t.id).length === 0) continue;
+      // 失败但结论是工人给的正常答复（2026-12-14 15:16 真机：用户发口径句，工人回了
+      // 一段正常的确认话，旧版结算把零步骤回复型判 failed，推送套上「没做成：」帽子、
+      // 又把确认话原文放进「原因：」，一条消息里自相矛盾）。这种任务正文本身就是答复，
+      // 直接推正文，不套失败框架。空轮标记（【无新增】）和兜底短句没信息量，仍走
+      // 「没做成」口径把真实 state_reason 带出来；像失败自辩的也走原因口径。
+      if (!done && body !== "" && !isNoChangeConclusion(body) && !looksLikeFailureApology(body) &&
+          isSubstantialConclusion(body)) {
+        out.push(...resultEvents(t.id, body));
+        continue;
+      }
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
       const tail = failureReason(t.intent, t.state_reason, body);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;

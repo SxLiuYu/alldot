@@ -30,12 +30,16 @@ export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有�
 export const PERSONAL_TODO_RE = /(待办|todo)/i;
 
 /**
- * 纠正语短路（D2，默认关，U2 待拍板）：用户说「不是我的活/不用你办/没事了」这类纠正，
- * 开了以后不调模型、不建任务，只回一句「知道了」。默认关 = 行为与今天逐字一致。
+ * 纠正语短路（D2，U2 2026-12-15 用户拍板「都做」后默认开）：
+ * 长说法（句子里含纠正短语）整句命中；短应答（不用/算了/先这样/知道了/好的/ok）
+ * 只在整条消息就这几个字时才算——2026-12-14 22:16 真机：用户回「不用」两个字
+ * 被兜底建了任务、模型还 404，第二天又推「没做成：不用」。开关本身保留
+ * （opts.enableCorrectionShortCircuit），默认开的出处见 feishu-ws.mjs。
  */
-export const CORRECTION_RE = /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管)/;
+export const CORRECTION_RE =
+  /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管|^\s*(?:不用|不用了|算了|先这样|别管了|知道了|好的|ok)\s*$)/i;
 
-/** 纠正语短路命中时的回执（待 U2 拍板词表与文案）。 */
+/** 纠正语短路命中时的回执。 */
 export const CORRECTION_NOTICE_TEXT = "知道了，这句我不动东西也不建任务。";
 
 /** 直答只接短消息：长查询往往带着一堆条件，交给工人慢慢看更稳。 */
@@ -54,8 +58,9 @@ export function isTaskHandoff(reply) {
 }
 
 /**
- * "status"=读账本秒回 / "direct"=直答 / "task"=建任务 / "correction"=纠正语短路（默认关）。
- * opts.enableCorrectionShortCircuit 为 true 且命中纠正语（且不是动作/查询）才短路。
+ * "status"=读账本秒回 / "direct"=直答 / "task"=建任务 / "correction"=纠正语短路。
+ * U2 2026-12-15 拍板「都做」后默认开：opts.enableCorrectionShortCircuit 只在显式
+ * 传 false 时才关（保留测试与应急关闭的口子）。命中纠正语且不是动作/查询才短路。
  */
 export function classifyFeishuText(text, opts = {}) {
   const command = parseFeishuCommand(text);
@@ -63,7 +68,7 @@ export function classifyFeishuText(text, opts = {}) {
   const t = String(text ?? "").trim();
   if (t === "") return "task";
   if (
-    opts.enableCorrectionShortCircuit === true &&
+    opts.enableCorrectionShortCircuit !== false &&
     CORRECTION_RE.test(t) &&
     !ACTION_RE.test(t) &&
     !QUERY_RE.test(t)

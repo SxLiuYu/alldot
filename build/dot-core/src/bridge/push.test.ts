@@ -1827,7 +1827,7 @@ test("失败推送：state_reason 和工人结论同时存在时只推 state_rea
     appendEvent(t.db, {
       task_id: bad,
       type: "worker_conclusion",
-      payload: { text: "好的，记下了，后续按这个口径处理" },
+      payload: { text: "没打扫成，目录锁着打不开，重试也没用" },
     });
 
     const out = pickPushEvents(t.path, FIXED_NOW);
@@ -1835,7 +1835,61 @@ test("失败推送：state_reason 和工人结论同时存在时只推 state_rea
     assert.ok(hit);
     assert.match(untagResult(hit.text, bad), /^没做成：打扫目录/);
     assert.match(hit.text, /原因：没权限访问 D:\/locked/);
-    assert.equal(hit.text.includes("好的，记下了"), false, `工人结论不该顶掉真实原因：${hit.text}`);
+    assert.equal(hit.text.includes("没打扫成"), false, `工人自辩不该顶掉真实原因：${hit.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：结论是正常确认话（非自辩）时直接推正文，不套「没做成」帽子（2026-12-14 15:16 真机）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    // 真机形状：旧版结算把零步骤回复型判 failed，state_reason 是 no_steps 模板，
+    // 工人结论却是正常的口径确认话。推送不能把「没做成：」扣在这句话头上。
+    const intent = "5.245的推送群，我还在优化我的告警系统，可以先忽略。然后舆情监测这种没有要求我做就不用提醒我。党支部的需要提醒我";
+    const bad = createTask(t.db, {
+      intent,
+      state: "failed",
+      state_reason: `${intent}：一步都没做（no_steps，声明的 workspace C:\\练习）。建议重派`,
+    });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    const conclusion =
+      "好的，记下了，后续按这个口径处理：\n\n- 5.245 的推送群：你还在优化告警系统，相关消息先忽略，不提醒。\n- 舆情监测：没有明确要求你做的，不主动提醒。\n- 党支部相关事项：需要提醒你。";
+    appendEvent(t.db, { task_id: bad, type: "worker_conclusion", payload: { text: conclusion } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.equal(untagResult(hit.text, bad), conclusion, `正文逐字等于工人确认话：${hit.text}`);
+    assert.equal(hit.text.includes("没做成"), false, `不能套失败帽子：${hit.text}`);
+    assert.equal(hit.text.includes("原因："), false, `不能拼原因行：${hit.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：结论是自辩/认错话时仍走「没做成」口径（回归保护）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const bad = createTask(t.db, {
+      intent: "做晨报",
+      state: "failed",
+      state_reason: "还没做成，现在不能可靠地发晨报",
+    });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: bad,
+      type: "worker_conclusion",
+      payload: { text: "还没做成，现在不能可靠地发晨报，请重新派一次" },
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.match(untagResult(hit.text, bad), /^没做成：做晨报/);
+    assert.ok(hit.text.includes("原因："), `自辩仍走原因口径：${hit.text}`);
   } finally {
     t.cleanup();
   }

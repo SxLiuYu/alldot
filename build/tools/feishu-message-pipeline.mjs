@@ -27,8 +27,9 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
     const notReady = () => say("这个入口还没接命令");
     try {
       // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
-      // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
-      // D12 失败说明：桥的失败响应里带 failed_sources/todo_sources，按来源点名说清哪些没查成。
+      // D2 纠正语短路：U2 2026-12-15 拍板后默认开（opts.enableCorrectionShortCircuit
+      // 未传时 triage 侧不再拦；要关传 false）。D12 失败说明：桥的失败响应里带
+      // failed_sources/todo_sources，按来源点名说清哪些没查成。
       await dispatchFeishuText(
         text,
         {
