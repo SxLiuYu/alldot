@@ -3194,6 +3194,8 @@ test("早退（maxSteps）：排队未启动的子任务 cancelled，在跑的�
 
 test("早退（模型调用失败）：排队子任务 cancelled，在跑子任务仍有终态", async () => {
   const f = fixture();
+  let releaseChildren!: () => void;
+  const childGate = new Promise<void>((resolve) => { releaseChildren = resolve; });
   try {
     const delegates = [
       { brief: "查 A", agent: "explore" as const },
@@ -3201,8 +3203,11 @@ test("早退（模型调用失败）：排队子任务 cancelled，在跑子任�
       { brief: "查 C", agent: "explore" as const },
       { brief: "查 D", agent: "explore" as const },
     ];
+    // 前三占满槽；第 4 个用闸门确定性地一直排队到父早退，不靠固定 sleep。
+    // 高负载下父工人和子任务抢时序，固定 500ms 可能让第 4 个先被队列启动。
     const h = backgroundHarness(f, delegates, {
-      childDelayMs: () => 500,
+      childDelayMs: () => 0,
+      childGate,
       notifyWaitMs: 0,
       secondTurn: (parentTurn) => {
         // http 类不可重试：父 runLoop 立刻 return error 早退。
@@ -3222,11 +3227,14 @@ test("早退（模型调用失败）：排队子任务 cancelled，在跑子任�
     const queuedChild = children.find((c) => c.intent === "查 D");
     assert.ok(queuedChild);
     assert.equal(queuedChild!.state, "cancelled", "模型失败早退也要收口排队子任务");
+    // 父早退后才放行子任务：run.promise 的 finally 必须自己写终态（按条件轮询，不靠固定等待）。
+    releaseChildren();
     const runningChild = children.find((c) => c.intent === "查 A");
     assert.ok(runningChild);
     const finalState = await waitForTerminal(f.db.db, runningChild!.id);
     assert.ok(finalState === "done" || finalState === "failed", `在跑子任务要有终态，实际 ${finalState}`);
   } finally {
+    releaseChildren();
     f.cleanup();
   }
 });

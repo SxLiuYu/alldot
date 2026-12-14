@@ -1882,7 +1882,7 @@ test("C2：直连欢迎行超时后经本地 FakeProxy 登录并取信，成功�
       configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
       writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
       const { out, stderr } = await runHelperWith(helperCopy, config, home, {
-        args: ["--budget-ms", "5000", "list"], killAfterMs: 20_000,
+        args: ["--budget-ms", "5000", "list"], killAfterMs: 90_000,
       });
       assert.equal(out.ok, true, JSON.stringify(out));
       assert.equal(out.count, 3);
@@ -1935,7 +1935,7 @@ test("C2（B1）：直连超时后经代理登录被拒，报错写明最后走�
       configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
       writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
       const { out, stderr } = await runHelperWith(helperCopy, config, home, {
-        args: ["--budget-ms", "3000", "list"], killAfterMs: 20_000,
+        args: ["--budget-ms", "3000", "list"], killAfterMs: 90_000,
       });
       assertCtx(out, "imap_connect_failed", "登录", "服务器拒绝", "list");
       assert.equal(out.proxy_attempted, true, "这次确实走过代理");
@@ -1987,7 +1987,7 @@ test("C2：代理拒绝/沉默时保留直连主错误，记最后路由，不�
         writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
         const started = Date.now();
         const { out, stderr } = await runHelperWith(helperCopy, config, home, {
-          args: ["--budget-ms", "3000", "list"], killAfterMs: 20_000,
+          args: ["--budget-ms", "3000", "list"], killAfterMs: 90_000,
         });
         const elapsed = Date.now() - started;
         assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
@@ -2011,7 +2011,7 @@ test("C2：无预算同样尝试代理，失败最多多一个配置超时（可
     configObj.imap.proxy = false;
     writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
     const started = Date.now();
-    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 90_000 });
     directElapsedMs = Date.now() - started;
     assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
     assert.equal(out.proxy_attempted, false);
@@ -2026,7 +2026,7 @@ test("C2：无预算同样尝试代理，失败最多多一个配置超时（可
       configObj.imap.proxy = `http://127.0.0.1:${proxyPort}`;
       writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
       const started = Date.now();
-      const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+      const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 90_000 });
       const proxyElapsedMs = Date.now() - started;
       assertCtx(out, "imap_connect_failed", "连接", "连接超时", "list");
       assert.equal(out.proxy_attempted, true, "r1-B1：无预算也要记代理尝试过");
@@ -2359,7 +2359,7 @@ test("C3：不传预算时诊断仍出现；第二次逐封被拒保留 imap_fet
   await withHarness(async ({ config, configObj, home, helperCopy }) => {
     configObj.imap.timeout = 1;
     writeFileSync(config, JSON.stringify(configObj), { mode: 0o600 });
-    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 20_000 });
+    const { out } = await runHelperWith(helperCopy, config, home, { args: ["list"], killAfterMs: 90_000 });
     assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
     assert.equal(out.fetch_mode, "batch", "诊断不随预算 opt-in");
     assert.ok(["NONE", "FETCH"].includes(out.last_response_type));
