@@ -21,6 +21,7 @@ import { join } from "node:path";
 
 import { dispatchFeishuText, isTaskHandoff, CORRECTION_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
 import { appendHistoryTurn, buildFallbackNoticeText, historyContext } from "./feishu-ws-reply.mjs";
+import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -41,6 +42,9 @@ const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret,
 
 const log = (...a) => console.log(new Date().toISOString(), "[feishu-ws]", ...a);
 
+/** 每条消息一个回复标记：replyText 发出去就置位，后台异常据此决定释放占位还是算已完成。 */
+const replyState = new WeakMap();
+
 /** 发消息给飞书。返回 true=发出去了 / false=发送异常（调用方好决定要不要回落），不抛错。 */
 async function replyText(message, text) {
   try {
@@ -53,6 +57,8 @@ async function replyText(message, text) {
       },
     });
     log("已回复", message.chat_id);
+    const state = replyState.get(message);
+    if (state) state.replied = true;
     return true;
   } catch (err) {
     log("回复失败", (err ?? "").toString().slice(0, 200));
@@ -93,47 +99,61 @@ const handleCardAction = createCardActionHandler({
   log: (line) => log(line),
 });
 
+/**
+ * 处理一条飞书消息：原来的分流逻辑原样搬过来，只由后台执行器调用。
+ * 回复文案、失败说明、错误处理都不动；这里不再直接挂在 SDK 事件上。
+ */
+async function processFeishuMessage(msg) {
+  const msgType = msg.message_type ?? "";
+  // 文本消息才处理；其他类型（图/文件）先如实回一句。
+  let text = "";
+  try {
+    const content = JSON.parse(msg.content ?? "{}");
+    text = String(content.text ?? "").trim();
+  } catch {
+    text = "";
+  }
+  log("收到消息", `chat=${msg.chat_id} type=${msgType} text=${text.slice(0, 60)}`);
+  if (text === "") {
+    await replyText(msg, "这条消息我还没学会读（目前只认文字），先原样收下了。");
+    return;
+  }
+  try {
+    // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
+    // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
+    // D12 失败说明：桥的失败响应里带 failed_sources/todo_sources，按来源点名说清哪些没查成。
+    await dispatchFeishuText(
+      text,
+      {
+        status: () => replyStatus(msg),
+        direct: (t) => directAnswer(msg, t),
+        fallbackNotice: (payload) =>
+          replyText(
+            msg,
+            buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources),
+          ),
+        task: (t) => createTask(msg, t),
+        correction: () => replyText(msg, CORRECTION_NOTICE_TEXT),
+      },
+      { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
+    );
+  } catch (err) {
+    await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
+  }
+}
+
+// 事件入口先按 message_id 占位（落盘、重启/重投都挡得住），耗时处理丢后台。
+// handler 同步返回，SDK 才能及时回执；后台异常由执行器接住并记日志。
+const messageRunner = createFeishuMessageRunner({
+  dedupe: new FeishuDedupeStore({ filePath: resolveDedupeFilePath(), log }),
+  processMessage: processFeishuMessage,
+  replyState,
+  log,
+});
+
 const eventDispatcher = new lark.EventDispatcher({}).register({
   "card.action.trigger": async (data) => handleCardAction(data),
-  "im.message.receive_v1": async (data) => {
-    const msg = data?.message ?? {};
-    const msgType = msg.message_type ?? "";
-    // 文本消息才处理；其他类型（图/文件）先如实回一句。
-    let text = "";
-    try {
-      const content = JSON.parse(msg.content ?? "{}");
-      text = String(content.text ?? "").trim();
-    } catch {
-      text = "";
-    }
-    log("收到消息", `chat=${msg.chat_id} type=${msgType} text=${text.slice(0, 60)}`);
-    if (text === "") {
-      await replyText(msg, "这条消息我还没学会读（目前只认文字），先原样收下了。");
-      return;
-    }
-    try {
-      // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
-      // D2 纠正语短路默认关；要开设 DOT_FEISHU_CORRECTION=1（U2 拍板后再默认开）。
-      // D12 失败说明：桥的失败响应里带 failed_sources/todo_sources，按来源点名说清哪些没查成。
-      await dispatchFeishuText(
-        text,
-        {
-          status: () => replyStatus(msg),
-          direct: (t) => directAnswer(msg, t),
-          fallbackNotice: (payload) =>
-            replyText(
-              msg,
-              buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources),
-            ),
-          task: (t) => createTask(msg, t),
-          correction: () => replyText(msg, CORRECTION_NOTICE_TEXT),
-        },
-        { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" },
-      );
-    } catch (err) {
-      await replyText(msg, `出错了：${String((err ?? "").toString()).slice(0, 140)}`);
-    }
-  },
+  "im.message.receive_v1": (data) => messageRunner.handle(data),
 });
 
 /** 直接查账本回「现在有哪些没做完 / 在跑什么」。只读，秒回。 */
