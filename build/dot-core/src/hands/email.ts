@@ -41,16 +41,17 @@ export const EMAIL_ACTION_HELP =
 /** build/dot-core/src/hands → build/tools */
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "tools", "email.py");
 /**
- * helper 总超时。必须明显大于 email.json 的 imap.timeout（12-20 秒）：以前两边都是
- * 20 秒，邮箱一卡就先被这边砍掉，账本拿不到 IMAP 真实报错，只剩「helper 超时」
- * （2026-12-09 真机 6 连超时）。30 秒保证 helper 先把 imap_timeout/imap_* 报回来。
+ * helper 总超时。公司账号单次 imap.timeout=20 秒，第一次超时后还要留 3 秒退避 +
+ * 再试一次的 20 秒；60 秒总窗口（内层预算 57 秒）才放得下两轮。30 秒时
+ * 第一次超时只剩约 7 秒，第二次尝试基本放不下，10/30 秒退避档也用不上。
+ * mail-digest 有自己的 120 秒，不受这里影响。
  */
-const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
 /**
- * 只读动作失败后的退避（毫秒）。同一账号连续失败：3 秒 → 10 秒 → 30 秒，
- * 上限 60 秒；成功一次清零。按账号记在进程内存，重开进程从头算。
+ * 只读动作失败后的退避（毫秒）。同一账号连续失败：3 秒 → 10 秒 → 30 秒 → 60 秒，
+ * 第四次及以后 60 秒封顶；成功一次清零。按账号记在进程内存，重开进程从头算。
  */
-const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
+const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000, 60_000] as const;
 const MAX_RETRY_BACKOFF_MS = 60_000;
 /**
  * 只读动作（list/read）失败后值得重试的错误码：连接被卡/被砍的瞬时故障。
