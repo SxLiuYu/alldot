@@ -8,9 +8,9 @@
 // 测试直接传 filePath 选项。写入走共用的「临时文件 + 改名」，读坏了当空的处理，不抛错。
 //
 // 「处理中」占位：收到消息先占位（claim）。处理完只有「确实发出了回复」或「本来不需要回复」
-// 才改 done；三次发送都失败就进发件箱、占位保持 processing，由发件箱补发成功后再 done；
-// 回复前就抛错则 release 让重投能重试。进程启动时清掉 processing 占位，但发件箱里
-// 还有待发回复的 message_id 不清（重启后靠发件箱补发，不重跑处理、不重复建任务）。
+// 才改 done；三次发送都失败就记一条错误日志并释放占位，不记 done（重投被挡住，回复可能丢，
+// 日志里写清 message_id 和会话）。任务已建成那条例外：回执丢了也记 done，避免重投重复建任务。
+// 进程启动时清掉 processing 占位。没有发件箱，发送挂住就等到底，不取消底层请求。
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -24,21 +24,6 @@ export const DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ENTRIES = 5000;
 const DEFAULT_MAX_BYTES = 1024 * 1024;
 const DEFAULT_FILE_NAME = "feishu-dedupe.json";
-
-/** 单次发送超时：SDK 的 HTTP 实例没有默认超时，请求挂住时按失败算，进重试或发件箱。 */
-export const SEND_TIMEOUT_MS = 10_000;
-
-export async function callSendWithTimeout(sendOnce, msg, text, timeoutMs = SEND_TIMEOUT_MS) {
-  let timer = null;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([Promise.resolve().then(() => sendOnce(msg, text)), timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 
 /** 存储路径：跟脚本取 dot 路径的方式一致，并允许环境变量覆盖（方便测试）。 */
 export function resolveDedupeFilePath(env = process.env, home = homedir()) {
@@ -96,14 +81,10 @@ export class FeishuDedupeStore {
     this.log = typeof options.log === "function" ? options.log : null;
     this.writeAtomic = typeof options.writeAtomic === "function" ? options.writeAtomic : writeJsonAtomic;
     this.entries = readState(this.filePath, this.log);
-    const preserve = options.preserveProcessing instanceof Set
-      ? options.preserveProcessing
-      : new Set(Array.isArray(options.preserveProcessing) ? options.preserveProcessing : []);
     // 重启后没有还在跑的处理：清掉 processing 占位，已完成的保留到 TTL 到期。
-    // 例外：发件箱里还有这条的待发回复，留着占位，由发件箱补发后再 done。
     let changed = false;
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (entry.status === "processing" && !preserve.has(key)) {
+      if (entry.status === "processing") {
         delete this.entries[key];
         changed = true;
       }
@@ -142,14 +123,6 @@ export class FeishuDedupeStore {
     return this.writeAtomic(this.filePath, { version: 1, entries: this.entries }, this.log);
   }
 
-  /** 发件箱补发前查状态：done 就直接删条目，别再发；null 表示没这条或已过期。 */
-  statusOf(messageId, now = Date.now()) {
-    const key = normalizeKey(messageId);
-    const entry = key === "" ? null : this.entries[key];
-    if (!entry || !Number.isFinite(entry.at) || now - entry.at >= this.ttlMs) return null;
-    return entry.status;
-  }
-
   /** 处理前占位。true=拿到，false=已完成或别处正在处理，调用方应跳过。 */
   claim(messageId, now = Date.now()) {
     const key = normalizeKey(messageId);
@@ -164,8 +137,7 @@ export class FeishuDedupeStore {
   /** 处理完成：无论成功失败，只要已经给过回复就改 done，别再让重投答第二遍。 */
   markDone(messageId, now = Date.now()) {
     const key = normalizeKey(messageId);
-    if (key === "") return false;
-    // 条目被 prune 掉也要补一条 done，避免补发成功后重投还能再处理。
+    if (key === "" || !this.entries[key]) return false;
     this.entries[key] = { status: "done", at: now };
     return this.write(now);
   }
@@ -182,10 +154,10 @@ export class FeishuDedupeStore {
 /**
  * 事件入口的执行器：handler 同步返回，耗时处理丢到后台。
  *
- * 每条消息给处理函数一个 state.send（「立即、3 秒、10 秒」三次，单次 10 秒超时）：
- * - 发出去了 → state.replied=true → done；
- * - 三次全失败 → 直答/状态问答进发件箱、占位保持 processing，补发成功后再 done（不重跑）；
- *   建任务那条（state.noOutbox）只记错误日志后 done，不补发、不重跑；
+ * 每条消息给处理函数一个 state.send（「立即、3 秒、10 秒」三次，每次等到底，不做超时竞速）：
+ * - 发出去了 → done；
+ * - 三次全失败 → 记错误日志（含 message_id 和 chat_id）并释放占位，不记 done；
+ *   任务已建成那条例外（state.taskCreated）→ 记 done，回执丢了也不重跑建任务；
  * - 处理抛错且一条回复都没发 → release；
  * - 正常处理完但根本不需要回复 → done。
  * 后台异常一律接住并记日志；pending 期间有定时器，但 unref 不阻止进程退出。
@@ -195,10 +167,8 @@ export function createFeishuMessageRunner({
   processMessage,
   log = () => {},
   sendOnce = async () => true,
-  sendTimeoutMs = SEND_TIMEOUT_MS,
   retryDelays = [0, 3000, 10_000],
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  outbox = null,
   keepProcessAlive = true,
 } = {}) {
   const pending = new Set();
@@ -228,7 +198,7 @@ export function createFeishuMessageRunner({
         if (delay > 0) await sleep(delay);
         let ok = false;
         try {
-          ok = await callSendWithTimeout(sendOnce, msg, body, sendTimeoutMs);
+          ok = await sendOnce(msg, body);
         } catch (err) {
           log("回复发送异常", `第 ${i + 1} 次：${String(err).slice(0, 200)}`);
         }
@@ -243,32 +213,18 @@ export function createFeishuMessageRunner({
     return state.send;
   }
 
-  /** 收尾时按发送结果决定占位去向；发件箱写不进去就 release，不假装已入箱。 */
+  /** 收尾时按发送结果决定占位去向。没有发件箱：失败就释放，不假装发出去了。 */
   function finish(rawId, msg, state, threw) {
     if (rawId === "") return;
     if (state.failedTexts.length > 0) {
-      if (state.noOutbox) {
-        // 任务已经建成，答复是任务完成后的推送；丢回执不影响结果。
-        log("建任务回执三次发送失败，记 done 不补发", `id=${rawId}`);
+      if (state.taskCreated) {
+        // 任务已经建成，真正的答复是任务完成后的推送；回执丢了也记 done，重投不再建一次。
+        log("建任务回执三次发送失败，记 done 不重发", `id=${rawId} chat=${msg.chat_id}`);
         dedupe.markDone(rawId);
-        return;
-      }
-      if (!outbox) {
-        log("回复三次发送失败且没有发件箱，释放占位", `id=${rawId}`);
-        dedupe.release(rawId);
-        return;
-      }
-      let queued = false;
-      for (const text of state.failedTexts) {
-        if (outbox.enqueue({ messageId: rawId, chatId: msg.chat_id, text })) queued = true;
-      }
-      if (queued) {
-        log("回复三次发送失败，进发件箱待补发", `id=${rawId} 条数=${state.failedTexts.length}`);
       } else {
-        log("发件箱写不进去，释放占位", `id=${rawId}`);
+        log("回复三次发送失败，释放占位", `id=${rawId} chat=${msg.chat_id} 段数=${state.failedTexts.length}`);
         dedupe.release(rawId);
       }
-      // 占位保持 processing：不重跑处理，等发件箱补发成功再 done。
       return;
     }
     if (!threw || state.replied) {
@@ -276,7 +232,7 @@ export function createFeishuMessageRunner({
       return;
     }
     dedupe.release(rawId); // 一条都没发出就抛错，让重投重试
-    log("处理抛错且没发过回复，释放占位", `id=${rawId}`);
+    log("处理抛错且没发过回复，释放占位", `id=${rawId} chat=${msg.chat_id}`);
   }
 
   function handle(data) {
@@ -287,7 +243,7 @@ export function createFeishuMessageRunner({
       log("重复消息跳过", `id=${rawId}`);
       return undefined;
     }
-    const state = { replied: false, failedTexts: [], send: null, noOutbox: false };
+    const state = { replied: false, failedTexts: [], send: null, taskCreated: false };
     const send = makeSender(msg, state);
     let settle;
     const task = new Promise((resolve) => { settle = resolve; });

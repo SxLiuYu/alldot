@@ -1,6 +1,6 @@
-// feishu-dedupe.test.mjs —— 飞书消息重投去重与「不漏答/不重答」兜底的验收。
+// feishu-dedupe.test.mjs —— 飞书消息重投去重与发送失败的验收。
 // 只用临时目录和假数据：不读真实凭据、不连飞书、不发消息、不碰真实账本。
-// 重试/发件箱轮询/子进程全部注入假的，测试不真睡、不起子进程。
+// 重试和子进程全部注入假的，测试不真睡、不起子进程。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,9 +11,7 @@ import { join } from "node:path";
 import { writeJsonAtomic } from "./feishu-atomic-write.mjs";
 import { makeFakeChild, runDispatch } from "./feishu-dispatch-spawn.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
-import { backoffMs, FeishuOutbox } from "./feishu-outbox.mjs";
 import {
-  callSendWithTimeout,
   createFeishuMessageRunner,
   DEDUPE_TTL_MS,
   FeishuDedupeStore,
@@ -43,10 +41,6 @@ function makeRunner(dedupe, processMessage, extra = {}) {
   });
 }
 
-function makeOutbox(t, extra = {}) {
-  return new FeishuOutbox({ filePath: join(t.dir, "outbox.json"), log: () => {}, ...extra });
-}
-
 function statusOf(filePath, id) {
   const entries = JSON.parse(readFileSync(filePath, "utf8")).entries;
   return entries[id]?.status ?? null;
@@ -62,8 +56,8 @@ test("路径：默认在 dot 目录下，环境变量可覆盖（带空白会 tr
 test("同一条 id 并发/重投只处理一次；不同 id 都处理；完成后再投也不答", async () => {
   const t = tempState();
   try {
-    let releaseGate;
-    const gate = new Promise((resolve) => { releaseGate = resolve; });
+    let openGate;
+    const gate = new Promise((resolve) => { openGate = resolve; });
     const calls = [];
     const runner = makeRunner(
       new FeishuDedupeStore({ filePath: t.filePath }),
@@ -75,7 +69,7 @@ test("同一条 id 并发/重投只处理一次；不同 id 都处理；完成�
     runner.handle(event("om_2"));
     await nextTick();
     assert.deepEqual(calls, ["om_1", "om_2"]);
-    releaseGate();
+    openGate();
     await nextTick();
     runner.handle(event("om_1"));
     await nextTick();
@@ -196,62 +190,29 @@ test("异常：回复前抛错释放占位；已发回复后抛错算完成；�
   }
 });
 
-// ── 发送失败、发件箱 ─────────────────────────────────────────────────────────
+// ── 发送失败：释放占位，不记 done ────────────────────────────────────────────
 
-test("发送三次全失败：进发件箱、占位保持 processing、不重跑处理", async () => {
+test("发送三次都失败：释放占位、不记 done，错误日志带 message_id 和会话", async () => {
   const t = tempState();
   try {
-    const outbox = makeOutbox(t);
+    const logs = [];
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    const sleeps = [];
-    const attempts = [];
-    let processCount = 0;
-    const runner = makeRunner(dedupe, async (msg, send) => {
-      processCount += 1;
-      await send("补发正文");
-    }, {
-      outbox,
-      sendOnce: async () => { attempts.push(1); return false; },
+    const delays = [];
+    let attempts = 0;
+    const runner = makeRunner(dedupe, async (msg, send) => { await send("三次都发不出去"); }, {
+      log: (...a) => logs.push(a.join(" ")),
+      sendOnce: async () => { attempts += 1; return false; },
       retryDelays: [0, 3, 10],
-      sleep: async (ms) => { sleeps.push(ms); },
+      sleep: async (ms) => { delays.push(ms); },
     });
-    runner.handle(event("om_ack_fail"));
+    runner.handle(event("om_lost", "oc_chat_9"));
     await nextTick();
-    assert.equal(processCount, 1);
-    assert.equal(attempts.length, 3, "立即、3 秒、10 秒共三次");
-    assert.deepEqual(sleeps, [3, 10], "注入假 sleep，不真睡");
-    assert.equal(outbox.entries.length, 1);
-    assert.equal(outbox.entries[0].messageId, "om_ack_fail");
-    assert.equal(outbox.entries[0].chatId, "oc_test");
-    assert.equal(outbox.entries[0].text, "补发正文");
-    assert.equal(statusOf(t.filePath, "om_ack_fail"), "processing", "没发出去不能记 done");
-    assert.equal(dedupe.claim("om_ack_fail"), false, "仍占位，重投不会重跑");
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("发件箱补发成功后记 done；重启时待发消息的 processing 不清", async () => {
-  const t = tempState();
-  try {
-    let clock = Date.now();
-    const first = new FeishuDedupeStore({ filePath: t.filePath });
-    assert.equal(first.claim("om_retry"), true);
-    const outbox = makeOutbox(t, { now: () => clock });
-    outbox.enqueue({ messageId: "om_retry", chatId: "oc_test", text: "补发正文" });
-    const restarted = new FeishuDedupeStore({ filePath: t.filePath, preserveProcessing: outbox.messageIds() });
-    assert.equal(statusOf(t.filePath, "om_retry"), "processing");
-    assert.equal(restarted.claim("om_retry"), false);
-
-    clock += 61_000; // 第一次补发间隔 1 分钟
-    const sent = [];
-    await outbox.tick({
-      sendOnce: async (msg, text) => { sent.push([msg.chat_id, text]); return true; },
-      dedupe: restarted,
-    });
-    assert.deepEqual(sent, [["oc_test", "补发正文"]]);
-    assert.equal(outbox.entries.length, 0);
-    assert.equal(statusOf(t.filePath, "om_retry"), "done");
+    assert.equal(attempts, 3, "立即、3 秒、10 秒共三次");
+    assert.deepEqual(delays, [3, 10], "注入假 sleep，不真睡");
+    assert.equal(statusOf(t.filePath, "om_lost"), null, "释放占位，不记 done");
+    const line = logs.find((l) => l.includes("回复三次发送失败"));
+    assert.ok(line, "要记错误日志");
+    assert.ok(line.includes("om_lost") && line.includes("oc_chat_9"), "日志写清 message_id 和会话");
   } finally {
     t.cleanup();
   }
@@ -279,7 +240,7 @@ test("handler 层：同一条 id 两次只处理一次", async () => {
       reply: async () => { throw new Error("不该绕过 state.send"); },
       onStatus: async () => {},
       onDirect: async () => false,
-      onTask: async (msg, text, state) => { taskCount += 1; await state.send("好，办完发你。"); },
+      onTask: async (msg, text, state) => { taskCount += 1; state.taskCreated = true; await state.send("好，办完发你。"); },
     });
     const runner = makeRunner(dedupe, processMessage);
     runner.handle(event("om_once", "oc_test", "明天发周报给老板"));
@@ -292,14 +253,13 @@ test("handler 层：同一条 id 两次只处理一次", async () => {
   }
 });
 
-test("建任务回执三次失败：记 done、不进发件箱、不重跑处理", async () => {
+test("建任务成功但回执三次失败：记 done，任务只建一次", async () => {
   const t = tempState();
   try {
     const logs = [];
-    const outbox = makeOutbox(t);
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    let taskCount = 0;
     const sends = [];
+    let taskCount = 0;
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
@@ -307,33 +267,66 @@ test("建任务回执三次失败：记 done、不进发件箱、不重跑处理
       onDirect: async () => false,
       onTask: async (msg, text, state) => {
         taskCount += 1;
-        state.noOutbox = true; // 真实 createTask 里设的：任务已建成
+        state.taskCreated = true; // 真实 createTask 只在找到 task id 后设
         await state.send("好，办完发你。");
       },
     });
     const runner = makeRunner(dedupe, processMessage, {
-      outbox,
       log: (...a) => logs.push(a.join(" ")),
       sendOnce: async (msg, text) => { sends.push(text); return false; },
       retryDelays: [0, 0, 0],
     });
-    runner.handle(event("om_task_ack", "oc_test", "明天发周报给老板"));
+    runner.handle(event("om_task_ok", "oc_test", "明天发周报给老板"));
     await nextTick();
     assert.equal(taskCount, 1, "任务只建一次");
-    assert.equal(sends.length, 3, "回执最多三次");
-    assert.equal(outbox.entries.length, 0, "建任务回执不进发件箱");
-    assert.equal(statusOf(t.filePath, "om_task_ack"), "done", "回执丢了也记 done，重投不重复建任务");
+    assert.deepEqual(sends, ["好，办完发你。", "好，办完发你。", "好，办完发你。"]);
+    assert.equal(statusOf(t.filePath, "om_task_ok"), "done", "回执丢了也记 done，重投不重复建任务");
     assert.ok(logs.some((line) => line.includes("建任务回执三次发送失败")), "要记错误日志");
   } finally {
     t.cleanup();
   }
 });
 
-test("直答：桥生成了回答但发不出去 → 只把回答进发件箱，不再发失败说明", async () => {
+test("建任务失败且失败说明三次发不出去：释放占位，不记 done", async () => {
   const t = tempState();
   try {
-    const outbox = makeOutbox(t);
+    const logs = [];
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
+    const sends = [];
+    let taskCount = 0;
+    const processMessage = createMessageProcessor({
+      log: () => {},
+      reply: async () => { throw new Error("不该绕过 state.send"); },
+      onStatus: async () => {},
+      onDirect: async () => false,
+      onTask: async (msg, text, state) => {
+        taskCount += 1;
+        // 没找到 task id：不设 taskCreated，只发失败说明
+        await state.send("没建成：dispatcher 失败");
+      },
+    });
+    const runner = makeRunner(dedupe, processMessage, {
+      log: (...a) => logs.push(a.join(" ")),
+      sendOnce: async (msg, text) => { sends.push(text); return false; },
+      retryDelays: [0, 0, 0],
+    });
+    runner.handle(event("om_task_fail", "oc_test", "明天发周报给老板"));
+    await nextTick();
+    assert.equal(taskCount, 1);
+    assert.equal(sends.length, 3, "失败说明也最多三次");
+    assert.ok(sends.every((text) => text.includes("没建成")), "发的是失败说明");
+    assert.equal(statusOf(t.filePath, "om_task_fail"), null, "释放占位，不记 done");
+    assert.ok(logs.some((line) => line.includes("回复三次发送失败") && line.includes("om_task_fail")));
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("直答：桥生成了回答但发不出去 → 不再发「这次查询没成功…」失败说明", async () => {
+  const t = tempState();
+  try {
+    const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
+    const sends = [];
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
@@ -345,25 +338,24 @@ test("直答：桥生成了回答但发不出去 → 只把回答进发件箱，
       onTask: async () => {},
     });
     const runner = makeRunner(dedupe, processMessage, {
-      outbox,
-      sendOnce: async () => false,
+      sendOnce: async (msg, text) => { sends.push(text); return false; },
       retryDelays: [0, 0, 0],
     });
     runner.handle(event("om_direct", "oc_test", "今天天气怎么样"));
     await nextTick();
-    assert.equal(outbox.entries.length, 1, "只留一条待补发正文");
-    assert.equal(outbox.entries[0].text, "今天晴，26 度");
-    assert.equal(outbox.entries.some((e) => e.text.includes("没查成")), false, "不许一真一假两条");
+    assert.equal(sends.length, 3, "只重试答案这一条");
+    assert.ok(sends.every((text) => text === "今天晴，26 度"), "不许发假话失败说明");
+    assert.equal(statusOf(t.filePath, "om_direct"), null, "释放占位");
   } finally {
     t.cleanup();
   }
 });
 
-test("直答：桥根本没生成回答 → 失败说明自己进发件箱", async () => {
+test("直答：桥没生成回答 → 失败说明照旧发，发不出去就释放占位", async () => {
   const t = tempState();
   try {
-    const outbox = makeOutbox(t);
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
+    const sends = [];
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
@@ -372,188 +364,20 @@ test("直答：桥根本没生成回答 → 失败说明自己进发件箱", asy
       onTask: async () => {},
     });
     const runner = makeRunner(dedupe, processMessage, {
-      outbox,
-      sendOnce: async () => false,
+      sendOnce: async (msg, text) => { sends.push(text); return false; },
       retryDelays: [0, 0, 0],
     });
     runner.handle(event("om_no_answer", "oc_test", "今天天气怎么样"));
     await nextTick();
-    assert.equal(outbox.entries.length, 1);
-    assert.ok(outbox.entries[0].text.includes("这次查询没成功"), "失败说明照旧进发件箱");
+    assert.equal(sends.length, 3, "失败说明也重试三次");
+    assert.ok(sends.every((text) => text.includes("这次查询没成功")), "失败说明照旧发");
+    assert.equal(statusOf(t.filePath, "om_no_answer"), null);
   } finally {
     t.cleanup();
   }
 });
 
-test("补发前查状态：去重账已 done 就删条目，不再发", async () => {
-  const t = tempState();
-  try {
-    let clock = Date.now();
-    const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    dedupe.claim("om_done_ack");
-    dedupe.markDone("om_done_ack");
-    const outbox = makeOutbox(t, { now: () => clock });
-    outbox.enqueue({ messageId: "om_done_ack", chatId: "oc", text: "别再发" });
-    clock += 61_000;
-    let calls = 0;
-    await outbox.tick({ sendOnce: async () => { calls += 1; return true; }, dedupe });
-    assert.equal(calls, 0, "done 的消息一次都不发");
-    assert.equal(outbox.entries.length, 0, "条目清掉");
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("补发成功：先写 dedupe done 落盘，再删发件箱条目落盘", async () => {
-  const t = tempState();
-  try {
-    let clock = Date.now();
-    const order = [];
-    const dedupe = {
-      statusOf: () => "processing",
-      markDone: () => { order.push("dedupe.done"); return true; },
-    };
-    const outbox = new FeishuOutbox({
-      filePath: join(t.dir, "outbox.json"),
-      now: () => clock,
-      log: () => {},
-      write: (p, value) => {
-        if (value.entries.length === 0) order.push("outbox.drop");
-        return true;
-      },
-    });
-    outbox.enqueue({ messageId: "om_order", chatId: "oc", text: "正文" });
-    order.length = 0; // 只记录补发阶段的顺序
-    clock += 61_000;
-    await outbox.tick({ sendOnce: async () => true, dedupe });
-    assert.deepEqual(order.slice(0, 2), ["dedupe.done", "outbox.drop"]);
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("补发成功但 dedupe 写失败：标 sent，下一轮只补写 done 不重发正文", async () => {
-  const t = tempState();
-  try {
-    let clock = Date.now();
-    let markCalls = 0;
-    let sendCalls = 0;
-    const dedupe = {
-      statusOf: () => "processing",
-      markDone: () => { markCalls += 1; return markCalls > 1; },
-    };
-    const outbox = makeOutbox(t, { now: () => clock });
-    outbox.enqueue({ messageId: "om_sent", chatId: "oc", text: "只发一次" });
-    clock += 61_000;
-    await outbox.tick({ sendOnce: async () => { sendCalls += 1; return true; }, dedupe });
-    assert.equal(sendCalls, 1);
-    assert.equal(markCalls, 1);
-    assert.equal(outbox.entries[0].sent, true, "发出去但 done 没落盘要留 sent 标记");
-    clock += 61_000;
-    await outbox.tick({ sendOnce: async () => { sendCalls += 1; return true; }, dedupe });
-    assert.equal(sendCalls, 1, "绝不重发正文");
-    assert.equal(outbox.entries.length, 0, "补写 done 成功后清条目");
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("发件箱写不进去：记日志并释放占位，不假装 done", async () => {
-  const t = tempState();
-  try {
-    const logs = [];
-    const outbox = makeOutbox(t, { write: () => false });
-    const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    const runner = makeRunner(dedupe, async (msg, send) => { await send("发不出去"); }, {
-      outbox,
-      log: (...a) => logs.push(a.join(" ")),
-      sendOnce: async () => false,
-      retryDelays: [0, 0, 0],
-    });
-    runner.handle(event("om_bad_disk"));
-    await nextTick();
-    assert.equal(statusOf(t.filePath, "om_bad_disk"), null, "占位释放，不假装进箱或 done");
-    assert.ok(logs.some((line) => line.includes("发件箱写不进去")), "要记错误日志");
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("发件箱：超过 24 小时放弃；加载时裁剪过期与超量；上限生效", async () => {
-  const t = tempState();
-  try {
-    const logs = [];
-    const old = Date.now() - 25 * 60 * 60 * 1000;
-    const p = join(t.dir, "outbox.json");
-    writeFileSync(p, JSON.stringify({ version: 1, entries: [
-      { id: "old", messageId: "om_old", chatId: "oc", text: "老正文", createdAt: old, attempts: 0 },
-      { id: "fresh", messageId: "om_fresh", chatId: "oc", text: "新正文", createdAt: Date.now(), attempts: 0 },
-    ] }));
-    const outbox = new FeishuOutbox({ filePath: p, log: (...a) => logs.push(a.join(" ")), maxEntries: 1 });
-    assert.deepEqual(outbox.entries.map((e) => e.messageId), ["om_fresh"], "加载时就裁掉过期和超量");
-
-    let calls = 0;
-    await outbox.tick({ sendOnce: async () => { calls += 1; return true; }, dedupe: null });
-    assert.equal(calls, 0, "只剩的条目还没到补发间隔");
-    for (const id of ["a", "b", "c"]) outbox.enqueue({ messageId: id, chatId: "oc", text: `正文${id}` });
-    assert.equal(outbox.entries.length, 1, "条数上限生效");
-  } finally {
-    t.cleanup();
-  }
-});
-
-test("发件箱补发间隔按 1、2、4、8、15、30、60 分钟递增并封顶", async () => {
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7].map(backoffMs), [
-    60_000, 60_000, 120_000, 240_000, 480_000, 900_000, 1_800_000, 3_600_000,
-  ]);
-  const t = tempState();
-  try {
-    let clock = Date.now();
-    const outbox = makeOutbox(t, { now: () => clock });
-    const dedupe = { statusOf: () => "processing", markDone: () => true };
-    outbox.enqueue({ messageId: "om_backoff", chatId: "oc", text: "正文" });
-    let sends = 0;
-    const sendOnce = async () => { sends += 1; return false; };
-    clock += 61_000;
-    await outbox.tick({ sendOnce, dedupe });
-    assert.equal(sends, 1);
-    assert.equal(outbox.entries[0].attempts, 1);
-    clock += 59_000;
-    await outbox.tick({ sendOnce, dedupe });
-    assert.equal(sends, 1, "1 分钟间隔内不重试");
-    clock += 62_000;
-    await outbox.tick({ sendOnce, dedupe });
-    assert.equal(sends, 2, "两分钟后重试");
-    assert.ok(outbox.entries[0].nextAttemptAt - clock >= 120_000, "下一次间隔拉长到 2 分钟");
-  } finally {
-    t.cleanup();
-  }
-});
-
-// ── 顺手修：发送超时、spawn 上限/超时、原子写回退 ────────────────────────────
-
-test("单次发送 10 秒超时：挂起的发送按失败算", async () => {
-  const never = () => new Promise(() => {});
-  assert.equal(await callSendWithTimeout(never, {}, "x", 5), false, "超时返回 false，进重试/发件箱");
-
-  const t = tempState();
-  try {
-    const outbox = makeOutbox(t);
-    const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    const runner = makeRunner(dedupe, async (msg, send) => { await send("挂住了"); }, {
-      outbox,
-      sendOnce: never,
-      sendTimeoutMs: 5,
-      retryDelays: [0, 0, 0],
-    });
-    runner.handle(event("om_timeout"));
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(outbox.entries.length, 1, "发送超时也进发件箱");
-    assert.equal(outbox.entries[0].text, "挂住了");
-  } finally {
-    t.cleanup();
-  }
-});
+// ── 顺手修：spawn 上限/超时、原子写回退 ───────────────────────────────────────
 
 test("spawn：UTF-8 setEncoding、输出超 8 MB 杀进程、超时有兜底", async () => {
   const capped = makeFakeChild({ kill: (child) => child.emit("close") });
@@ -564,12 +388,12 @@ test("spawn：UTF-8 setEncoding、输出超 8 MB 杀进程、超时有兜底", a
     timeoutMs: 1000,
     fallbackMs: 20,
   });
-  capped.stdout.emit("data", "中".repeat(20)); // 60 字节，超上限
+  capped.stdout.emit("data", "中".repeat(20));
   const overflow = await overflowPromise;
   assert.equal(overflow.overflow, true);
   assert.equal(capped.stdout.encoding, "utf8", "按 UTF-8 解码，多字节不被切坏");
 
-  const stuck = makeFakeChild({ kill: () => {} }); // 不退出，走超时兜底
+  const stuck = makeFakeChild({ kill: () => {} });
   const timedOut = await runDispatch({ spawn: () => stuck, args: [], timeoutMs: 5, fallbackMs: 5 });
   assert.equal(timedOut.timedOut, true, "超时兜底让 Promise 一定 resolve");
 });

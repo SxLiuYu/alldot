@@ -22,7 +22,6 @@ import { join } from "node:path";
 import { isTaskHandoff } from "./feishu-reply-triage.mjs";
 import { appendHistoryTurn, historyContext } from "./feishu-ws-reply.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
-import { FeishuOutbox, resolveOutboxFilePath } from "./feishu-outbox.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
 import { runDispatch } from "./feishu-dispatch-spawn.mjs";
 
@@ -101,11 +100,7 @@ const handleCardAction = createCardActionHandler({
   log: (line) => log(line),
 });
 
-// 发件箱在去重账同目录；正文会落盘，见 feishu-outbox.mjs 文件头注释。
-// 启动时把发件箱里还没补发完的 id 留给去重账（processing 不清），重启后靠发件箱补发，
-// 不重跑处理，避免建任务那条路重复建。
-const outbox = new FeishuOutbox({ filePath: resolveOutboxFilePath(undefined, DEDUPE_FILE), log });
-const dedupe = new FeishuDedupeStore({ filePath: DEDUPE_FILE, log, preserveProcessing: outbox.messageIds() });
+const dedupe = new FeishuDedupeStore({ filePath: DEDUPE_FILE, log });
 
 const processMessage = createMessageProcessor({
   log,
@@ -117,15 +112,13 @@ const processMessage = createMessageProcessor({
 });
 
 // 事件入口先按 message_id 占位（落盘、重启/重投都挡得住），耗时处理丢后台。
-// handler 同步返回，SDK 才能及时回执；回复三次失败进发件箱，补发成功才记 done。
+// handler 同步返回，SDK 才能及时回执；回复三次都发失败就记日志并释放占位，不记 done。
 const messageRunner = createFeishuMessageRunner({
   dedupe,
-  outbox,
   processMessage,
   log,
   sendOnce: (msg, text) => replyText(msg, text),
 });
-outbox.start({ sendOnce: (msg, text) => replyText(msg, text), dedupe, log });
 
 const eventDispatcher = new lark.EventDispatcher({}).register({
   "card.action.trigger": async (data) => handleCardAction(data),
@@ -244,10 +237,10 @@ async function directAnswer(msg, text, state) {
  * 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。
  * 异步 spawn 取代 spawnSync：原来同步调用会占住事件循环最长 30 秒，别的消息的回执也发不出去。
  * 任务建成就只发「好，办完发你。」；回执三次发失败只记错误日志并把占位记 done，
- * 不进发件箱、也不重跑处理（重跑会重复建任务）。真正的答复是任务完成后的推送。
+ * 也不重跑处理（重跑会重复建任务）。真正的答复是任务完成后的推送。
+ * 任务没建成则发「没建成：…」；这条失败说明发不出去就按普通回复处理（释放占位）。
  */
 async function createTask(msg, text, state) {
-  if (state) state.noOutbox = true; // 任务已有副作用，回执丢了不补发、不重跑
   const say = state?.send ?? ((t) => replyText(msg, t));
   const { spawn } = await import("node:child_process");
   const repo = "C:/Users/user/Documents/研究/dot";
@@ -270,6 +263,7 @@ async function createTask(msg, text, state) {
   const out = `${r.stdout ?? ""}${r.spawnError ? `\n${r.spawnError}` : ""}\n${r.stderr ?? ""}`;
   const m = /task_[0-9a-f]+/.exec(out);
   if (m) {
+    if (state) state.taskCreated = true; // 只在真建成后标记：回执丢了记 done，别重跑建任务
     // 极简回执：不复读意图（「我去办：日程给我」读着怪），任务内容结果卡会带。
     await say("好，办完发你。");
   } else {
