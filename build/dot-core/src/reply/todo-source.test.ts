@@ -14,6 +14,8 @@ import { performance } from "node:perf_hooks";
 
 import { migrate, openLedger, upsertTodoItem, type LedgerDb } from "../ledger/index.ts";
 import { estimateMessageTokens } from "../context/autocompact.ts";
+import type { McpHttpClient } from "../mcp/client.ts";
+import { fetchWechatRecentMessages } from "./wechat-query.ts";
 import {
   collectPersonalTodos,
   createPersonalTodoToolRunner,
@@ -31,6 +33,7 @@ import {
   type TodoCollection,
   type TodoRawRow,
   type TodoSourceName,
+  type TodoSourceStatus,
   type EmailLikeRow,
   type WechatLikeRow,
   type WecomLikeRow,
@@ -1161,4 +1164,281 @@ test("R2-PERF-1：出处单条限长、来源 detail 限长、第一条也受字
   assert.ok(out.answer.length <= 8000, `回答总长要有界：${out.answer.length}`);
   assert.ok(!out.answer.includes("x".repeat(200)), "出处单条要限长");
   assert.ok(!out.answer.includes("超长说明".repeat(100)), "来源 detail 要限长");
+});
+
+// ── W1/W2：微信自发消息跳过、partial 三态、无 partial 时逐字回归（全假数据） ─────
+
+const ITEM_LINE = "1. [企业微信 12-11 10:00] 麻烦你明天把周报发我（判定：指向我「麻烦你」+ 动作「报」+ 时限/交付物「明天」；出处 wecom:c1/1）";
+const TAIL = "（日程和 alldot 自己的执行任务不算待办。）";
+const ITEM_HEAD = "还剩 1 条个人待办（最近 7 天）：";
+
+/** 微信「只读到一部分」的四来源夹具：只有微信非 ok。 */
+const PARTIAL_SOURCES: TodoCollection["sources"] = [
+  { source: "email", label: "邮箱", status: "ok" },
+  { source: "wechat", label: "微信", status: "partial", detail: "读了 5 个会话，其中 1 个没读成" },
+  { source: "wecom", label: "企业微信", status: "ok" },
+  { source: "feishu", label: "飞书", status: "ok" },
+];
+
+function statusSources(status: Exclude<TodoSourceStatus, "partial">): TodoCollection["sources"] {
+  return [
+    { source: "email", label: "邮箱", status: "ok" },
+    { source: "wechat", label: "微信", status },
+    { source: "wecom", label: "企业微信", status: "ok" },
+    { source: "feishu", label: "飞书", status: "ok" },
+  ];
+}
+
+/** 两个来源同时没查成（邮箱超时 + 飞书没接上），用于 T6 逐字回归。 */
+const TWO_BAD_SOURCES: TodoCollection["sources"] = [
+  { source: "email", label: "邮箱", status: "timeout", detail: "20 秒没回" },
+  { source: "wechat", label: "微信", status: "ok" },
+  { source: "wecom", label: "企业微信", status: "ok" },
+  { source: "feishu", label: "飞书", status: "not_configured" },
+];
+
+test("T1 微信 isMe：自己发的派活和完成回执都跳过，别人发的照常映射且行号不变", async () => {
+  const rows: WechatLikeRow[] = [
+    { conversationName: "假群甲", sender: "假联系人乙", text: "麻烦你明天把假周报发我", occurredAt: "2026-12-11T02:00:00.000Z", line: 1, isMe: false },
+    { conversationName: "假群甲", sender: "假联系人乙", text: "麻烦你明天把假周报发我，已完成", occurredAt: "2026-12-11T03:00:00.000Z", line: 2, isMe: true },
+    { conversationName: "假群甲", sender: "假联系人乙", text: "麻烦你今天把假材料发我", occurredAt: "2026-12-11T04:00:00.000Z", line: 3, isMe: true },
+  ];
+  const c = await collectPersonalTodos({
+    now: () => new Date("2026-12-12T00:00:00Z"),
+    email: async () => ({ ok: true, items: [] }),
+    wechat: async () => ({ ok: true, items: rows }),
+    wecom: async () => ({ ok: true, items: [] }),
+    feishu: async () => ({ ok: true, items: [] }),
+  });
+  assert.equal(c.items.length, 1, "两条自发消息都不进候选");
+  assert.equal(c.items[0]!.sourceRef, "wechat:假群甲#L1", "别人的行号照旧");
+  assert.equal(c.items[0]!.status, "open", "自己的完成回执不能把别人的待办关掉");
+  assert.ok(c.answer.includes("还剩 1 条"), c.answer);
+  assert.ok(c.answer.includes("假周报"), c.answer);
+});
+
+test("T2 SourceFetch partial + 一条真实 open：状态 partial，整句与期望逐字相等", () => {
+  const d = deriveTodoAnswer({
+    sources: PARTIAL_SOURCES,
+    open: [cand("麻烦你明天把周报发我")],
+    done: [],
+    windowDays: 7,
+  });
+  assert.equal(d.state, "remaining");
+  assert.equal(
+    d.answer,
+    [
+      ITEM_HEAD,
+      ITEM_LINE,
+      "注意：微信只读到一部分（读了 5 个会话，其中 1 个没读成），下面这些只是查到的部分，结论可能不全。",
+      TAIL,
+    ].join("\n"),
+  );
+  assert.ok(!d.answer.includes("没有你的待办"));
+});
+
+test("T3 partial 且 open=0：done=0 与 done>0 都是 unknown，整句逐字相等", () => {
+  const withoutDone = deriveTodoAnswer({ sources: PARTIAL_SOURCES, open: [], done: [], windowDays: 7 });
+  assert.equal(withoutDone.state, "unknown");
+  assert.equal(
+    withoutDone.answer,
+    [
+      "查到的来源里没有还没做的事，但微信只读到一部分（读了 5 个会话，其中 1 个没读成），剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
+      TAIL,
+    ].join("\n"),
+  );
+
+  const withDone = deriveTodoAnswer({
+    sources: PARTIAL_SOURCES,
+    open: [],
+    done: [{ ...cand("麻烦你明天把周报发我"), status: "done" as const }],
+    windowDays: 7,
+  });
+  assert.equal(withDone.state, "unknown");
+  assert.equal(
+    withDone.answer,
+    [
+      "查到的来源里没有还没做的事，已确认完成 1 条；但微信只读到一部分（读了 5 个会话，其中 1 个没读成），剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
+      TAIL,
+    ].join("\n"),
+  );
+  assert.ok(withDone.answer.includes("已确认完成 1 条"));
+});
+
+test("T4 partial + 邮箱传统失败：旧点名句逐字不变，partial 说明另起一句，微信行不丢", async () => {
+  const c = await collectPersonalTodos({
+    now: () => new Date("2026-12-12T00:00:00Z"),
+    email: async () => ({ ok: false, status: "failed", detail: "取信失败" }),
+    wechat: async () => ({
+      ok: true,
+      partial: true,
+      items: [
+        {
+          conversationName: "假群甲",
+          sender: "假联系人乙",
+          text: "麻烦你明天把假周报发我",
+          occurredAt: "2026-12-11T02:00:00.000Z",
+          line: 1,
+        },
+      ],
+      detail: "读了 5 个会话，其中 1 个没读成",
+    }),
+    wecom: async () => ({ ok: true, items: [] }),
+    feishu: async () => ({ ok: true, items: [] }),
+  });
+  assert.equal(c.sources.find((s) => s.source === "wechat")?.status, "partial");
+  assert.ok(c.answer.includes("注意：邮箱（查询失败：取信失败）没查成，下面这些只是查到的部分。"), c.answer);
+  assert.ok(c.answer.includes("注意：微信只读到一部分（读了 5 个会话，其中 1 个没读成），结论可能不全。"), c.answer);
+  assert.ok(c.answer.includes("假周报"), "已读微信行不丢");
+});
+
+test("T5 无 partial 的四类传统状态：8 句整句 assert.equal（期望值硬编码，不反推实现）", () => {
+  const item = () => cand("麻烦你明天把周报发我");
+  const done1 = () => [{ ...cand("麻烦你明天把周报发我"), status: "done" as const }];
+  const tail = [TAIL];
+
+  const cases: Array<{ label: string; status: Exclude<TodoSourceStatus, "partial">; text: string }> = [
+    { label: "timeout", status: "timeout", text: "超时" },
+    { label: "not_configured", status: "not_configured", text: "没接上" },
+    { label: "failed", status: "failed", text: "查询失败" },
+    { label: "unparsed", status: "unparsed", text: "查到了但认不出条目" },
+  ];
+  for (const c of cases) {
+    const remaining = deriveTodoAnswer({ sources: statusSources(c.status), open: [item()], done: [], windowDays: 7 });
+    assert.equal(remaining.state, "remaining", c.label);
+    assert.equal(
+      remaining.answer,
+      [ITEM_HEAD, ITEM_LINE, `注意：微信（${c.text}）没查成，下面这些只是查到的部分。`, ...tail].join("\n"),
+      c.label + " remaining",
+    );
+    const unknown = deriveTodoAnswer({ sources: statusSources(c.status), open: [], done: [], windowDays: 7 });
+    assert.equal(unknown.state, "unknown", c.label);
+    assert.equal(
+      unknown.answer,
+      [
+        `查到的来源里没有还没做的事，但微信（${c.text}）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。`,
+        ...tail,
+      ].join("\n"),
+      c.label + " unknown",
+    );
+  }
+
+  // 实验五另外两句：timeout + done>0，确认「另外已确认完成」只在旧句尾出现一次。
+  const timeoutDoneRemaining = deriveTodoAnswer({
+    sources: statusSources("timeout"),
+    open: [item()],
+    done: done1(),
+    windowDays: 7,
+  });
+  assert.equal(
+    timeoutDoneRemaining.answer,
+    [ITEM_HEAD, ITEM_LINE, "注意：微信（超时）没查成，下面这些只是查到的部分。另外已确认完成 1 条。", ...tail].join("\n"),
+  );
+  const timeoutDoneUnknown = deriveTodoAnswer({
+    sources: statusSources("timeout"),
+    open: [],
+    done: done1(),
+    windowDays: 7,
+  });
+  assert.equal(
+    timeoutDoneUnknown.answer,
+    [
+      "查到的来源里没有还没做的事，已确认完成 1 条；但微信（超时）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
+      ...tail,
+    ].join("\n"),
+  );
+});
+
+test("T6 无 partial、两个来源同时没查成：remaining 与 unknown 整句逐字相等", () => {
+  const remaining = deriveTodoAnswer({
+    sources: TWO_BAD_SOURCES,
+    open: [cand("麻烦你明天把周报发我")],
+    done: [],
+    windowDays: 7,
+  });
+  assert.equal(remaining.state, "remaining");
+  assert.equal(
+    remaining.answer,
+    [
+      ITEM_HEAD,
+      ITEM_LINE,
+      "注意：邮箱（超时：20 秒没回）、飞书（没接上）没查成，下面这些只是查到的部分。",
+      TAIL,
+    ].join("\n"),
+  );
+  assert.equal(remaining.answer.split("没查成").length - 1, 1, "「没查成」只在句末出现一次");
+
+  const unknown = deriveTodoAnswer({ sources: TWO_BAD_SOURCES, open: [], done: [], windowDays: 7 });
+  assert.equal(unknown.state, "unknown");
+  assert.equal(
+    unknown.answer,
+    [
+      "查到的来源里没有还没做的事，但邮箱（超时：20 秒没回）、飞书（没接上）没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。",
+      TAIL,
+    ].join("\n"),
+  );
+});
+
+test("T7 收集器 30 秒预算：微信内部 28 秒先汇总成 partial，已读行不丢", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const stamp = (h: number) => Math.floor(new Date(2026, 11, 13, h, 0, 0).getTime() / 1000);
+    const names = ["假群甲", "假群乙", "假联系人丙", "假群丁", "假群戊"];
+    const chats = names.map((name, i) => ({ name, last_ts: stamp(13 - i) }));
+    const result = (value: unknown) => ({
+      ok: true as const,
+      result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+      sessionId: null,
+    });
+    const client = {
+      callTool: async (tool: string, args: Record<string, unknown>) => {
+        if (tool === "wx_chats") return result({ count: chats.length, chats });
+        const name = String(args["name"]);
+        if (name === "假群甲") return new Promise(() => undefined);
+        const text = name === "假群乙" ? "麻烦你明天把假周报发我" : "假闲聊内容";
+        return result({
+          name,
+          count: 1,
+          since: "2026-12-07",
+          until: "2026-12-14",
+          messages: [
+            {
+              ts: stamp(13 - names.indexOf(name)),
+              time: "2026-12-13 10:00:00",
+              sender: "假联系人甲",
+              sender_name: "假联系人乙",
+              text,
+              is_me: false,
+            },
+          ],
+        });
+      },
+    } as unknown as McpHttpClient;
+    const pending = collectPersonalTodos({
+      now: () => new Date("2026-12-14T00:00:00Z"),
+      email: async () => ({ ok: true, items: [] }),
+      wechat: () => fetchWechatRecentMessages({ enabled: true, client, since: "2026-12-07" }),
+      wecom: async () => ({ ok: true, items: [] }),
+      feishu: async () => ({ ok: true, items: [] }),
+    });
+    for (let i = 0; i < 400; i += 1) {
+      t.mock.timers.tick(100);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const c = await pending;
+    const wechat = c.sources.find((s) => s.source === "wechat");
+    assert.equal(wechat?.status, "partial", "28 秒内部结果先于 30 秒外层，不能变成 timeout");
+    assert.equal(wechat?.detail, "读了 5 个会话，其中 1 个没读成");
+    assert.equal(c.open.length, 1, "已读到的待办不丢");
+    assert.equal(c.open[0]!.sourceRef, "wechat:假群乙#L1");
+    assert.ok(c.answer.includes("微信只读到一部分"), c.answer);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    t.mock.timers.reset();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
 });

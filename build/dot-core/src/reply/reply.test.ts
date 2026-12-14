@@ -1884,3 +1884,96 @@ test("M4 附录裁定：超过 300 字的工具结果按句界截断，带说明
   assert.equal(noEnd.out.reply.includes("字".repeat(300)), false);
   assert.ok(noEnd.out.reply.includes("另外查到的（待办以上面的结论为准）"));
 });
+
+// ── W2/W3：partial 在 reply 护栏与失败响应里的对外形状（假视图） ────────────────
+
+const PARTIAL_DETAIL = "读了 5 个会话，其中 1 个没读成";
+const PARTIAL_ANSWER =
+  `查到的来源里没有还没做的事，但微信只读到一部分（${PARTIAL_DETAIL}），剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。\n（日程和 alldot 自己的执行任务不算待办。）`;
+const PARTIAL_SOURCES_VIEW = [
+  { source: "邮箱", status: "ok" },
+  { source: "微信", status: "partial", detail: PARTIAL_DETAIL },
+  { source: "企业微信", status: "ok" },
+  { source: "飞书", status: "ok" },
+];
+
+test("R-A partial + unknown + 收集器权威回答：模型说全清仍用收集器答案", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({ sources: PARTIAL_SOURCES_VIEW, state: "unknown", answer: PARTIAL_ANSWER });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都做完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, PARTIAL_ANSWER, "收集器权威回答原样到达用户");
+  assert.ok(out.reply.includes(PARTIAL_DETAIL));
+  assert.ok(!out.reply.includes("都做完了"), "模型的全清原话不能留");
+});
+
+test("R-B 矛盾视图 partial + all_done：安全兜底句逐字相等，不含「没查成」残句", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({
+    sources: [{ source: "微信", status: "partial", detail: PARTIAL_DETAIL }],
+    state: "all_done",
+    answer: "查到的 1 条都已经做完了：\n1. 假周报",
+  });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都做完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(
+    out.reply,
+    "这次待办没查全：微信只读到一部分，所以我给不了完整结论。你稍后再问一次。",
+  );
+  assert.ok(!out.reply.includes("都做完了"), "模型的全清原话不能留");
+  assert.ok(!out.reply.includes("、没查成"), "partial 不冒充没查成");
+});
+
+test("R-C model_empty + partial：失败响应的 todo_sources 原样带出 partial", async () => {
+  const db = makeDb();
+  const runner = todoViewRunner({ sources: PARTIAL_SOURCES_VIEW, state: "unknown", answer: PARTIAL_ANSWER });
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, false);
+  if (out.ok) throw new Error("unreachable");
+  assert.equal(out.error, "model_empty");
+  assert.deepEqual(out.todo_sources, PARTIAL_SOURCES_VIEW, "失败响应带出 partial，供飞书渲染");
+});
+
+test("R-D collection === null：安全句逐字等于「待办没查成」，不丢伪来源名", async () => {
+  const db = makeDb();
+  const runner: ReplyToolRunner = {
+    tools: [{ type: "function", function: { name: "query_personal_todo" } }],
+    async run(): Promise<string> {
+      return "待办查询失败：内部原因";
+    },
+  };
+  const turns: ModelTurn[] = [
+    { text: "", toolCalls: [{ id: "t1", name: "query_personal_todo", arguments: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } },
+    { text: "都做完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({ db, complete: async () => turns[i++]!, toolRunner: runner });
+  const out = await reply({ intent: "今天还有待办吗", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(
+    out.reply,
+    "这次待办没查全：待办没查成，所以我给不了完整结论。你稍后再问一次。",
+    "collection 为 null 时空集合分支不能把「待办」弄丢",
+  );
+});

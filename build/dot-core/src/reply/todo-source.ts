@@ -8,6 +8,7 @@
  *   - 完成只有两种确定性证据（同线程高重合的「已完成」消息、跨线程更高重合），没有证据就保持 open；
  *   - 三态回答由纯函数 deriveTodoAnswer 得出：「本来没有」与「都完成了」只在**四个来源全部 ok** 时
  *     才允许说；任一来源 not_configured/failed/timeout/unparsed 都按来源名如实说明。
+ *     新增 partial（部分没读成）单独成句，不进共用点名句，同样不许下全清结论。
  *
  * 四个来源的取数器全部是注入依赖（测试用假 helper / 假 MCP 客户端 / 假 fetch / 临时 SQLite），
  * 本文件不读真邮箱、真微信、真企微库、真飞书（约束 3）。
@@ -31,7 +32,7 @@ export const TODO_SOURCE_LABELS = {
   feishu: "飞书",
 } as const;
 export type TodoSourceName = keyof typeof TODO_SOURCE_LABELS;
-export type TodoSourceStatus = "ok" | "not_configured" | "failed" | "timeout" | "unparsed";
+export type TodoSourceStatus = "ok" | "not_configured" | "failed" | "timeout" | "unparsed" | "partial";
 
 /** 各来源的默认超时（毫秒，并行跑，最坏约 30s，远小于直答 150s 预算）。 */
 export const TODO_SOURCE_TIMEOUTS: Readonly<Record<TodoSourceName, number>> = Object.freeze({
@@ -575,6 +576,7 @@ const STATUS_TEXT: Readonly<Record<TodoSourceStatus, string>> = Object.freeze({
   failed: "查询失败",
   timeout: "超时",
   unparsed: "查到了但认不出条目",
+  partial: "只读到一部分",
 });
 
 /** 工具回答里的单条出处与来源 detail 上限（PERF-1：超长会话名/引用不能绕过字符预算）。 */
@@ -593,6 +595,12 @@ function badSourceList(sources: TodoCollection["sources"]): string {
       return `${s.label}（${STATUS_TEXT[s.status]}${detail}）`;
     })
     .join("、");
+}
+
+/** 「部分没读成」单独成句，不进 badSourceList 的点名句。 */
+function partialClause(s: TodoCollection["sources"][number]): string {
+  const detail = s.detail === undefined ? "" : `（${clip(s.detail, TODO_DETAIL_MAX_CHARS)}）`;
+  return `${s.label}只读到一部分${detail}`;
 }
 
 function fmtWhen(iso: string): string {
@@ -664,7 +672,11 @@ export function deriveTodoAnswer(input: {
   windowDays: number;
 }): { state: TodoCollection["state"]; answer: string } {
   const sourcesOk = input.sources.every((s) => s.status === "ok");
-  const bad = badSourceList(input.sources);
+  // partial 不进「没查成」点名句：无 partial 时下面的 filter 是恒等映射，旧句逐字不变（AC8）。
+  const partials = input.sources.filter((s) => s.status === "partial");
+  const bad = badSourceList(input.sources.filter((s) => s.status !== "partial"));
+  const hasBad = bad !== "";
+  const partialText = partials.length === 0 ? "" : partials.map(partialClause).join("、");
   // 取数成功但数据不是最新的（企微快照滞后）：不算失败、不改三态，但要明说结论可能不全。
   const lagging = input.sources.filter((s) => s.status === "ok" && s.detail !== undefined);
   const lagLine = lagging.length === 0
@@ -681,7 +693,14 @@ export function deriveTodoAnswer(input: {
       `还剩 ${input.open.length} 条个人待办（最近 ${input.windowDays} 天）：`,
       ...listed.lines,
       ...omittedLine(listed.omitted),
-      ...(sourcesOk ? [] : [`注意：${bad}没查成，下面这些只是查到的部分。${doneSuffix}`]),
+      ...(hasBad ? [`注意：${bad}没查成，下面这些只是查到的部分。${doneSuffix}`] : []),
+      ...(partialText === ""
+        ? []
+        : [
+            hasBad
+              ? `注意：${partialText}，结论可能不全。`
+              : `注意：${partialText}，下面这些只是查到的部分，结论可能不全。${doneSuffix}`,
+          ]),
       ...(lagLine === null ? [] : [lagLine]),
       TODO_TAIL,
     ];
@@ -707,10 +726,14 @@ export function deriveTodoAnswer(input: {
   }
   // K2：unknown 也要把「已确认完成 N 条」带给用户（done=0 时不提，0 条没有信息量）。
   const doneClause = input.done.length > 0 ? `已确认完成 ${input.done.length} 条；` : "";
+  // 走到这里至少有一个非 ok；若 hasBad 为 false 则全是 partial，partialText 必非空（否则早被 all_done/none 分支接走）。
   return {
     state: "unknown",
     answer: [
-      `查到的来源里没有还没做的事，${doneClause}但${bad}没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。`,
+      hasBad
+        ? `查到的来源里没有还没做的事，${doneClause}但${bad}没查成，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。`
+        : `查到的来源里没有还没做的事，${doneClause}但${partialText}，剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。`,
+      ...(hasBad && partialText !== "" ? [`注意：${partialText}，结论可能不全。`] : []),
       TODO_TAIL,
     ].join("\n"),
   };
@@ -774,6 +797,8 @@ export interface WechatLikeRow {
   text: string;
   occurredAt: string;
   line: number;
+  /** 自己发的消息；收集器按企业微信同一口径跳过。 */
+  isMe?: boolean;
 }
 export interface FeishuLikeRow {
   chatId: string;
@@ -855,6 +880,7 @@ function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[
       continue;
     }
     const r = row as unknown as WechatLikeRow;
+    if (r.isMe === true) continue; // 自己发的不算别人派给我的活（与企业微信同一口径）
     out.push({
       source,
       sourceRef: `wechat:${r.conversationName}#L${String(r.line)}`,
@@ -905,10 +931,11 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
         };
       }
       // 取数成功时带的说明（企微快照滞后）原样进来源结果，三态回答里要说出来。
+      // partial（微信部分会话没读成）保留已读行，但状态单独标出来，不冒充「没查成」。
       return {
         source,
         label,
-        status: "ok",
+        status: res.partial === true ? "partial" : "ok",
         ...(res.detail === undefined ? {} : { detail: res.detail }),
         rows: mapRows(source, res.items),
       };
