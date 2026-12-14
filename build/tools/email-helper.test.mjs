@@ -20,7 +20,8 @@ process.env.ALLDOT_EMAIL_MIN_LOGIN_GAP = "0";
 
 // 三封邮件：1 已读、2 未读、3 未读但 RFC822 头里伪造了 Flags: \Seen。
 // 第 3 封专门钉住「seen 只能来自 FETCH FLAGS，不能来自 RFC822 头」这个 bug。
-// bodystructure 字段只留作旧样本对照；list 不再请求 BODYSTRUCTURE。
+// bodystructure 是假服务器给 list 的 BODYSTRUCTURE，默认都是纯文本无附件。
+// 精确附件标记来自它；厂商样本 multipart/alternative 里藏附件也靠它识别。
 const PLAIN_STRUCTURE = '("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1)';
 
 function defaultMessages() {
@@ -129,7 +130,7 @@ function messagesWithAttachments() {
 // 极简 IMAP4rev1 服务器：只实现 helper 用到的 CAPABILITY/LOGIN/SELECT/
 // EXAMINE/SEARCH/FETCH/CLOSE/LOGOUT。FETCH 的信封和 literal 完全按 imaplib
 // 期望的格式回（见 Python 3.11 Lib/imaplib.py 的 _get_response）。
-// list 的 FETCH 请求头和 FLAGS，不再有 BODYSTRUCTURE；read 用 BODY.PEEK[] + UID STORE。
+// list 的 FETCH 请求头和 BODYSTRUCTURE；read 用 BODY.PEEK[] + UID STORE。
 class FakeImap {
   constructor(messages = defaultMessages(), opts = {}) {
     this.messages = messages;
@@ -215,9 +216,10 @@ class FakeImap {
         const headerLit = Buffer.from(headerText, "utf8");
         reply(`${envelope} BODY[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {${headerLit.length}}`);
         sock.write(headerLit);
-        reply(`)`);
+        const structure = msg.bodystructure ? ` BODYSTRUCTURE ${msg.bodystructure}` : "";
+        reply(`${structure})`);
         reply(`${tag} OK FETCH done`);
-        this.events.push({ type: "fetchHeaders", uid: msg.uid });
+        this.events.push({ type: "fetchHeaders", uid: msg.uid, structure: Boolean(msg.bodystructure) });
         return;
       }
       reply(`${envelope} BODY[] {${lit.length}}`);
@@ -371,6 +373,7 @@ class FakeImap {
               continue;
             }
             const noFlags = multi && Array.isArray(this.opts.noFlagsInBatch) && this.opts.noFlagsInBatch.includes(s);
+            const noStructure = multi && Array.isArray(this.opts.missingStructureSeq) && this.opts.missingStructureSeq.includes(s);
             const isSplit = multi && Array.isArray(this.opts.splitSeq) && this.opts.splitSeq.includes(s);
             const isDouble = multi && Array.isArray(this.opts.doubleLiteralSeq) && this.opts.doubleLiteralSeq.includes(s);
             if (isSplit) {
@@ -386,8 +389,9 @@ class FakeImap {
               type: "headerLiteral", uid: item.uid, length: headerLit.length,
               containsPoison: /^\* [A-Z]+\s/m.test(headerText),
             });
-            reply(`)`);
-            this.events.push({ type: "fetchHeaders", uid: item.uid });
+            const structure = item.bodystructure && !noStructure ? ` BODYSTRUCTURE ${item.bodystructure}` : "";
+            reply(`${structure})`);
+            this.events.push({ type: "fetchHeaders", uid: item.uid, structure: Boolean(item.bodystructure && !noStructure) });
             responsesSent += 1;
             if (isDouble) {
               reply(`${envelope}BODY[HEADER.FIELDS (SUBJECT)] {${headerLit.length}}`);
@@ -1079,29 +1083,68 @@ test("read 附件清单：metadata 文件名/大小/类型，无附件空数组�
   }, messagesWithAttachments());
 });
 
-// ── R12：list 只取头 + FLAGS，不请求 BODYSTRUCTURE、不下载正文 ──────────────
+// ── R12：list 取头 + FLAGS + BODYSTRUCTURE，附件标记优先用精确结构 ──────────
 
-test("list：请求里没有 BODYSTRUCTURE，也没有整封下载；附件标记按 Content-Type 估", async () => {
+test("list：请求带 BODYSTRUCTURE，附件标记取精确值（multipart/alternative 里藏附件也算）", async () => {
+  // 真机样本：Apple Mail 顶层 multipart/alternative，附件在内部；只按 Content-Type 估会漏标。
+  const messages = [
+    {
+      uid: 1,
+      flags: [],
+      bodystructure: '("mixed" ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) ("application" "pdf" ("name" "report.pdf") NIL NIL "base64" 100) "mixed")',
+      raw: [
+        "Subject: Apple Mail 带附件",
+        "From: carol@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 13:00:00 +0800",
+        'Content-Type: multipart/alternative; boundary="ALT"',
+        "",
+        "--ALT",
+        "Content-Type: text/plain",
+        "",
+        "正文带附件。",
+        "--ALT",
+        'Content-Type: application/pdf; name="report.pdf"',
+        'Content-Disposition: attachment; filename="report.pdf"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        "JVBERi0xLjQK",
+        "--ALT--",
+      ].join(CRLF),
+    },
+    {
+      uid: 2,
+      flags: [],
+      bodystructure: PLAIN_STRUCTURE,
+      raw: [
+        "Subject: 无附件",
+        "From: dan@example.com",
+        "To: me@example.com",
+        "Date: Mon, 30 Nov 2026 14:00:00 +0800",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "这封没有附件。",
+      ].join(CRLF),
+    },
+  ];
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     const byUid = Object.fromEntries(out.messages.map((m) => [m.uid, m]));
-    assert.equal(byUid["1"].has_attachments, true, "multipart/mixed → true");
-    assert.equal(byUid["2"].has_attachments, false, "text/plain → false");
+    assert.equal(byUid["1"].has_attachments, true, "BODYSTRUCTURE 里的内嵌附件要算 true");
+    assert.equal(byUid["2"].has_attachments, false, "纯文本 → false");
 
     const fetches = fetchCommands(imap);
-    assert.ok(
-      fetches.some((line) => /^UID FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(line)),
-      `list 应用 UID FETCH 只取 FLAGS + 头：${fetches}`,
-    );
-    assert.equal(fetches.some((line) => /BODYSTRUCTURE/i.test(line)), false, "list 请求里不许有 BODYSTRUCTURE");
+    const batch = fetches.find((line) => /^UID FETCH [\d,]+ \(FLAGS BODY\.PEEK\[HEADER\.FIELDS /i.test(line));
+    assert.ok(batch, `list 应用 UID FETCH 取 FLAGS + 头 + BODYSTRUCTURE：${fetches}`);
+    assert.match(batch, /BODYSTRUCTURE/i, "list 请求里必须有 BODYSTRUCTURE");
     assert.equal(fetches.some((line) => /BODY\.PEEK\[\]|RFC822/.test(line)), false, "list 不许请求整封正文");
     assert.equal(imap.events.filter((e) => e.type === "fetchBody").length, 0, "没有正文 FETCH");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0, "list 不标已读");
-  }, messagesWithAttachments());
+  }, messages);
 });
 
-test("list：结构信息缺失也不回退；单段非文本 true，多段非 mixed false", async () => {
+test("list：BODYSTRUCTURE 解析不出时不下载整封，按 Content-Type 估", async () => {
   const messages = [
     {
       uid: 1,
@@ -1667,6 +1710,17 @@ test("补测：RFC822 头里的 Flags (\\Seen) 不算服务器的真 FLAGS", asy
     const out = await runHelper(helperCopy, config, home, "list");
     assert.equal(out.ok, true, out.message);
     assert.equal(out.messages.find((m) => m.uid === "2").seen, false, "头里的假 FLAGS 不能当已读");
+    assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
+  }, messages);
+});
+
+test("补测：BODYSTRUCTURE 文本里的 FLAGS (\\Seen) 不算服务器的真 FLAGS", async () => {
+  const messages = defaultMessages();
+  messages[1].bodystructure = '("text" "plain" ("FLAGS" "(\\Seen)") NIL NIL "7bit" 10 1)';
+  await withHarness(async ({ config, home, helperCopy, imap }) => {
+    const out = await runHelper(helperCopy, config, home, "list");
+    assert.equal(out.ok, true, out.message);
+    assert.equal(out.messages.find((m) => m.uid === "2").seen, false, "结构文本里的 FLAGS 不能当已读");
     assert.equal(imap.events.filter((e) => e.type === "markRead").length, 0);
   }, messages);
 });

@@ -21,10 +21,10 @@
 --account 可用账号键、provider 或 label；不写就用 default，账号简称有歧义时
 会报错并列出可选账号。所有命令只往 stdout 写一行 JSON；失败也是 JSON
 （ok=false, error=...），退出码 0。密码不会出现在 JSON、stderr 或异常里。
-IMAP 只标记已读（read），不删除、不移动邮件。list 只取头和 FLAGS（按顶层
-Content-Type 估附件标记，不下载完整正文；read 从完整邮件算，才是准的），
-支持 unread_only/folder/limit、since/before（YYYY-MM-DD，转成 IMAP SINCE/BEFORE）；
-read 按真 uid 取完整正文并返回附件清单（文件名/大小/类型，不下载附件内容），send 只发纯文本，收件人
+IMAP 只标记已读（read），不删除、不移动邮件。list 只取头和 FLAGS + BODYSTRUCTURE
+（不下载完整正文；附件标记优先用 BODYSTRUCTURE 的精确值，解析不出再按顶层
+Content-Type 估；read 从完整邮件算，才是准的），支持 unread_only/folder/limit、
+since/before（YYYY-MM-DD，转成 IMAP SINCE/BEFORE）；read 按真 uid 取完整正文并返回附件清单（文件名/大小/类型，不下载附件内容），send 只发纯文本，收件人
 白名单来自各账号 smtp.allow_recipients。
 SMTP 支持 465 SSL，也支持 25/587 明文端口加 "starttls": true；自签证书的
 内网服务器可再加 "tls_insecure": true，弱密钥老服务器可加 "tls_seclevel": 0
@@ -79,9 +79,10 @@ MIN_BUDGET_MS = 200
 LIST_BATCH_SIZE = _env_int("ALLDOT_EMAIL_LIST_BATCH_SIZE", 25, 1)
 
 # list 的批量请求：头字段与 _LIST_FETCH 逐字相同，只在前面加 FLAGS。
-# 仍是 BODY.PEEK，不请求 RFC822/BODYSTRUCTURE，list 全程不标已读、不下载正文。
+# 仍是 BODY.PEEK，不请求 RFC822，list 全程不标已读、不下载正文。
 _LIST_FETCH_BATCH = (
-    "(FLAGS BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)])"
+    "(FLAGS BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)] "
+    "BODYSTRUCTURE)"
 )
 
 # 内层 Deadline 预留给打印 JSON 的时间，不从 I/O 预算里花掉。
@@ -575,19 +576,22 @@ def _attachments(msg):
 _FLAGS_RE = re.compile(rb"FLAGS\s+\(([^)]*)\)", re.IGNORECASE)
 _SEEN_RE = re.compile(rb"(?:^|\s)\\Seen(?:\s|$)", re.IGNORECASE)
 
-# list 只取头和 FLAGS，不再为每封邮件下载完整正文，也不请求 BODYSTRUCTURE。
-# 头字段覆盖 _summary 用到的全部字段；Content-Type/References 给附件判断和
+# list 只取头和 BODYSTRUCTURE，不再为每封邮件下载完整正文。
+# 头字段覆盖 _summary 用到的全部字段；Content-Type/References 给兜底估算和
 # 会话线索留余量，不取 BODY[]。
 _LIST_FETCH = (
-    "(FLAGS BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)])"
+    "(BODY.PEEK[HEADER.FIELDS (Subject From To Date Message-ID In-Reply-To References Content-Type)] "
+    "BODYSTRUCTURE)"
 )
 
 
 def _header_has_attachments(msg):
-    """list 专用近似值：只看已取到的顶层 Content-Type，不解码任何 payload。
+    """BODYSTRUCTURE 解析不出时的兜底近似值：只看顶层 Content-Type。
 
     multipart/mixed 或整封就是一个非文本文件（application/*、image/* 等）算有附件；
     text/* 和其它 multipart/* 算没有。read 从完整邮件算 has_attachments，才是准的。
+    Apple Mail 的 multipart/alternative 里藏附件会被这里漏掉，所以只有解析不出
+    BODYSTRUCTURE 时才用它。
     """
     try:
         ctype = msg.get_content_type().lower()
@@ -606,6 +610,109 @@ def _flags_seen(envelope):
         return False
     match = _FLAGS_RE.search(envelope)
     return bool(match) and _SEEN_RE.search(match.group(1)) is not None
+
+
+def _bodystructure_text(data):
+    """从 FETCH 响应里找出 BODYSTRUCTURE 的字面量；找不到返回 None。"""
+    if not data:
+        return None
+    for item in data:
+        chunk = item[0] if isinstance(item, tuple) and item else item
+        if isinstance(chunk, bytes) and re.search(rb"BODYSTRUCTURE\b", chunk, re.IGNORECASE):
+            return chunk
+    return None
+
+
+def _parse_bodystructure(raw):
+    """把 BODYSTRUCTURE 文本切成嵌套 list；解析失败返回 None。"""
+    text = raw.decode("ascii", "ignore") if isinstance(raw, bytes) else str(raw or "")
+    match = re.search(r"BODYSTRUCTURE\b", text, re.IGNORECASE)
+    if not match:
+        return None
+    text = text[match.end():].strip()
+    tokens = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch in "()":
+            tokens.append(ch)
+            i += 1
+        elif ch == '"':
+            j = i + 1
+            buf = []
+            while j < len(text):
+                if text[j] == "\\" and j + 1 < len(text):
+                    buf.append(text[j + 1])
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(text[j])
+                    j += 1
+            tokens.append("".join(buf))
+            i = j
+        else:
+            j = i
+            while j < len(text) and not text[j].isspace() and text[j] not in '()"':
+                j += 1
+            if j == i:
+                return None
+            tokens.append(text[i:j])
+            i = j
+    pos = 0
+
+    def parse_node():
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        if tokens[pos] != "(":
+            value = tokens[pos]
+            pos += 1
+            return value
+        pos += 1
+        node = []
+        while pos < len(tokens) and tokens[pos] != ")":
+            child = parse_node()
+            if child is None:
+                return None
+            node.append(child)
+        if pos >= len(tokens):
+            return None
+        pos += 1  # 跳过 ')'
+        return node
+
+    result = parse_node()
+    return result if isinstance(result, list) else None
+
+
+def _structure_has_attachment(node):
+    """递归找 BODYSTRUCTURE 里的附件标记；纯文本/普通 multipart 不误判。"""
+    if not isinstance(node, list):
+        return False
+    for item in node:
+        if not isinstance(item, list):
+            continue
+        # Content-Disposition: attachment; 或 filename/name 参数都算有附件。
+        head = str(item[0]).strip().lower() if item else ""
+        if head in ("attachment", "filename", "name"):
+            return True
+        if _structure_has_attachment(item):
+            return True
+    return False
+
+
+def _bodystructure_has_attachments(data):
+    """解析得出返回精确值；解析不出返回 None，交给 Content-Type 兜底估算。"""
+    raw = _bodystructure_text(data)
+    if raw is None:
+        return None
+    structure = _parse_bodystructure(raw)
+    if structure is None:
+        return None
+    return _structure_has_attachment(structure)
 
 
 def _guard_paths(host):
@@ -1361,7 +1468,7 @@ def _summary(msg, uid, folder, seen, has_attachments=None):
         "to": _addresses(msg.get("To")),
         "date": str(msg.get("Date") or ""),
         "seen": seen,
-        # list 传按 Content-Type 估好的值；read 不传，仍从完整 msg 算（准）。
+        # list 传 BODYSTRUCTURE 精确值或 Content-Type 兜底值；read 不传，从完整 msg 算。
         "has_attachments": _has_attachments(msg) if has_attachments is None else bool(has_attachments),
         # Message-ID / In-Reply-To 是原始头（含尖括号），直接 strip，不做地址解码。
         "message_id": _header_text(msg.get("Message-ID")),
@@ -1415,15 +1522,15 @@ def _group_fetch_items(data, requested):
 
 def _flags_state(items):
     """seen / unseen / absent。absent 表示服务器没回 FLAGS 字段，必须补取。
-    只看 BODY[ 之前的前段，避免头字面量里的 FLAGS 被误认。"""
+    只看 BODY[ 或 BODYSTRUCTURE 之前的前段，避免结构文本里的 FLAGS 被误认。"""
     found = False
     for item in items:
         envelope = _envelope_of(item)
         if not isinstance(envelope, bytes):
             continue
         lowered = envelope.lower()
-        cut = lowered.find(b"body[")
-        prefix = envelope[:cut] if cut >= 0 else envelope
+        cuts = [p for p in (lowered.find(b"body["), lowered.find(b"bodystructure")) if p >= 0]
+        prefix = envelope[:min(cuts)] if cuts else envelope
         match = _FLAGS_RE.search(prefix)
         if match is None:
             continue
@@ -1434,7 +1541,7 @@ def _flags_state(items):
 
 
 def _fetch_one_legacy(client, uid, folder, configured_timeout, deadline):
-    """逐封 UID FETCH 只取头；缺字段也不下载整封。失败返回 None（计一次 fetch_failed）。"""
+    """逐封 UID FETCH 只取头 + BODYSTRUCTURE，缺字段也不下载整封。失败返回 None（计一次 fetch_failed）。"""
     try:
         _begin_step(client, configured_timeout, deadline, "取信")
         typ, data = _tracked_fetch(client, uid, _LIST_FETCH, "single", use_uid=True)
@@ -1447,7 +1554,10 @@ def _fetch_one_legacy(client, uid, folder, configured_timeout, deadline):
         if header_item is None:
             return None
         msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
-        attachments = _header_has_attachments(msg)
+        attachments = _bodystructure_has_attachments(data)
+        if attachments is None:
+            # 解析不出也不下载整封：用顶层 Content-Type 兜底估。
+            attachments = _header_has_attachments(msg)
         _begin_step(client, configured_timeout, deadline, "取信")
         seen = _fetch_flags(client, uid)
         uid_text = uid.decode("ascii", "ignore") if isinstance(uid, bytes) else str(uid)
@@ -1483,7 +1593,10 @@ def _resolve_message(client, uid, folder, groups, malformed, configured_timeout,
     else:
         seen = state == "seen"
     msg = email.message_from_bytes(header_item[1], policy=email.policy.default)
-    return _summary(msg, uid_text, folder, seen, has_attachments=_header_has_attachments(msg))
+    attachments = _bodystructure_has_attachments(items)
+    if attachments is None:
+        attachments = _header_has_attachments(msg)
+    return _summary(msg, uid_text, folder, seen, has_attachments=attachments)
 
 
 def _fetch_batch(client, seqs, configured_timeout, deadline, retry_ctx=None):
