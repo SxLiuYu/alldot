@@ -281,7 +281,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   // 账本是致命错误：失败时不碰邮箱，直接走失败输出。
   if (!ledgerFailed && !args.noMail) {
     try {
-      mail = buildMail({
+      mail = await buildMail({
         args: { days: args.days, since: "", before: "", accounts: [], limit: args.mailLimit, bodyTop: args.mailBodyTop },
         now,
       });

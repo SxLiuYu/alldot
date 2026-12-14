@@ -9,7 +9,7 @@
  * 2. 崩溃恢复（决策包必修项）：buildResumePrompt 从账本 artifacts 回补真实内容/
  *    文件路径（不再是「步骤 N: 摘要」占位）+ kill -9 验收：硬杀工人进程 →
  *    重派续跑 → done 且产物内容完整。
- * 3. settle 守门保留：引擎自带完成判定只作辅助信号——零动手照样 no_steps 打回、
+ * 3. settle 守门保留：引擎自带完成判定只作辅助信号——明说要交文件却零动手照样 no_steps 打回、
  *    checkContract 交付物没交齐不得判 done。
  *
  * 全程 fixture/假引擎，不打真模型、不起真 ZCode、不发飞书。
@@ -135,7 +135,7 @@ interface World {
 
 async function makeWorld(
   label: string,
-  opts: { overrides?: Partial<ZCodeWorkerDeps>; declared?: unknown; state?: "running" | "queued" } = {},
+  opts: { overrides?: Partial<ZCodeWorkerDeps>; declared?: unknown; state?: "running" | "queued"; intent?: string } = {},
 ): Promise<World> {
   const dir = mkdtempSync(join(tmpdir(), `zcode-ledger-${label}-`));
   const workspace = join(dir, "workspace");
@@ -147,7 +147,7 @@ async function makeWorld(
   const builtinConfig = join(dir, "zcode-builtin.json");
   writeFileSync(builtinConfig, '{"stub":true}\n', "utf8");
   const task = createTask(db, {
-    intent: "测试任务：在工作区写 hello",
+    intent: opts.intent ?? "测试任务：在工作区写 hello",
     // 声明里可带 contract 等额外字段；workspace/scope 由本函数补齐真实值。
     declared: { workspace, scope: ["."], ...(opts.declared ?? {}) },
     source: "test",
@@ -862,8 +862,8 @@ test("kill -9 验收（走派发器真路径）：硬杀工人进程 → 重派�
 
 // ── 3. settle 守门保留：引擎自带完成判定只作辅助信号 ───────────────────────────
 
-test("settle 守门保留：引擎自称完成但零动手 → no_steps 打回，不当 done", async () => {
-  const world = await makeWorld("zero-action");
+test("settle 守门保留：明说要交文件、引擎自称完成但零动手 → no_steps 打回，不当 done", async () => {
+  const world = await makeWorld("zero-action", { intent: "测试任务：在工作区写 hello.txt" });
   try {
     const engine = join(world.dir, "idle-engine.mjs");
     writeFileSync(

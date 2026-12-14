@@ -9,8 +9,10 @@
  *    只读探测失败（side_effect=safe，如 files/list 列了工作区外的目录）不算致命，
  *    但写进 state_reason 留痕（2026-11-26：产物写出来了却因探测失败被判 failed）。
  * 4. 所有写类步骤都 succeeded/skipped 且至少一步 → done；
- * 5. 一步都没做 → failed（`no_steps`）。零步骤当成功是错的：工人会话「什么都没干」
- *    却把任务标成完成，会让上游以为事情做完了。宁可标失败让人看。
+ * 5. 一步都没做 → 按意图和契约分流：明说要产出文件，或契约在当前里程碑范围内
+ *    声明了交付物（file/check 等），仍 failed（`no_steps`）；两者都没要求的回复型任务
+ *    （如「这几条口径记下了」）工人直接给结论算 done。
+ *    零步骤当成功是错的，这句话只对当前段有交付要求的活成立。
  * 6. 有任务契约时，交付物没交齐或硬约束没满足 → paused（2026-11-27 加）。
  *    前四条只看步骤，不看「答应的东西有没有交」；真机实测读到 20 步就收工、文件一个字没写，
  *    照样判 done。判定交给 src/plan/contract.ts 的 checkContract，这里只负责拦下。
@@ -28,7 +30,10 @@ import {
   type StepStatus,
   type TaskState,
 } from "../ledger/index.ts";
-import { checkContract } from "../plan/contract.ts";
+import { checkContract, parseContract } from "../plan/contract.ts";
+// local-worker 从本文件 re-export REPEAT_LIMIT，这里反过来复用它的意图判定；
+// 两边引用的都是函数声明，ESM 环里调用时已初始化。
+import { intentExpectsDeliverable } from "./local-worker.ts";
 
 export type SettleOutcome = "done" | "failed" | "paused" | "left";
 
@@ -143,7 +148,7 @@ function findSpinRepeat(db: LedgerDb, taskId: string): { count: number; tool: st
  * 2026-11-26：实测任务 task_c40c… 的 ok.txt 已经写出来，却因为工人顺手 list 了
  * 工作区外的 D:/tmp 被拒一步，整个任务判 failed——产物和状态对不上。
  * 口径：safe 失败不算数，但写类失败（replayable/unknown）仍一票否决；
- * 一个 succeeded 都没有时照样 failed（no_steps）。
+ * 零步骤按第 5 条分流：意图或契约有交付要求的 failed（no_steps），回复型照常收口 done。
  *
  * 2026-11-27 再补一类：**事前拒绝**。写类动作在真正落盘之前就被手拦下的，
  * 账上记的是写类失败（手按动作类型定 side_effect），可磁盘一个字节都没变。
@@ -270,6 +275,16 @@ function declaredWorkspaceOf(task: { declared_json: string }): string {
     }
   } catch { /* 读不出来就空 */ }
   return "";
+}
+
+/** 与 checkContract 同口径：当前里程碑 seq；没有里程碑或查不到就当全部交付物都在范围内。 */
+function currentMilestoneSeqOf(db: LedgerDb, task: { milestone_id: string | null }): number {
+  if (task.milestone_id == null) return Infinity;
+  try {
+    const row = db.prepare("SELECT seq FROM milestones WHERE id = ?").get(task.milestone_id) as { seq?: number } | undefined;
+    if (row?.seq != null) return row.seq;
+  } catch { /* 查不到就按全部在范围内 */ }
+  return Infinity;
 }
 
 /** 一句「像不像纯问答」：问句收尾或典型疑问词开头。
@@ -405,33 +420,45 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
   }
 
   if (stepCount === 0) {
-    // B17：no_steps 分支拿不到 opts.errorReason（settle.ts 上面的 early return 之后它必为
-    // undefined，见施工单 2.2 第 1 条），用任务自己的 intent 与 declared workspace 拼原因。
-    const ws = declaredWorkspaceOf(task);
-    // 把「为什么一步都没做、下一步怎么办」写进 reason，别只留一个 no_steps 码。
-    const advice = looksLikePureQuestion(task.intent)
-      ? "这句像纯问答，不动手是正常形态；如果其实要它动手，把要做的事和产物说具体些再派一次"
-      : ws !== ""
-        ? "声明了工作区却一步都没落账：多半是模型没调工具就收工，重派一次或把任务拆小一点"
-        : "没声明工作区，要落盘的活做不了：先在设置里填工作区，或把任务改成不需要落盘的问答";
-    const reason =
-      `${clipText(task.intent, 80)}：一步都没做（no_steps${ws !== "" ? `，声明的 workspace ${ws}` : ""}）。${advice}`;
-    const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
-    return {
-      taskId,
-      outcome: after === null ? "left" : "failed",
-      state: after?.state ?? task.state,
-      reason: after?.state_reason ?? reason,
-      counts,
-      stepCount,
-    };
+    // 明说要产出文件，或契约在当前里程碑范围内声明了交付物，零步骤就是没交东西，照旧 failed。
+    // 意图文字不提文件不代表不用交：交付要求也可能写在 declared_json.contract 里。
+    // 与 checkContract 一致，只算 milestone_seq <= 当前里程碑的交付物；未来段不算本段未交。
+    // parseContract 对坏 declared_json 返回 null，按没有契约处理，不因此判失败。
+    const contract = parseContract(task);
+    const milestoneSeq = currentMilestoneSeqOf(db, task);
+    const declaredDeliverables = (contract?.deliverables ?? []).filter(
+      (d) => d.milestone_seq === undefined || d.milestone_seq <= milestoneSeq,
+    ).length;
+    if (intentExpectsDeliverable(task.intent) || declaredDeliverables > 0) {
+      // B17：no_steps 分支拿不到 opts.errorReason（settle.ts 上面的 early return 之后它必为
+      // undefined，见施工单 2.2 第 1 条），用任务自己的 intent 与 declared workspace 拼原因。
+      const ws = declaredWorkspaceOf(task);
+      // 把「为什么一步都没做、下一步怎么办」写进 reason，别只留一个 no_steps 码。
+      const advice = looksLikePureQuestion(task.intent)
+        ? "这句像纯问答，不动手是正常形态；如果其实要它动手，把要做的事和产物说具体些再派一次"
+        : ws !== ""
+          ? "声明了工作区却一步都没落账：多半是模型没调工具就收工，重派一次或把任务拆小一点"
+          : "没声明工作区，要落盘的活做不了：先在设置里填工作区，或把任务改成不需要落盘的问答";
+      const reason =
+        `${clipText(task.intent, 80)}：一步都没做（no_steps${ws !== "" ? `，声明的 workspace ${ws}` : ""}）。${advice}`;
+      const after = setTaskState(db, taskId, "failed", { reason, blocked_on: null, expect: ["running"] });
+      return {
+        taskId,
+        outcome: after === null ? "left" : "failed",
+        state: after?.state ?? task.state,
+        reason: after?.state_reason ?? reason,
+        counts,
+        stepCount,
+      };
+    }
   }
 
   // 一步都没成功就别判完成（2026-11-27 加）。被闸门拒、需要人点、参数被手驳回——
   // 这些都记在 skipped / failed 上，凑不出一个 succeeded。原来这种任务会走到最后的 done，
   // 理由是「写类步骤都成功或跳过」，可它什么也没做出来。
   // 「崩溃恢复跳过重做」那类 skipped 不算：活上一轮已经干成了，只是这一轮没重做。
-  if (counts.succeeded === 0 && countReplaySkips(db, taskId) === 0) {
+  // 零步骤的回复型任务已在上面放行；这里只管「有过步骤却一步没成」。
+  if (stepCount > 0 && counts.succeeded === 0 && countReplaySkips(db, taskId) === 0) {
     // B17：原因带任务意图与第一条被拒/失败步的原文，计数放尾部，不保留模板头。
     const firstBlock = listSteps(db, taskId).find(
       (s) => (s.status === "skipped" || s.status === "failed") && (s.error ?? "").trim() !== "",
@@ -526,8 +553,10 @@ export function settleTask(db: LedgerDb, taskId: string, opts: SettleOptions = {
 
   const benignNote = fatal.benign > 0 ? `；另有 ${fatal.benign} 步只读探测失败（不改东西，不影响产物）` : "";
   const reason =
-    `写类步骤都成功或跳过（共 ${counts.succeeded + counts.skipped} 步，` +
-    `succeeded=${counts.succeeded}，skipped=${counts.skipped}）${benignNote}`;
+    stepCount === 0
+      ? `${clipText(task.intent, 80)}：工人没调工具就给了结论（零步骤，没有本段交付要求）`
+      : `写类步骤都成功或跳过（共 ${counts.succeeded + counts.skipped} 步，` +
+        `succeeded=${counts.succeeded}，skipped=${counts.skipped}）${benignNote}`;
   const after = setTaskState(db, taskId, "done", { reason, blocked_on: null, expect: ["running"] });
   return {
     taskId,

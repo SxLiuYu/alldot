@@ -5,7 +5,8 @@
  * 数据来源只有 build/tools/email.py（list / read --peek / accounts）；本工具
  * 不连接邮箱本身，不发送邮件，也不会把邮件标已读。默认窗口是完整自然日
  * （--days 1 即昨天 00:00 → 今天 00:00，和 daily-report --complete-days 同口径），
- * 本地日期算好再转成 YYYY-MM-DD 传给 helper。
+ * 本地日期算好再转成 YYYY-MM-DD 传给 helper。多邮箱按 IMAP host 分组：同 host 串行、
+ * 不同 host 并行且最多 4 组，避免撞 email.py 的同 host 8 秒文件锁。
  *
  * 用法：node build/tools/mail-digest.mjs [--days N] [--since YYYY-MM-DD]
  *   [--before YYYY-MM-DD] [--account 键/provider/label]... [--limit N]
@@ -15,7 +16,7 @@
  * ~/.allbot/dot/reports/mail-<窗口最后一天>.md 和 mail-latest.md。
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync as realMkdirSync, writeFileSync as realWriteFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,6 +24,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), "email.py");
 const SNIPPET_CHARS = 300;
+/** 单个邮箱的等待上限：实测四邮箱全成功要 56 秒，60 秒只剩 4 秒余量。 */
+const MAIL_TIMEOUT_MS = 120_000;
+const MAX_HELPER_STDOUT = 8 * 1024 * 1024;
+/** 跨 host 的 helper 并发上限；同 host 永远串行，拿不到 host 时整体串行。 */
+const MAX_HOST_WORKERS = 4;
 
 class ArgError extends Error {}
 
@@ -120,12 +126,93 @@ function callPrefix(args, action) {
   return `邮箱「${account || "默认账号"}」${DIGEST_ACTION_LABELS[action] || action}`;
 }
 
-/** 默认实现：spawnSync 调 Python helper，只取 stdout 最后一条 JSON 行。 */
-export function defaultRunEmail(args, deps = {}) {
+/** 空值/老 helper 都没有 host：宁可整体串行，也不并发撞 email.py 的同 host 文件锁。 */
+function hostKey(value) {
+  return String(value ?? "").trim().toLowerCase();
+}
+
+/** 按 host 分组，组内保留原始下标；任一 host 为空就合成一组并标记 allSerial。 */
+function groupByHost(items, hostOf) {
+  const hosts = items.map((item, index) => hostKey(hostOf(item, index)));
+  if (hosts.some((host) => host === "")) {
+    return { groups: [items.map((item, index) => ({ item, index }))], allSerial: true };
+  }
+  const groups = [];
+  const byHost = new Map();
+  for (let index = 0; index < items.length; index += 1) {
+    const host = hosts[index];
+    if (!byHost.has(host)) {
+      byHost.set(host, []);
+      groups.push(byHost.get(host));
+    }
+    byHost.get(host).push({ item: items[index], index });
+  }
+  return { groups, allSerial: false };
+}
+
+/** 有界并发跑各 host 的队列；worker 自己负责组内串行。 */
+async function runHostGroups(groups, limit, worker) {
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, groups.length) }, async () => {
+    while (next < groups.length) {
+      const index = next++;
+      await worker(groups[index]);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/** 异步跑 helper：多个邮箱能同时等，慢邮箱不占其他邮箱的墙钟时间。 */
+function spawnAsync(python, argv, options) {
+  return new Promise((resolve) => {
+    const child = spawn(python, argv, { windowsHide: true });
+    // spawn 的 encoding 选项不作用于流：显式 setEncoding，避免多字节字符跨块被切断。
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", () => {}); // 排空，别让日志堵满管道
+    let stdout = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, options.timeout);
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk;
+      if (Buffer.byteLength(stdout) > MAX_HELPER_STDOUT) child.kill();
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ error, status: null, stdout });
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        resolve({
+          error: Object.assign(new Error("spawn ETIMEDOUT"), { code: "ETIMEDOUT" }),
+          status: null,
+          signal: "SIGTERM",
+          stdout,
+        });
+      } else if (Buffer.byteLength(stdout) > MAX_HELPER_STDOUT) {
+        resolve({
+          error: Object.assign(new Error("spawn ENOBUFS"), { code: "ENOBUFS" }),
+          status: null,
+          stdout,
+        });
+      } else {
+        resolve({ status, signal, stdout });
+      }
+    });
+  });
+}
+
+/** 默认实现：异步调 Python helper，只取 stdout 最后一条 JSON 行。
+ *  deps.spawnSync 可注入假 spawn（返回对象或 Promise 都行），测试不启动 Python。 */
+export async function defaultRunEmail(args, deps = {}) {
   const python = deps.pythonPath || process.env.DOT_PYTHON || "python";
   const helper = deps.helperPath || HELPER;
-  const spawnFn = deps.spawnSync || spawnSync;
-  const timeoutMs = deps.timeoutMs ?? 60_000;
+  const spawnFn = deps.spawnSync || spawnAsync;
+  const timeoutMs = deps.timeoutMs ?? MAIL_TIMEOUT_MS;
   const action = deps.action || "";
   const who = () => callPrefix(args, action);
   const argv = ["-I", helper];
@@ -133,17 +220,16 @@ export function defaultRunEmail(args, deps = {}) {
   argv.push(...args);
   let result;
   try {
-    result = spawnFn(python, argv, {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    result = await spawnFn(python, argv, { encoding: "utf8", windowsHide: true, timeout: timeoutMs });
   } catch {
     return { ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` };
   }
   if (result?.error?.code === "ETIMEDOUT") {
     return { ok: false, error: "timeout", message: `${who()}：helper 超过 ${timeoutMs} 毫秒没结束，已中止` };
+  }
+  if (result?.error?.code === "ENOBUFS") {
+    const limitMb = Math.floor(MAX_HELPER_STDOUT / (1024 * 1024));
+    return { ok: false, error: "output_too_large", message: `${who()}：helper 输出超过 ${limitMb} MB，已中止` };
   }
   if (result.error) {
     return { ok: false, error: "spawn_failed", message: `${who()}：helper 没启动起来` };
@@ -168,9 +254,9 @@ export function defaultRunEmail(args, deps = {}) {
 }
 
 /** helper 异常/ok:false 都转成结构化错误，不往外抛栈。 */
-function safeCall(runEmail, args, deps) {
+async function safeCall(runEmail, args, deps) {
   try {
-    const out = runEmail(args, deps);
+    const out = await runEmail(args, deps);
     if (out && typeof out === "object" && out.ok === true) return out;
     return {
       ok: false,
@@ -178,18 +264,18 @@ function safeCall(runEmail, args, deps) {
       message: out?.message || "邮箱 helper 没回有效结果",
     };
   } catch {
-    return { ok: false, error: "spawn_failed", message: "邮箱 helper 调用失败" };
+    return { ok: false, error: "spawn_failed", message: `${callPrefix(args, deps?.action || "")}：邮箱 helper 调用失败` };
   }
 }
 
 const DIGEST_RETRYABLE = new Set(["timeout", "imap_timeout", "imap_connect_failed", "imap_io_error", "imap_busy"]);
 
 /** 日报自己的单层重试：只给 list/read，且最多一次，不额外等待。 */
-function safeCallOnce(runEmail, args, deps) {
-  const first = safeCall(runEmail, args, deps);
+async function safeCallOnce(runEmail, args, deps) {
+  const first = await safeCall(runEmail, args, deps);
   if (first.ok === true) return first;
   if (!DIGEST_RETRYABLE.has(String(first.error))) return first;
-  return safeCall(runEmail, args, deps);
+  return await safeCall(runEmail, args, deps);
 }
 
 function errorInfo(out) {
@@ -234,9 +320,9 @@ function emptyData(args, window, error) {
 /**
  * 汇总核心。runEmail(args) 可注入（测试用假 helper，不联网）；返回单个 data 对象。
  */
-export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunEmail } = {}) {
+export async function buildMailDigest({ args, now = new Date(), runEmail = defaultRunEmail } = {}) {
   const window = computeWindow({ ...args, now });
-  const accountsOut = safeCall(runEmail, ["accounts"], { action: "accounts" });
+  const accountsOut = await safeCall(runEmail, ["accounts"], { action: "accounts" });
   if (accountsOut.ok !== true) {
     const info = errorInfo(accountsOut);
     return emptyData(args, window, `未配置邮箱账号：读取账号列表失败（${errorText(info)}）`);
@@ -250,12 +336,10 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
     ? [...new Set(args.accounts.map((token) => normalize(token)))].map((token) => ({ token, meta: findMeta(token, metas) }))
     : metas.map((meta) => ({ token: meta.id, meta }));
 
-  const accounts = [];
-  const messages = [];
-  const failures = [];
-
-  for (const { token, meta } of targets) {
-    const out = safeCallOnce(runEmail, [
+  // 同 host 的账号必须串行：email.py 用 8 秒文件锁防同 host 并发；不同 host 才并行，
+  // 且最多 MAX_HOST_WORKERS 组同时在跑。任一账号拿不到 host 就整体串行。
+  const listOne = async ({ token, meta }) => {
+    const out = await safeCallOnce(runEmail, [
       "--account", token,
       "list",
       "--since", window.since,
@@ -267,9 +351,11 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
     const address = String(out.account_address || meta?.address || "");
     if (out.ok !== true) {
       const info = errorInfo(out);
-      accounts.push({ id, label, address, status: "error", error: info, total: 0, unread: 0, attachments: 0, messages: [] });
-      failures.push({ id, label, address, ...info });
-      continue;
+      return {
+        account: { id, label, address, status: "error", error: info, total: 0, unread: 0, attachments: 0, messages: [] },
+        failure: { id, label, address, ...info },
+        accountMessages: [],
+      };
     }
 
     // 账号内按 Message-ID 去重；没有 Message-ID 退回 folder + uid。跨账号不去重。
@@ -294,25 +380,49 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
         message_id: messageId,
       };
       accountMessages.push(message);
-      messages.push(message);
     }
-    accounts.push({
-      id,
-      label,
-      address,
-      status: "ok",
-      error: null,
-      total: accountMessages.length,
-      unread: accountMessages.filter((m) => !m.seen).length,
-      attachments: accountMessages.filter((m) => m.has_attachments).length,
-      messages: accountMessages,
-    });
+    return {
+      account: {
+        id,
+        label,
+        address,
+        status: "ok",
+        error: null,
+        total: accountMessages.length,
+        unread: accountMessages.filter((m) => !m.seen).length,
+        attachments: accountMessages.filter((m) => m.has_attachments).length,
+        messages: accountMessages,
+      },
+      failure: null,
+      accountMessages,
+    };
+  };
+  const listGroups = groupByHost(targets, ({ meta }) => meta?.imap_host);
+  const perAccount = new Array(targets.length);
+  await runHostGroups(listGroups.groups, listGroups.allSerial ? 1 : MAX_HOST_WORKERS, async (group) => {
+    for (const { item, index } of group) perAccount[index] = await listOne(item);
+  });
+
+  const accounts = [];
+  const messages = [];
+  const failures = [];
+  for (const item of perAccount) {
+    accounts.push(item.account);
+    if (item.failure !== null) failures.push(item.failure);
+    for (const message of item.accountMessages) messages.push(message);
   }
 
   const okAccounts = accounts.filter((a) => a.status === "ok");
+  const hostById = new Map();
+  for (let i = 0; i < targets.length; i += 1) {
+    hostById.set(String(perAccount[i].account.id), hostKey(targets[i].meta?.imap_host));
+  }
   const unreadSorted = messages.filter((m) => !m.seen).sort((a, b) => dateValue(b) - dateValue(a));
-  for (const message of unreadSorted.slice(0, args.bodyTop)) {
-    const out = safeCallOnce(runEmail, [
+  // 摘要读取按同一 host 分口径：同 host 串行、不同 host 并行，最多 MAX_HOST_WORKERS 组。
+  const readItems = unreadSorted.slice(0, args.bodyTop);
+  const readGroups = groupByHost(readItems, (message) => hostById.get(message.account));
+  const readOne = async (message) => {
+    const out = await safeCallOnce(runEmail, [
       "--account", message.account,
       "read",
       "--uid", String(message.uid),
@@ -321,10 +431,13 @@ export function buildMailDigest({ args, now = new Date(), runEmail = defaultRunE
     ], { action: "read" });
     if (out.ok !== true) {
       message.snippet_error = errorText(errorInfo(out));
-      continue;
+      return;
     }
     message.snippet = String(out.body ?? "").slice(0, SNIPPET_CHARS);
-  }
+  };
+  await runHostGroups(readGroups.groups, readGroups.allSerial ? 1 : MAX_HOST_WORKERS, async (group) => {
+    for (const { item } of group) await readOne(item);
+  });
 
   const data = {
     ok: okAccounts.length > 0,
@@ -431,7 +544,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return { exitCode: 2, data: null, markdown: "" };
   }
 
-  const data = buildMailDigest({ args, now, runEmail });
+  const data = await buildMailDigest({ args, now, runEmail });
   const markdown = renderMarkdown(data);
   const errors = [];
   if (!data.ok) errors.push(data.error);

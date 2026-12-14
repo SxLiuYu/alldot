@@ -15,6 +15,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 
 import type { LedgerDb } from "../ledger/index.ts";
 import { listTodoItems, upsertTodoItem, type TodoItemRow } from "../ledger/index.ts";
@@ -34,6 +35,32 @@ export const TODO_SOURCE_LABELS = {
 export type TodoSourceName = keyof typeof TODO_SOURCE_LABELS;
 export type TodoSourceStatus = "ok" | "not_configured" | "failed" | "timeout" | "unparsed" | "partial";
 
+/** 用户自定义口径：忽略某个来源里名称包含指定字串的会话。 */
+export interface TodoIgnoreConversationRule {
+  source: TodoSourceName;
+  nameContains: string;
+}
+/** 用户自定义口径：一组主题关键词（包含匹配，大小写不敏感）。 */
+export interface TodoTopicRule {
+  keywords: readonly string[];
+}
+/**
+ * 用户自定义口径文件（JSON）的形状。所有字段都可省；字段或条目格式不对就跳过那一条，
+ * 整个文件读不出来/解析不出来就当没有规则，收集照常跑。
+ */
+export interface TodoRules {
+  version?: number;
+  ignoreConversations?: readonly TodoIgnoreConversationRule[];
+  explicitOnlyTopics?: readonly TodoTopicRule[];
+  alwaysRemindTopics?: readonly TodoTopicRule[];
+}
+
+interface NormalizedTodoRules {
+  ignoreConversations: TodoIgnoreConversationRule[];
+  explicitOnlyTopics: TodoTopicRule[];
+  alwaysRemindTopics: TodoTopicRule[];
+}
+
 /** 各来源的默认超时（毫秒，并行跑，最坏约 30s，远小于直答 150s 预算）。 */
 export const TODO_SOURCE_TIMEOUTS: Readonly<Record<TodoSourceName, number>> = Object.freeze({
   email: 20_000,
@@ -41,6 +68,9 @@ export const TODO_SOURCE_TIMEOUTS: Readonly<Record<TodoSourceName, number>> = Ob
   feishu: 15_000,
   wechat: 30_000,
 });
+
+/** 规则文件大小上限：默认读取器读前先看大小，超过就不读，避免请求路径同步读大文件。 */
+export const TODO_RULES_MAX_BYTES = 1024 * 1024;
 
 const SOURCE_ORDER: readonly TodoSourceName[] = ["email", "wechat", "wecom", "feishu"];
 
@@ -87,6 +117,13 @@ function hasPolite(text: string): boolean {
   return POLITE_RE.test(text) || containsStandaloneOk(text);
 }
 const CHAT_RE = /(哈哈|在吗|吃饭|下班|早上好|晚安)/;
+/** 只用于判断「整行是不是客套回执」：去掉这些词和标点后还有字就不算纯回执。 */
+const POLITE_STRIP_RE = /(?:收到|谢谢|感谢|辛苦了|好的|OK|ok)/g;
+
+function isPoliteReceiptOnly(text: string): boolean {
+  if (!hasPolite(text)) return false;
+  return text.replace(POLITE_STRIP_RE, "").replace(/[\s\p{P}\p{S}]/gu, "") === "";
+}
 
 /** 一条来源原始行（各来源取数器先映射成这个形状）。 */
 export interface TodoRawRow {
@@ -95,6 +132,8 @@ export interface TodoRawRow {
   sourceRef: string;
   /** 线程键：企微/飞书 = 会话 id；微信 = 会话名；邮箱 = 归一化主题。 */
   threadKey: string;
+  /** 会话显示名（邮箱填文件夹名）；用户的忽略会话规则按它做包含匹配。 */
+  conversationName?: string;
   text: string;
   sender: string;
   /** ISO 时间；认不出就空串。 */
@@ -154,6 +193,125 @@ function requestSignals(text: string): { addressee: string; action: string; due:
   const due = firstMatch(DUE_RE, text) ?? firstMatch(DELIVERABLE_RE, text);
   if (addressee === null || action === null || due === null) return null;
   return { addressee, action, due };
+}
+
+// ── 用户自定义口径（读取/归一化/应用） ───────────────────────────────────────
+
+function emptyRules(): NormalizedTodoRules {
+  return { ignoreConversations: [], explicitOnlyTopics: [], alwaysRemindTopics: [] };
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 关键词可写字符串或字符串数组；空串丢掉，统一转小写供 includes 用。 */
+function normalizedKeywords(value: unknown): string[] {
+  const raw = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const keyword = item.trim().toLowerCase();
+    if (keyword !== "") out.push(keyword);
+  }
+  return out;
+}
+
+/** 规则文件坏成什么样都不抛：只收下能认出的条目，其余当没有。 */
+export function normalizeTodoRules(value: unknown): NormalizedTodoRules {
+  if (!isPlainJsonObject(value)) return emptyRules();
+  const out = emptyRules();
+  if (Array.isArray(value["ignoreConversations"])) {
+    for (const item of value["ignoreConversations"]) {
+      if (!isPlainJsonObject(item)) continue;
+      const source = item["source"];
+      const nameContains = item["nameContains"];
+      if (typeof source !== "string" || !Object.hasOwn(TODO_SOURCE_LABELS, source)) continue;
+      if (typeof nameContains !== "string" || nameContains.trim() === "") continue;
+      out.ignoreConversations.push({
+        source: source as TodoSourceName,
+        nameContains: nameContains.trim().toLowerCase(),
+      });
+    }
+  }
+  for (const key of ["explicitOnlyTopics", "alwaysRemindTopics"] as const) {
+    const raw = value[key];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (!isPlainJsonObject(item)) continue;
+      const keywords = normalizedKeywords(item["keywords"]);
+      if (keywords.length > 0) out[key].push({ keywords });
+    }
+  }
+  return out;
+}
+
+/**
+ * 文件不存在、为空、JSON 坏掉、太大都回空规则；收集器照常跑。
+ * 读不出/解析不出时打一条警告，警告只带路径，不带文件内容。
+ */
+function resolveTodoRules(deps: PersonalTodoDeps): NormalizedTodoRules {
+  const path = deps.rulesPath;
+  try {
+    if (deps.rules !== undefined) return normalizeTodoRules(deps.rules);
+    if (path === undefined || path === "") return emptyRules();
+    let text: string;
+    if (deps.readRulesFile !== undefined) {
+      text = deps.readRulesFile(path);
+    } else {
+      try {
+        if (statSync(path).size > TODO_RULES_MAX_BYTES) {
+          (deps.ruleWarning ?? console.warn)(`待办规则文件超过 1 MB，未读取，按没有规则处理（${path}）`);
+          return emptyRules();
+        }
+      } catch {
+        // stat 失败交给下面的 readFileSync 统一报一次，避免重复警告。
+      }
+      text = readFileSync(path, "utf8");
+    }
+    // 编辑器的 UTF-8 BOM 不是 JSON 的一部分，先剥掉再解析。
+    const cleaned = text.replace(/^\uFEFF/, "");
+    if (cleaned.trim() === "") return emptyRules();
+    const parsed: unknown = JSON.parse(cleaned);
+    return normalizeTodoRules(parsed);
+  } catch {
+    (deps.ruleWarning ?? console.warn)(`待办规则文件读不出或格式不对，按没有规则处理（${path ?? ""}）`);
+    return emptyRules();
+  }
+}
+
+function matchesTopic(text: string, keywords: readonly string[]): boolean {
+  if (keywords.length === 0) return false;
+  const lower = text.toLowerCase();
+  return keywords.some((keyword) => lower.includes(keyword));
+}
+
+function isIgnoredConversation(row: TodoRawRow, rules: NormalizedTodoRules): boolean {
+  const name = (row.conversationName ?? "").toLowerCase();
+  if (name === "") return false;
+  return rules.ignoreConversations.some(
+    (rule) => rule.source === row.source && name.includes(rule.nameContains),
+  );
+}
+
+/** 「总是提醒」只放宽请求信号；完成词/闲聊词不再误伤，纯客套回执与纯提问仍排除。 */
+function canRuleRemind(text: string): boolean {
+  return !isPoliteReceiptOnly(text) && !isQuestionOnly(text);
+}
+
+/** 规则命中的条目仍走同一套去重/判完成/落库，只是 matched 的三个展示位写明来源是规则。 */
+function ruleReminderCandidate(row: TodoRawRow, text: string): TodoCandidate {
+  return {
+    ...row,
+    text,
+    title: text.slice(0, 60),
+    snippet: text.slice(0, 120),
+    matched: { addressee: "规则", action: "总是提醒", due: "主题命中" },
+    dedupeKey: dedupeKeyOf(text),
+    mergedRefs: [row.sourceRef],
+    latestOccurredAt: row.occurredAt,
+    status: "open",
+  };
 }
 
 /** 能不能进完成证据池。K8-2：算候选的客套混句不能自证完成。 */
@@ -614,7 +772,10 @@ function fmtWhen(iso: string): string {
 
 function itemLine(n: number, item: TodoCandidate): string {
   const where = `${TODO_SOURCE_LABELS[item.source]} ${fmtWhen(item.occurredAt)}`;
-  const why = `判定：指向我「${item.matched.addressee}」+ 动作「${item.matched.action}」+ 时限/交付物「${item.matched.due}」`;
+  const isRuleReminder = item.matched.addressee === "规则" && item.matched.action === "总是提醒";
+  const why = isRuleReminder
+    ? "判定：规则主题命中（总是提醒）"
+    : `判定：指向我「${item.matched.addressee}」+ 动作「${item.matched.action}」+ 时限/交付物「${item.matched.due}」`;
   // 出处太多会把一行撑爆（PERF-1）：最多列 6 个、单条限长，其余用「等 N 处」交代。
   const refsShown = item.mergedRefs.slice(0, 6).map((r) => clip(r, TODO_REF_MAX_CHARS));
   const more = item.mergedRefs.length > refsShown.length ? `等 ${item.mergedRefs.length} 处` : "";
@@ -834,6 +995,14 @@ export interface PersonalTodoDeps {
   wechat?: () => Promise<SourceFetch<WechatLikeRow>>;
   wecom?: () => Promise<SourceFetch<WecomLikeRow>>;
   feishu?: () => Promise<SourceFetch<FeishuLikeRow>>;
+  /** 用户口径规则直接注入（测试用）；传 null 表示显式不启用。不传时按 rulesPath 读文件。 */
+  rules?: TodoRules | null;
+  /** 规则文件路径；生产接 ~/.allbot/dot/todo-rules.json。不传就不读文件。 */
+  rulesPath?: string;
+  /** 注入读文件（测试模拟缺文件/坏文件）；默认 readFileSync。 */
+  readRulesFile?: (path: string) => string;
+  /** 规则文件读不出/格式不对时的警告回调；默认 console.warn。只传路径，不传文件内容。 */
+  ruleWarning?: (message: string) => void;
 }
 
 function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[] {
@@ -848,6 +1017,7 @@ function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[
         source,
         sourceRef: `email:${r.accountLabel ?? ""}/${r.folder ?? "INBOX"}/uid:${String(r.uid ?? "")}`,
         threadKey: `email:${emailThreadSubject(subject)}`,
+        conversationName: String(r.folder ?? "INBOX"),
         text: subject,
         sender: from[0] ?? "",
         occurredAt: dateToIso(r.date ?? ""),
@@ -861,6 +1031,7 @@ function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[
         source,
         sourceRef: `wecom:${r.conversationId}/${String(r.messageId)}`,
         threadKey: `wecom:${r.conversationId}`,
+        conversationName: String(r.conversationName ?? ""),
         text: String(r.text ?? ""),
         sender: String(r.sender ?? ""),
         occurredAt: Number.isFinite(r.sendTime) ? new Date(r.sendTime * 1000).toISOString() : "",
@@ -873,6 +1044,7 @@ function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[
         source,
         sourceRef: `feishu:${r.chatId}/${String(r.messageId)}`,
         threadKey: `feishu:${r.chatId}`,
+        conversationName: String(r.chatName ?? ""),
         text: String(r.text ?? ""),
         sender: String(r.sender ?? ""),
         occurredAt: String(r.occurredAt ?? ""),
@@ -885,6 +1057,7 @@ function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[
       source,
       sourceRef: `wechat:${r.conversationName}#L${String(r.line)}`,
       threadKey: `wechat:${r.conversationName}`,
+      conversationName: String(r.conversationName ?? ""),
       text: String(r.text ?? ""),
       sender: String(r.sender ?? ""),
       occurredAt: String(r.occurredAt ?? ""),
@@ -957,14 +1130,41 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
         },
   );
 
+  // 用户口径规则：每次收集现读，缺文件/坏文件都当没有规则，不改变下面的既有链路。
+  const rules = resolveTodoRules(deps);
+  const explicitKeywords = rules.explicitOnlyTopics.flatMap((r) => r.keywords);
+  const alwaysKeywords = rules.alwaysRemindTopics.flatMap((r) => r.keywords);
+  const hasRules =
+    rules.ignoreConversations.length > 0 || explicitKeywords.length > 0 || alwaysKeywords.length > 0;
+
   // 窗口内的原始行（完成证据也要在这里面找：窗口外的完成消息看不到 → 保持 open）。
+  // 被忽略会话的行在这里整段丢掉：既不进候选，也不进完成证据池。
   const allRows: TodoRawRow[] = [];
   for (const res of results) {
     for (const row of res.rows) {
+      if (hasRules && isIgnoredConversation(row, rules)) continue;
       if (row.occurredAt === "" || row.occurredAt >= sinceIso) allRows.push(row);
     }
   }
-  const judged = allRows.map((row) => judgeTodoRow(row)).filter((c): c is TodoCandidate => c !== null);
+  const judged: TodoCandidate[] = [];
+  for (const row of allRows) {
+    const text = row.text.trim();
+    if (!hasRules) {
+      const candidate = judgeTodoRow(row);
+      if (candidate !== null) judged.push(candidate);
+      continue;
+    }
+    if (row.sourceRef.trim() === "" || text === "") continue;
+    const alwaysHit = matchesTopic(text, alwaysKeywords);
+    // 党支部优先：先处理「总是提醒」，再让「只有明确要求时才提醒」拦掉没有请求信号的其余行。
+    if (alwaysHit && canRuleRemind(text)) {
+      judged.push(ruleReminderCandidate(row, text));
+      continue;
+    }
+    if (matchesTopic(text, explicitKeywords) && requestSignals(text) === null) continue;
+    const candidate = judgeTodoRow(row);
+    if (candidate !== null) judged.push(candidate);
+  }
   const items = dedupeCandidates(judged);
   // 完成证据只可能在「含硬完成词，或只含客套词且请求信号不完整」的行里：先筛一遍，
   // 避免每个待办都全表扫（PERF-1）。
