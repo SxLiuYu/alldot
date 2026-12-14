@@ -782,6 +782,12 @@ test("kill -9 验收（走派发器真路径）：硬杀工人进程 → 重派�
     assert.equal(stepsAfterKill[0].status, "succeeded");
 
     // 审查 1 的「周期检查点」：工具事件已把进度记进检查点（onEvent 驱动，不是测试手写）。
+    // 检查点由工具事件异步写入，负载下会比 pid 文件晚到；按条件等它带齐步骤，超时与上面等 pid 一致。
+    await waitFor(
+      () => (world.ltMgr.get(world.task.id)?.completedSteps ?? []).length >= 1,
+      20_000,
+      "工具事件驱动的检查点带已完成步骤",
+    );
     const cpBefore = world.ltMgr.get(world.task.id);
     assert.ok(cpBefore !== undefined, "周期检查点应已落（工具事件驱动）");
     assert.ok(
