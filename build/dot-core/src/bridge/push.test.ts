@@ -359,8 +359,9 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
       [`result:${done}`],
       `只该推那条完成的任务：${JSON.stringify(out.map((e) => e.key))}`,
     );
-    // 说人话（2026-12-11）：完成推送就是「TAG + 正文」，不再拼「做完了：意图」标题和「结论：」前缀。
-    assert.match(out[0]?.text ?? "", /^【alldot】最新是 auction_2026-12-07\.json/);
+    // 说人话（2026-12-11）：完成推送就是正文，不再拼「做完了：意图」标题和「结论：」前缀；
+    // 2026-12-14：连【alldot】前缀也去掉。
+    assert.match(out[0]?.text ?? "", /^最新是 auction_2026-12-07\.json/);
     assert.equal(out[0]?.text.includes("做完了"), false, "完成推送不带「做完了：」");
     assert.equal(out[0]?.text.includes("结论："), false, "完成推送不带「结论：」");
   } finally {
@@ -469,7 +470,7 @@ test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单�
     const bodyOf = (id: string): string => {
       const hit = out.find((e) => e.key === `result:${id}`);
       assert.ok(hit, `任务 ${id} 要进候选`);
-      return hit.text.startsWith("【alldot】") ? hit.text.slice("【alldot】".length) : hit.text;
+      return hit.text;
     };
 
     assert.equal(bodyOf(short), shortText, "短结论全文照发");
@@ -483,7 +484,7 @@ test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单�
     assert.ok(parts.length > 1, `超过单条长度要分多条，实际 ${parts.length}`);
     assert.deepEqual(parts.map((e) => e.key), parts.map((_, i) => `result:${massive}:part:${i + 1}`));
     const rebuilt = parts.map((e, i) => {
-      const prefix = `【alldot】（${i + 1}/${parts.length} 段）\n`;
+      const prefix = `（${i + 1}/${parts.length} 段）\n`;
       assert.ok(e.text.startsWith(prefix), `每段都要有连续序号：${e.key}`);
       return e.text.slice(prefix.length);
     }).join("");
@@ -512,7 +513,7 @@ test("pickPushEvents：失败任务带原因，取消的子任务一条都不冒
 
     const out = pickPushEvents(t.path, FIXED_NOW);
     assert.deepEqual(out.map((e) => e.key), [`result:${bad}`]);
-    assert.match(out[0]?.text ?? "", /^【alldot】没做成：跑一遍体检/);
+    assert.match(out[0]?.text ?? "", /^没做成：跑一遍体检/);
     assert.match(out[0]?.text ?? "", /原因：工作区不存在/);
   } finally {
     t.cleanup();
@@ -1648,6 +1649,224 @@ test("D14 消费者：notify.child_result_max_per_parent=1 → 同一父 3 个�
       childResultMaxPerParent: 1,
     });
     assert.equal(childKeys(out).length, 1, "上限 1 时只推 1 条");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 2026-12-14：去掉【alldot】前缀，失败推送写真实原因 ───────────────────────
+
+test("推送文案：审批/结果/进度/孤儿卡都不带【alldot】前缀", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const waiting = createTask(t.db, { intent: "等批的任务", state: "awaiting_approval" });
+    createApproval(t.db, {
+      task_id: waiting,
+      tier: 2,
+      detail: "test 审批",
+      title: "要动文件",
+      subject_key: "no-tag-approval",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+    const done = createTask(t.db, { intent: "归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "已归档" } });
+    const failed = createTask(t.db, { intent: "体检", state: "failed", state_reason: "磁盘满" });
+    setTimestamps(t.db, failed, isoAgo(600_000), isoAgo(300_000));
+    const running = createTask(t.db, { intent: "长任务", state: "running" });
+    setTimestamps(t.db, running, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, running, 1, "succeeded");
+    approvedOrphan(t);
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true });
+    const kinds = out.map((e) => e.kind);
+    for (const kind of ["approval", "result", "progress", "orphan_approval"] as const) {
+      assert.ok(kinds.includes(kind), `要覆盖 ${kind} 文案：${JSON.stringify(kinds)}`);
+    }
+    for (const e of out) {
+      assert.equal(e.text.includes("【alldot】"), false, `${e.key} 不该带前缀：${e.text}`);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：state_reason 和工人结论同时存在时只推 state_reason", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const bad = createTask(t.db, {
+      intent: "打扫目录",
+      state: "failed",
+      state_reason: "没权限访问 D:/locked",
+    });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: bad,
+      type: "worker_conclusion",
+      payload: { text: "好的，记下了，后续按这个口径处理" },
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.match(hit.text, /^没做成：打扫目录/);
+    assert.match(hit.text, /原因：没权限访问 D:\/locked/);
+    assert.equal(hit.text.includes("好的，记下了"), false, `工人结论不该顶掉真实原因：${hit.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：state_reason 带任务原文时，原文在整条文案里只出现一次", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const intent = "整理 5.245 推送群告警口径";
+    const short = createTask(t.db, {
+      intent,
+      state: "failed",
+      state_reason: `${intent}：一步都没做（no_steps）。建议重派`,
+    });
+    setTimestamps(t.db, short, isoAgo(600_000), isoAgo(300_000));
+
+    // settle 的 clipText 截到 80 字；长原文也要剥掉，不能只剥标题里的 60 字版本。
+    const longIntent = "长原文".repeat(30);
+    const long = createTask(t.db, {
+      intent: longIntent,
+      state: "failed",
+      state_reason: `${longIntent.slice(0, 80)}…：一步都没做（no_steps）`,
+    });
+    setTimestamps(t.db, long, isoAgo(600_000), isoAgo(290_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hitShort = out.find((e) => e.key === `result:${short}`);
+    assert.ok(hitShort);
+    assert.ok(hitShort.text.includes("原因：一步都没做（no_steps）。建议重派"), hitShort.text);
+    assert.equal(hitShort.text.split(intent).length - 1, 1, `原文只能出现一次：${hitShort.text}`);
+
+    const hitLong = out.find((e) => e.key === `result:${long}`);
+    assert.ok(hitLong);
+    assert.ok(hitLong.text.includes("原因：一步都没做（no_steps）"), hitLong.text);
+    assert.equal(hitLong.text.split("长原文".repeat(20)).length - 1, 1, `60 字前缀不该在原因里再报一遍：${hitLong.text}`);
+    assert.equal(hitLong.text.includes("…："), false, `截断标记不该留在原因里：${hitLong.text}`);
+
+    // 剥完只剩空：不能留一个后面什么都没跟的「原因：」。
+    const onlyIntent = createTask(t.db, { intent: "只剩原文", state: "failed", state_reason: "只剩原文：" });
+    setTimestamps(t.db, onlyIntent, isoAgo(600_000), isoAgo(280_000));
+    // 原文开头但没有冒号：不是 settle 写出来的形状，整句原样用，不硬剥。
+    const noColon = createTask(t.db, { intent: "发邮件", state: "failed", state_reason: "发邮件给张三失败" });
+    setTimestamps(t.db, noColon, isoAgo(600_000), isoAgo(270_000));
+    // 原因超过 260 字：按 CONCLUSION 截断并补省略号。
+    const truncated = createTask(t.db, { intent: "长原因", state: "failed", state_reason: "原因很长".repeat(100) });
+    setTimestamps(t.db, truncated, isoAgo(600_000), isoAgo(260_000));
+
+    const out2 = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out2.find((e) => e.key === `result:${onlyIntent}`)?.text, "没做成：只剩原文");
+    assert.equal(out2.find((e) => e.key === `result:${noColon}`)?.text, "没做成：发邮件\n原因：发邮件给张三失败");
+    assert.equal(
+      out2.find((e) => e.key === `result:${truncated}`)?.text,
+      `没做成：长原因\n原因：${"原因很长".repeat(65)}…`,
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：state_reason 为空时「原因：」后面是工人结论", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const empty = createTask(t.db, { intent: "空原因", state: "failed", state_reason: null });
+    setTimestamps(t.db, empty, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: empty, type: "worker_conclusion", payload: { text: "工人兜底结论" } });
+    const blank = createTask(t.db, { intent: "全空白原因", state: "failed", state_reason: "   " });
+    setTimestamps(t.db, blank, isoAgo(600_000), isoAgo(290_000));
+    appendEvent(t.db, { task_id: blank, type: "worker_conclusion", payload: { text: "空白也走兜底" } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.match(out.find((e) => e.key === `result:${empty}`)?.text ?? "", /原因：工人兜底结论$/);
+    assert.match(out.find((e) => e.key === `result:${blank}`)?.text ?? "", /原因：空白也走兜底$/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("子任务失败推送：state_reason 优先、剥任务原文、空值退回工人结论", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+
+    const c1 = addChild(t.db, parent, "子任务甲", "failed", 550_000, 300_000);
+    t.db.prepare("UPDATE tasks SET state_reason = ? WHERE id = ?").run("接口超时：重试两次仍失败", c1);
+    appendEvent(t.db, { task_id: c1, type: "worker_conclusion", payload: { text: "好的，收到" } });
+
+    const c2Intent = "子任务乙：查接口";
+    const c2 = addChild(t.db, parent, c2Intent, "failed", 550_000, 280_000);
+    t.db.prepare("UPDATE tasks SET state_reason = ? WHERE id = ?").run(`${c2Intent}：一步都没做（no_steps）`, c2);
+
+    const c3 = addChild(t.db, parent, "子任务丙", "failed", 550_000, 260_000);
+    appendEvent(t.db, { task_id: c3, type: "worker_conclusion", payload: { text: "子任务兜底结论" } });
+
+    const c4 = addChild(t.db, parent, "子任务丁", "done", 550_000, 240_000);
+    appendEvent(t.db, { task_id: c4, type: "worker_conclusion", payload: { text: "子任务做完了" } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+      childResultMaxPerParent: 4,
+    });
+    const hit1 = out.find((e) => e.key === `result:child:${c1}`);
+    assert.ok(hit1);
+    assert.ok(hit1.text.startsWith(`（父任务 ${parent} 的子任务）没做成：子任务甲`), hit1.text);
+    assert.match(hit1.text, /原因：接口超时：重试两次仍失败/);
+    assert.equal(hit1.text.includes("好的，收到"), false, `子任务工人结论不该顶掉真实原因：${hit1.text}`);
+
+    const hit2 = out.find((e) => e.key === `result:child:${c2}`);
+    assert.ok(hit2);
+    assert.match(hit2.text, /原因：一步都没做（no_steps）/);
+    assert.equal(hit2.text.split(c2Intent).length - 1, 1, `子任务原文只出现一次：${hit2.text}`);
+
+    const hit3 = out.find((e) => e.key === `result:child:${c3}`);
+    assert.ok(hit3);
+    assert.match(hit3.text, /原因：子任务兜底结论$/);
+
+    const hit4 = out.find((e) => e.key === `result:child:${c4}`);
+    assert.ok(hit4);
+    assert.equal(hit4.text, `（父任务 ${parent} 的子任务）\n子任务做完了`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("文案回归：做完的任务和审批卡除去掉前缀外与改动前一致", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "查归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "最新是 x.json" } });
+
+    const waiting = createTask(t.db, { intent: "建日程", state: "awaiting_approval" });
+    const { approval } = createApproval(t.db, {
+      task_id: waiting,
+      tier: 2,
+      detail: "test 审批",
+      title: "建日程需要批准：报送材料",
+      subject_key: "unchanged-approval",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.find((e) => e.key === `result:${done}`)?.text, "最新是 x.json");
+    assert.equal(
+      out.find((e) => e.key === `approval:${approval.id}`)?.text,
+      "要你批一下（第 2 档）：建日程需要批准：报送材料\n打开 alldot 界面的「审批」抽屉就能点同意或拒绝。",
+    );
   } finally {
     t.cleanup();
   }

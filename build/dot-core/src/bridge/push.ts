@@ -21,11 +21,9 @@ import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
 import { findUnexecutedApproved } from "../dispatch/orphan-approvals.ts";
 
-/** 推文里每条首行的标记，用户靠它在飞书里一眼认出是 alldot 发的。 */
-const TAG = "【alldot】";
 /** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
 const BRIEF = 60;
-/** 结论的截断长度：仅用于没有结论时的失败原因摘要。 */
+/** 失败原因摘要的截断长度：失败推送的「原因：」按它截断（做完的正文不截断）。 */
 const CONCLUSION = 260;
 /** 单条推送的保守分段长度。它不是正文上限：超出后分多条发，正文一个字不省。 */
 const PUSH_MESSAGE_CHARS = 1500;
@@ -45,6 +43,42 @@ function toPushBody(text: string): string {
     .replace(/`([^`\n]+)`/g, "$1")
     .replace(/^#{1,6}[ \t]+/gm, "")
     .trim();
+}
+
+/**
+ * 失败原因口径：state_reason 优先，工人结论兜底。
+ * settle.ts 有两处会把任务原文放在最前面（no_steps 与「一步都没成功」，都是
+ * clipText(intent, 80) + "："），而标题里已经有 brief(intent)。这里把开头那段原文
+ * 连同紧跟的冒号和空白剥掉，免得同一条推送把任务原文说两遍。
+ * 后面没有冒号就不是那两处写出来的形状，整句原样用，不硬剥。
+ * 其余 state_reason 只做压空白和按 CONCLUSION 截断，不改字。
+ */
+function failureReason(intent: string, stateReason: string | null | undefined, conclusion: string): string {
+  if (stateReason !== null && stateReason !== undefined && stateReason.trim() !== "") {
+    const reason = stateReason.trim();
+    const trimmedIntent = intent.trim();
+    const prefixes: string[] = [];
+    if (trimmedIntent !== "") {
+      prefixes.push(trimmedIntent);
+      // settle 截到 80 字并加省略号；压过空白的形态也认（标题用的是压空白后的版本）。
+      if (trimmedIntent.length > 80) prefixes.push(`${trimmedIntent.slice(0, 80)}…`);
+      const flat = trimmedIntent.replace(/\s+/g, " ");
+      if (flat !== trimmedIntent) {
+        prefixes.push(flat);
+        if (flat.length > 80) prefixes.push(`${flat.slice(0, 80)}…`);
+      }
+    }
+    prefixes.sort((a, b) => b.length - a.length);
+    for (const prefix of prefixes) {
+      if (!reason.startsWith(prefix)) continue;
+      const rest = reason.slice(prefix.length);
+      const colon = /^\s*[:：]\s*/u.exec(rest);
+      if (colon !== null) return brief(rest.slice(colon[0].length), CONCLUSION);
+      break; // 没有冒号：不是「原文：原因」的形状，整句原样用
+    }
+    return brief(reason, CONCLUSION);
+  }
+  return conclusion;
 }
 
 /** 结论选段（2026-12-09 真机改，task_44f5b0f1）：一个任务可以有多条 worker_conclusion
@@ -175,7 +209,7 @@ function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, 
   const spent = sumSpend(db, t.id);
   const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
   return [
-    `${TAG}还在跑：${brief(t.intent)}`,
+    `还在跑：${brief(t.intent)}`,
     stepLine,
     lastLine,
     msLine,
@@ -245,7 +279,7 @@ function resultEvents(taskId: string, text: string): PushEvent[] {
   return parts.map((part, i): PushEvent => ({
     key: `result:${taskId}:part:${i + 1}`,
     kind: "result",
-    text: `${TAG}（${i + 1}/${parts.length} 段）\n${i === 0 && part.startsWith(TAG) ? part.slice(TAG.length) : part}`,
+    text: `（${i + 1}/${parts.length} 段）\n${part}`,
   }));
 }
 
@@ -351,18 +385,13 @@ function childAbandonedAtMs(
  *  key 用 `result:child:<childId>`（分段时带 `:part:N`），与父任务的 key 不撞。 */
 function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
   const body = toPushBody(conclusion);
-  const tag = `${TAG}（父任务 ${parentId} 的子任务）`;
+  const tag = `（父任务 ${parentId} 的子任务）`;
   if (t.state === "done" && body !== "") {
     return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
   }
   const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
-  const tail =
-    body !== ""
-      ? `原因：${body}`
-      : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
-        ? `原因：${brief(t.state_reason, CONCLUSION)}`
-        : "";
-  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n${tail}`);
+  const tail = failureReason(t.intent, t.state_reason, body);
+  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`);
 }
 
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
@@ -408,7 +437,7 @@ export function pickPushEvents(
       key: `approval:${it.id}`,
       kind: "approval",
       text:
-        `${TAG}要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${bodyBlock}\n` +
+        `要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${bodyBlock}\n` +
         (links !== "" ? links : "打开 alldot 界面的「审批」抽屉就能点同意或拒绝。"),
       // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
       // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
@@ -499,19 +528,15 @@ export function pickPushEvents(
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
       // 工具输出围栏不当正文；清理后保留完整结果，单条装不下就分段。
       const body = toPushBody(resultText);
-      // 完成且有正文：正文本身就是结论，直接「TAG + 正文」；正文为空才退回标题式。
-      // 失败照旧「没做成：」标题 +「原因：」正文。两种结果都不截断。
+      // 完成且有正文：正文本身就是结论，直接推正文；正文为空才退回标题式。
+      // 失败照旧「没做成：」标题 +「原因：」正文；原因按 CONCLUSION 截断，做完的正文不截断。
       if (done && body !== "") {
-        out.push(...resultEvents(t.id, `${TAG}${body}`));
+        out.push(...resultEvents(t.id, body));
         continue;
       }
-      const head = done ? `${TAG}做完了：${brief(t.intent)}` : `${TAG}没做成：${brief(t.intent)}`;
-      const tail = body !== ""
-        ? `原因：${body}`
-        : t.state_reason !== null && t.state_reason !== undefined && t.state_reason.trim() !== ""
-          ? `原因：${brief(t.state_reason, CONCLUSION)}`
-          : "";
-      const text = tail === "" ? head : `${head}\n${tail}`;
+      const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
+      const tail = failureReason(t.intent, t.state_reason, body);
+      const text = tail === "" ? head : `${head}\n原因：${tail}`;
       out.push(...resultEvents(t.id, text));
     }
     // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
@@ -569,8 +594,8 @@ export function pickPushEvents(
       shown.forEach((orphan, i) => {
         const text =
           orphan.reason === "task_ended"
-            ? `${TAG}你批过的这张卡没执行（任务已经结束）：${brief(orphan.title, 120)}`
-            : `${TAG}你批过的这张卡挂了很久还没执行：${brief(orphan.title, 120)}`;
+            ? `你批过的这张卡没执行（任务已经结束）：${brief(orphan.title, 120)}`
+            : `你批过的这张卡挂了很久还没执行：${brief(orphan.title, 120)}`;
         const suffix =
           i === shown.length - 1 && overflow > 0
             ? `（另有 ${overflow} 张同类卡没逐条列出，要清的话找我说一声）`
