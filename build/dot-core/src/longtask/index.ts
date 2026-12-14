@@ -93,7 +93,9 @@ export interface ResumeArtifactFeed {
 }
 
 const PATH_KEYS = new Set(["path", "file_path", "filepath"]);
-const TEXT_KEYS = new Set(["summary", "text", "output", "stdout"]);
+// recall_text：邮箱 read 的正文只存在 data.recall_text 里（summary 是安全占位句），
+// 不收这个键的话续跑回带拿到的是占位句，模型只能重读那封邮件（2026-12-14 用户拍板正文可以进）。
+const TEXT_KEYS = new Set(["summary", "text", "output", "stdout", "recall_text"]);
 
 /**
  * path/file_path 这类键的值未必是文件路径（URL、API 路由、堆栈片段也会叫 path），

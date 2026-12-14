@@ -92,8 +92,10 @@ function retryDelayMs(consecutiveFailures: number, disabledForTests: boolean): n
  * 结果 artifact 里 recall_text 的上限（字符）。
  * 正文进产物只为「续跑/去重命中时能把内容还给模型」，不是留档；
  * 超过这个长度就截断，摘要仍由 body_chars 给出真实字数。
+ * 2026-12-14 用户拍板「邮箱正文可以进」：6000 提到 20000，与 email.py 读出的正文上限同口径，
+ * 免得长邮件续跑/去重命中时只拿到半截正文，模型又去重读一遍。
  */
-const RECALL_TEXT_CHARS = 6000;
+const RECALL_TEXT_CHARS = 20_000;
 /**
  * 结果 artifact 里 list 清单的条数上限（uid/主题/发件人/日期/已读 五字段）。
  * 2026-12-09：list 清单要能在去重/崩溃恢复命中时原样还给工人，裁 30 条够用

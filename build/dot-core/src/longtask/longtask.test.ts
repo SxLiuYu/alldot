@@ -281,6 +281,27 @@ test("longtask：PATH_KEYS 误报过滤——URL/带换行的不当文件路径�
   assert.deepEqual(feed.paths, ["docs/结论.md", "src/x.ts"]);
 });
 
+test("longtask：邮箱 read 的正文（data.recall_text）要回带，summary 只是占位句（2026-12-14）", () => {
+  const feed = feedFromArtifactContent(
+    JSON.stringify({
+      ok: true,
+      tool: "email",
+      action: "read",
+      data: {
+        account: "work",
+        uid: 42,
+        subject: "example-subject",
+        body_chars: 13,
+        recall_text: "正文内容-example",
+        attachments: [],
+      },
+      summary: "邮箱 read 已完成（明细见上式字段）",
+    }),
+  );
+  assert.ok((feed.content ?? "").includes("正文内容-example"), "续跑回带要含 recall_text 里的正文");
+  assert.deepEqual(feed.paths, []);
+});
+
 test("longtask：产物寻址失败留「已回收」注记，不无声丢（补审）", () => {
   const t = makeTempDb();
   try {
