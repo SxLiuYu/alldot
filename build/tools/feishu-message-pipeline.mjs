@@ -33,14 +33,21 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
         {
           status: () => onStatus(msg, state),
           direct: (t) => onDirect(msg, t, state),
-          fallbackNotice: (payload) =>
-            say(buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources)),
+        fallbackNotice: (payload) => {
+          // 桥已经生成了回答，只是发不回去：答案已在发件箱，别再发一条「没查成」造成一真一假。
+          if (state?.failedTexts?.length > 0) return;
+          return say(buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources));
+        },
           task: (t) => onTask(msg, t, state),
           correction: () => (typeof onCorrection === "function" ? onCorrection(msg, state) : say(CORRECTION_NOTICE_TEXT)),
         },
         opts,
       );
     } catch (err) {
+      if (state?.failedTexts?.length > 0) {
+        log("消息处理异常，已有待补发正文，不追加说明", String(err).slice(0, 200));
+        return;
+      }
       await say(`出错了：${String((err ?? "").toString()).slice(0, 140)}`);
     }
   };

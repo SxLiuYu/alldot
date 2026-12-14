@@ -24,7 +24,7 @@ import { appendHistoryTurn, historyContext } from "./feishu-ws-reply.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
 import { FeishuOutbox, resolveOutboxFilePath } from "./feishu-outbox.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
-import { acquireInstanceLock, releaseInstanceLock, resolveLockFilePath } from "./feishu-single-instance.mjs";
+import { runDispatch } from "./feishu-dispatch-spawn.mjs";
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
@@ -45,22 +45,9 @@ const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret,
 
 const log = (...a) => console.log(new Date().toISOString(), "[feishu-ws]", ...a);
 
-// 单实例：已有实例活着就不挂第二个长连接（12-13 本机同时起过三个，重复处理会重复答）。
-// 锁文件里的进程死了或心跳过期就接管；退出时删锁。
+// 单实例由部署流程保证（先停旧进程再起新进程），脚本里不做文件锁：
+// 读-改-写的锁在两个实例同时启动时都会通过，还会被旧心跳/退出删掉，见复审 r2。
 const DEDUPE_FILE = resolveDedupeFilePath();
-const LOCK_FILE = resolveLockFilePath(undefined, DEDUPE_FILE);
-const instanceLock = acquireInstanceLock({ filePath: LOCK_FILE, log });
-if (!instanceLock.ok) {
-  log("已有实例在跑，本实例退出", instanceLock.reason);
-  process.exit(0);
-}
-setInterval(() => {
-  if (!instanceLock.heartbeat()) {
-    log("锁已被别的实例接管，本实例退出");
-    process.exit(0);
-  }
-}, 60_000);
-process.once("exit", () => releaseInstanceLock(LOCK_FILE, process.pid, log));
 
 /** 低层发送：只发一次，不重试。所有回复统一经 runner 的 state.send 调用它。 */
 async function replyText(message, text) {
@@ -166,6 +153,7 @@ async function replyStatus(msg, state) {
     if (parts.length === 0) parts.push("现在没有没做完的事：在跑的 0 件，等你批/停着的 0 件。");
     await say(parts.join("\n——\n"));
   } catch (err) {
+    if (state?.failedTexts?.length > 0) return; // 回答已进发件箱，别再发失败说明
     await say(`查状态失败了：${String((err ?? "").toString()).slice(0, 100)}`);
   } finally {
     try {
@@ -255,43 +243,31 @@ async function directAnswer(msg, text, state) {
 /**
  * 建任务：走和界面/桥同一个账本入口（run-dispatcher dispatch），保证审批、结算、成本账都齐全。
  * 异步 spawn 取代 spawnSync：原来同步调用会占住事件循环最长 30 秒，别的消息的回执也发不出去。
- * 任务建成就只发「好，办完发你。」；回执发失败由 runner 进发件箱补发，
- * 绝不重跑这条处理（重跑会重复建任务）。
+ * 任务建成就只发「好，办完发你。」；回执三次发失败只记错误日志并把占位记 done，
+ * 不进发件箱、也不重跑处理（重跑会重复建任务）。真正的答复是任务完成后的推送。
  */
 async function createTask(msg, text, state) {
+  if (state) state.noOutbox = true; // 任务已有副作用，回执丢了不补发、不重跑
   const say = state?.send ?? ((t) => replyText(msg, t));
   const { spawn } = await import("node:child_process");
   const repo = "C:/Users/user/Documents/研究/dot";
   const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
-  const r = await new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        "build/tools/run-dispatcher.mjs",
-        "dispatch",
-        intent,
-        "--workspace",
-        "C:/Users/user/Documents/练习",
-        "--profile",
-        "balanced",
-      ],
-      { cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (d) => { stdout += d; });
-    child.stderr?.on("data", (d) => { stderr += d; });
-    const timer = setTimeout(() => child.kill(), 30_000);
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr: `${stderr}\n${String(err)}` });
-    });
-    child.on("close", () => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr });
-    });
+  const r = await runDispatch({
+    execPath: process.execPath,
+    args: [
+      "build/tools/run-dispatcher.mjs",
+      "dispatch",
+      intent,
+      "--workspace",
+      "C:/Users/user/Documents/练习",
+      "--profile",
+      "balanced",
+    ],
+    cwd: repo,
+    spawn,
   });
-  const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
+  if (r.overflow || r.timedOut) log("建任务输出超限或超时", `overflow=${r.overflow} timedOut=${r.timedOut}`);
+  const out = `${r.stdout ?? ""}${r.spawnError ? `\n${r.spawnError}` : ""}\n${r.stderr ?? ""}`;
   const m = /task_[0-9a-f]+/.exec(out);
   if (m) {
     // 极简回执：不复读意图（「我去办：日程给我」读着怪），任务内容结果卡会带。
