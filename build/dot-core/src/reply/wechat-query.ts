@@ -6,8 +6,9 @@
  *   status 实测 150 秒、screenshot 是图，都不适合直答）。
  * open / send / commit 不在工具定义里，叫了也拒——写操作照旧走工人任务 + 审批。
  *
- * 微信读走界面/wxdb，慢（history 冷读 30 秒级），所以这里自带超时（默认 40 秒）：
- * 超了折成「微信查询失败：…」回喂，不让模型干等，也不会把整条直答拖死。
+ * 微信读走界面/wxdb，慢（history 冷读 30 秒级），所以直答工具自带超时（默认 40 秒）：
+ * 超了折文本，不让模型干等，也不会把整条直答拖死。
+ * 待办取数走同一个文件里的 fetchWechatRecentMessages：内部 28 秒汇总，给收集器 30 秒留余量。
  */
 
 import { McpHttpClient, toolResultText } from "../mcp/client.ts";
@@ -21,6 +22,11 @@ export const WECHAT_QUERY_ACTIONS = ["chats", "list", "messages", "read", "histo
 
 /** 单次工具调用上限：history 冷读 30 秒级，给 40 秒余量；超时折文本，不拖死直答。 */
 export const WECHAT_QUERY_TIMEOUT_MS = 40_000;
+
+/** 待办路径的内部总预算、逐会话保底与单次等待下限（给收集器 30 秒留 2 秒）。 */
+const WECHAT_TODO_BUDGET_MS = 28_000;
+const WECHAT_TODO_RESERVE_MS = 2_000;
+const WECHAT_TODO_MIN_CAP_MS = 1_000;
 
 const WECHAT_QUERY_TOOL_DEF = {
   type: "function",
@@ -64,6 +70,8 @@ export interface WechatRawMessage {
   occurredAt: string;
   /** 该会话里的行号（从 1 起，含认不出的行），sourceRef 用它。 */
   line: number;
+  /** 结构化路径：is_me === true 时为 true；纯文本路径不填。 */
+  isMe?: boolean;
 }
 
 export interface WechatFetchOptions {
@@ -101,9 +109,8 @@ function isoOf(date: string, time: string): string {
 }
 
 /**
- * 认一行消息。wechat-mcp 的真实输出结构未验证（设计 S13），所以只认两种最常见写法：
+ * 认一行纯文本消息（兼容旧路径，一字不改）：
  *   `[2026-12-11 10:00] 张三: 内容` 与 `张三 2026-12-11 10:00: 内容`。
- * 一行都认不出 → 整个来源按 unparsed 如实说（不冒充「没有待办」）。
  */
 function parseMessageLine(line: string): { sender: string; occurredAt: string; text: string } | null {
   const t = line.trim();
@@ -123,11 +130,223 @@ function parseMessageLine(line: string): { sender: string; occurredAt: string; t
   return null;
 }
 
+function cleanText(text: string): string {
+  return text.replace(/^\uFEFF/, "").trim();
+}
+
+/** 起始日取 UTC 零点与本地零点中更早的一个（堵住「起始日当天早上」的盲区）。 */
+function sinceMsOf(since: string | undefined): number | null {
+  if (typeof since !== "string") return null;
+  const s = since.trim();
+  if (s === "") return null;
+  const utc = Date.parse(s);
+  const local = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(`${s}T00:00:00`) : Number.NaN;
+  const cands = [utc, local].filter((v) => Number.isFinite(v));
+  return cands.length === 0 ? null : Math.min(...cands);
+}
+
+/** 会话在列表里记的最后消息时间（毫秒）；没有数字 last_ts 就是 null。 */
+interface ChatSelection {
+  name: string;
+  lastTsMs: number | null;
+}
+
+type ChatOutcome =
+  | { kind: "ok"; items: WechatRawMessage[] }
+  | { kind: "failed"; reason: "call" | "empty" | "unparsed" | "mismatch" | "timeout" };
+
+type ChatsParse =
+  | { kind: "empty" }
+  | { kind: "unparsed" }
+  | { kind: "chats"; chats: ChatSelection[] };
+
+type HistoryParse =
+  | { kind: "empty" }
+  | { kind: "unparsed" }
+  | { kind: "ok"; items: WechatRawMessage[]; maxTsMs: number | null };
+
+type ToolCallResult = Awaited<ReturnType<McpHttpClient["callTool"]>>;
+type RaceResult<T> = { kind: "value"; value: T } | { kind: "error"; error: unknown } | { kind: "timeout" };
+
+/** 每次调用都折成结果；定时器在成功/报错后清掉，迟到的拒绝挂 catch 防未处理异常。 */
+async function raceCall<T>(p: Promise<T>, ms: number): Promise<RaceResult<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<RaceResult<T>>((resolve) => {
+    timer = setTimeout(() => resolve({ kind: "timeout" }), ms);
+  });
+  p.catch(() => undefined);
+  try {
+    return await Promise.race([
+      p.then(
+        (value) => ({ kind: "value" as const, value }),
+        (error: unknown) => ({ kind: "error" as const, error }),
+      ),
+      timeout,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** 会话列表：结构化优先，认不出再走旧纯文本；旧路径的花括号守卫只拦四个单字符名。 */
+function parseChatsText(text: string, max: number): ChatsParse {
+  if (text === "") return { kind: "empty" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const names = parseChatNames(text, max);
+    if (names.some((n) => n === "{" || n === "}" || n === "[" || n === "]")) return { kind: "unparsed" };
+    if (names.length === 0) {
+      return /没有|暂无|无会话/.test(text) ? { kind: "empty" } : { kind: "unparsed" };
+    }
+    return { kind: "chats", chats: names.map((name) => ({ name, lastTsMs: null })) };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "unparsed" };
+  const rawChats = (parsed as Record<string, unknown>)["chats"];
+  if (!Array.isArray(rawChats)) return { kind: "unparsed" };
+  if (rawChats.length === 0) return { kind: "empty" };
+  const candidates: ChatSelection[] = [];
+  for (const raw of rawChats) {
+    const c = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const name = typeof c["name"] === "string" ? c["name"].trim() : "";
+    if (name === "") continue;
+    const last = c["last_ts"];
+    const lastTsMs = typeof last === "number" && Number.isFinite(last) ? last * 1000 : null;
+    candidates.push({ name, lastTsMs });
+  }
+  if (candidates.length === 0) return { kind: "unparsed" };
+  candidates.sort((a, b) => {
+    if (a.lastTsMs === null && b.lastTsMs === null) return 0;
+    if (a.lastTsMs === null) return 1;
+    if (b.lastTsMs === null) return -1;
+    return b.lastTsMs - a.lastTsMs;
+  });
+  const seen = new Set<string>();
+  const chosen: ChatSelection[] = [];
+  for (const c of candidates) {
+    if (seen.has(c.name)) continue;
+    seen.add(c.name);
+    chosen.push(c);
+    if (chosen.length >= max) break;
+  }
+  return { kind: "chats", chats: chosen };
+}
+
+function historyTimeOf(ts: unknown, time: unknown): string {
+  if (typeof ts === "number" && Number.isFinite(ts)) return new Date(ts * 1000).toISOString();
+  if (typeof time === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)) {
+    const parsed = Date.parse(time.replace(" ", "T"));
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : "";
+  }
+  return "";
+}
+
+function senderOf(senderName: unknown, sender: unknown): string {
+  if (typeof senderName === "string" && senderName.trim() !== "") return senderName.trim();
+  if (typeof sender === "string" && sender.trim() !== "") return sender.trim();
+  return "";
+}
+
+/** 单个会话的消息：结构化映射（含 is_me / maxTsMs），认不出再退回旧纯文本路径。 */
+function parseHistoryText(text: string, chat: ChatSelection): HistoryParse {
+  if (text === "") return { kind: "empty" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const items: WechatRawMessage[] = [];
+    let lineNo = 0;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim() === "") continue;
+      lineNo += 1;
+      const p = parseMessageLine(line);
+      if (p === null) continue;
+      items.push({
+        conversationName: chat.name,
+        sender: p.sender,
+        text: p.text,
+        occurredAt: p.occurredAt,
+        line: lineNo,
+      });
+    }
+    return items.length === 0 ? { kind: "unparsed" } : { kind: "ok", items, maxTsMs: null };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "unparsed" };
+  const messages = (parsed as Record<string, unknown>)["messages"];
+  if (!Array.isArray(messages)) return { kind: "unparsed" };
+  const items: WechatRawMessage[] = [];
+  let maxTsMs: number | null = null;
+  for (let i = 0; i < messages.length; i += 1) {
+    const raw = messages[i];
+    const m = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    if (typeof m["ts"] === "number" && Number.isFinite(m["ts"])) {
+      const v = m["ts"] * 1000;
+      maxTsMs = maxTsMs === null ? v : Math.max(maxTsMs, v);
+    }
+    if (typeof m["text"] !== "string") continue;
+    items.push({
+      conversationName: chat.name,
+      sender: senderOf(m["sender_name"], m["sender"]),
+      text: m["text"].trim(),
+      occurredAt: historyTimeOf(m["ts"], m["time"]),
+      line: i + 1,
+      isMe: m["is_me"] === true,
+    });
+  }
+  if (messages.length > 0 && items.length === 0) return { kind: "unparsed" };
+  return { kind: "ok", items, maxTsMs };
+}
+
+/** 列表证明起始日范围内有消息，却读不到那条或更新的消息 → 多半是重名读错，判没读成。 */
+function matchesChat(parse: Extract<HistoryParse, { kind: "ok" }>, chat: ChatSelection, since: string | undefined): boolean {
+  const sinceMs = sinceMsOf(since);
+  if (chat.lastTsMs === null || sinceMs === null || chat.lastTsMs < sinceMs) return true;
+  return parse.items.length > 0 && parse.maxTsMs !== null && parse.maxTsMs >= chat.lastTsMs;
+}
+
+/** 失败说明里的会话名：最多三个，多了补「等 N 个」。 */
+function chatNameList(names: readonly string[]): string {
+  const shown = names.slice(0, 3).map((n) => `「${n}」`).join("、");
+  return names.length > 3 ? `${shown}等 ${names.length} 个` : shown;
+}
+
+/** 同步调用一次 MCP；同步抛错也折成 error，不让它越过 race。 */
+async function raceCallTool<T>(call: () => Promise<T>, ms: number): Promise<RaceResult<T>> {
+  let p: Promise<T>;
+  try {
+    p = call();
+  } catch (error) {
+    return { kind: "error", error };
+  }
+  return raceCall(p, ms);
+}
+
+async function readOneChat(
+  client: McpHttpClient,
+  chat: ChatSelection,
+  opts: WechatFetchOptions,
+  cap: number,
+): Promise<ChatOutcome> {
+  const params: Record<string, unknown> = { name: chat.name, limit: opts.perChat ?? 40, voice: 0 };
+  if (opts.since !== undefined) params["since"] = opts.since;
+  if (opts.until !== undefined) params["until"] = opts.until;
+  const raced = await raceCallTool(() => client.callTool(WECHAT_TOOL_MAP["history"], params), cap);
+  if (raced.kind === "timeout") return { kind: "failed", reason: "timeout" };
+  if (raced.kind === "error") return { kind: "failed", reason: "call" };
+  const res = raced.value as ToolCallResult;
+  if (!res.ok) return { kind: "failed", reason: "call" };
+  const parse = parseHistoryText(cleanText(toolResultText(res.result)), chat);
+  if (parse.kind === "empty") return { kind: "failed", reason: "empty" };
+  if (parse.kind === "unparsed") return { kind: "failed", reason: "unparsed" };
+  if (!matchesChat(parse, chat, opts.since)) return { kind: "failed", reason: "mismatch" };
+  return { kind: "ok", items: parse.items };
+}
+
 /**
- * 结构化取微信最近消息（D12）：同一个 McpHttpClient、同一个 40s 超时。
- * 先 wx_chats 拿会话名，再对最近 N 个会话各调 wx_history（voice: 0 不转语音）。
- * 开关关/没配地址 → not_configured；某个会话读失败 → failed（不静默少读）；
- * 查到了内容但一行都认不出 → unparsed。调用方（待办收集器）负责超时。
+ * 待办来源取数：先 wx_chats 拿会话名，再对选中的会话各调 wx_history。
+ * 会话按 last_ts 新到旧、同名只读一次；单个会话失败/慢/对不上只记它自己，已读到的行保留。
+ * 内部 28 秒汇总，任何对外 detail 都是固定人话，不拼内部报错、工具名或参数对象。
  */
 export async function fetchWechatRecentMessages(opts: WechatFetchOptions): Promise<SourceFetch<WechatRawMessage>> {
   if (opts.enabled === false) return { ok: false, status: "not_configured", detail: "微信开关关着" };
@@ -135,52 +354,95 @@ export async function fetchWechatRecentMessages(opts: WechatFetchOptions): Promi
   if (opts.client === undefined && mcpUrl === "") {
     return { ok: false, status: "not_configured", detail: "没配 wechat-mcp 地址" };
   }
-  const client = opts.client ?? new McpHttpClient({ url: mcpUrl, timeoutMs: opts.timeoutMs ?? WECHAT_QUERY_TIMEOUT_MS });
+  const deadline = Date.now() + WECHAT_TODO_BUDGET_MS;
+  const client =
+    opts.client ??
+    new McpHttpClient({
+      url: mcpUrl,
+      timeoutMs: Math.min(opts.timeoutMs ?? WECHAT_QUERY_TIMEOUT_MS, WECHAT_TODO_BUDGET_MS),
+    });
   try {
-    const chatsRes = await client.callTool(WECHAT_TOOL_MAP["chats"], {});
-    if (!chatsRes.ok) return { ok: false, status: "failed", detail: chatsRes.detail };
-    const chatsText = toolResultText(chatsRes.result);
-    const names = parseChatNames(chatsText, opts.maxChats ?? 5);
-    if (names.length === 0) {
-      const raw = chatsText.trim();
-      if (raw === "" || /没有|暂无|无会话/.test(raw)) return { ok: true, items: [] };
+    const listCap = Math.max(0, deadline - Date.now());
+    const listed = await raceCallTool(() => client.callTool(WECHAT_TOOL_MAP["chats"], {}), listCap);
+    if (listed.kind === "timeout") return { ok: false, status: "failed", detail: "读取会话列表超时" };
+    if (listed.kind === "error") return { ok: false, status: "failed", detail: "读取会话列表失败" };
+    const chatsRes = listed.value as ToolCallResult;
+    if (!chatsRes.ok) {
+      return {
+        ok: false,
+        status: "failed",
+        detail: chatsRes.code === "timeout" ? "读取会话列表超时" : "读取会话列表失败",
+      };
+    }
+    const parsedChats = parseChatsText(cleanText(toolResultText(chatsRes.result)), opts.maxChats ?? 5);
+    if (parsedChats.kind === "empty") return { ok: true, items: [] };
+    if (parsedChats.kind === "unparsed") {
       return { ok: false, status: "unparsed", detail: "微信会话列表结构认不出" };
     }
+    const selected = parsedChats.chats;
+    if (selected.length === 0) return { ok: true, items: [] };
+
     const items: WechatRawMessage[] = [];
-    let parsedAny = false;
-    let sawContent = false;
-    for (const name of names) {
-      const params: Record<string, unknown> = { name, limit: opts.perChat ?? 40, voice: 0 };
-      if (opts.since !== undefined) params["since"] = opts.since;
-      if (opts.until !== undefined) params["until"] = opts.until;
-      const res = await client.callTool(WECHAT_TOOL_MAP["history"], params);
-      if (!res.ok) {
-        return { ok: false, status: "failed", detail: `读会话「${name}」失败：${res.detail}` };
+    const failedNames: string[] = [];
+    const failedReasons: string[] = [];
+    let started = 0;
+    let succeeded = 0;
+    let notStarted = 0;
+    for (let i = 0; i < selected.length; i += 1) {
+      const chat = selected[i]!;
+      const remaining = deadline - Date.now();
+      const remainingChats = selected.length - i;
+      if (remaining < WECHAT_TODO_MIN_CAP_MS) {
+        notStarted = selected.length - i;
+        break;
       }
-      const text = toolResultText(res.result);
-      if (text.trim() !== "") sawContent = true;
-      let lineNo = 0;
-      for (const line of text.split(/\r?\n/)) {
-        if (line.trim() === "") continue;
-        lineNo += 1;
-        const parsed = parseMessageLine(line);
-        if (parsed === null) continue;
-        parsedAny = true;
-        items.push({
-          conversationName: name,
-          sender: parsed.sender,
-          text: parsed.text,
-          occurredAt: parsed.occurredAt,
-          line: lineNo,
-        });
+      const cap = Math.max(
+        WECHAT_TODO_MIN_CAP_MS,
+        remaining - WECHAT_TODO_RESERVE_MS * (remainingChats - 1),
+      );
+      started += 1;
+      const outcome = await readOneChat(client, chat, opts, cap);
+      if (outcome.kind === "ok") {
+        succeeded += 1;
+        items.push(...outcome.items);
+      } else {
+        failedNames.push(chat.name);
+        failedReasons.push(outcome.reason);
       }
     }
-    if (sawContent && !parsedAny) {
-      return { ok: false, status: "unparsed", detail: "微信消息结构认不出（没有可识别的「时间/发送者/正文」行）" };
+
+    const more = notStarted > 0 ? `，另有 ${notStarted} 个会话没来得及读取` : "";
+    if (succeeded === 0 && started === 0) {
+      return { ok: false, status: "failed", detail: "读取会话列表用了太久，没来得及读会话" };
+    }
+    if (succeeded === 0) {
+      const names = chatNameList(failedNames);
+      if (failedReasons.every((r) => r === "unparsed")) {
+        return {
+          ok: false,
+          status: "unparsed",
+          detail: `读了 ${started} 个会话，消息结构都认不出：${names}${more}`,
+        };
+      }
+      return {
+        ok: false,
+        status: "failed",
+        detail: `读了 ${started} 个会话，都没读成：${names}${more}`,
+      };
+    }
+    if (failedNames.length > 0 || notStarted > 0) {
+      const m = failedNames.length;
+      const detail =
+        m > 0 && notStarted > 0
+          ? `读了 ${started} 个会话，其中 ${m} 个没读成${more}`
+          : m > 0
+            ? `读了 ${started} 个会话，其中 ${m} 个没读成`
+            : `读了 ${started} 个会话${more}`;
+      return { ok: true, partial: true, items, detail };
     }
     return { ok: true, items };
-  } catch (err) {
-    return { ok: false, status: "failed", detail: err instanceof Error ? err.message : String(err) };
+  } catch {
+    return { ok: false, status: "failed", detail: "读取过程出错" };
   }
 }
 

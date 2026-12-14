@@ -136,3 +136,46 @@ test("F3：日程真实失败前缀「日程取不到」被识别，失败说明
   const text = buildFallbackNoticeText(["日程"], ["日程"], undefined);
   assert.ok(text.includes("没查成的是：日程"), text);
 });
+
+// F1（03-r1 正确性阻断）：新增 partial 状态在飞书失败说明里单独成句，不进「没查成」。
+test("F1-a：只有 partial 来源 → 单独成句，不出现英文原词，也不进没查成行", () => {
+  const text = buildFallbackNoticeText(undefined, undefined, [
+    { source: "微信", status: "partial", detail: "读了 5 个会话，其中 1 个没读成" },
+  ]);
+  assert.ok(
+    text.includes("个人待办来源里只读到一部分：微信（只读到一部分：读了 5 个会话，其中 1 个没读成）。"),
+    text,
+  );
+  assert.equal(text.includes("个人待办来源里没查成："), false, text);
+  assert.equal(text.includes("partial"), false, text);
+});
+
+test("F1-b：partial 与传统失败混排 → 两行都在，旧行字面与改动前逐字相同", () => {
+  const text = buildFallbackNoticeText(undefined, undefined, [
+    { source: "邮箱", status: "timeout", detail: "30 秒没回" },
+    { source: "微信", status: "partial", detail: "读了 5 个会话，其中 1 个没读成" },
+  ]);
+  assert.ok(text.includes("个人待办来源里没查成：邮箱（超时：30 秒没回）。"), text);
+  assert.ok(
+    text.includes("个人待办来源里只读到一部分：微信（只读到一部分：读了 5 个会话，其中 1 个没读成）。"),
+    text,
+  );
+  assert.ok(text.indexOf("没查成：") < text.indexOf("只读到一部分："), "两行按先失败后 partial 的顺序");
+});
+
+test("F1-c：无 partial 的回归 → 旧五值整段文本与改动前逐字相等（AC8）", () => {
+  const text = buildFallbackNoticeText(undefined, undefined, [
+    { source: "邮箱", status: "ok" },
+    { source: "微信", status: "timeout", detail: "20 秒没回" },
+    { source: "企业微信", status: "not_configured" },
+    { source: "飞书", status: "failed" },
+    { source: "日程", status: "unparsed" },
+  ]);
+  assert.equal(
+    text,
+    "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。\n" +
+      "个人待办来源里没查成：微信（超时：20 秒没回）、企业微信（没接上）、飞书（查询失败）、日程（查到了但认不出条目）。",
+  );
+  const allOk = buildFallbackNoticeText(undefined, undefined, [{ source: "邮箱", status: "ok" }]);
+  assert.equal(allOk, "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。", "全 ok 只有基础说明");
+});

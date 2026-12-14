@@ -109,6 +109,7 @@ const TODO_STATUS_TEXT = {
   failed: "查询失败",
   timeout: "超时",
   unparsed: "查到了但认不出条目",
+  partial: "只读到一部分",
 };
 
 function namesOf(list) {
@@ -132,7 +133,7 @@ export function buildFallbackNoticeText(failedSources, attemptedSources, todoSou
   const todo = Array.isArray(todoSources)
     ? todoSources.filter((s) => s !== null && typeof s === "object" && typeof s.source === "string")
     : [];
-  const todoBad = todo.filter((s) => s.status !== "ok");
+  const todoBad = todo.filter((s) => s.status !== "ok" && s.status !== "partial");
   if (todoBad.length > 0) {
     const parts = todoBad.map((s) => {
       const status = TODO_STATUS_TEXT[s.status] ?? String(s.status ?? "");
@@ -140,6 +141,15 @@ export function buildFallbackNoticeText(failedSources, attemptedSources, todoSou
       return `${s.source}（${status}${detail}）`;
     });
     lines.push(`个人待办来源里没查成：${parts.join("、")}。`);
+  }
+  const todoPartial = todo.filter((s) => s.status === "partial");
+  if (todoPartial.length > 0) {
+    const parts = todoPartial.map((s) => {
+      const status = TODO_STATUS_TEXT[s.status] ?? String(s.status ?? "");
+      const detail = typeof s.detail === "string" && s.detail !== "" ? `：${s.detail}` : "";
+      return `${s.source}（${status}${detail}）`;
+    });
+    lines.push(`个人待办来源里只读到一部分：${parts.join("、")}。`);
   }
   return lines.join("\n");
 }

@@ -406,10 +406,11 @@ export interface TodoCollectionView {
  * `not_configured`（没接这个来源：凭据不在/开关关/库不在）、`failed`（查询报错）、
  * `unparsed`（查到了内容但结构认不出，按「查到了但没认出条目」如实说，不冒充「没有」）。
  * `timeout` 由收集器在等这个结果时补。成功时可以带一句 `detail` 说明数据的情况
- * （企微快照滞后时用：滞后不是失败，但回答里要说出来）。
+ * （企微快照滞后时用：滞后不是失败，但回答里要说出来）；`partial` 表示来源查到了但
+ * 只读到一部分（微信部分会话没读成），按新增来源状态如实说，不冒充「没查成」。
  */
 export type SourceFetch<T> =
-  | { ok: true; items: T[]; detail?: string }
+  | { ok: true; items: T[]; detail?: string; partial?: boolean }
   | { ok: false; status: "not_configured" | "failed" | "unparsed"; detail?: string };
 
 /**
@@ -814,16 +815,24 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
     let replyText = cleaned.text;
     if (todoToolCalled) {
       const collection = requestCollection;
-      const nonOk =
+      const nonOkSources =
+        collection === null ? [] : collection.sources.filter((s) => s.status !== "ok");
+      const nonOk = collection === null ? ["待办"] : nonOkSources.map((s) => s.source);
+      const nonOkNames =
         collection === null
           ? ["待办"]
-          : collection.sources.filter((s) => s.status !== "ok").map((s) => s.source);
+          : nonOkSources.filter((s) => s.status !== "partial").map((s) => s.source);
+      const partialNames = nonOkSources.filter((s) => s.status === "partial").map((s) => s.source);
       const lagging =
         collection === null
           ? []
           : collection.sources.filter((s) => s.status === "ok" && typeof s.detail === "string" && s.detail !== "");
-      const safeNonOkText = (): string =>
-        `这次待办没查全：${nonOk.join("、")}没查成，所以我给不了完整结论。你稍后再问一次。`;
+      const safeNonOkText = (): string => {
+        const parts: string[] = [];
+        if (nonOkNames.length > 0) parts.push(`${nonOkNames.join("、")}没查成`);
+        if (partialNames.length > 0) parts.push(`${partialNames.join("、")}只读到一部分`);
+        return `这次待办没查全：${parts.join("，")}，所以我给不了完整结论。你稍后再问一次。`;
+      };
       const unknownBadViewText =
         "这次待办没拿到可信结论（收集器状态异常），我不能说『本来没有』或『都完成了』。请稍后再问一次。";
       const remainingNoListText = "收集器确认还有剩余事项，但这次没返回清单，我不能替你下结论。请稍后再问一次。";

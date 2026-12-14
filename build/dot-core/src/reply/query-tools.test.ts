@@ -474,3 +474,566 @@ test("飞书结构化取数：没凭据 → not_configured；接口报错 → fa
   assert.ok(!failed.ok);
   assert.equal(failed.ok === false ? failed.status : "", "failed");
 });
+
+// ── W1/W2/W3：微信结构化解析、单会话隔离、内部预算与人话（全部假数据） ────────
+
+const sec = (y: number, mo: number, d: number, h: number, mi: number, s = 0): number =>
+  Math.floor(new Date(y, mo - 1, d, h, mi, s).getTime() / 1000);
+const timeText = (y: number, mo: number, d: number, h: number, mi: number, s = 0): string =>
+  `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")} ${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+const jsonResult = (value: unknown) => ({
+  ok: true as const,
+  result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+  sessionId: null,
+});
+const textResult = (value: string) => ({
+  ok: true as const,
+  result: { content: [{ type: "text", text: value }] },
+  sessionId: null,
+});
+const chatsJson = (chats: Array<Record<string, unknown>>) => jsonResult({ count: chats.length, chats });
+const historyJson = (name: string, messages: unknown[]) =>
+  jsonResult({ name, count: messages.length, since: "2026-12-07", until: "2026-12-14", messages });
+const fakeMsg = (ts: number, text: unknown, senderName = "假联系人乙", isMe = false) => ({
+  ts,
+  time: timeText(2026, 12, 11, 10, 0, 0),
+  sender: "假联系人甲",
+  sender_name: senderName,
+  text,
+  is_me: isMe,
+});
+
+/** mock 定时器增量推进：100 毫秒步长 + 每步排水，串行 race 的级联才能往前走。 */
+async function drainTimers(t: { mock: { timers: { tick: (ms: number) => void } } }, steps = 400): Promise<void> {
+  for (let i = 0; i < steps; i += 1) {
+    t.mock.timers.tick(100);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("Q1 结构化会话列表：乱序、重名、跨 topN 去重，按 last_ts 新到旧取前 5，按 name 调用", async () => {
+  const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+  const client = {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      calls.push({ tool, args });
+      if (tool === "wx_chats") {
+        return chatsJson([
+          { name: "假群甲", wxid: "wx_a_old", count: 1, last_ts: sec(2026, 12, 10, 10, 0) },
+          { name: "假群乙", wxid: "wx_b", count: 1, last_ts: sec(2026, 12, 11, 10, 0) },
+          { name: "假群甲", wxid: "wx_a_new", count: 1, last_ts: sec(2026, 12, 12, 10, 0) },
+          { name: "假联系人丙", wxid: "wx_c", count: 1, last_ts: sec(2026, 12, 9, 10, 0) },
+          { name: "假群丁", wxid: "wx_d", count: 1, last_ts: sec(2026, 12, 8, 10, 0) },
+          { name: "假群戊", wxid: "wx_e", count: 1, last_ts: sec(2026, 12, 7, 10, 0) },
+        ]);
+      }
+      return historyJson(String(args["name"]), [fakeMsg(sec(2026, 12, 13, 10, 0), "麻烦你明天把假周报发我")]);
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("应当读成");
+  assert.deepEqual(
+    calls.filter((c) => c.tool === "wx_history").map((c) => c.args["name"]),
+    ["假群甲", "假群乙", "假联系人丙", "假群丁", "假群戊"],
+    "按最后消息时间新到旧、重名只读一次、去重后取前 5",
+  );
+  assert.ok(calls.every((c) => !Object.prototype.hasOwnProperty.call(c.args, "wxid")), "参数里不许出现 wxid");
+  assert.equal(res.items.length, 5);
+  assert.deepEqual([...new Set(res.items.map((i) => i.conversationName))].length, 5);
+});
+
+test("Q2 结构化消息完整映射：ts / time 回退 / sender_name 优先 / 内容 / 会话名 / 行号 / isMe", async () => {
+  const ts1 = sec(2026, 12, 11, 10, 0);
+  const client = {
+    callTool: async (tool: string) => {
+      if (tool === "wx_chats") return chatsJson([{ name: "假群乙", last_ts: ts1 }]);
+      return jsonResult({
+        name: "另一个同名会话",
+        count: 4,
+        since: "2026-12-07",
+        until: "2026-12-14",
+        messages: [
+          fakeMsg(ts1, "  麻烦你明天把假周报发我  ", "假同事丙", false),
+          { ts: "不是数字", time: timeText(2026, 12, 11, 11, 30, 0), sender: "假联系人乙", sender_name: "", text: "假材料今天记得给我", is_me: false },
+          { ts: ts1 + 1, time: timeText(2026, 12, 11, 11, 31, 0), sender: "假联系人乙", sender_name: "假同事丙", text: 42, is_me: false },
+          fakeMsg(ts1 + 2, "假回执已发", "假同事丙", true),
+        ],
+      });
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("应当读成");
+  assert.equal(res.items.length, 3, "text 不是字符串的条目不产生行");
+  assert.deepEqual(res.items.map((i) => i.line), [1, 2, 4], "行号按数组下标，无效条目也占号");
+  assert.equal(res.items[0]!.conversationName, "假群乙", "用请求的会话名，不用响应顶层 name");
+  assert.equal(res.items[0]!.sender, "假同事丙", "sender_name 优先");
+  assert.equal(res.items[0]!.text, "麻烦你明天把假周报发我", "正文 trim");
+  assert.equal(res.items[0]!.occurredAt, new Date(ts1 * 1000).toISOString(), "ts 秒转 ISO");
+  assert.equal(res.items[1]!.sender, "假联系人乙", "sender_name 空时回退 sender");
+  assert.equal(
+    res.items[1]!.occurredAt,
+    new Date(Date.parse(timeText(2026, 12, 11, 11, 30, 0).replace(" ", "T"))).toISOString(),
+    "ts 非数字时用本地 time",
+  );
+  assert.equal(res.items[2]!.isMe, true, "is_me === true 严格传出自发标记");
+});
+
+test("Q3 chats 是空数组：ok 空条目且不发起 wx_history", async () => {
+  let historyCalls = 0;
+  const client = {
+    callTool: async (tool: string) => {
+      if (tool === "wx_chats") return chatsJson([]);
+      historyCalls += 1;
+      return historyJson("假群甲", []);
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("空列表是合法成功");
+  assert.deepEqual(res.items, []);
+  assert.equal(historyCalls, 0);
+});
+
+test("Q4 认不出会话列表：缺 chats / 顶层 JSON 数组 / 纯文本首行恰为 { → unparsed 且不读会话", async () => {
+  const texts = [JSON.stringify({ count: 1, data: [] }), JSON.stringify([{ name: "假群甲" }]), "{\n假群甲"];
+  for (const text of texts) {
+    let historyCalls = 0;
+    const client = {
+      callTool: async (tool: string) => {
+        if (tool === "wx_chats") return textResult(text);
+        historyCalls += 1;
+        return textResult("[2026-12-11 10:00] 假联系人乙: 假内容");
+      },
+    } as unknown as McpHttpClient;
+    const res = await fetchWechatRecentMessages({ enabled: true, client });
+    assert.equal(res.ok, false, text);
+    if (res.ok) continue;
+    assert.equal(res.status, "unparsed", text);
+    assert.equal(historyCalls, 0, "认不出时不发起 wx_history");
+  }
+});
+
+test("Q4b 纯文本会话名「前端{后端}小组」照常读取（守卫只拦四个单字符）", async () => {
+  const name = "前端{后端}小组";
+  const seen: string[] = [];
+  const client = {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "wx_chats") return textResult(name);
+      seen.push(String(args["name"]));
+      return textResult("[2026-12-11 10:00] 假联系人乙: 麻烦你明天把假周报发我");
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("带花括号的长名字应照常读");
+  assert.deepEqual(seen, [name]);
+  assert.equal(res.items.length, 1);
+});
+
+function threeChatClient(history: (name: string) => unknown): McpHttpClient {
+  return {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "wx_chats") {
+        return chatsJson([
+          { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+          { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+          { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+        ]);
+      }
+      return history(String(args["name"])) as Awaited<ReturnType<McpHttpClient["callTool"]>>;
+    },
+  } as unknown as McpHttpClient;
+}
+
+const goodHistory = (name: string, ts = sec(2026, 12, 13, 10, 0)) =>
+  historyJson(name, [fakeMsg(ts, "麻烦你明天把假周报发我")]);
+
+test("Q5 单会话消息结构认不出：其余会话行保留，partial 且计数准确", async () => {
+  const client = threeChatClient((name) =>
+    name === "假群乙" ? jsonResult({ name, count: 1, since: "2026-12-07" }) : goodHistory(name),
+  );
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("部分失败算 partial");
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 3 个会话，其中 1 个没读成");
+  assert.deepEqual(res.items.map((i) => i.conversationName), ["假群甲", "假联系人丙"]);
+});
+
+test("Q6 单会话调用 !ok：三个都尝试，两个成功行保留，detail 逐字准确", async () => {
+  const tried: string[] = [];
+  const client = threeChatClient((name) => {
+    tried.push(name);
+    return name === "假群乙"
+      ? ({ ok: false, code: "tool_error", detail: "Error executing tool wx_history" } as const)
+      : goodHistory(name);
+  });
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("部分失败算 partial");
+  assert.deepEqual(tried, ["假群甲", "假群乙", "假联系人丙"]);
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 3 个会话，其中 1 个没读成");
+  assert.deepEqual(res.items.map((i) => i.conversationName), ["假群甲", "假联系人丙"]);
+});
+
+test("Q7 单会话抛异常：其余照读，异常原文不进 detail", async () => {
+  const client = {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "wx_chats") {
+        return chatsJson([
+          { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+          { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+          { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+        ]);
+      }
+      if (args["name"] === "假群乙") throw new Error("MCP 传输层炸了 secret=xyz");
+      return goodHistory(String(args["name"]));
+    },
+  } as unknown as McpHttpClient;
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  if (!res.ok) throw new Error("部分失败算 partial");
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 3 个会话，其中 1 个没读成");
+  assert.ok(!JSON.stringify(res).includes("secret=xyz"), "内部报错原文不许外泄");
+});
+
+test("Q8 全部会话调用失败：整源 failed，点名假会话名，不含内部报错和参数对象", async () => {
+  const client = threeChatClient(() => ({
+    ok: false,
+    code: "tool_error",
+    detail: 'Error executing tool wx_history {"name":"假群甲","limit":40,"voice":0}',
+  }));
+  const res = await fetchWechatRecentMessages({ enabled: true, client });
+  assert.equal(res.ok, false);
+  if (res.ok) throw new Error("unreachable");
+  assert.equal(res.status, "failed");
+  assert.ok(res.detail?.includes("假群甲"), "既有用例要求点名会话");
+  assert.ok(!res.detail?.includes("Error executing tool"), "工具名不许透传");
+  assert.ok(!res.detail?.includes('{"name"'), "参数对象不许透传");
+  assert.equal(res.detail, "读了 3 个会话，都没读成：「假群甲」、「假群乙」、「假联系人丙」");
+});
+
+test("Q9 单会话空文本→partial；全部空文本→failed（不冒充没有消息）", async () => {
+  const one = threeChatClient((name) => (name === "假群乙" ? textResult("   ") : goodHistory(name)));
+  const partial = await fetchWechatRecentMessages({ enabled: true, client: one });
+  if (!partial.ok) throw new Error("部分空文本算 partial");
+  assert.equal(partial.detail, "读了 3 个会话，其中 1 个没读成");
+  assert.equal(partial.items.length, 2);
+
+  const all = threeChatClient(() => textResult("   "));
+  const failed = await fetchWechatRecentMessages({ enabled: true, client: all });
+  assert.equal(failed.ok, false);
+  if (failed.ok) throw new Error("unreachable");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.detail, "读了 3 个会话，都没读成：「假群甲」、「假群乙」、「假联系人丙」");
+});
+
+/** 两个会话：假群甲是受检会话（可带 last_ts），假群乙是对照组，一定读成。 */
+function mismatchClient(targetTs: number | undefined, targetHistory: unknown): McpHttpClient {
+  return {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "wx_chats") {
+        return chatsJson([
+          { name: "假群甲", ...(targetTs === undefined ? {} : { last_ts: targetTs }) },
+          { name: "假群乙", last_ts: sec(2026, 12, 13, 10, 0) },
+        ]);
+      }
+      return args["name"] === "假群甲"
+        ? (targetHistory as Awaited<ReturnType<McpHttpClient["callTool"]>>)
+        : goodHistory("假群乙");
+    },
+  } as unknown as McpHttpClient;
+}
+
+test("Q10 起始日内 last_ts 却读回空数组：该会话没读成，对照会话行保留", async () => {
+  const res = await fetchWechatRecentMessages({
+    enabled: true,
+    since: "2026-12-07",
+    client: mismatchClient(sec(2026, 12, 13, 10, 0), historyJson("假群甲", [])),
+  });
+  if (!res.ok) throw new Error("对照会话读成了");
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 2 个会话，其中 1 个没读成");
+  assert.deepEqual(res.items.map((i) => i.conversationName), ["假群乙"]);
+});
+
+test("Q11 读回最新时间早于 last_ts → 整会话行丢弃；相等或更新→通过", async () => {
+  const old = await fetchWechatRecentMessages({
+    enabled: true,
+    since: "2026-12-07",
+    client: mismatchClient(sec(2026, 12, 13, 10, 0), goodHistoryOld()),
+  });
+  if (!old.ok) throw new Error("对照会话读成了");
+  assert.equal(old.partial, true);
+  assert.deepEqual(old.items.map((i) => i.conversationName), ["假群乙"]);
+
+  const fresh = await fetchWechatRecentMessages({
+    enabled: true,
+    since: "2026-12-07",
+    client: mismatchClient(sec(2026, 12, 13, 10, 0), goodHistory("假群甲", sec(2026, 12, 14, 10, 0))),
+  });
+  if (!fresh.ok) throw new Error("更新的消息应通过校验");
+  assert.equal(fresh.partial, undefined, "全部读成时不带 partial");
+  assert.equal(fresh.items.length, 2);
+});
+
+function goodHistoryOld() {
+  return historyJson("假群甲", [fakeMsg(sec(2026, 12, 12, 10, 0), "假材料今天记得给我")]);
+}
+
+test("Q12 last_ts 早于起始日且读回空数组：合法成功空结果，不误判成重名失败", async () => {
+  const res = await fetchWechatRecentMessages({
+    enabled: true,
+    since: "2026-12-07",
+    client: mismatchClient(sec(2026, 12, 1, 10, 0), historyJson("假群甲", [])),
+  });
+  if (!res.ok) throw new Error("起始日前的空窗口是合法的");
+  assert.equal(res.partial, undefined);
+  assert.equal(res.items.length, 1, "只有对照会话贡献一行");
+});
+
+test("Q13 起始日本地 06:00 的 last_ts + 读回空数组：判没读成（本地构造，非写死时间戳）", async () => {
+  const res = await fetchWechatRecentMessages({
+    enabled: true,
+    since: "2026-12-07",
+    client: mismatchClient(sec(2026, 12, 7, 6, 0), historyJson("假群甲", [])),
+  });
+  if (!res.ok) throw new Error("对照会话读成了");
+  assert.equal(res.partial, true);
+  assert.equal(res.detail, "读了 2 个会话，其中 1 个没读成");
+});
+
+/** 五会话假客户端：列表立即回；history 按 name 取延迟策略。 */
+function timedClient(historyFor: (name: string) => Promise<unknown>): McpHttpClient {
+  return {
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "wx_chats") {
+        return chatsJson([
+          { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+          { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+          { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+          { name: "假群丁", last_ts: sec(2026, 12, 10, 10, 0) },
+          { name: "假群戊", last_ts: sec(2026, 12, 9, 10, 0) },
+        ]);
+      }
+      return (await historyFor(String(args["name"]))) as Awaited<ReturnType<McpHttpClient["callTool"]>>;
+    },
+  } as unknown as McpHttpClient;
+}
+
+const delayed = (ms: number, value: unknown): Promise<unknown> =>
+  new Promise((resolve) => setTimeout(() => resolve(value), ms));
+const never = (): Promise<unknown> => new Promise(() => undefined);
+
+test("Q14 中间会话永不回：前后都读到、行保留，partial 且 2 秒余量内汇总", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = {
+      callTool: async (tool: string, args: Record<string, unknown>) => {
+        if (tool === "wx_chats") {
+          return chatsJson([
+            { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+            { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+            { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+          ]);
+        }
+        const name = String(args["name"]);
+        return name === "假群乙" ? never() : Promise.resolve(goodHistory(name));
+      },
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    if (!res.ok) throw new Error("前后会话读成了");
+    assert.equal(res.partial, true);
+    assert.equal(res.detail, "读了 3 个会话，其中 1 个没读成");
+    assert.deepEqual(res.items.map((i) => i.conversationName), ["假群甲", "假联系人丙"]);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q15 列表立即回、首会话 10 秒：cap=20000，10<20 全部读成且不带 partial", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = timedClient((name) => (name === "假群甲" ? delayed(10_000, goodHistory(name)) : Promise.resolve(goodHistory(name))));
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    if (!res.ok) throw new Error("10 秒小于 20 秒上限");
+    assert.equal(res.partial, undefined);
+    assert.equal(res.items.length, 5);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q16 列表立即回、首会话 25 秒：cap=20000，25>20 该会话没读成，detail 逐字准确", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = timedClient((name) => (name === "假群甲" ? delayed(25_000, goodHistory(name)) : Promise.resolve(goodHistory(name))));
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    if (!res.ok) throw new Error("其余会话读成了");
+    assert.equal(res.partial, true);
+    assert.equal(res.detail, "读了 5 个会话，其中 1 个没读成");
+    assert.equal(res.items.length, 4);
+    assert.ok(!res.items.some((i) => i.conversationName === "假群甲"));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q16b 列表 2.8 秒、首会话 20 秒：cap=17200（生产数字），20>17.2 判没读成", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = {
+      callTool: async (tool: string, args: Record<string, unknown>) => {
+        if (tool === "wx_chats") return delayed(2_800, chatsJson([
+          { name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) },
+          { name: "假群乙", last_ts: sec(2026, 12, 12, 10, 0) },
+          { name: "假联系人丙", last_ts: sec(2026, 12, 11, 10, 0) },
+          { name: "假群丁", last_ts: sec(2026, 12, 10, 10, 0) },
+          { name: "假群戊", last_ts: sec(2026, 12, 9, 10, 0) },
+        ]));
+        return String(args["name"]) === "假群甲"
+          ? delayed(20_000, goodHistory("假群甲"))
+          : Promise.resolve(goodHistory(String(args["name"])));
+      },
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    if (!res.ok) throw new Error("其余会话读成了");
+    assert.equal(res.partial, true);
+    assert.equal(res.detail, "读了 5 个会话，其中 1 个没读成");
+    assert.equal(res.items.length, 4);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q17 五会话全部永不回：28 秒整源 failed，逐字计数句，无未处理拒绝", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const pending = fetchWechatRecentMessages({ enabled: true, client: timedClient(() => never()) });
+    await drainTimers(t);
+    const res = await pending;
+    assert.equal(res.ok, false);
+    if (res.ok) throw new Error("unreachable");
+    assert.equal(res.status, "failed");
+    assert.equal(res.detail, "读了 5 个会话，都没读成：「假群甲」、「假群乙」、「假联系人丙」等 5 个");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    t.mock.timers.reset();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, [], "迟到拒绝不能变未处理异常");
+});
+
+test("Q18 列表 27.9 秒：一个会话都没发起，detail 逐字等于「读取会话列表用了太久，没来得及读会话」", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    let histories = 0;
+    const client = {
+      callTool: async (tool: string) => {
+        if (tool === "wx_chats") return delayed(27_900, chatsJson([{ name: "假群甲", last_ts: sec(2026, 12, 13, 10, 0) }]));
+        histories += 1;
+        return goodHistory("假群甲");
+      },
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    assert.equal(histories, 0, "预算不够就不发起会话读取");
+    assert.equal(res.ok, false);
+    if (res.ok) throw new Error("unreachable");
+    assert.equal(res.status, "failed");
+    assert.equal(res.detail, "读取会话列表用了太久，没来得及读会话");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q18b 列表永不回：28 秒处整源 failed，detail 逐字等于「读取会话列表超时」", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  try {
+    const client = {
+      callTool: async (tool: string) => (tool === "wx_chats" ? never() : goodHistory("假群甲")),
+    } as unknown as McpHttpClient;
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t);
+    const res = await pending;
+    assert.equal(res.ok, false);
+    if (res.ok) throw new Error("unreachable");
+    assert.equal(res.status, "failed");
+    assert.equal(res.detail, "读取会话列表超时");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("Q19 列表失败 / 列表超时 / 顶层异常：对外只给固定人话，不含哨兵原文与参数对象", async () => {
+  const sentinel = "Error executing tool wx_chats {\"name\":\"假群甲\"} MCP 请求失败";
+  const cases: Array<{ client: McpHttpClient; want: string }> = [
+    {
+      client: { callTool: async () => ({ ok: false, code: "tool_error", detail: sentinel }) } as unknown as McpHttpClient,
+      want: "读取会话列表失败",
+    },
+    {
+      client: { callTool: async () => ({ ok: false, code: "timeout", detail: sentinel }) } as unknown as McpHttpClient,
+      want: "读取会话列表超时",
+    },
+    {
+      client: { callTool: async () => { throw new Error(sentinel); } } as unknown as McpHttpClient,
+      want: "读取会话列表失败",
+    },
+  ];
+  for (const c of cases) {
+    const res = await fetchWechatRecentMessages({ enabled: true, client: c.client });
+    assert.equal(res.ok, false);
+    if (res.ok) continue;
+    assert.equal(res.detail, c.want);
+    assert.ok(!JSON.stringify(res).includes("Error executing tool"));
+    assert.ok(!JSON.stringify(res).includes('{"name"'));
+    assert.ok(!JSON.stringify(res).includes("MCP 请求失败"));
+  }
+});
+
+test("Q20 迟到结果不改最终结果：超时后 resolve / reject 旧调用，计数与条目不变，无未处理拒绝", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-14T00:00:00Z") });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  let resolveOld: ((v: unknown) => void) | undefined;
+  let rejectOld: ((e: unknown) => void) | undefined;
+  try {
+    const client = timedClient((name) => {
+      if (name === "假群甲") {
+        return new Promise((resolve, reject) => {
+          resolveOld = resolve;
+          rejectOld = reject;
+        });
+      }
+      return Promise.resolve(goodHistory(name));
+    });
+    const pending = fetchWechatRecentMessages({ enabled: true, client });
+    await drainTimers(t, 240); // 24 秒：首会话 cap=20000 已超时，其余四个已读成
+    const res = await pending;
+    if (!res.ok) throw new Error("其余会话读成了");
+    const before = res.items.length;
+    const beforeDetail = res.detail;
+    resolveOld?.(goodHistory("假群甲"));
+    rejectOld?.(new Error("迟到的拒绝"));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const after = await pending;
+    if (!after.ok) throw new Error("结果不该被迟到调用改写");
+    assert.equal(after.items.length, before);
+    assert.equal(after.detail, beforeDetail);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    t.mock.timers.reset();
+  }
+  assert.deepEqual(unhandled, [], "迟到的拒绝已被内部 catch 接住");
+});
