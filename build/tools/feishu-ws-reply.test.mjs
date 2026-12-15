@@ -18,7 +18,8 @@ import {
   buildFallbackNoticeText,
   historyContext,
   REPLY_HISTORY_MAX_CHATS,
-} from "./feishu-ws-reply.mjs";
+  stripMarkdownForFeishu,
+  } from "./feishu-ws-reply.mjs";
 
 test("单聊：按轮拼接，旧的在前", () => {
   const store = new Map();
@@ -178,4 +179,28 @@ test("F1-c：无 partial 的回归 → 旧五值整段文本与改动前逐字�
   );
   const allOk = buildFallbackNoticeText(undefined, undefined, [{ source: "邮箱", status: "ok" }]);
   assert.equal(allOk, "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。", "全 ok 只有基础说明");
+});
+
+
+test("stripMarkdownForFeishu：星号/下划线粗体/反引号/标题/列表符清掉，字不变（2026-12-15 08:12 真机）", () => {
+  const src = [
+    "企微这边我能看到的是本地解密快照，**滞后约 67 分钟**（快照覆盖到 12-15 07:00）。",
+    "`live/base.db` 里共 __30.7 万__ 条消息。",
+    "## 概况",
+    "- 第一条",
+    "  * 第二条",
+  ].join("\n");
+  const out = stripMarkdownForFeishu(src);
+  assert.equal(out.includes("**"), false);
+  assert.equal(out.includes("__"), false);
+  assert.equal(out.includes("`"), false);
+  assert.equal(out.includes("##"), false);
+  assert.match(out, /滞后约 67 分钟/);
+  assert.match(out, /live\/base\.db/);
+  assert.match(out, /30\.7 万/);
+  assert.match(out, /^概况$/m);
+  assert.match(out, /^· 第一条$/m);
+  assert.match(out, /^  · 第二条$/m, "列表符换成「· 」，缩进保留");
+  assert.equal(stripMarkdownForFeishu(null), "");
+  assert.equal(stripMarkdownForFeishu("已经干净的句子"), "已经干净的句子");
 });

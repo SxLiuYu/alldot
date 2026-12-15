@@ -415,3 +415,42 @@ test("新命令没接 handler 时明说没接，不退回建任务", async () =>
   assert.deepEqual(notices, ["approvals"]);
   assert.ok(logs.some((a) => a[0] === "这个入口还没接命令"));
 });
+
+// ── 陈述句短路（2026-12-15 08:12 真机：「模型我改了」被建任务，工人翻了 21 步）────────
+
+test("陈述句：纯告知的短句 → 只回「收到」，不建任务不直答", async () => {
+  const got = [];
+  const { calls, handlers } = makeHandlers({
+    statement: async (t) => {
+      got.push(t);
+    },
+  });
+  for (const text of ["模型我改了", "我到公司了", "网已经修好了", "文件搞定了", "电脑重启了", "我已经下班了"]) {
+    assert.equal(classifyFeishuText(text), "statement", text);
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "statement", fallback: false }, text);
+  }
+  assert.deepEqual(got, ["模型我改了", "我到公司了", "网已经修好了", "文件搞定了", "电脑重启了", "我已经下班了"]);
+  assert.equal(calls.task.length, 0, "陈述句不建任务");
+  assert.equal(calls.direct.length, 0, "陈述句不直答");
+});
+
+test("陈述句：判不准的仍建任务兜底；带指派/后续要求/问句的也不拦（活不能丢）", async () => {
+  const { calls, handlers } = makeHandlers({ statement: async () => assert.fail("不许短路") });
+  for (const text of [
+    "随便聊聊",                 // 判不准：老规矩建任务
+    "配置已经更新了",           // 带动作词（更新）：宁可当活
+    "邮件发过去了",             // 带动作词/查询词（发、邮件）：宁可当活
+    "下午开会",                 // 不是告知句式
+    "模型我改了，你重跑一次",   // 告知 + 指派
+    "模型我改了然后重启",       // 告知 + 后续要求
+    "模型我改了吗",
+    "把报告改成日报",
+    "帮我看下 D:/项目/A",
+    "配置文件我已经按新文档里的要求全部改完了并且重启过服务与网关和桥",  // 超长
+  ]) {
+    assert.notEqual(classifyFeishuText(text), "statement", text);
+  }
+  await dispatchFeishuText("随便聊聊", handlers);
+  assert.deepEqual(calls.task, ["随便聊聊"]);
+});

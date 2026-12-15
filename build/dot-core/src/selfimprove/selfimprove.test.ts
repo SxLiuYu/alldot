@@ -11,7 +11,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { getArtifact, listApprovals, migrate } from "../ledger/index.ts";
 import { makeTempDb } from "../ledger/test-helpers.ts";
@@ -276,4 +278,84 @@ test("提示词把三条底线写进去：只依据证据 / 不许碰红线 / �
   assert.match(prompt, /空列表/);
   assert.match(prompt, /最多 2 条/);
   assert.match(prompt, /snapshot_failed: 目标不存在/);
+});
+
+// ── 出卡前验目标（2026-12-15 真机：29 张提案卡 17 张同意，没有一张真正改过东西）──────
+
+test("出卡前验目标：改不了的提案（配置键）只记事件、不出卡；代码文件照常出卡", async () => {
+  const t = makeTempDb();
+  const root = mkdtempSync(join(tmpdir(), "dot-selfimprove-root-"));
+  try {
+    mkdirSync(join(root, "build", "dot-core", "src"), { recursive: true });
+    writeFileSync(join(root, "build", "dot-core", "src", "sample.ts"), "export const sample = 1;\n", "utf8");
+    migrate(t.db);
+
+    const proposals = await proposeImprovements({
+      db: t.db,
+      metrics: METRICS,
+      samples: SAMPLES,
+      config: cfg({ max: 5 }),
+      complete: okModel([
+        GOOD,                                                               // build/dot-core/src/selfeval/index.ts：这个临时仓库里没有
+        { ...GOOD, kind: "config", target: "email.imap.timeout_seconds" }, // 配置键：白名单之外
+        { ...GOOD, target: "build/dot-core/src/sample.ts" },               // 真实存在的代码文件
+      ]),
+      root,
+    });
+
+    assert.deepEqual(proposals.map((p) => p.target), ["build/dot-core/src/sample.ts"], "只有改得了的出卡");
+    const cards = listApprovals(t.db).filter((a) => a.kind === "question");
+    assert.equal(cards.length, 1);
+    assert.match(cards[0]!.title, /sample\.ts/);
+
+    const skipped = eventsOf(t.db, "self_proposal_skipped").map((e) => JSON.parse(e.payload_json) as { stage?: string; target?: string; reason?: string });
+    assert.equal(skipped.length, 2, "两条改不了的各记一条");
+    assert.ok(skipped.every((s) => s.stage === "target_check"), "原因标明是目标检查没过");
+    assert.ok(skipped.some((s) => s.target === "email.imap.timeout_seconds"), "配置键那条被拦下");
+    assert.ok(skipped.some((s) => s.reason?.includes("目标文件不存在")), "文件不存在的那条也拦下并写明原因");
+  } finally {
+    t.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("出卡前验目标：全改不了时一张卡都不出，原因带 target_check", async () => {
+  const t = makeTempDb();
+  const root = mkdtempSync(join(tmpdir(), "dot-selfimprove-root-"));
+  try {
+    migrate(t.db);
+    const outcome = await proposeImprovementsWithReason({
+      db: t.db,
+      metrics: METRICS,
+      samples: SAMPLES,
+      config: cfg(),
+      complete: okModel([{ ...GOOD, kind: "config", target: "keepalive.disk.warn_gb" }]),
+      root,
+    });
+    assert.equal(outcome.proposals.length, 0);
+    assert.equal(outcome.skipped, true);
+    assert.match(outcome.reason ?? "", /改不了/);
+    assert.equal(listApprovals(t.db).filter((a) => a.kind === "question").length, 0, "不许出卡");
+  } finally {
+    t.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("不传 root：不验目标，行为与改动前一致（配置键提案照样出卡）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const proposals = await proposeImprovements({
+      db: t.db,
+      metrics: METRICS,
+      samples: SAMPLES,
+      config: cfg({ max: 3 }),
+      complete: okModel([GOOD, { ...GOOD, kind: "config", target: "email.imap.timeout_seconds" }]),
+    });
+    assert.equal(proposals.length, 2);
+    assert.equal(listApprovals(t.db).filter((a) => a.kind === "question").length, 2);
+  } finally {
+    t.cleanup();
+  }
 });

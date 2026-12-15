@@ -153,3 +153,20 @@ export function buildFallbackNoticeText(failedSources, attemptedSources, todoSou
   }
   return lines.join("\n");
 }
+
+
+/**
+ * 直答正文发飞书前清掉 Markdown 符号（2026-12-15 08:12 真机：回给用户的是
+ * `**滞后约 67 分钟**` 和一串反引号，手机上就是一堆星号）。飞书文本消息不渲染
+ * Markdown，推送那条线（push.ts 的 toPushBody）早就这么做了，直答这条线漏了。
+ * 只去符号不改字：**粗体**、__粗体__、`代码`、行首 # 标题、行首 - / * 列表符换成「· 」。
+ */
+export function stripMarkdownForFeishu(text) {
+  return String(text ?? "")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^#{1,6}[ \t]+/gm, "")
+    .replace(/^([ \t]*)[-*+][ \t]+/gm, "$1· ")
+    .trim();
+}

@@ -854,11 +854,25 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           risk: typeof detail["risk"] === "string" ? detail["risk"] : "",
           expectedGain: typeof detail["expectedGain"] === "string" ? detail["expectedGain"] : "",
         };
-        if (proposal.target === "" || proposal.proposedChange === "") return null;
-        void generatePatchForProposal(pipeline, proposal)
-          .then((r) => log(r.ok ? "info" : "warn", `提案 ${proposalId} 生成补丁${r.ok ? "成功" : "没成"}：${r.reason}`))
-          .catch((err: unknown) => log("warn", `提案 ${proposalId} 生成补丁抛错：${(err as Error).message}`));
-        return null;
+        if (proposal.target === "" || proposal.proposedChange === "") {
+          return { ok: false, reason: "这张卡缺少目标或改动内容，没法生成补丁" };
+        }
+        // 等生成结果再回（2026-12-15 真机：原来后台悄悄跑、只写日志，用户点了同意
+        // 什么反馈都没有；29 张卡 17 张同意，没有一张真正改过东西）。
+        // 生成要调模型 + 跑全量测试，桥那侧按慢路径处理（先回执，后台等这里，结果再推）。
+        try {
+          const r = await generatePatchForProposal(pipeline, proposal);
+          log(r.ok ? "info" : "warn", `提案 ${proposalId} 生成补丁${r.ok ? "成功" : "没成"}：${r.reason}`);
+          if (!r.ok) return { ok: false, reason: `补丁没生成：${r.reason}` };
+          return {
+            ok: true,
+            reason: r.approvalId === null
+              ? "补丁已生成，但上机确认卡没发出来"
+              : "补丁已生成并通过测试，又发了一张上机确认卡给你",
+          };
+        } catch (err) {
+          return { ok: false, reason: `生成补丁出错：${(err as Error).message}` };
+        }
       },
       ...(say === undefined ? {} : { say }),
       // 只回答通道的大脑一侧（brain_reply → POST /dot/bridge/v1/reply）。
@@ -1046,6 +1060,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         samples,
         complete: completeJson,
         config,
+        // 出卡前验目标：改不了的提案不出卡（不让用户白点一次同意）。
+        root: selfImproveRoot,
       });
       if (outcome.proposals.length > 0) {
         log("info", `自我优化：任务 ${taskId} 结算后提了 ${outcome.proposals.length} 条改动建议（等你在审批里点）`);

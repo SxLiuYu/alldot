@@ -115,18 +115,28 @@ export function mapForwardResponse(input: {
   const decided = body["decided"];
   if (decided !== null && typeof decided === "object" && !Array.isArray(decided)) {
     const rec = decided as Record<string, unknown>;
+    // 第一张卡（提案 → 补丁）还没到「上机」这一步，别套 deploy_* 的帽子和字段：
+    // 2026-12-15 之前第一张卡的回调恒回 null，这条分支只有上机卡走过。
+    const isProposalCard = String(approval.subject_key ?? "").startsWith("self_proposal:");
     if (rec["ok"] === false) {
       const reason = String(rec["reason"] ?? "网关没给原因");
       return {
         status: 200,
-        body: { ok: false, error: "deploy_failed", message: reason, title },
+        body: {
+          ok: false,
+          error: isProposalCard ? "patch_failed" : "deploy_failed",
+          message: reason,
+          title,
+        },
         record: recordOf(decision, decidedBy),
       };
     }
     if (rec["ok"] === true) {
       return {
         status: 200,
-        body: { ok: true, decision: "agree", title, deployed: true },
+        body: isProposalCard
+          ? { ok: true, decision: "agree", title, patch_ready: true }
+          : { ok: true, decision: "agree", title, deployed: true },
         record: recordOf(decision, decidedBy),
       };
     }

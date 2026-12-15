@@ -4,10 +4,10 @@
 // 没有 state.send 时才退回注入的 reply(msg, text)。测试用假 onStatus/onDirect/onTask
 // 和假发送，不用 import 会读凭据、挂长连接的 feishu-ws.mjs。
 
-import { dispatchFeishuText, CORRECTION_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
+import { dispatchFeishuText, CORRECTION_NOTICE_TEXT, STATEMENT_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
 import { buildFallbackNoticeText } from "./feishu-ws-reply.mjs";
 
-export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, opts = {} } = {}) {
+export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onStatement, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, opts = {} } = {}) {
   return async function processFeishuMessage(msg, send, state) {
     const say = typeof send === "function" ? send : (text) => reply(msg, text);
     const msgType = msg.message_type ?? "";
@@ -48,6 +48,7 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
           commandNotReady: notReady,
           log,
           correction: () => (typeof onCorrection === "function" ? onCorrection(msg, state) : say(CORRECTION_NOTICE_TEXT)),
+          statement: () => (typeof onStatement === "function" ? onStatement(msg, state) : say(STATEMENT_NOTICE_TEXT)),
         },
         opts,
       );

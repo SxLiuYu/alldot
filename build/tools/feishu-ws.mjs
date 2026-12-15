@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { isTaskHandoff } from "./feishu-reply-triage.mjs";
-import { appendHistoryTurn, historyContext } from "./feishu-ws-reply.mjs";
+import { appendHistoryTurn, historyContext, stripMarkdownForFeishu } from "./feishu-ws-reply.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
 import { runDispatch } from "./feishu-dispatch-spawn.mjs";
@@ -288,10 +288,12 @@ async function directAnswer(msg, text, state) {
   }
   // 【要办】协议：这是要办的事，不硬答不回说明文，打回建任务（用户随后收到建任务那条「好，办完发你。」）。
   if (isTaskHandoff(reply)) return { fallback: true };
+  // 飞书文本消息不渲染 Markdown：星号、反引号原样发出去手机上就是一堆符号（2026-12-15 08:12 真机）。
+  const plain = stripMarkdownForFeishu(reply);
   // 回执发不出去也算直答没成（否则用户什么都没收到，活还被当成答过了）。
-  const sent = await say(reply);
+  const sent = await say(plain);
   // 只记发出去了的那一轮：单聊才累积，群聊/失败/关闭历史时 appendHistoryTurn 自己返回 false。
-  if (sent) appendHistoryTurn(historyStore, msg.chat_id, msg.chat_type, text, reply);
+  if (sent) appendHistoryTurn(historyStore, msg.chat_id, msg.chat_type, text, plain);
   return sent;
 }
 

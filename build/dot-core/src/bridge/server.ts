@@ -1189,7 +1189,10 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     const message = typeof body["message"] === "string" ? body["message"] : "";
     const error = typeof body["error"] === "string" ? body["error"] : "";
     let text: string;
-    if (error === "deploy_failed") text = `补丁上机失败：${message}`;
+    // 第一张卡（提案 → 补丁）的结果：生成成功 ≠ 已上机，后面还有一张上机确认卡。
+    if (error === "patch_failed") text = `这条建议没能变成补丁：${message}`;
+    else if (body["patch_ready"] === true) text = `你同意的那条建议已经写成补丁并通过测试，还没上机。稍后会再发一张上机确认卡，点了才会真正生效。`;
+    else if (error === "deploy_failed") text = `补丁上机失败：${message}`;
     else if (body["deployed"] === true) text = deployText(patchId);
     else if (error === "already_decided") text = `这张单已经处理过了：${message}`;
     else if (error === "gateway_unreachable" || error === "gateway_error") {
@@ -1269,8 +1272,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         return;
       }
       const patchId = patchIdOf(approval);
-      if (kind === "self_patch" && answer === "agree" && patchId !== "" && pushSender !== null) {
-        // 慢路径：先回执，后台等网关；结果用明确文案推给用户。
+      // 慢路径（先回执、后台等网关、结果再推）：上机卡，以及第一张提案卡。
+      // 提案卡点了同意后网关要调模型 + 跑全量测试才出补丁，等不起；原来它走快路径，
+      // 网关立即回 null、后台悄悄生成，用户点了同意什么反馈都没有（2026-12-15 真机）。
+      const isSlowSelfCard = kind === "self_patch" || kind === "self_proposal";
+      if (isSlowSelfCard && answer === "agree" && pushSender !== null) {
         sendJson(res, 200, { ok: true, decision: "agree", pending: true, title: approval.title });
         void (async () => {
           const result = await runForward(approval, kind, answer, decidedBy);

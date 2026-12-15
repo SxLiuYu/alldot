@@ -372,6 +372,91 @@ test("没有推送时继续等网关，慢路径不回 pending", async () => {
   }
 });
 
+test("提案卡（第一张）也走慢路径：先回 pending，后台推「补丁已生成」或「没能变成补丁」（2026-12-15 真机）", async () => {
+  for (const ok of [true, false]) {
+    const fx = makeFixture();
+    writeConfig(fx, { notify: { enabled: true, poll_sec: 10 } });
+    const sent: string[] = [];
+    const id = addApproval(fx, {
+      subjectKey: "self_proposal:slow-first",
+      title: "自我优化提案：email.imap.timeout_seconds",
+      detail: { proposal_id: "prop_slow_first", kind: "config", target: "email.imap.timeout_seconds" },
+    });
+    const service = start(fx, {
+      approvalCardSender: async (text) => {
+        sent.push(text);
+        return { ok: true, detail: "已发" };
+      },
+      decideForward: async () => ({
+        status: 200,
+        body: ok
+          ? { ok: true, changed: true, decided: { ok: true, reason: "补丁已生成" } }
+          : { ok: true, changed: true, decided: { ok: false, reason: "目标改不了：只允许改代码文件" } },
+      }),
+    });
+    try {
+      const { url } = await service.start();
+      const r = await answer(url, fx, id);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.pending, true, "提案卡也先回 pending");
+      assert.equal(r.body.deployed, undefined, "第一张卡还没到上机，不许报 deployed");
+      const expected = ok ? "已经写成补丁并通过测试" : "这条建议没能变成补丁：目标改不了";
+      await waitFor(() => sent.some((t) => t.includes(expected)));
+      // 失败时绝不能把它说成「上机失败」或「已上机」。
+      assert.equal(sent.some((t) => t.includes("上机失败")), false);
+      assert.equal(sent.some((t) => t.includes("上机成功")), false);
+      assert.equal(decisionRows(fx, id).length, 1);
+    } finally {
+      await service.stop();
+      fx.cleanup();
+    }
+  }
+});
+
+test("mapForwardResponse：提案卡与上机卡用不同的结果字段，不混用 deploy_*", () => {
+  const fx = makeFixture();
+  const patchRow = readRow(fx, fx.seeded.approvalId) as ApprovalRow;
+  const proposalId = addApproval(fx, {
+    subjectKey: "self_proposal:map-distinct",
+    title: "自我优化提案：x",
+    detail: { proposal_id: "prop_map", kind: "code", target: "build/dot-core/src/x.ts" },
+  });
+  const proposalRow = readRow(fx, proposalId) as ApprovalRow;
+  try {
+    const base = { decision: "approved" as const, decidedBy: "feishu" as const };
+    const patchOk = mapForwardResponse({
+      ...base,
+      approval: proposalRow,
+      response: { status: 200, body: { decided: { ok: true } } },
+    });
+    assert.deepEqual(patchOk.body, { ok: true, decision: "agree", title: "自我优化提案：x", patch_ready: true });
+
+    const patchFail = mapForwardResponse({
+      ...base,
+      approval: proposalRow,
+      response: { status: 200, body: { decided: { ok: false, reason: "模型没给出可用的 diff" } } },
+    });
+    assert.equal(patchFail.body.error, "patch_failed", "提案卡失败不是 deploy_failed");
+    assert.equal(patchFail.body.message, "模型没给出可用的 diff");
+
+    // 上机卡（第二张）的映射逐字不变。
+    const deployOk = mapForwardResponse({
+      ...base,
+      approval: { ...patchRow, subject_key: "self_patch:p1", detail_json: JSON.stringify({ patch_id: "p1" }) },
+      response: { status: 200, body: { decided: { ok: true } } },
+    });
+    assert.deepEqual(deployOk.body, { ok: true, decision: "agree", title: patchRow.title, deployed: true });
+    const deployFail = mapForwardResponse({
+      ...base,
+      approval: { ...patchRow, subject_key: "self_patch:p1", detail_json: JSON.stringify({ patch_id: "p1" }) },
+      response: { status: 200, body: { decided: { ok: false, reason: "全量测试没过" } } },
+    });
+    assert.equal(deployFail.body.error, "deploy_failed");
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test("POST /api/approvals/resend：过滤过期与终态，没卡片发送器回 503", async () => {
   const fx = makeFixture();
   writeConfig(fx, { notify: { enabled: true, poll_sec: 10 } });

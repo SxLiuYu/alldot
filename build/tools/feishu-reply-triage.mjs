@@ -45,6 +45,19 @@ export const CORRECTION_NOTICE_TEXT = "知道了，这句我不动东西也不�
 /** 直答只接短消息：长查询往往带着一堆条件，交给工人慢慢看更稳。 */
 export const DIRECT_MAX_CHARS = 40;
 
+/** 陈述句只回「收到」的上限：超过这个长度多半带着要办的事，仍建任务。 */
+export const STATEMENT_MAX_CHARS = 30;
+
+/**
+ * 陈述句短路（2026-12-15 08:12 真机）：用户说「模型我改了」，没有动作词也没有查询词，
+ * 被兜底建了任务——工人跑去练习目录翻了 21 步、8.8 万 token，回「没找到模型配置」。
+ * 用户只是在告知，不是在派活。判定取保守：短句、不是问句、没有动作词、没有查询词。
+ * 带路径/编号/「把」「帮我」这类祈使信号的仍建任务，宁可多建不可把活答丢。
+ */
+export const STATEMENT_IMPERATIVE_RE =
+  /把|给我|帮我|替我|为我|麻烦|请你|请把|要你|让你|之后|然后|顺便|记得|别忘|需要你|你得|你要|#|@|[A-Za-z]:[\\/]|\/\S+\/|\d{4,}/;
+export const STATEMENT_NOTICE_TEXT = "收到了。";
+
 /**
  * 「要办」协议标记（REPLY_SYSTEM_PROMPT 第 5 条）：直答模型识别出这句话不是查询、
  * 是要动手办的事（改东西/发消息/建日程/整理文件等）时，回复以【要办】开头。
@@ -78,7 +91,26 @@ export function classifyFeishuText(text, opts = {}) {
   if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t)) return "status";
   if (ACTION_RE.test(t)) return "task";
   if (QUERY_RE.test(t) && t.length <= DIRECT_MAX_CHARS) return "direct";
+  if (opts.enableCorrectionShortCircuit !== false && looksLikeStatement(t)) return "statement";
   return "task";
+}
+
+/**
+ * 告知句式：以「了」收尾的状态变化（模型我改了 / 网已经修好了 / 我到公司了 / 文件搞定了）。
+ * 不枚举动词：动词枚举总有漏（「到了」对不上「我到公司了」），而「了」收尾是中文告知句的通式。
+ */
+const STATEMENT_RE = /了$/;
+/** 告知句里仍然像派活的：「改了你重跑」有后续要求，不算纯告知。 */
+const STATEMENT_FOLLOWUP_RE = /(之后|然后|顺便|你|帮我|给我)/;
+
+/** 陈述句（纯告知）：短、不是问句、是告知句式、不带指派/路径/编号信号。 */
+export function looksLikeStatement(text) {
+  if (text.length > STATEMENT_MAX_CHARS) return false;
+  if (/[?？]\s*$/.test(text)) return false;
+  if (!STATEMENT_RE.test(text)) return false;
+  if (STATEMENT_IMPERATIVE_RE.test(text)) return false;
+  if (STATEMENT_FOLLOWUP_RE.test(text)) return false;
+  return true;
 }
 
 /**
@@ -108,6 +140,10 @@ export async function dispatchFeishuText(text, handlers, opts = {}) {
   if (kind === "correction") {
     if (typeof handlers.correction === "function") await handlers.correction();
     return { route: "correction", fallback: false };
+  }
+  if (kind === "statement") {
+    if (typeof handlers.statement === "function") await handlers.statement(text);
+    return { route: "statement", fallback: false };
   }
   if (kind === "status") {
     await handlers.status();

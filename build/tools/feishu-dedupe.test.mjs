@@ -418,3 +418,27 @@ test("原子写：rename 三次失败后退回直接写，不崩", () => {
     t.cleanup();
   }
 });
+
+
+test("陈述句短路：handler 没挂时走 state.send 回「收到了。」，不建任务（2026-12-15「模型我改了」）", async () => {
+  const t = tempState();
+  try {
+    const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
+    const sends = [];
+    let taskCount = 0;
+    const processMessage = createMessageProcessor({
+      log: () => {},
+      reply: async () => { throw new Error("不该绕过 state.send"); },
+      onStatus: async () => {},
+      onDirect: async () => false,
+      onTask: async () => { taskCount += 1; },
+    });
+    const runner = makeRunner(dedupe, processMessage, { sendOnce: async (_msg, text) => { sends.push(text); return true; } });
+    runner.handle(event("om_statement", "oc_test", "模型我改了"));
+    await nextTick();
+    assert.deepEqual(sends, ["收到了。"]);
+    assert.equal(taskCount, 0, "陈述句不建任务");
+  } finally {
+    t.cleanup();
+  }
+});

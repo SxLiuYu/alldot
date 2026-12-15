@@ -44,6 +44,14 @@ export interface ProposeOptions {
    * 开关与每日上限都从这里取（self_improve.enabled / max_proposals_per_day）。
    */
   config?: SelfImproveConfigSlice;
+  /**
+   * 仓库根（绝对路径）。传了就在出卡前用 checkTarget 验一遍目标：改不了的提案
+   * （配置键、环节名这类不是 build/dot-core/src/ 下文件的 target）只记事件、不出卡。
+   * 2026-12-15 真机：29 张提案卡里 17 张被点过同意，没有一张真正改过东西——
+   * 目标不在白名单的卡照样发到飞书，用户点了同意，4 毫秒后被跳过，没人告诉他。
+   * 不传 = 不验（测试与演练脚本沿用旧行为）。
+   */
+  root?: string;
   /** 覆盖「现在」（每日上限按 UTC 日期算），只给测试用。 */
   now?: Date;
 }

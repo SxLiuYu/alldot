@@ -26,7 +26,7 @@ import type {
   ProposeOutcome,
   SelfImproveConfigSlice,
 } from "./types.ts";
-import { PENDING_DIR } from "./apply.ts";
+import { checkTarget, PENDING_DIR, type TargetCheck } from "./apply.ts";
 
 export type {
   ApplyOptions,
@@ -284,8 +284,37 @@ export async function proposeImprovementsWithReason(opts: ProposeOptions): Promi
     });
   }
 
-  const accepted = normalized.slice(0, remaining);
-  const capped = Math.max(0, normalized.length - accepted.length);
+  const accepted: Proposal[] = [];
+  let unfixable = 0;
+  for (const proposal of normalized.slice(0, remaining)) {
+    // 出卡前先验「点了同意能不能真改」。改不了的卡发出去等于让用户白点一次
+    // （2026-12-15 真机：配置键类提案出了卡，同意后 4 毫秒被 not_whitelisted 跳过）。
+    const check: TargetCheck =
+      opts.root === undefined ? { ok: true, rule: null, reason: "", target: proposal.target } : checkTarget(proposal.target, opts.root);
+    if (!check.ok) {
+      unfixable += 1;
+      appendEvent(db, {
+        type: EVENT_PROPOSAL_SKIPPED,
+        ts: at.toISOString(),
+        payload: {
+          reason: `目标改不了，不出卡：${check.reason}`,
+          stage: "target_check",
+          proposal_id: proposal.id,
+          kind: proposal.kind,
+          target: proposal.target,
+        },
+      });
+      continue;
+    }
+    accepted.push(proposal);
+  }
+  if (accepted.length === 0) {
+    return skip(db, `${normalized.length} 条候选的目标都改不了（不是代码文件），没有出卡`, {
+      stage: "target_check",
+      unfixable,
+    });
+  }
+  const capped = Math.max(0, normalized.length - Math.min(normalized.length, remaining));
   if (capped > 0) {
     appendEvent(db, {
       type: EVENT_PROPOSAL_CAPPED,
