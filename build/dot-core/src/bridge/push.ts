@@ -206,42 +206,38 @@ function stepStatusLabel(status: string): string {
 }
 
 /**
- * 长任务进度文案：intent 摘要 + 已落账 N 步 + 最近一步（中文状态）+ 里程碑 k/n + 已花 token + 已跑多久。
- * 口径（D6）：
- * - 去掉分母：「已落账 N 步」，N = 已落账步数（listSteps 长度）；
- * - 最近一步取 steps 最后一条：有 tool 名就「最近一步：<tool>（<状态>）」，没有就只报状态；
- * - 里程碑 k = min(已完成数 + 1, n)，已完成只数 state === "done"（skipped 不算），全部完成时 k = n；
- * - 一步都没落（total=0）时「已落账 N 步」和「最近一步」都不出现，整条文案里不出现「步」字。
+ * 长任务进度文案（2026-12-15 调性）：intent 摘要 + 一句白话说明。
+ * 口径：
+ * - 只说「已做 N 步」和最近一步的中文状态，不露内部工具名（todo_rules/query_email 这类用户看不懂）；
+ * - 进度段叫「第 k/n 段」不叫「里程碑」；k = min(已完成数 + 1, n)，skipped 不算，全部完成时 k = n；
+ * - 一步都没落（total=0）时整条文案里不出现「步」字；
+ * - token 还没结算写「token 待结算」不显示 0；过万按「约 X.X 万」说。
  */
+function spendText(spent: number): string {
+  if (spent <= 0) return "token 待结算";
+  if (spent >= 10_000) return `花了约 ${(spent / 10_000).toFixed(1)} 万 token`;
+  return `花了 ${spent} token`;
+}
+
 function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, startedAt: number): string {
   const steps = listSteps(db, t.id);
   const total = steps.length;
   const last = total === 0 ? undefined : steps[total - 1];
-  const stepLine = total === 0 ? "" : `已落账 ${total} 步`;
-  const lastLine =
-    last === undefined
-      ? ""
-      : last.tool === null || last.tool === ""
-        ? `最近一步：${stepStatusLabel(last.status)}`
-        : `最近一步：${last.tool}（${stepStatusLabel(last.status)}）`;
+  const bits: string[] = [];
+  if (total > 0) {
+    bits.push(`已做 ${total} 步`);
+    if (last !== undefined) bits.push(`最近一步：${stepStatusLabel(last.status)}`);
+  }
   const milestones = listMilestones(db, t.id);
   const msTotal = milestones.length;
   const msDone = milestones.filter((m) => m.state === "done").length;
   const msIndex = msTotal === 0 ? 0 : Math.min(msDone + 1, msTotal);
   const msTitle = msTotal === 0 ? "" : (milestones[msIndex - 1]?.title ?? "");
-  const msLine = msTotal === 0 ? "" : `里程碑 ${msIndex}/${msTotal}：${msTitle}`;
-  const spent = sumSpend(db, t.id);
+  if (msTotal > 0) bits.push(`第 ${msIndex}/${msTotal} 段：${msTitle}`);
+  bits.push(spendText(sumSpend(db, t.id)));
   const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
-  return [
-    `还在跑：#${shortTaskId(t.id)} ${brief(t.intent)}`,
-    stepLine,
-    lastLine,
-    msLine,
-    `已花 ${spent} token`,
-    `已跑 ${minutes} 分钟`,
-  ]
-    .filter((s) => s !== "")
-    .join("｜");
+  bits.push(`已跑 ${minutes} 分钟`);
+  return [`还在办：#${shortTaskId(t.id)} ${brief(t.intent)}`, bits.join("，")].join("\n");
 }
 
 /** 推送抑制标记（2026-12-10 审查修复「没变化也推」）：写在任务 intent/declared_json 里的字面约定。
@@ -464,8 +460,8 @@ export function pickPushEvents(
       key: `approval:${it.id}`,
       kind: "approval",
       text:
-        `要你批一下（第 ${it.tier} 档）：${brief(what, 120)}${bodyBlock}\n` +
-        (links !== "" ? links : "结果出来会推给你，进度随时问我。"),
+        `想请你点头：${brief(what, 120)}${bodyBlock}\n` +
+        (links !== "" ? links : "你同意我就去办，办完告诉你。"),
       // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
       // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
       card: buildApprovalCard({

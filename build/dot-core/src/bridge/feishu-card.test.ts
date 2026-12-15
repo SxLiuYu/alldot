@@ -33,14 +33,15 @@ function buttonValues(card: FeishuCard): Array<Record<string, unknown>> {
   return out;
 }
 
-test("buildApprovalCard：标题带第几档和事由，同意/拒绝按钮的 value 带 approvalId+decision", () => {
+test("buildApprovalCard：标题带事由、不露内部档位，同意/拒绝按钮的 value 带 approvalId+decision", () => {
   const card = buildApprovalCard({
     approvalId: "apv_x1",
     tier: 3,
     summary: "建日程《报送大讨论成果材料》需要批准",
   });
   const header = card["header"] as { title: { content: string } };
-  assert.match(header.title.content, /第 3 档/);
+  assert.match(header.title.content, /想请你点头/);
+  assert.equal(/第 \d+ 档/.test(header.title.content), false, "卡片标题不露内部档位");
   assert.match(header.title.content, /建日程/);
   const values = buttonValues(card);
   assert.equal(values.length, 2);

@@ -20,7 +20,7 @@ import { decideApproval, getTask, listApprovals, listSteps, migrate, setTaskStat
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig } from "../config.ts";
 import { toolResultText, type McpHttpResponse, type McpTransport } from "../mcp/client.ts";
-import { createBrowserHand, isReadOnlyScript, scriptWriteHit, navigateReachabilityRefusal, NAVIGATE_PROBE_TIMEOUT_MS } from "./browser.ts";
+import { createBrowserHand, isReadOnlyScript, scriptWriteHit, navigateReachabilityRefusal, NAVIGATE_PROBE_TIMEOUT_MS, toMcpArgs } from "./browser.ts";
 import type { HandDeps } from "./hand.ts";
 import { peekHandLock } from "./singleton.ts";
 
@@ -122,6 +122,38 @@ test("navigate 只开 http(s)：file:// 与盘符路径当场拒，不碰 MCP、
     }
     assert.deepEqual(calls, [], "非 http(s) 地址不许进 MCP");
     assert.equal(listSteps(f.deps.db, taskId).length, 0, "拒了不记账：不能算成写类失败把任务判死");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("toMcpArgs：click/type 的 ref/selector 转 target，evaluate 的 expression 转 function，截图补 scale，多余老键不传", () => {
+  assert.deepEqual(toMcpArgs("click", { ref: "e12", element: "登录" }), { element: "登录", target: "e12" });
+  assert.deepEqual(toMcpArgs("type", { target: "e3", text: "纸巾" }), { target: "e3", text: "纸巾" });
+  assert.deepEqual(toMcpArgs("type", { selector: ".search input", text: "纸巾" }), { target: ".search input", text: "纸巾" });
+  assert.deepEqual(toMcpArgs("evaluate", { expression: "() => document.title" }), { function: "() => document.title" });
+  assert.deepEqual(toMcpArgs("evaluate", { target: "e1", function: "() => 1" }), { target: "e1", function: "() => 1" });
+  assert.deepEqual(toMcpArgs("select_option", { selector: "#a", value: "x" }), { target: "#a", values: ["x"] });
+  assert.deepEqual(toMcpArgs("screenshot", {}), { scale: "css" });
+  assert.deepEqual(toMcpArgs("wait_for", { text: "完成", timeout: 5000 }), { text: "完成" });
+  assert.deepEqual(toMcpArgs("navigate", { url: "https://example.com" }), { url: "https://example.com" });
+});
+
+test("真机回归：click/type 发给 MCP 的参数带 target（2026-12-15 真机报 expected string at target）", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "点按钮并输入" });
+    const { transport, calls } = makeBrowserTransport(() => textResult("ok"));
+    const hand = createBrowserHand(f.deps, "logged_browser", { transport, tcpProbe: async () => true });
+    const clickOut = await hand.run({ action: "click", params: { ref: "e12", element: "搜索" }, taskId });
+    assert.equal(clickOut.ok, true, clickOut.text);
+    const clickCall = calls.find((c) => c.name === "browser_click");
+    assert.ok(clickCall);
+    assert.deepEqual(clickCall?.args, { element: "搜索", target: "e12" });
+    const typeOut = await hand.run({ action: "type", params: { target: "e5", text: "纸巾" }, taskId });
+    assert.equal(typeOut.ok, true, typeOut.text);
+    const typeCall = calls.find((c) => c.name === "browser_type");
+    assert.deepEqual(typeCall?.args, { target: "e5", text: "纸巾" });
   } finally {
     f.cleanup();
   }

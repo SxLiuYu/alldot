@@ -35,6 +35,9 @@ export const LOGGED_BROWSER_TOOL_DESCRIPTION = [
   "操作「已经登录过」的浏览器（带着你的登录态）：navigate 打开网址、click 点击、type 输入、fill_form 填表、",
   "press_key 按键、select_option 选择、tabs 切标签、snapshot 读页面、screenshot 截图、wait_for 等元素、",
   "handle_dialog 处理弹窗、evaluate 取页面数据。碰到验证码会停下来问你。提交前也会先问你。",
+  "参数：navigate 要 url；snapshot 读页面并拿元素引用（像 e12 这种）；click 要 target（元素引用或选择器，可带 element 描述）；",
+  "type 要 target 和 text；press_key 要 key；select_option 要 target 和 values 数组；tabs 要 action（list/new/close/select）；",
+  "screenshot 可带 filename；evaluate 要 function（\"() => …\"）。",
   "公司邮箱不要用浏览器读：走 email 手（IMAP）。网页版兜底地址是 https://mail.company.example.com:32035",
   "（必须带 :32035 端口；不带端口的 mail.company.example.com 在本机 443 不通，开了必超时）。",
 ].join("");
@@ -51,7 +54,9 @@ export const FEISHU_TOOL_DESCRIPTION = [
   "create 建一条日程（要 summary、start、end，可选 calendar_id、description）；cancel 取消一条（要 event_id，从 events 里拿）。",
   "飞书消息（只读）：chats 列机器人能看到的群/会话（不用参数）；messages 按时间读某个群的聊天记录",
   "（必填 chat_id——先跑 chats 拿 chat_id；可选 time_min/time_max、page_size、page_token、limit；默认最近 24 小时）。",
-  "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。只读动作直接做；建/取消日程会先出请示卡。",
+  "发给用户本人：send_image 把本地图片发到用户的飞书（要 path，支持 png/jpg/jpeg/webp/gif/bmp，≤10MB）；",
+  "send_file 把本地文件发到用户的飞书（要 path，可选 file_name，≤30MB）。只发到配置的用户会话，不能指定别人。",
+  "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。只读动作直接做；建/取消日程、发图片/文件会先出请示卡。",
 ].join("");
 
 export const EMAIL_TOOL_NAME = "email";
@@ -109,7 +114,7 @@ function parametersFor(
       },
       params: {
         type: "object",
-        description: "该动作的具体参数（例如 click 的 x/y，type 的 text，navigate 的 url），原样交给这只手",
+        description: "该动作的具体参数（浏览器 navigate 要 url、click/type 要 target；桌面 click 要 x/y；微信 send 要 text），原样交给这只手",
         additionalProperties: true,
       },
       ...(extra ?? {}),
@@ -165,8 +170,8 @@ export const WECOM_TOOL_PARAMETERS = parametersFor(
   "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
-  ["calendars", "events", "chats", "messages", "create", "cancel"],
-  "calendars/events/chats/messages 只读；messages 必填 chat_id；create 建日程、cancel 取消日程（都要人点）",
+  ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"],
+  "calendars/events/chats/messages 只读；messages 必填 chat_id；create 建日程、cancel 取消日程、send_image/send_file 发图片/文件给用户（都要人点；send_image/send_file 必填 path）",
 );
 export const BROWSER_TOOL_PARAMETERS = parametersFor(
   BROWSER_ACTIONS,

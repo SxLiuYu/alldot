@@ -7,7 +7,7 @@
 import { dispatchFeishuText, CORRECTION_NOTICE_TEXT, STATEMENT_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
 import { buildFallbackNoticeText } from "./feishu-ws-reply.mjs";
 
-export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onStatement, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, opts = {} } = {}) {
+export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onStatement, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, onProfile, onCommand, opts = {} } = {}) {
   return async function processFeishuMessage(msg, send, state) {
     const say = typeof send === "function" ? send : (text) => reply(msg, text);
     const msgType = msg.message_type ?? "";
@@ -45,6 +45,9 @@ export function createMessageProcessor({ reply, log = () => {}, onStatus, onDire
           cancel_ambiguous: (t, cmd) => (typeof onCancelAmbiguous === "function" ? onCancelAmbiguous(msg, t, state, cmd) : notReady()),
           task_status: (t, cmd) => (typeof onTaskStatus === "function" ? onTaskStatus(msg, t, state, cmd) : notReady()),
           approvals: (t, cmd) => (typeof onApprovals === "function" ? onApprovals(msg, t, state, cmd) : notReady()),
+          profile: (t, cmd) => (typeof onProfile === "function" ? onProfile(msg, t, state, cmd) : notReady()),
+          command: (kind, t, cmd) =>
+            typeof onCommand === "function" ? onCommand(msg, t, state, kind, cmd) : notReady(),
           commandNotReady: notReady,
           log,
           correction: () => (typeof onCorrection === "function" ? onCorrection(msg, state) : say(CORRECTION_NOTICE_TEXT)),

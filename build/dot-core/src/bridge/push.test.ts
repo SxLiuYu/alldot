@@ -138,7 +138,7 @@ test("pickPushEvents：配了公网入口就在审批推文里给同意/拒绝�
     const noLink = pickPushEvents(t.path, FIXED_NOW);
     const plain = noLink.find((e) => e.key === `approval:${approval.id}`);
     assert.ok(plain);
-    assert.match(plain.text, /结果出来会推给你，进度随时问我/);
+    assert.match(plain.text, /你同意我就去办，办完告诉你/);
     assert.equal(plain.text.includes("/a/"), false);
 
     // 配了入口但没有密钥（桥 token 没配）也不给链接。
@@ -175,9 +175,10 @@ test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 
     assert.ok(hit, "待批单要进候选");
     assert.ok(hit.card, "审批事件必须带卡片");
     const json = JSON.stringify(hit.card);
-    // 标题写清第几档和事由
-    assert.match(json, /第 2 档/);
+    // 标题写清事由，不露内部档位
+    assert.match(json, /想请你点头/);
     assert.match(json, /报送材料/);
+    assert.equal(/第 \d+ 档/.test(json), false, `卡片不许露档位：${json.slice(0, 300)}`);
     // 两个按钮的 value 各带 approvalId + decision
     assert.ok(json.includes(`"approvalId":"${approval.id}"`), `卡片要带批单号：${json.slice(0, 300)}`);
     assert.ok(json.includes('"decision":"agree"'), "同意按钮带 decision=agree");
@@ -185,8 +186,8 @@ test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 
     // 卡片也要带 8 位任务短号：应用机器人只发卡、不发上面的 text（2026-12-14）。
     const shortTag = `#${taskId.slice(5, 13)}`;
     assert.ok(json.includes(shortTag), `卡片要带任务短号 ${shortTag}：${json.slice(0, 300)}`);
-    // text 通道（webhook 兜底）保持原文案不变
-    assert.match(hit.text, /要你批一下（第 2 档）/);
+    // text 通道（webhook 兜底）同样用新文案
+    assert.match(hit.text, /想请你点头：建日程需要批准：报送材料/);
 
     // result/progress 事件不带卡片，非审批推送保持文本
     const done = createTask(t.db, { intent: "普通任务", state: "done" });
@@ -241,7 +242,7 @@ test("pickPushEvents：自我优化提案卡正文是「想改什么/为什么/�
     const hit = out.find((e) => e.key === `approval:${approval.id}`);
     assert.ok(hit, "提案单要进候选");
     // 标题保持现有，正文是三行素材。
-    assert.match(hit.text, /要你批一下（第 3 档）：自我优化提案：email 步骤的重试策略提示词/);
+    assert.match(hit.text, /想请你点头：自我优化提案：email 步骤的重试策略提示词/);
     assert.match(hit.text, /想改什么：把 email 步骤的重试提示词改成「换一种取信方式再试」/);
     assert.match(hit.text, /为什么：邮件重试三次都用同一句提示词，失败后不换路子。/);
     assert.match(hit.text, /风险：改提示词可能让正常路径变啰嗦/);
@@ -260,7 +261,7 @@ test("pickPushEvents：自我优化提案卡正文是「想改什么/为什么/�
     const plainHit = out.find((e) => e.key === `approval:${plain.id}`);
     assert.ok(plainHit);
     assert.equal(/想改什么|为什么：|风险：/.test(plainHit.text), false, `普通卡不该带提案三行：${plainHit.text}`);
-    assert.match(plainHit.text, /要你批一下（第 2 档）：建日程需要批准：报送材料/);
+    assert.match(plainHit.text, /想请你点头：建日程需要批准：报送材料/);
   } finally {
     t.cleanup();
   }
@@ -871,10 +872,10 @@ test("pickPushEvents：运行 6 分钟的顶层任务产出 progress，文案含
     assert.equal(p.key, `progress:${id}:${bucketOf(FIXED_NOW)}`);
     assert.match(p.text, /整理季度报表/);
     // D6：分母去掉，改「已落账 N 步」+「最近一步：<状态>」。
-    assert.match(p.text, /已落账 3 步/);
+    assert.match(p.text, /已做 3 步/);
     assert.match(p.text, /最近一步：进行中/);
     assert.equal(/第 \d+\/\d+ 步/.test(p.text), false, "不再出现 x/y 步");
-    assert.match(p.text, /1500 token/);
+    assert.match(p.text, /花了 1500 token/);
     assert.match(p.text, /已跑 6 分钟/);
   } finally {
     t.cleanup();
@@ -961,7 +962,7 @@ test("pickPushEvents：还没落一步的长任务不显示步数字样、不出
     assert.equal(p.text.includes("/0"), false, `0 步任务不该出现 /0：${p.text}`);
     assert.equal(/第 \d+\/\d+ 步/.test(p.text), false, `不该出现「第 x/y 步」：${p.text}`);
     assert.equal(/步/.test(p.text), false, `0 步任务不该出现步数字样：${p.text}`);
-    assert.match(p.text, /已花 1000 token/);
+    assert.match(p.text, /花了 1000 token/);
     assert.match(p.text, /已跑 6 分钟/);
   } finally {
     t.cleanup();
@@ -972,7 +973,7 @@ test("pickPushEvents：还没落一步的长任务不显示步数字样、不出
 // D6 / AC5：进度口径 = 已落账 N 步 + 最近一步（中文状态）+ 里程碑 k/n（clamp）。
 // ────────────────────────────────────────────────────────────────────────────
 
-test("D6：最近一步带工具名与中文状态，不印英文状态词", () => {
+test("D6：最近一步只报中文状态、不露内部工具名，也不印英文状态词", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -984,8 +985,9 @@ test("D6：最近一步带工具名与中文状态，不印英文状态词", () 
 
     const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
     assert.ok(p);
-    assert.match(p.text, /已落账 2 步/);
-    assert.match(p.text, /最近一步：query_email（失败）/);
+    assert.match(p.text, /已做 2 步/);
+    assert.match(p.text, /最近一步：失败/);
+    assert.equal(p.text.includes("query_email"), false, `进度不许露工具名：${p.text}`);
     assert.equal(
       /succeeded|failed|interrupted|skipped|rolled_back|pending|started/.test(p.text),
       false,
@@ -996,7 +998,7 @@ test("D6：最近一步带工具名与中文状态，不印英文状态词", () 
   }
 });
 
-test("D6：有里程碑时追加「里程碑 k/n：标题」，k = 已完成 + 1", () => {
+test("D6：有进度段时追加「第 k/n 段：标题」，k = 已完成 + 1", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1010,7 +1012,7 @@ test("D6：有里程碑时追加「里程碑 k/n：标题」，k = 已完成 + 1
 
     const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
     assert.ok(p);
-    assert.match(p.text, /里程碑 2\/3：整理/);
+    assert.match(p.text, /第 2\/3 段：整理/);
   } finally {
     t.cleanup();
   }
@@ -1030,8 +1032,8 @@ test("D6：里程碑全部完成时 k 被 clamp 到 n", () => {
 
     const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
     assert.ok(p);
-    assert.match(p.text, /里程碑 2\/2：整理/);
-    assert.equal(/里程碑 3\/2/.test(p.text), false, "不能出现 k > n");
+    assert.match(p.text, /第 2\/2 段：整理/);
+    assert.equal(/第 3\/2 段/.test(p.text), false, "不能出现 k > n");
   } finally {
     t.cleanup();
   }
@@ -1052,7 +1054,7 @@ test("D6：skipped 的里程碑不算完成（k 不跳过它）", () => {
 
     const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
     assert.ok(p);
-    assert.match(p.text, /里程碑 2\/3：第二步/, "跳过的不算完成，k 停在第二步");
+    assert.match(p.text, /第 2\/3 段：第二步/, "跳过的不算完成，k 停在第二步");
   } finally {
     t.cleanup();
   }
@@ -1147,7 +1149,7 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
       clock.advance(TEN_MIN); // 换桶 → 新 key
       await oneTick();
       assert.equal(sent.length, 1, "跨桶后发一条");
-      assert.match(sent[0] ?? "", new RegExp(`^还在跑：#${shortTaskId(id)} 长任务`));
+      assert.match(sent[0] ?? "", new RegExp(`^还在办：#${shortTaskId(id)} 长任务`));
       assert.equal(lines(seenPath).length, 1, "progress key 落进 seen");
 
       await oneTick();
@@ -2039,7 +2041,7 @@ test("文案回归：做完的任务和审批卡除去掉前缀外与改动前�
     assert.equal(untagResult(out.find((e) => e.key === `result:${done}`)?.text, done), "最新是 x.json");
     assert.equal(
       out.find((e) => e.key === `approval:${approval.id}`)?.text,
-      `要你批一下（第 2 档）：建日程需要批准：报送材料 #${shortTaskId(waiting)}\n结果出来会推给你，进度随时问我。`,
+      `想请你点头：建日程需要批准：报送材料 #${shortTaskId(waiting)}\n你同意我就去办，办完告诉你。`,
     );
   } finally {
     t.cleanup();

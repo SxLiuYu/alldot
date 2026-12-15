@@ -1410,7 +1410,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       const decision = verdict.decision === "agree" ? "agree" : "reject";
       const patchId = patchIdOf(linkedApproval);
       if (linkKind === "self_patch" && decision === "agree" && patchId !== "" && pushSender !== null) {
-        sendHtml(res, 200, approvalResultHtml({ ok: true, title: "已提交，网关正在处理", detail: "结果出来会推给你，进度随时问我。" }));
+        sendHtml(res, 200, approvalResultHtml({ ok: true, title: "已提交，网关正在处理", detail: "有结果会再告诉你。" }));
         void (async () => {
           const result = await runForward(linkedApproval, linkKind, decision, "feishu");
           await pushForwardOutcome(linkedApproval, result, patchId);
@@ -1491,7 +1491,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         what: cardWhat,
         ...(item.proposal === null ? {} : { proposal: item.proposal }),
       });
-      const r = await appBotSender(`要你批一下（第 ${item.tier} 档）：${item.title}`, card);
+      const r = await appBotSender(`想请你点头：${item.title}`, card);
       if (r.ok) {
         sent += 1;
         markApprovalSent?.(`approval:${item.id}`);

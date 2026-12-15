@@ -56,6 +56,46 @@ test("parseFeishuCommand：命令表命中与不命中", () => {
   assert.equal(parseFeishuCommand("#123 到哪了"), null, "不足 6 位不算命令");
 });
 
+test("parseFeishuCommand：触发器列/暂停/恢复，权限总览/自动同意/工具权限开关", () => {
+  // 触发器
+  for (const text of ["触发器", "定时任务", "有哪些触发器", "查看触发器"]) {
+    assert.deepEqual(parseFeishuCommand(text), { kind: "triggers" }, text);
+  }
+  assert.deepEqual(parseFeishuCommand("暂停触发器 1"), { kind: "trigger_pause", target: "1" });
+  assert.deepEqual(parseFeishuCommand("把触发器 每日体检 暂停"), { kind: "trigger_pause", target: "每日体检" });
+  assert.deepEqual(parseFeishuCommand("触发器 2 停掉"), { kind: "trigger_pause", target: "2" });
+  assert.deepEqual(parseFeishuCommand("恢复触发器 AI 动态晨报"), { kind: "trigger_resume", target: "ai 动态晨报" });
+  assert.deepEqual(parseFeishuCommand("把定时任务 每日体检 打开"), { kind: "trigger_resume", target: "每日体检" });
+
+  // 权限
+  for (const text of ["权限", "权限设置", "我的权限", "当前权限"]) {
+    assert.deepEqual(parseFeishuCommand(text), { kind: "permissions" }, text);
+  }
+  assert.deepEqual(parseFeishuCommand("自动同意调到 4"), { kind: "auto_approve_set", tier: 4 });
+  assert.deepEqual(parseFeishuCommand("把自动同意调到 2 档"), { kind: "auto_approve_set", tier: 2 });
+  assert.deepEqual(parseFeishuCommand("关掉自动同意"), { kind: "auto_approve_set", tier: 0 });
+  assert.deepEqual(parseFeishuCommand("自动同意关闭"), { kind: "auto_approve_set", tier: 0 });
+  assert.deepEqual(parseFeishuCommand("打开自动同意"), { kind: "auto_approve_help" });
+  assert.deepEqual(parseFeishuCommand("禁止微信写权限"), {
+    kind: "sentinel_set", service: "wechat", category: "write", allowed: false,
+  });
+  assert.deepEqual(parseFeishuCommand("允许浏览器读权限"), {
+    kind: "sentinel_set", service: "logged_browser", category: "read", allowed: true,
+  });
+  assert.deepEqual(parseFeishuCommand("关闭飞书写操作"), {
+    kind: "sentinel_set", service: "feishu", category: "write", allowed: false,
+  });
+  assert.deepEqual(parseFeishuCommand("允许终端执行"), {
+    kind: "sentinel_set", service: "terminal", category: "exec", allowed: true,
+  });
+
+  // 不吞普通活
+  assert.equal(parseFeishuCommand("关闭微信"), null);
+  assert.equal(parseFeishuCommand("开启代理"), null);
+  assert.equal(parseFeishuCommand("自动同意明天上午的会"), null);
+  assert.equal(parseFeishuCommand("暂停一下"), null);
+});
+
 test("findTaskByShort：用真账本；唯一命中、撞号、查不到、子任务也算并标子任务", () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-short-"));
   const db = openLedger(join(dir, "dot.db"));

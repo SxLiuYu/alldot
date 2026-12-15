@@ -15,7 +15,8 @@
  * 凭据只在内存里换 token 并缓存 100 分钟（飞书给 2 小时），过期自动重取。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { basename, isAbsolute, resolve } from "node:path";
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
@@ -23,7 +24,7 @@ import { runHandShell } from "./hand.ts";
 
 export const FEISHU_TOOL_NAME = "feishu";
 
-export const FEISHU_ACTIONS = ["calendars", "events", "chats", "messages", "create", "cancel"] as const;
+export const FEISHU_ACTIONS = ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"] as const;
 export type FeishuAction = (typeof FEISHU_ACTIONS)[number];
 
 /** 只读动作：不往飞书写任何东西。 */
@@ -39,9 +40,12 @@ export const FEISHU_ACTION_HELP =
   "chats（列当前应用能看到的群和会话，不用参数）/ " +
   "messages（按时间读某个群的聊天记录，必填 chat_id——先跑 chats 拿到 chat_id，可选 time_min/time_max、page_size、page_token、limit；默认最近 24 小时）/ " +
   "create（建一条日程：要 summary 和 start/end，可选 calendar_id、description）/ " +
-  "cancel（取消一条日程：要 event_id，可选 calendar_id）。" +
+  "cancel（取消一条日程：要 event_id，可选 calendar_id）/ " +
+  "send_image（把本地图片发到用户的飞书：要 path；支持 png/jpg/jpeg/webp/gif/bmp，≤10MB）/ " +
+  "send_file（把本地文件发到用户的飞书：要 path，可选 file_name；≤30MB）。" +
   "注意：动作名字叫 cancel 不叫 delete —— 闸门对 delete/remove 这类词一律第 6 档直接拒" +
-  "（那条规则是防本机 rm/卸载的），飞书自己的接口也叫「取消日程」。取消同样要人点同意。";
+  "（那条规则是防本机 rm/卸载的），飞书自己的接口也叫「取消日程」。取消同样要人点同意；" +
+  "send_image/send_file 也是往飞书发东西，同样会先出请示卡。";
 
 export interface FeishuCreds {
   appId: string;
@@ -110,6 +114,18 @@ export function normalizeFeishuAction(action: unknown): FeishuAction | null {
     delete_event: "cancel",
     取消: "cancel",
     删除: "cancel",
+    send_image: "send_image",
+    sendimage: "send_image",
+    image: "send_image",
+    send_photo: "send_image",
+    发图片: "send_image",
+    发图: "send_image",
+    图片: "send_image",
+    send_file: "send_file",
+    sendfile: "send_file",
+    file: "send_file",
+    发文件: "send_file",
+    文件: "send_file",
   };
   return alias[a] ?? null;
 }
@@ -196,6 +212,9 @@ export interface FeishuParams {
   limit?: number;
   page_size?: number;
   page_token?: string;
+  /** send_image / send_file：本地文件路径与可选文件名。 */
+  path?: string;
+  file_name?: string;
 }
 
 /** 参数白名单裁剪 + 默认时间窗（列日程默认看未来 7 天）。 */
@@ -229,6 +248,14 @@ export function filterFeishuParams(
     if (pageToken !== undefined) out.page_token = pageToken;
     const limit = parsePageSize(p["limit"]);
     if (limit !== null) out.limit = limit;
+    return out;
+  }
+  if (action === "send_image" || action === "send_file") {
+    const out: FeishuParams = {};
+    const filePath = textOf(p["path"]) ?? textOf(p["file_path"]) ?? textOf(p["image_path"]) ?? textOf(p["file"]);
+    if (filePath !== undefined) out.path = filePath;
+    const fileName = textOf(p["file_name"]) ?? textOf(p["name"]);
+    if (fileName !== undefined) out.file_name = fileName;
     return out;
   }
   const calendarId = textOf(p["calendar_id"]) ?? textOf(p["calendar"]) ?? undefined;
@@ -284,6 +311,18 @@ export function validateFeishuRequest(
       : null;
   }
   if (action === "chats") return null;
+  if (action === "send_image" || action === "send_file") {
+    if (params.path === undefined) {
+      return {
+        code: "missing_path",
+        text: `${action} 要 path（本地文件路径，例如 C:/Users/.../shot.png）；发图片用 send_image，发任意文件用 send_file。`,
+      };
+    }
+    if (action === "send_image" && !/\.(png|jpe?g|webp|gif|bmp)$/i.test(params.path)) {
+      return { code: "not_image", text: "send_image 只发图片（png/jpg/jpeg/webp/gif/bmp）；其它文件用 send_file。" };
+    }
+    return null;
+  }
   if (action !== "create") return null;
   if (params.summary === undefined) return { code: "missing_summary", text: "create 要 summary（日程标题）" };
   if (params.start === undefined) {
@@ -331,7 +370,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
   /** token 缓存：飞书给 2 小时，这里按 100 分钟换一次。 */
   let token: { value: string; at: number } | null = null;
 
-  async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  async function ensureToken(): Promise<string> {
     if (creds === null) throw new FeishuApiError("no_creds", "allbot.json 里没有飞书 appId/appSecret");
     if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
       const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
@@ -346,15 +385,10 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       }
       token = { value: j.tenant_access_token, at: Date.now() };
     }
-    const res = await doFetch(`${baseUrl(creds)}/open-apis${path}`, {
-      method: init.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${token.value}`,
-        ...(init.body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    return token.value;
+  }
+
+  async function parseReply<T>(path: string, res: Response): Promise<T> {
     const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
     if (j.code !== 0) {
       // 99991672 = 应用没开通这个接口要的权限。这不是「重试一下就好」的错误，
@@ -372,12 +406,44 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
             "① 打开飞书开放平台 open.feishu.cn → 开发者后台 → 找到这个应用（appId 见 ~/.allbot/allbot.json 的 channels.feishu）；" +
             "② 权限管理 → 搜上面列出的权限名（例如 im:chat:readonly）→ 申请开通对应权限；" +
             "③ 版本管理与发布 → 新建一个版本并发布，等管理员审核通过、应用更新生效；" +
-            "④ 回 alldot 重新派这条任务。没发布版本前，相关接口一律会被拒。" ,
+            "④ 回 alldot 重新派这条任务。没发布版本前，相关接口一律会被拒。",
         );
       }
       throw new FeishuApiError("api_error", `飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
     }
     return j.data as T;
+  }
+
+  async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const tok = await ensureToken();
+    const res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${path}`, {
+      method: init.method ?? "GET",
+      headers: {
+        authorization: `Bearer ${tok}`,
+        ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return parseReply<T>(path, res);
+  }
+
+  /** multipart 上传（发图片/发文件用）：不能走 api()，那里固定按 JSON 发。 */
+  async function upload<T>(path: string, form: FormData): Promise<T> {
+    const tok = await ensureToken();
+    const res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}` },
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return parseReply<T>(path, res);
+  }
+
+  /** 发给谁：只发用户自己的飞书会话（notify.feishu_app_chat_id），不接受参数指定别人。 */
+  function configuredChatId(): string {
+    const id = deps.config?.notify?.feishu_app_chat_id;
+    return typeof id === "string" ? id.trim() : "";
   }
 
   async function primaryCalendarId(): Promise<string> {
@@ -477,6 +543,88 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           has_more: hasMore,
           page_token: nextPageToken,
           window: { start, end },
+        },
+      };
+    }
+
+    if (ctx.action === "send_image" || ctx.action === "send_file") {
+      const targetChat = configuredChatId();
+      if (targetChat === "") {
+        throw new FeishuApiError(
+          "missing_chat_id",
+          "没配置接收飞书的会话（config.json 的 notify.feishu_app_chat_id 为空），发不了给你。",
+        );
+      }
+      const rawPath = String(ctx.params.path ?? "");
+      const abs = isAbsolute(rawPath) ? rawPath : resolve(process.cwd(), rawPath);
+      let st;
+      try {
+        st = statSync(abs);
+      } catch {
+        throw new FeishuApiError("file_not_found", `找不到要发的文件：${abs}`);
+      }
+      if (!st.isFile()) throw new FeishuApiError("not_a_file", `不是普通文件：${abs}`);
+      const isImage = ctx.action === "send_image";
+      const limitMb = isImage ? 10 : 30;
+      if (st.size <= 0) throw new FeishuApiError("empty_file", `文件是空的，没法发：${abs}`);
+      if (st.size > limitMb * 1024 * 1024) {
+        throw new FeishuApiError(
+          "file_too_large",
+          `文件太大（约 ${(st.size / 1024 / 1024).toFixed(1)} MB），飞书${isImage ? "图片" : "文件"}上限 ${limitMb} MB。`,
+        );
+      }
+      let buf: Buffer;
+      try {
+        buf = readFileSync(abs);
+      } catch (err) {
+        throw new FeishuApiError("file_read_failed", `读不了文件：${(err as Error).message}`);
+      }
+      const fileName = ctx.params.file_name ?? basename(abs);
+      let keyField: "image_key" | "file_key";
+      let keyValue = "";
+      let msgType: "image" | "file";
+      if (isImage) {
+        const form = new FormData();
+        form.append("image_type", "message");
+        form.append("image", new Blob([new Uint8Array(buf)]), fileName);
+        const uploaded = await upload<{ image_key?: string }>("/im/v1/images", form);
+        keyValue = typeof uploaded?.image_key === "string" ? uploaded.image_key : "";
+        keyField = "image_key";
+        msgType = "image";
+      } else {
+        const form = new FormData();
+        form.append("file_type", "stream");
+        form.append("file_name", fileName);
+        form.append("file", new Blob([new Uint8Array(buf)]), fileName);
+        const uploaded = await upload<{ file_key?: string }>("/im/v1/files", form);
+        keyValue = typeof uploaded?.file_key === "string" ? uploaded.file_key : "";
+        keyField = "file_key";
+        msgType = "file";
+      }
+      if (keyValue === "") {
+        throw new FeishuApiError("upload_empty_key", `飞书上传${isImage ? "图片" : "文件"}没返回 key`);
+      }
+      const sent = await api<{ message_id?: string }>("/im/v1/messages?receive_id_type=chat_id", {
+        method: "POST",
+        body: {
+          receive_id: targetChat,
+          msg_type: msgType,
+          content: JSON.stringify({ [keyField]: keyValue }),
+        },
+      });
+      const kb = Math.max(1, Math.round(st.size / 1024));
+      return {
+        summary: isImage
+          ? `已把图片用飞书发给用户：${fileName}（${kb} KB）`
+          : `已把文件用飞书发给用户：${fileName}（${kb} KB）`,
+        data: {
+          chat_id: targetChat,
+          message_id: typeof sent?.message_id === "string" ? sent.message_id : "",
+          path: abs,
+          file_name: fileName,
+          size: st.size,
+          msg_type: msgType,
+          [keyField]: keyValue,
         },
       };
     }
@@ -610,6 +758,13 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       const params = filterFeishuParams(typed, asRecord(req.params), nowSec());
       const bad = validateFeishuRequest(typed, params);
       if (bad !== null) return { ok: false, code: "bad_action", text: bad.text };
+      if ((typed === "send_image" || typed === "send_file") && configuredChatId() === "") {
+        return {
+          ok: false,
+          code: "bad_action",
+          text: "没配置接收飞书的会话（config.json 的 notify.feishu_app_chat_id 为空），发不了给你；先把和机器人单聊的 chat_id 填进 notify.feishu_app_chat_id。",
+        };
+      }
       return { ok: true, ctx: { action: typed, params, taskId: task.id } };
     },
 
@@ -689,25 +844,39 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
         sec === undefined
           ? "?"
           : new Date(sec * 1000).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
+      const baseNameOf = (value: string | undefined): string => {
+        const raw = String(value ?? "").trim();
+        if (raw === "") return "?";
+        const parts = raw.split(/[\\/]/);
+        return parts[parts.length - 1] || raw;
+      };
       const autoTitle =
         action === "create"
           ? `建日程需要批准：${p.summary ?? "(无标题)"}`
           : action === "cancel"
             ? `取消日程需要批准：${p.event_id ?? "?"}`
-            : `飞书日历需要批准：${action}`;
+            : action === "send_image"
+              ? `发图片给你需要批准：${baseNameOf(p.path)}`
+              : action === "send_file"
+                ? `发文件给你需要批准：${baseNameOf(p.path)}`
+                : `飞书日历需要批准：${action}`;
       const autoQuestion =
         action === "create"
           ? `允许把「${p.summary ?? "(无标题)"}」加到你的日历吗？（${when(p.start)} → ${when(p.end)}）`
           : action === "cancel"
             ? `允许取消日程 ${p.event_id ?? "?"} 吗？`
-            : `允许这一步吗：feishu/${action}`;
+            : action === "send_image" || action === "send_file"
+              ? `允许把 ${baseNameOf(p.path)} 发到你的飞书吗？`
+              : `允许这一步吗：feishu/${action}`;
       const autoDetail =
         action === "create"
           ? `${task.intent}\n动作：feishu/create\n标题：${p.summary ?? "(无标题)"}\n` +
             `开始：${when(p.start)}\n结束：${when(p.end)}\n说明：${p.description ?? "(无)"}`
           : action === "cancel"
             ? `${task.intent}\n动作：feishu/cancel\n日程：${p.event_id ?? "?"}`
-            : `${task.intent}\n动作：feishu/${action}`;
+            : action === "send_image" || action === "send_file"
+              ? `${task.intent}\n动作：feishu/${action}\n文件：${p.path ?? "?"}\n目标：你的飞书会话`
+              : `${task.intent}\n动作：feishu/${action}`;
       return {
         args: { action, params: ctx.params },
         title: supplied?.title ?? autoTitle,

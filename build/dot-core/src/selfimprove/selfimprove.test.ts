@@ -359,3 +359,8 @@ test("不传 root：不验目标，行为与改动前一致（配置键提案照
     t.cleanup();
   }
 });
+
+test("提示词要求 prompt/config 类 target 也写 build/dot-core/src/ 下真实文件", () => {
+  const prompt = buildProposePrompt(METRICS, SAMPLES, 2);
+  assert.match(prompt, /target 一律必须是 build\/dot-core\/src\/ 下的真实文件相对路径/);
+});

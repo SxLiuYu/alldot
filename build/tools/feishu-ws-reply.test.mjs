@@ -17,9 +17,12 @@ import {
   appendHistoryTurn,
   buildFallbackNoticeText,
   historyContext,
+  REPLY_HISTORY_DEFAULT_TURNS,
   REPLY_HISTORY_MAX_CHATS,
+  restoreHistory,
+  serializeHistory,
   stripMarkdownForFeishu,
-  } from "./feishu-ws-reply.mjs";
+} from "./feishu-ws-reply.mjs";
 
 test("单聊：按轮拼接，旧的在前", () => {
   const store = new Map();
@@ -93,6 +96,37 @@ test("会话超过 200 个：按最近使用淘汰最旧的", () => {
   appendHistoryTurn(store, "oc_new", "p2p", "问", "答");
   assert.equal(store.has("oc_1"), true, "刚用过的不淘汰");
   assert.equal(store.has("oc_2"), false);
+});
+
+test("AC2：默认保留至少 12 轮；序列化/恢复只留用户原话与直答正文", () => {
+  assert.ok(REPLY_HISTORY_DEFAULT_TURNS >= 12, `默认至少 12 轮：${REPLY_HISTORY_DEFAULT_TURNS}`);
+  const store = new Map();
+  for (let i = 1; i <= 15; i += 1) {
+    appendHistoryTurn(store, "oc_1", "p2p", `问 ${i}`, `答 ${i}`, { env: {} });
+  }
+  const kept = store.get("oc_1");
+  assert.equal(kept.length, 12, "默认保留 12 轮");
+  const text = historyContext(store, "oc_1", { env: {} });
+  assert.equal(text.includes("问：问 3"), false, "最旧的 3 轮已丢");
+  assert.ok(text.includes("问：问 4"));
+  assert.ok(text.includes("问：问 15"));
+
+  // 序列化：只含 chatId 与 turns 的 { user, reply }；恢复后内容一致。
+  const payload = serializeHistory(store, { env: {} });
+  assert.deepEqual(Object.keys(payload).sort(), ["chats", "version"]);
+  assert.deepEqual(Object.keys(payload.chats[0]).sort(), ["chatId", "turns"]);
+  for (const turn of payload.chats[0].turns) {
+    assert.deepEqual(Object.keys(turn).sort(), ["reply", "user"]);
+  }
+  const restored = restoreHistory(JSON.parse(JSON.stringify(payload)), { env: {} });
+  assert.equal(restored.get("oc_1").length, 12);
+  assert.deepEqual(restored.get("oc_1"), kept);
+  // turns=0 时序列化返回 null（不落盘），恢复回空 Map。
+  assert.equal(serializeHistory(store, { env: { DOT_REPLY_HISTORY_TURNS: "0" } }), null);
+  assert.equal(restoreHistory(payload, { env: { DOT_REPLY_HISTORY_TURNS: "0" } }).size, 0);
+  // 坏结构当空。
+  assert.equal(restoreHistory(null, { env: {} }).size, 0);
+  assert.equal(restoreHistory({ chats: "bad" }, { env: {} }).size, 0);
 });
 
 // ── D12 失败说明：点名哪些来源没查成（旧文案保持不变）──────────────────────────

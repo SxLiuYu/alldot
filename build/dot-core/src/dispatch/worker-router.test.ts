@@ -459,7 +459,7 @@ test("e2e：进消息→建任务→审批→推送留痕，核 steps/events 完
         await new Promise((r) => setTimeout(r, 20));
       }
     };
-    await waitFor(() => sent.some((text) => text.includes("要你批一下")), "审批推送");
+    await waitFor(() => sent.some((text) => text.includes("想请你点头")), "审批推送");
 
     // 审批：走真桥路由（手机/桥上点同意的同一条入口），只写测试账本
     const approvalRows = (await post(`${BRIDGE_ROUTE_BASE}/status`, {})).json.approvals as Array<{ id: string }>;

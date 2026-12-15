@@ -3,8 +3,9 @@
 // 判定顺序（动手词必须先于查询词：「帮我安排明天的会」是活，不是查询）：
 //   1) 状态词表 → 读账本秒回（replyStatus），沿用 feishu-ws 原有那条，先于一切新分流；
 //   2) 动手词 → 建任务（现有路径，一个字不动）；
-//   3) 查询词且消息短（≤40 字）→ 走桥的只回答通道直答，不建任务；
-//   4) 都不命中 → 建任务兜底。判不准一律建任务：宁可慢，不可把活当查询答掉。
+//   3) 其余普通非命令消息 → 默认直答（2026-12-15 AC1；用户口径「照 muse 做，模型自己判断」：
+//      不分长短都先交给同一个直答模型判断是聊、是答还是办事），不再默认建任务。
+//      直答模型识别出【要办】时打回建任务（isTaskHandoff），活不丢。
 //
 // 词表取向：动手词放宽（误判的代价只是多建一个任务），查询词收紧（误判会把活答丢）。
 // 词表列举不完中文动词（「调整」「排」都漏判过），漏判靠直答模型的【要办】协议语义兜底：
@@ -15,6 +16,7 @@
 
 // 命令先于一切旧分流：认出来的 kind 只走对应 handler，没接线也不退回建任务。
 import { parseFeishuCommand } from "./feishu-task-commands.mjs";
+import { parseProfileCommand } from "./feishu-profile-commands.mjs";
 
 /** 先拦「问 alldot 自己状态」的消息：直接读账本秒回，不建任务、不花模型 token。 */
 export const STATUS_RE = /(还没|未完成|没做完|进度|状态|做了什么|干了什么|在干嘛|在做什么)/;
@@ -23,11 +25,22 @@ export const STATUS_RE = /(还没|未完成|没做完|进度|状态|做了什么
 export const ACTION_RE =
   /(帮我|建个|建一|建任务|建个任务|发给|发个|发一|发我|发邮件|发消息|发文件|写个|写一|写份|写下|写入|整理|删掉|删了|删除|改个|改一|改成|改下|更新|调整|装个|装一|安装|跑个|跑一|打印|下载|上传|生成|提交|部署|查资料|做个|做一|安排个|安排一|安排下|定个|定一|订个|订一|约个|约一|提醒|加个|加一|订|发|取消|准备|交|催|(?<![什么的有些点看哪])安排|(?<!安)排)/;
 
-/** 查询词：命中且消息短才直答。日期词（今天/明天/后天）2026-12-11 返工拿掉：带日期的动手指令太多（「安排明天的会」），一收就把活答丢；天气/几点/几号靠上下文和模型常识答，日程靠 query_schedule 工具。问安排走问句形态（什么/吗/呢/？）或名词形态（的/有/哪 + 安排）。数据源词（企微/微信/邮件/邮箱/群消息）归这一侧：直答通道挂着 query_wecom/query_email/query_wechat/query_feishu_im，「企微有什么新消息」「查下邮箱」直答自己查，不回落建任务（第四轮拍板：两套人马别混）。 */
+/** 查询词：命中走直答（不分长短，模型自己判断）。日期词（今天/明天/后天）2026-12-11 返工拿掉：带日期的动手指令太多（「安排明天的会」），一收就把活答丢；天气/几点/几号靠上下文和模型常识答，日程靠 query_schedule 工具。问安排走问句形态（什么/吗/呢/？）或名词形态（的/有/哪 + 安排）。数据源词（企微/微信/邮件/邮箱/群消息）归这一侧：直答通道挂着 query_wecom/query_email/query_wechat/query_feishu_im，「企微有什么新消息」「查下邮箱」直答自己查，不回落建任务（第四轮拍板：两套人马别混）。 */
 export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有没有|什么|吗|呢|？|\?|(?:的|有|哪)安排|企微|微信|邮件|邮箱|群消息|待办)/;
 
 /** 个人待办不能走 replyStatus：那条读的是 alldot 自己的执行任务，答不了用户个人待办。 */
 export const PERSONAL_TODO_RE = /(待办|todo)/i;
+
+/**
+ * 数据源词（2026-12-15 09:00 真机：「企业微信解密还没做完吗」被 STATUS_RE 的「还没」截成查账本状态，
+ * 答成「现在没有没做完的事」）。问企微/微信/邮箱/群消息的消息，只要没提「任务/alldot」这类指向自己的词，
+ * 就不走 replyStatus，照常进动作/查询分流——直答通道自己挂着各数据源的只读查询工具。
+ */
+export const DATA_SOURCE_RE = /(企业微信|企微|微信|邮件|邮箱|群消息)/;
+export const SELF_TASK_RE = /(任务|alldot)/i;
+export function isDataSourceStatusQuestion(text) {
+  return DATA_SOURCE_RE.test(text) && !SELF_TASK_RE.test(text);
+}
 
 /**
  * 纠正语短路（D2，U2 2026-12-15 用户拍板「都做」后默认开）：
@@ -40,13 +53,25 @@ export const CORRECTION_RE =
   /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管|^\s*(?:不用|不用了|算了|先这样|别管了|知道了|好的|ok)\s*$)/i;
 
 /** 纠正语短路命中时的回执。 */
-export const CORRECTION_NOTICE_TEXT = "知道了，这句我不动东西也不建任务。";
-
-/** 直答只接短消息：长查询往往带着一堆条件，交给工人慢慢看更稳。 */
-export const DIRECT_MAX_CHARS = 40;
+export const CORRECTION_NOTICE_TEXT = "好，这句我不动。";
 
 /** 陈述句只回「收到」的上限：超过这个长度多半带着要办的事，仍建任务。 */
 export const STATEMENT_MAX_CHARS = 30;
+
+/**
+ * 下午那批权限/触发器/记忆白话命令（2026-12-15）：「保留但不部署」。
+ * 默认不接线，这些命令按普通消息走直答；只有显式传 opts.enableSettingsCommands === true
+ * （feishu-ws 用 DOT_FEISHU_SETTINGS_COMMANDS=1 打开）才分流到 profile / 设置命令 handler。
+ */
+export const SETTINGS_COMMAND_KINDS = new Set([
+  "triggers",
+  "trigger_pause",
+  "trigger_resume",
+  "permissions",
+  "auto_approve_set",
+  "auto_approve_help",
+  "sentinel_set",
+]);
 
 /**
  * 陈述句短路（2026-12-15 08:12 真机）：用户说「模型我改了」，没有动作词也没有查询词，
@@ -76,10 +101,14 @@ export function isTaskHandoff(reply) {
  * 传 false 时才关（保留测试与应急关闭的口子）。命中纠正语且不是动作/查询才短路。
  */
 export function classifyFeishuText(text, opts = {}) {
+  const settingsEnabled = opts.enableSettingsCommands === true;
   const command = parseFeishuCommand(text);
-  if (command !== null) return command.kind;
+  if (command !== null && (settingsEnabled || !SETTINGS_COMMAND_KINDS.has(command.kind))) return command.kind;
   const t = String(text ?? "").trim();
   if (t === "") return "task";
+  // 飞书里说白话改个性化/记住用户信息（2026-12-15）：默认不接线（保留但不部署），
+  // 只有显式打开 enableSettingsCommands 才分流；不接线路走普通消息。
+  if (settingsEnabled && parseProfileCommand(t) !== null) return "profile";
   if (
     opts.enableCorrectionShortCircuit !== false &&
     CORRECTION_RE.test(t) &&
@@ -88,11 +117,13 @@ export function classifyFeishuText(text, opts = {}) {
   ) {
     return "correction";
   }
-  if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t)) return "status";
+  if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t) && !isDataSourceStatusQuestion(t)) return "status";
   if (ACTION_RE.test(t)) return "task";
-  if (QUERY_RE.test(t) && t.length <= DIRECT_MAX_CHARS) return "direct";
+  if (QUERY_RE.test(t)) return "direct";
   if (opts.enableCorrectionShortCircuit !== false && looksLikeStatement(t)) return "statement";
-  return "task";
+  // 普通非命令消息默认走直答（AC1）：由同一个直答模型判断是聊、是答还是办事；
+  // 模型识别出要动手办的事会回【要办】开头，由 isTaskHandoff 打回建任务，活不丢。
+  return "direct";
 }
 
 /**
@@ -118,7 +149,7 @@ export function looksLikeStatement(text) {
  * fallbackNotice(payload) / task(text) / correction()（可选）。
  * 查询失败（false / 抛错 / {failed:true}）只回一句没查到，**绝不自动建任务**：不能一句查询没答成就另起大活。
  * direct 回 { fallback: true } 是【要办】协议：模型识别出用户明确要求办的事，直接建任务，
- * 不回说明文、不说「没查到」（intent 用用户原话），回执由建任务发「好，办完发你。」。
+ * 不回说明文、不说「没查到」（intent 用用户原话），回执由建任务发「好，我去办，办完在这儿说一声」那条。
  * direct 回 { failed: true, failedSources, attemptedSources, todoSources }（D12）时把来源清单
  * 原样交给 fallbackNotice，让它点名「哪些没查成」；老路径回 false 时给空对象（老文案不变）。
  * dispatch 内只把失败通知写在输出文本里：原始故障由通道记日志，不发内部编号或池错误给用户。
@@ -136,6 +167,23 @@ export async function dispatchFeishuText(text, handlers, opts = {}) {
     if (typeof handlers.log === "function") handlers.log("这个入口还没接命令", kind);
     if (typeof handlers.commandNotReady === "function") await handlers.commandNotReady(kind, text);
     return { route: kind, fallback: false, unhandled: true };
+  }
+  if (kind === "profile") {
+    const cmd = parseProfileCommand(text);
+    if (typeof handlers.profile === "function") await handlers.profile(text, cmd);
+    else if (typeof handlers.commandNotReady === "function") await handlers.commandNotReady(kind, text);
+    return { route: "profile", fallback: false };
+  }
+  // 触发器/权限设置类命令（2026-12-15）：统一交给 handlers.command(kind, text, command)。
+  if (
+    ["triggers", "trigger_pause", "trigger_resume", "permissions", "auto_approve_set", "auto_approve_help", "sentinel_set"].includes(
+      kind,
+    )
+  ) {
+    const command = parseFeishuCommand(text);
+    if (typeof handlers.command === "function") await handlers.command(kind, text, command);
+    else if (typeof handlers.commandNotReady === "function") await handlers.commandNotReady(kind, text);
+    return { route: kind, fallback: false, ...(typeof handlers.command === "function" ? {} : { unhandled: true }) };
   }
   if (kind === "correction") {
     if (typeof handlers.correction === "function") await handlers.correction();

@@ -8,6 +8,58 @@ const TRAILING_PARTICLE = /(吗|呢|吧|呀|啊|啦)+$/;
 const HEX_SHORT = "[0-9a-f]{6,12}";
 const CANCEL_VERBS = "取消|停|停止|停掉|停下|别做了|别跑了|终止|算了";
 
+// 触发器/权限命令（2026-12-15：对标 Muse 的 Settings > Permissions / 主动任务入口）。
+const TRIGGER_PAUSE_VERBS = "暂停|停用|关掉|关闭|停掉|停";
+const TRIGGER_RESUME_VERBS = "恢复|启用|打开|开启|重新打开|开";
+const SERVICE_ALIASES = new Map([
+  ["文件", "files"],
+  ["files", "files"],
+  ["浏览器", "logged_browser"],
+  ["browser", "browser"],
+  ["已登录浏览器", "logged_browser"],
+  ["logged_browser", "logged_browser"],
+  ["干净浏览器", "clean_browser"],
+  ["clean_browser", "clean_browser"],
+  ["桌面", "desktop"],
+  ["desktop", "desktop"],
+  ["微信", "wechat"],
+  ["wechat", "wechat"],
+  ["企微", "wecom"],
+  ["企业微信", "wecom"],
+  ["wecom", "wecom"],
+  ["飞书", "feishu"],
+  ["feishu", "feishu"],
+  ["邮箱", "email"],
+  ["邮件", "email"],
+  ["email", "email"],
+  ["命令", "exec"],
+  ["执行", "exec"],
+  ["终端", "terminal"],
+  ["exec", "exec"],
+  ["terminal", "terminal"],
+  ["快照", "snapshot"],
+  ["snapshot", "snapshot"],
+  ["练习", "practice"],
+  ["practice", "practice"],
+  ["待办", "todo_rules"],
+  ["待办口径", "todo_rules"],
+  ["todo_rules", "todo_rules"],
+]);
+// 先匹配长的，避免「读取」被「读」截走。
+const PERMISSION_CATEGORY_WORDS = [
+  ["读取", "read"],
+  ["查看", "read"],
+  ["写入", "write"],
+  ["修改", "write"],
+  ["执行", "exec"],
+  ["命令", "exec"],
+  ["read", "read"],
+  ["write", "write"],
+  ["exec", "exec"],
+  ["读", "read"],
+  ["写", "write"],
+];
+
 /** 命令文字归一：去 @、全角 #、尾部语气词/标点、task_ 前缀、十六进制小写。 */
 export function normalizeCommandText(text) {
   let t = String(text ?? "").trim().replace(/@_user_\d+/g, "").replace(/＃/g, "#").trim();
@@ -51,6 +103,62 @@ export function parseFeishuCommand(text) {
   if (status !== null) return { kind: "task_status", shortId: status[1] };
 
   if (/^(有什么要批的|待批|要批的|审批清单)$/.test(t)) return { kind: "approvals" };
+
+  // ── 触发器：列 / 暂停 / 恢复 ──
+  if (/^(触发器|定时任务|触发器列表|定时任务列表|查看触发器|看看触发器|有哪些触发器|看触发器|我的触发器)$/.test(t)) {
+    return { kind: "triggers" };
+  }
+  let tm = new RegExp(`^(?:${TRIGGER_PAUSE_VERBS})\\s*(?:触发器|定时任务)[\\s:：]*(.*)$`).exec(t);
+  if (tm !== null) return { kind: "trigger_pause", target: tm[1].trim().replace(/^#/, "") };
+  tm = new RegExp(`^把\\s*(?:触发器|定时任务)[\\s:：]*(.+?)\\s*(?:${TRIGGER_PAUSE_VERBS})$`).exec(t);
+  if (tm !== null) return { kind: "trigger_pause", target: tm[1].trim().replace(/^#/, "") };
+  tm = new RegExp(`^(?:触发器|定时任务)[\\s:：]*(.+?)\\s*(?:${TRIGGER_PAUSE_VERBS})$`).exec(t);
+  if (tm !== null) return { kind: "trigger_pause", target: tm[1].trim().replace(/^#/, "") };
+  tm = new RegExp(`^(?:${TRIGGER_RESUME_VERBS})\\s*(?:触发器|定时任务)[\\s:：]*(.*)$`).exec(t);
+  if (tm !== null) return { kind: "trigger_resume", target: tm[1].trim().replace(/^#/, "") };
+  tm = new RegExp(`^把\\s*(?:触发器|定时任务)[\\s:：]*(.+?)\\s*(?:${TRIGGER_RESUME_VERBS})$`).exec(t);
+  if (tm !== null) return { kind: "trigger_resume", target: tm[1].trim().replace(/^#/, "") };
+  tm = new RegExp(`^(?:触发器|定时任务)[\\s:：]*(.+?)\\s*(?:${TRIGGER_RESUME_VERBS})$`).exec(t);
+  if (tm !== null) return { kind: "trigger_resume", target: tm[1].trim().replace(/^#/, "") };
+
+  // ── 权限：总览 / 自动同意档 / 工具读写执行开关 ──
+  if (/^(权限|权限设置|我的权限|当前权限|审批设置|审批权限|看权限|看看权限|设置权限)$/.test(t)) {
+    return { kind: "permissions" };
+  }
+  let am = /^(?:把)?自动同意(?:档位|档|上限|审批)?(?:调到|改成|改为|设为|设到|开到|放到|到)?\s*([0-4])\s*档?$/.exec(t);
+  if (am !== null) return { kind: "auto_approve_set", tier: Number(am[1]) };
+  if (
+    /^(?:(?:把)?自动同意(?:档位|档|上限|审批)?(?:关掉|关闭|关了|关|取消|停掉|停用|停)|(?:关掉|关闭|停用|停掉)(?:自动同意)(?:档位|档|上限|审批)?)$/.test(
+      t,
+    )
+  ) {
+    return { kind: "auto_approve_set", tier: 0 };
+  }
+  if (
+    /^(?:(?:把)?自动同意(?:档位|档|上限|审批)?(?:打开|开启|开|恢复)|(?:打开|开启|恢复)(?:自动同意)(?:档位|档|上限|审批)?)$/.test(
+      t,
+    )
+  ) {
+    return { kind: "auto_approve_help" };
+  }
+  const permVerb = /^(允许|开启|打开|恢复|禁止|关闭|关掉|停用|禁用)\s*(.+)$/.exec(t);
+  if (permVerb !== null) {
+    const allowed = ["允许", "开启", "打开", "恢复"].includes(permVerb[1]);
+    let rest = permVerb[2].trim().replace(/(?:的)?(?:权限|操作|功能)$/u, "").trim();
+    let category = null;
+    for (const [word, cat] of PERMISSION_CATEGORY_WORDS) {
+      if (rest.endsWith(word)) {
+        category = cat;
+        rest = rest.slice(0, -word.length).trim();
+        break;
+      }
+    }
+    if (category !== null) {
+      const service = SERVICE_ALIASES.get(rest.toLowerCase());
+      if (service !== undefined) return { kind: "sentinel_set", service, category, allowed };
+    }
+  }
+
   return null;
 }
 

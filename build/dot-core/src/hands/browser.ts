@@ -80,21 +80,38 @@ export const BROWSER_TOOL_MAP: Readonly<Record<BrowserAction, string>> = Object.
   evaluate: "browser_evaluate",
 });
 
-/** 每个动作允许透传给 Playwright MCP 的参数键。 */
+/** 每个动作允许进手内的参数键（新名 target 与老名 ref/selector 都收；发给 MCP 前由 toMcpArgs 归一）。 */
 const BROWSER_ARG_KEYS: Readonly<Record<BrowserAction, readonly string[]>> = Object.freeze({
   navigate: ["url"],
   back: [],
-  click: ["element", "ref", "selector", "button", "doubleClick", "modifiers"],
-  type: ["element", "ref", "selector", "text", "submit", "slowly"],
+  click: ["element", "target", "ref", "selector", "button", "doubleClick", "modifiers"],
+  type: ["element", "target", "ref", "selector", "text", "submit", "slowly"],
   fill_form: ["fields", "form", "values"],
   press_key: ["key"],
-  select_option: ["element", "ref", "selector", "values", "value"],
-  tabs: ["action", "index", "url"],
-  snapshot: ["target", "selector"],
-  screenshot: ["target", "filename", "fullPage", "element", "ref"],
-  wait_for: ["text", "time", "timeout", "element", "ref", "state"],
+  select_option: ["element", "target", "ref", "selector", "values", "value"],
+  tabs: ["action", "index", "url", "isolatedContext"],
+  snapshot: ["target", "selector", "filename", "depth", "boxes"],
+  screenshot: ["element", "target", "ref", "type", "filename", "fullPage", "scale"],
+  wait_for: ["text", "time", "textGone", "timeout", "element", "ref", "state"],
   handle_dialog: ["accept", "promptText", "prompt_text"],
-  evaluate: ["function", "expression", "script"],
+  evaluate: ["element", "target", "function", "expression", "script", "filename"],
+});
+
+/** Playwright MCP 0.0.86 各工具真正认识的参数键（schema additionalProperties:false）。 */
+const MCP_ARG_KEYS: Readonly<Record<BrowserAction, readonly string[]>> = Object.freeze({
+  navigate: ["url"],
+  back: [],
+  click: ["element", "target", "doubleClick", "button", "modifiers"],
+  type: ["element", "target", "text", "submit", "slowly"],
+  fill_form: ["fields"],
+  press_key: ["key"],
+  select_option: ["element", "target", "values"],
+  tabs: ["action", "index", "url", "isolatedContext"],
+  snapshot: ["target", "filename", "depth", "boxes"],
+  screenshot: ["element", "target", "type", "filename", "fullPage", "scale"],
+  wait_for: ["time", "text", "textGone"],
+  handle_dialog: ["accept", "promptText"],
+  evaluate: ["element", "target", "function", "filename"],
 });
 
 /**
@@ -158,6 +175,43 @@ export function filterBrowserParams(action: BrowserAction, raw: Record<string, u
   const out: Record<string, unknown> = {};
   for (const key of BROWSER_ARG_KEYS[action]) {
     if (params[key] !== undefined) out[key] = params[key];
+  }
+  return out;
+}
+
+/**
+ * 把手内参数翻成 Playwright MCP 认识的形状（2026-12-15 真机：browser_type/browser_click 要求
+ * target，旧表只放行 ref/selector，真实调用全报 "expected string, received undefined at target"）。
+ * 老名兼容：ref/selector/element → target；expression/script → function；
+ * value → values([v])；prompt_text → promptText；screenshot 没给 scale 用默认 css。
+ */
+export function toMcpArgs(action: BrowserAction, params: Record<string, unknown> | undefined): Record<string, unknown> {
+  const src: Record<string, unknown> = { ...asRecord(params) };
+  const needsTarget =
+    action === "click" ||
+    action === "type" ||
+    action === "select_option" ||
+    action === "snapshot" ||
+    action === "screenshot" ||
+    action === "evaluate";
+  if (needsTarget && src["target"] === undefined) {
+    const alias = firstString(src["ref"], src["selector"], src["element"]);
+    if (alias !== undefined) src["target"] = alias;
+  }
+  if (action === "evaluate" && src["function"] === undefined) {
+    const alias = firstString(src["expression"], src["script"]);
+    if (alias !== undefined) src["function"] = alias;
+  }
+  if (action === "select_option" && src["values"] === undefined && src["value"] !== undefined) {
+    src["values"] = Array.isArray(src["value"]) ? src["value"] : [src["value"]];
+  }
+  if (action === "handle_dialog" && src["promptText"] === undefined && src["prompt_text"] !== undefined) {
+    src["promptText"] = src["prompt_text"];
+  }
+  if (action === "screenshot" && src["scale"] === undefined) src["scale"] = "css";
+  const out: Record<string, unknown> = {};
+  for (const key of MCP_ARG_KEYS[action]) {
+    if (src[key] !== undefined) out[key] = src[key];
   }
   return out;
 }
@@ -532,7 +586,7 @@ export function createBrowserHand(
       const browserAction = action as BrowserAction;
       const mcpName = BROWSER_TOOL_MAP[browserAction];
       const params = filterBrowserParams(browserAction, req.params);
-      const res = await ctx.client.callTool(mcpName, params);
+      const res = await ctx.client.callTool(mcpName, toMcpArgs(browserAction, params));
       if (!res.ok) throw new BrowserMcpError(`${mcpName} 调用失败：${res.detail}`);
 
       const body = toolResultText(res.result).trim();

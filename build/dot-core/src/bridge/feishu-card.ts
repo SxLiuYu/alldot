@@ -58,7 +58,7 @@ export function proposalBodyLines(p: ProposalDetail): string[] {
   return lines;
 }
 
-/** 问句前缀「允许这一步吗：」是给模型的请示话术，卡片上是废话——标题已写「要你批一下」。 */
+/** 问句前缀「允许这一步吗：」是给模型的请示话术，卡片上是废话——标题已写「想请你点头」。 */
 function stripAskPrefix(text: string): string {
   return text.replace(/^允许这一步吗：\s*/, "").trim();
 }
@@ -99,7 +99,7 @@ export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
-      title: { tag: "plain_text", content: `要你批一下（第 ${input.tier} 档）：${trunc(what, 60)}` },
+      title: { tag: "plain_text", content: `想请你点头：${trunc(what, 60)}` },
       template: "orange",
     },
     elements,
@@ -131,7 +131,7 @@ export function buildDecisionCard(outcome: CardOutcome, detail: string): FeishuC
     header: { title: { tag: "plain_text", content: t.title }, template: t.template },
     elements: [
       { tag: "div", text: { tag: "lark_md", content: detail } },
-      { tag: "note", elements: [{ tag: "plain_text", content: "结果出来会推给你，进度随时问我。" }] },
+      { tag: "note", elements: [{ tag: "plain_text", content: "有结果会再告诉你。" }] },
     ],
   };
 }
@@ -203,7 +203,7 @@ export async function answerApprovalViaBridge(input: {
   const title = typeof rec["title"] === "string" ? (rec["title"] as string).trim() : "";
   if (rec["ok"] === true) {
     if (rec["pending"] === true) {
-      return { outcome: "pending", title, detail: "已提交，网关正在处理；结果出来会推给你。" };
+      return { outcome: "pending", title, detail: "已提交，网关正在处理；有结果会告诉你。" };
     }
     const decision = rec["decision"];
     if (rec["deployed"] === true) {

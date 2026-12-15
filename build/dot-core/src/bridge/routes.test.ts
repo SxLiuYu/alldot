@@ -986,6 +986,44 @@ test("GET /memory 与 DELETE /memory/<id>：列表可读、删一条后落盘生
   }
 });
 
+test("POST /memory：飞书「记住…」写 profile 记忆，同内容不重复写，非法输入 400", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-memory-add-"));
+  const memPath = join(dir, "memory.jsonl");
+  try {
+    const h = await startHarness({ memoryPath: memPath });
+    try {
+      const add = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/memory`, {
+        kind: "profile",
+        content: "用户希望被称为「小明」",
+        source: "feishu",
+      });
+      assert.equal(add.status, 200);
+      assert.equal(add.json.ok, true);
+      assert.ok(typeof add.json.id === "string");
+      const onDisk = new MemoryStore(memPath).all();
+      assert.equal(onDisk.filter((m) => m.kind === "profile").length, 1);
+      assert.equal(onDisk[0]?.content, "用户希望被称为「小明」");
+
+      const again = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/memory`, {
+        kind: "profile",
+        content: "用户希望被称为「小明」",
+      });
+      assert.equal(again.status, 200);
+      assert.equal(again.json.duplicate, true);
+      assert.equal(new MemoryStore(memPath).all().length, 1, "同内容不重复写");
+
+      const badKind = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/memory`, { kind: "task", content: "不行" });
+      assert.equal(badKind.status, 400);
+      const empty = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/memory`, { kind: "profile", content: "" });
+      assert.equal(empty.status, 400);
+    } finally {
+      await h.cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // D9：记忆构成可见——GET /memory 带 composition 只读计数。
 test("GET /memory 带 composition：profile/user/task/context/superseded 各是多少条", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-memory-composition-"));

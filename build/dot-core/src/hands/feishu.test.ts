@@ -12,6 +12,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { decideApproval, getTask, listApprovals, listSteps, migrate, setTaskState } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
@@ -653,6 +656,162 @@ test("R7 只读闸门：chats/messages 即使默认判高档也降到 1 档直�
     assert.equal(out.tier, 1);
     assert.equal(calls.length, 2);
   } finally {
+    tmp.cleanup();
+  }
+});
+
+// ── 发图片 / 发文件到用户飞书（2026-12-15：用户说「截图、文件直接发飞书给我」） ──
+
+test("发图片/发文件：别名归一与参数裁剪（只留 path/file_name）", () => {
+  for (const a of ["send_image", "image", "sendimage", "发图片", "发图", "图片"]) {
+    assert.equal(normalizeFeishuAction(a), "send_image", `别名 ${a}`);
+  }
+  for (const a of ["send_file", "file", "sendfile", "发文件", "文件"]) {
+    assert.equal(normalizeFeishuAction(a), "send_file", `别名 ${a}`);
+  }
+  assert.equal(isFeishuReadOnly("send_image"), false);
+  assert.equal(isFeishuReadOnly("send_file"), false);
+  assert.deepEqual(filterFeishuParams("send_image", { path: " C:/tmp/a.png ", evil: 1, chat_id: "oc_other" }, 0), {
+    path: "C:/tmp/a.png",
+  });
+  assert.deepEqual(filterFeishuParams("send_file", { file_path: "C:/tmp/a.txt", name: "报告.txt", evil: 1 }, 0), {
+    path: "C:/tmp/a.txt",
+    file_name: "报告.txt",
+  });
+});
+
+test("发图片/发文件前置校验：缺 path 或不是图片扩展名提前拒", () => {
+  assert.equal(validateFeishuRequest("send_image", {})?.code, "missing_path");
+  assert.equal(validateFeishuRequest("send_file", {})?.code, "missing_path");
+  assert.equal(validateFeishuRequest("send_image", { path: "C:/tmp/a.txt" })?.code, "not_image");
+  assert.equal(validateFeishuRequest("send_image", { path: "C:/tmp/a.png" }), null);
+  assert.equal(validateFeishuRequest("send_file", { path: "C:/tmp/a.txt" }), null);
+});
+
+test("发图片：第 4 档先出请示卡，不碰网络；没配接收会话提前拒", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  const dir = mkdtempSync(join(tmpdir(), "feishu-send-"));
+  const png = join(dir, "shot.png");
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 0;
+    config.notify.feishu_app_chat_id = "oc_self";
+    const deps: HandDeps = { db: tmp.db, config };
+    const { impl, calls } = fakeFetch(() => OK_TOKEN);
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+    const taskId = createTask(tmp.db, { intent: "把截图发我飞书" });
+    const out = await hand.run({ taskId, action: "send_image", params: { path: png } });
+    assert.equal(out.code, "awaiting_approval", out.text);
+    assert.equal(out.tier, 4);
+    assert.deepEqual(calls, [], "等批准时不许碰飞书");
+    const approvals = listApprovals(tmp.db);
+    assert.match(approvals[0]?.title ?? "", /发图片给你需要批准/);
+    assert.match(approvals[0]?.detail_json ?? "", /shot\.png/);
+
+    const noChat = defaultConfig();
+    noChat.approvals.auto_approve_max_tier = 4;
+    const handNoChat = createFeishuHand({ db: tmp.db, config: noChat }, { creds: CREDS, fetchImpl: impl });
+    const out2 = await handNoChat.run({ taskId, action: "send_image", params: { path: png } });
+    assert.equal(out2.ok, false);
+    assert.match(out2.text, /notify\.feishu_app_chat_id/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    tmp.cleanup();
+  }
+});
+
+test("发图片：上传 /im/v1/images（multipart）再发消息，msg_type=image，目标是配置的会话", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  const dir = mkdtempSync(join(tmpdir(), "feishu-send-"));
+  const png = join(dir, "shot.png");
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 4;
+    config.notify.feishu_app_chat_id = "oc_self";
+    const deps: HandDeps = { db: tmp.db, config };
+    const captured: { uploadForm?: FormData; sentBody?: Record<string, unknown> } = {};
+    const { impl, calls } = fakeFetch((url, init) => {
+      if (url.includes("tenant_access_token")) return OK_TOKEN;
+      if (url.includes("/im/v1/images")) {
+        captured.uploadForm = init.body as FormData;
+        return { code: 0, data: { image_key: "img_key_1" } };
+      }
+      if (url.includes("/im/v1/messages")) {
+        captured.sentBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return { code: 0, data: { message_id: "om_1" } };
+      }
+      return { code: 0, data: {} };
+    });
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+    const taskId = createTask(tmp.db, { intent: "把截图发我飞书" });
+    const out = await hand.run({ taskId, action: "send_image", params: { path: png } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /已把图片用飞书发给用户：shot\.png/);
+    const uploadForm = captured.uploadForm;
+    assert.ok(uploadForm instanceof FormData);
+    assert.equal(uploadForm.get("image_type"), "message");
+    const imageFile = uploadForm.get("image") as { name?: string; size?: number } | null;
+    assert.equal(imageFile?.name, "shot.png");
+    assert.equal(imageFile?.size, 8);
+    const sentBody = captured.sentBody;
+    assert.equal(sentBody?.receive_id, "oc_self");
+    assert.equal(sentBody?.msg_type, "image");
+    assert.deepEqual(JSON.parse(String(sentBody?.content)), { image_key: "img_key_1" });
+    assert.ok(calls.some((c) => c.includes("POST /open-apis/im/v1/images")));
+    assert.ok(calls.some((c) => c.includes("POST /open-apis/im/v1/messages?receive_id_type=chat_id")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    tmp.cleanup();
+  }
+});
+
+test("发文件：上传 /im/v1/files（带 file_name）再发消息，msg_type=file；超 30MB 拒", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  const dir = mkdtempSync(join(tmpdir(), "feishu-send-"));
+  const txt = join(dir, "report.txt");
+  writeFileSync(txt, "hello feishu", "utf8");
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 4;
+    config.notify.feishu_app_chat_id = "oc_self";
+    const deps: HandDeps = { db: tmp.db, config };
+    const captured: { uploadForm?: FormData; sentBody?: Record<string, unknown> } = {};
+    const { impl } = fakeFetch((url, init) => {
+      if (url.includes("tenant_access_token")) return OK_TOKEN;
+      if (url.includes("/im/v1/files")) {
+        captured.uploadForm = init.body as FormData;
+        return { code: 0, data: { file_key: "file_key_1" } };
+      }
+      if (url.includes("/im/v1/messages")) {
+        captured.sentBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return { code: 0, data: { message_id: "om_2" } };
+      }
+      return { code: 0, data: {} };
+    });
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+    const taskId = createTask(tmp.db, { intent: "把报告发我飞书" });
+    const out = await hand.run({
+      taskId,
+      action: "send_file",
+      params: { path: txt, file_name: "报告.txt" },
+    });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /已把文件用飞书发给用户：报告\.txt/);
+    const uploadForm = captured.uploadForm;
+    assert.ok(uploadForm instanceof FormData);
+    assert.equal(uploadForm.get("file_type"), "stream");
+    assert.equal(uploadForm.get("file_name"), "报告.txt");
+    assert.equal((uploadForm.get("file") as { name?: string } | null)?.name, "报告.txt");
+    const sentBody = captured.sentBody;
+    assert.equal(sentBody?.msg_type, "file");
+    assert.deepEqual(JSON.parse(String(sentBody?.content)), { file_key: "file_key_1" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
     tmp.cleanup();
   }
 });

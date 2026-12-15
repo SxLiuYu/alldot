@@ -57,6 +57,7 @@ import {
   writeTierMap,
 } from "../dispatch/profile-models.ts";
 import { MemoryStore } from "../memory/index.ts";
+import { DEFAULT_SENTINEL_POLICY } from "../sentinel/index.ts";
 import {
   DEFAULT_PROFILE,
   getPersonalizeStore,
@@ -162,6 +163,10 @@ export interface BridgeRouteDeps {
   deployFn?: typeof deployPendingPatch;
   /** dot 自己的 config.json 路径；/settings 与 /data-classes 读写它。默认 <dot>/config.json。 */
   configPath?: string;
+  /** 触发器文件 triggers.json；/triggers 读写它。默认 <dot>/triggers.json。 */
+  triggersPath?: string;
+  /** Sentinel 权限文件 sentinel.json；/permissions 读写它。默认 <dot>/sentinel.json。 */
+  sentinelPath?: string;
   /** allbot.json 路径：/models 只读它拿可选模型清单。默认 ~/.allbot/allbot.json（绝不回写）。 */
   allbotConfigPath?: string;
   /** 三档映射文件路径：/models 读写它。默认 <dot>/models.json。 */
@@ -307,6 +312,8 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const repoRoot = deps.repoRoot ?? fileURLToPath(new URL("../../../../", import.meta.url)).replace(/[\/]+$/, "");
   const reloadRequestPath = deps.reloadRequestPath ?? join(resolveDotPaths().dotDir, "state", "reload-request.json");
   const settingsConfigPath = deps.configPath ?? join(resolveDotPaths().dotDir, "config.json");
+  const triggersPath = deps.triggersPath ?? join(resolveDotPaths().dotDir, "triggers.json");
+  const sentinelPath = deps.sentinelPath ?? join(resolveDotPaths().dotDir, "sentinel.json");
   // 可选模型清单在 allbot.json（只读）；三档映射在 dot 自己的 models.json（可写）。
   const allbotConfigPath = deps.allbotConfigPath ?? resolveDotPaths().configPath;
   const modelTiersPath = deps.modelTiersPath ?? join(resolveDotPaths().dotDir, "models.json");
@@ -1095,10 +1102,229 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     });
   }
 
+  /** GET /permissions：权限设置总览（自动同意档 + 四类敏感数据 + Sentinel 工具权限）。 */
+  function readSentinelPolicyFile(): Record<string, { read: boolean; write: boolean; exec: boolean }> {
+    const out: Record<string, { read: boolean; write: boolean; exec: boolean }> = {};
+    for (const [key, perm] of Object.entries(DEFAULT_SENTINEL_POLICY)) out[key] = { ...perm };
+    try {
+      const parsed = JSON.parse(readFileSync(sentinelPath, "utf8")) as Record<string, unknown>;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed)) {
+          const v = bodyRecord(value);
+          if (typeof v.read === "boolean" || typeof v.write === "boolean" || typeof v.exec === "boolean") {
+            const base = out[key] ?? { read: false, write: false, exec: false };
+            out[key] = {
+              read: typeof v.read === "boolean" ? v.read : base.read,
+              write: typeof v.write === "boolean" ? v.write : base.write,
+              exec: typeof v.exec === "boolean" ? v.exec : base.exec,
+            };
+          }
+        }
+      }
+    } catch {
+      // 文件不在或坏了：用默认策略，不放宽
+    }
+    return out;
+  }
+
+  function readAutoApproveTierFile(): number {
+    try {
+      const raw = readFileSync(settingsConfigPath, "utf8");
+      const parsed = JSON.parse(raw) as { approvals?: { auto_approve_max_tier?: unknown } };
+      return clampAutoApproveTier(parsed?.approvals?.auto_approve_max_tier);
+    } catch {
+      return 0;
+    }
+  }
+
+  async function handlePermissions(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "GET") {
+      res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      auto_approve_max_tier: readAutoApproveTierFile(),
+      data_classes: readDataClassesFile(),
+      sentinel: readSentinelPolicyFile(),
+      config_path: settingsConfigPath,
+      sentinel_path: sentinelPath,
+      note: "自动同意 0=关、1..4=该档及以下不用人点（5/6 档永远要人点）；data_classes 是四类敏感数据（ask 每次问/off 拒/allow 放）；sentinel 是各工具读/写/执行权限。",
+    });
+  }
+
+  async function handleSentinelSet(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const body = bodyRecord(await readJsonBody(req));
+    const rawService = (optionalString(body.service) ?? "").toLowerCase().trim().replace(/[-_\s]+/g, "_");
+    if (rawService === "") {
+      sendJson(res, 400, { ok: false, error: "bad_service", message: "要给 service（例如 wechat / browser / files）" });
+      return;
+    }
+    const policy = readSentinelPolicyFile();
+    if (!(rawService in policy)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "unknown_service",
+        message: `未知服务 ${rawService}；只认这些：${Object.keys(policy).join("、")}`,
+      });
+      return;
+    }
+    const patch: { read?: boolean; write?: boolean; exec?: boolean } = {};
+    for (const key of ["read", "write", "exec"] as const) {
+      if (typeof body[key] === "boolean") patch[key] = body[key];
+    }
+    if (Object.keys(patch).length === 0) {
+      sendJson(res, 400, { ok: false, error: "bad_permission", message: "至少给 read / write / exec 里的一个布尔值" });
+      return;
+    }
+    policy[rawService] = { ...policy[rawService], ...patch };
+    try {
+      writeFileSync(sentinelPath, `${JSON.stringify(policy, null, 2)}\n`, "utf8");
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${sentinelPath}：${(err as Error).message}` });
+      return;
+    }
+    appendEvent(dbOf(), {
+      type: "sentinel_permission_changed",
+      task_id: null,
+      payload: { service: rawService, permission: policy[rawService], via: "bridge" },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      service: rawService,
+      permission: policy[rawService],
+      message: `已更新 ${rawService} 权限（读=${policy[rawService].read ? "开" : "关"}，写=${policy[rawService].write ? "开" : "关"}，执行=${policy[rawService].exec ? "开" : "关"}）`,
+    });
+  }
+
+  /** 触发器列表：只回展示所需字段，不把邮件游标/网页快照/任务模板大字段搬出去。 */
+  function publicTrigger(t: Record<string, unknown>, index: number): Record<string, unknown> {
+    const cond = bodyRecord(t["condition"]);
+    return {
+      index: index + 1,
+      id: typeof t["id"] === "string" ? t["id"] : null,
+      name: typeof t["name"] === "string" ? t["name"] : `触发器 ${index + 1}`,
+      type: typeof t["type"] === "string" ? t["type"] : "unknown",
+      enabled: t["enabled"] === true,
+      every_minutes: typeof cond["everyMinutes"] === "number" ? cond["everyMinutes"] : null,
+      workspace: typeof cond["workspace"] === "string" ? cond["workspace"] : null,
+      budget_tokens: typeof cond["budgetTokens"] === "number" ? cond["budgetTokens"] : null,
+      last_fired: typeof t["lastFired"] === "string" ? t["lastFired"] : null,
+      cooldown_sec: typeof t["cooldownSec"] === "number" ? t["cooldownSec"] : null,
+    };
+  }
+
+  function readTriggersFile(): Array<Record<string, unknown>> {
+    try {
+      const parsed = JSON.parse(readFileSync(triggersPath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x));
+    } catch {
+      return [];
+    }
+  }
+
+  async function handleTriggers(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "GET") {
+      res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const list = readTriggersFile();
+    const triggers = list.map((t, i) => publicTrigger(t, i));
+    sendJson(res, 200, {
+      ok: true,
+      triggers,
+      count: triggers.length,
+      enabled_count: triggers.filter((t) => t.enabled === true).length,
+      path: triggersPath,
+      note: "暂停/恢复：POST /triggers/<序号或名字>/state {enabled:true|false}；监控每轮会重读 triggers.json，改完不用重启。",
+    });
+  }
+
+  async function handleTriggerState(req: IncomingMessage, res: ServerResponse, key: string): Promise<void> {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const body = bodyRecord(await readJsonBody(req));
+    if (typeof body["enabled"] !== "boolean") {
+      sendJson(res, 400, { ok: false, error: "bad_enabled", message: "要给 enabled: true 或 false" });
+      return;
+    }
+    const raw = key.trim();
+    const list = readTriggersFile();
+    const publicList = list.map((t, i) => publicTrigger(t, i));
+    let matches: number[] = [];
+    const numeric = /^#?(\d+)$/.exec(raw);
+    if (numeric !== null) {
+      const idx = Number(numeric[1]) - 1;
+      if (idx >= 0 && idx < list.length) matches = [idx];
+    } else {
+      const lower = raw.toLowerCase();
+      matches = publicList
+        .map((t, i) => ({ t, i }))
+        .filter(({ t }) => {
+          const id = typeof t.id === "string" ? t.id.toLowerCase() : "";
+          const name = typeof t.name === "string" ? t.name.toLowerCase() : "";
+          return id === lower || name === lower || id.startsWith(lower);
+        })
+        .map(({ i }) => i);
+    }
+    if (matches.length === 0) {
+      sendJson(res, 404, {
+        ok: false,
+        error: "trigger_not_found",
+        message: `没找到触发器「${raw}」`,
+        triggers: publicList,
+      });
+      return;
+    }
+    if (matches.length > 1) {
+      sendJson(res, 409, {
+        ok: false,
+        error: "trigger_ambiguous",
+        message: `「${raw}」对上了多个触发器，请说序号或全名`,
+        triggers: matches.map((i) => publicList[i]),
+      });
+      return;
+    }
+    const idx = matches[0]!;
+    const trigger = list[idx]!;
+    const next = body["enabled"] as boolean;
+    const before = trigger["enabled"] === true;
+    trigger["enabled"] = next;
+    try {
+      writeFileSync(triggersPath, JSON.stringify(list, null, 2), "utf8");
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${triggersPath}：${(err as Error).message}` });
+      return;
+    }
+    const pub = publicTrigger(trigger, idx);
+    appendEvent(dbOf(), {
+      type: "trigger_state_changed",
+      task_id: null,
+      payload: { trigger_id: pub.id, name: pub.name, enabled: next, via: "bridge" },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      trigger: pub,
+      changed: before !== next,
+      message: `${String(pub.name)} 已${next ? "恢复" : "暂停"}`,
+    });
+  }
+
   /** GET /memory：界面「可看可删」的读侧；读的是 memory.jsonl，不在账本里。
    *  每次都从磁盘重读：工人用 getMemoryStore() 另一只实例写，handler 的快照会过期。
    *  D9：附带 composition 只读计数（profile/user/task/context/superseded），让记忆构成可见。 */
-  function handleMemoryGet(res: ServerResponse): void {
+  function handleMemoryGet(res: ServerResponse, url?: URL): void {
     memoryStore.reload();
     const all = memoryStore.all();
     const countKind = (kind: string): number => all.filter((e) => e.kind === kind).length;
@@ -1109,7 +1335,55 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       context: countKind("context"),
       superseded: all.filter((e) => e.status === "superseded").length,
     };
-    sendJson(res, 200, { ok: true, memories: all, composition });
+    // 可选过滤：GET /memory?kinds=profile,user&limit=50（飞书「你记得我什么」只拉人物档案和偏好，
+    // 不把几百条任务流水全搬到会话里）。不带参数时保持原样全量返回。
+    const kinds = (url?.searchParams.get("kinds") ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s !== "");
+    let memories = all;
+    if (kinds.length > 0) memories = memories.filter((e) => kinds.includes(e.kind));
+    const limitRaw = url?.searchParams.get("limit");
+    if (limitRaw !== null && limitRaw !== undefined && /^\d+$/.test(limitRaw)) {
+      const limit = Math.max(1, Math.min(200, Number(limitRaw)));
+      memories = memories.slice(0, limit);
+    }
+    sendJson(res, 200, { ok: true, memories, composition });
+  }
+
+  /** POST /memory：添一条用户档案/偏好（2026-12-15 飞书「记住…」入口）。
+   *  只收 profile / user 两类，内容 2~500 字；同 kind 同内容已在就不重复写。 */
+  async function handleMemoryAdd(req: IncomingMessage, res: ServerResponse, db: LedgerDb): Promise<void> {
+    const body = bodyRecord(await readJsonBody(req));
+    const kind = optionalString(body.kind) ?? "profile";
+    if (kind !== "profile" && kind !== "user") {
+      sendJson(res, 400, { ok: false, error: "bad_kind", message: "kind 只能是 profile 或 user" });
+      return;
+    }
+    const content = (optionalString(body.content) ?? "").trim();
+    const len = [...content].length;
+    if (len < 2 || len > 500) {
+      sendJson(res, 400, { ok: false, error: "bad_content", message: "content 要 2~500 个字" });
+      return;
+    }
+    memoryStore.reload();
+    const existing = memoryStore
+      .all()
+      .find((e) => e.kind === kind && e.content === content && (e.status ?? "active") === "active");
+    if (existing !== undefined) {
+      sendJson(res, 200, { ok: true, id: existing.id, duplicate: true, message: "这条已经记过了。" });
+      return;
+    }
+    const added = memoryStore.add(kind, content, {
+      source: optionalString(body.source) ?? "bridge",
+      confidence: 0.8,
+    });
+    appendEvent(db, {
+      type: "memory_added",
+      task_id: null,
+      payload: { id: added.id, kind, via: "bridge" },
+    });
+    sendJson(res, 200, { ok: true, id: added.id, memory: added, message: "记住了。" });
   }
 
   /** POST|DELETE /memory/:id：删一条。remove 是 B2 锁定的接口，删不到回 404。
@@ -1732,6 +2006,30 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         await handleDataClasses(req, res);
         return true;
       }
+      if (rest === "/permissions") {
+        await handlePermissions(req, res);
+        return true;
+      }
+      if (rest === "/permissions/sentinel") {
+        await handleSentinelSet(req, res);
+        return true;
+      }
+      if (rest === "/triggers") {
+        await handleTriggers(req, res);
+        return true;
+      }
+      const triggerState = /^\/triggers\/([^/]+)\/state$/.exec(rest);
+      if (triggerState !== null) {
+        let key: string;
+        try {
+          key = decodeURIComponent(triggerState[1] ?? "");
+        } catch {
+          sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
+          return true;
+        }
+        await handleTriggerState(req, res, key);
+        return true;
+      }
       if (rest === "/models") {
         await handleModels(req, res);
         return true;
@@ -1742,12 +2040,16 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       }
       // 记忆列表：读全部（可看），删一条（可删）；不在账本里，读写 memory.jsonl。
       if (rest === "/memory") {
+        if (method === "POST") {
+          await handleMemoryAdd(req, res, db);
+          return true;
+        }
         if (method !== "GET") {
-          res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+          res.writeHead(405, { Allow: "GET, POST", "Content-Length": "0" });
           res.end();
           return true;
         }
-        handleMemoryGet(res);
+        handleMemoryGet(res, url);
         return true;
       }
       const memoryItem = /^\/memory\/([^/]+)$/.exec(rest);

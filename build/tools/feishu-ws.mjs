@@ -20,7 +20,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { isTaskHandoff } from "./feishu-reply-triage.mjs";
-import { appendHistoryTurn, historyContext, stripMarkdownForFeishu } from "./feishu-ws-reply.mjs";
+import { stripMarkdownForFeishu } from "./feishu-ws-reply.mjs";
+import { createChatHistoryStore } from "./feishu-chat-history.mjs";
 import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } from "./feishu-dedupe.mjs";
 import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
 import { runDispatch } from "./feishu-dispatch-spawn.mjs";
@@ -85,10 +86,13 @@ const BRIDGE_BASE = process.env.DOT_BRIDGE_URL || "http://127.0.0.1:8799";
 const LEDGER_PATH = process.env.DOT_CORE_LEDGER || join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 
 /**
- * 直答多轮上下文（D13）：只对单聊累积，默认最近 3 轮，DOT_REPLY_HISTORY_TURNS=0 关闭。
- * 只存用户原话与直答正文（不存工具原始输出、不落盘），Map 上限 200 个会话按 LRU 淘汰。
+ * 直答多轮上下文（AC2 2026-12-15）：只对单聊累积，默认最近 12 轮，DOT_REPLY_HISTORY_TURNS=0 关闭。
+ * 只存用户原话与直答正文（不存工具原始输出、凭据、token），落盘到
+ * ~/.allbot/dot/state/feishu-chat-history.json（DOT_FEISHU_HISTORY_FILE 可覆盖），
+ * 重启后同一 chat 能恢复；每会话 4000 字上限、最多 200 个会话按 LRU 淘汰。
+ * 启动读盘失败/坏 JSON 当空，写盘失败只记日志不影响回复。
  */
-const historyStore = new Map();
+const chatHistory = createChatHistoryStore({ env: process.env, log });
 
 /** 桥 token 每次现读（token 会轮换）；读不到回 null，handler 自己报错。不打印。 */
 function readBridgeToken() {
@@ -159,6 +163,10 @@ const handleCardAction = createCardActionHandler({
 
 const dedupe = new FeishuDedupeStore({ filePath: DEDUPE_FILE, log });
 
+// 下午那批权限/触发器/记忆白话命令（2026-12-15）：用户拍板「保留但不部署」，默认不接线。
+// 代码保留在文件下方，以后要上线设 DOT_FEISHU_SETTINGS_COMMANDS=1 即可。
+const settingsCommandsEnabled = process.env.DOT_FEISHU_SETTINGS_COMMANDS === "1";
+
 const processMessage = createMessageProcessor({
   log,
   reply: (msg, text) => replyText(msg, text),
@@ -169,8 +177,12 @@ const processMessage = createMessageProcessor({
   onCancelAmbiguous: cancelTaskWithoutNumber,
   onTaskStatus: replyTaskStatus,
   onApprovals: resendApprovals,
+  ...(settingsCommandsEnabled ? { onProfile: updateProfileFromFeishu, onCommand: handleSettingsCommand } : {}),
   // U2 2026-12-15 拍板「都做」后默认开；应急关闭用 DOT_FEISHU_CORRECTION=0。
-  opts: { enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" ? true : process.env.DOT_FEISHU_CORRECTION === "0" ? false : undefined },
+  opts: {
+    enableCorrectionShortCircuit: process.env.DOT_FEISHU_CORRECTION === "1" ? true : process.env.DOT_FEISHU_CORRECTION === "0" ? false : undefined,
+    enableSettingsCommands: settingsCommandsEnabled,
+  },
 });
 
 // 事件入口先按 message_id 占位（落盘、重启/重投都挡得住），耗时处理丢后台。
@@ -203,9 +215,9 @@ async function replyStatus(msg, state) {
     );
     const short = (t) => `· ${String(t.intent).replace(/\s+/g, " ").slice(0, 40)}（${t.id.slice(5, 13)}）`;
     const parts = [];
-    if (running.length > 0) parts.push(`正在跑 ${running.length} 件：\n${running.map(short).join("\n")}`);
-    if (waiting.length > 0) parts.push(`等你/停着 ${waiting.length} 件：\n${waiting.map(short).join("\n")}`);
-    if (parts.length === 0) parts.push("现在没有没做完的事：在跑的 0 件，等你批/停着的 0 件。");
+    if (running.length > 0) parts.push(`正在办 ${running.length} 件：\n${running.map(short).join("\n")}`);
+    if (waiting.length > 0) parts.push(`等你点头 ${waiting.length} 件：\n${waiting.map(short).join("\n")}`);
+    if (parts.length === 0) parts.push("现在手上没有正在办的事，也没有等你点头的。");
     await say(parts.join("\n——\n"));
   } catch (err) {
     if (state?.failedTexts?.length > 0) return; // 回答三次都发不出去，runner 会释放占位，别再发失败说明
@@ -256,8 +268,8 @@ async function directAnswer(msg, text, state) {
     const pad = (n) => String(n).padStart(2, "0");
     // 模型没有时钟：告诉它现在几点，「今天/明天」才对得上。
     const nowLine = `现在是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}（本地时间）。`;
-    // D13：单聊才带历史（群聊 historyContext 返回空串），最多 3 轮、总长 4000 字。
-    const history = historyContext(historyStore, msg.chat_id);
+    // AC2：单聊才带历史（群聊 historyContext 返回空串），默认最多 12 轮、总长 4000 字。
+    const history = chatHistory.context(msg.chat_id);
     res = await fetch(`${BRIDGE_BASE}/bridge/reply`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-dot-bridge-token": token },
@@ -292,9 +304,94 @@ async function directAnswer(msg, text, state) {
   const plain = stripMarkdownForFeishu(reply);
   // 回执发不出去也算直答没成（否则用户什么都没收到，活还被当成答过了）。
   const sent = await say(plain);
-  // 只记发出去了的那一轮：单聊才累积，群聊/失败/关闭历史时 appendHistoryTurn 自己返回 false。
-  if (sent) appendHistoryTurn(historyStore, msg.chat_id, msg.chat_type, text, plain);
+  // 只记发出去了的那一轮：单聊才累积并落盘，群聊/失败/关闭历史时 append 自己返回 false。
+  if (sent) chatHistory.append(msg.chat_id, msg.chat_type, text, plain);
   return sent;
+}
+
+/**
+ * 飞书里说一句白话改个性化或记住用户信息（2026-12-15）。
+ * 个性化走桥 POST /bridge/profile（改的是网关进程里的同一个 PersonalizeStore，下一次直答/工人立即可见）；
+ * 「记住…」写 profile 记忆，走桥 POST /bridge/memory。失败只回一句人话，不建任务。
+ */
+async function updateProfileFromFeishu(msg, text, state, cmd) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  if (cmd === null || typeof cmd !== "object") { await say("这句我没听明白是在改设置。"); return; }
+  if (cmd.kind === "memory_list" || cmd.kind === "memory_forget") {
+    const r = await bridgeRequest("/bridge/memory?kinds=profile,user&limit=100");
+    if (r.status !== 200 || r.body?.ok !== true) {
+      log("读记忆失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+      await say("记忆读不了，稍后再试。");
+      return;
+    }
+    const list = (Array.isArray(r.body?.memories) ? r.body.memories : []).filter(
+      (e) => e && typeof e === "object" && (e.status ?? "active") === "active" && typeof e.id === "string",
+    );
+    const lineOf = (e, i) => `${i + 1}. ${String(e.content ?? "").replace(/\s+/g, " ").slice(0, 80)}`;
+    if (cmd.kind === "memory_list") {
+      if (list.length === 0) {
+        await say("我还没记下关于你的长期信息。想让我记就说「记住…」或「以后叫我…」。");
+        return;
+      }
+      const shown = list.slice(0, 15).map(lineOf).join("\n");
+      const more = list.length > 15 ? `\n…还有 ${list.length - 15} 条` : "";
+      await say(`我记着这些关于你的：\n${shown}${more}\n不想留哪条就说「忘掉 内容里的一段」。`);
+      return;
+    }
+    let matches = [];
+    if (typeof cmd.index === "number" && Number.isInteger(cmd.index) && cmd.index >= 1) {
+      matches = list[cmd.index - 1] === undefined ? [] : [list[cmd.index - 1]];
+    } else {
+      const query = String(cmd.query ?? "").trim().toLowerCase();
+      if (query === "") {
+        await say("要忘掉哪条？先回「你记得我什么」看看，再说「忘掉 内容里的一段」。");
+        return;
+      }
+      matches = list.filter((e) => String(e.content ?? "").toLowerCase().includes(query));
+    }
+    if (matches.length === 0) {
+      await say(cmd.query ? `没找到和「${String(cmd.query).slice(0, 30)}」有关的记忆。` : "没找到这条记忆。");
+      return;
+    }
+    if (matches.length > 1) {
+      const shown = matches.slice(0, 8).map(lineOf).join("\n");
+      await say(`找到 ${matches.length} 条相关的，说得再具体点：\n${shown}`);
+      return;
+    }
+    const target = matches[0];
+    const del = await bridgeRequest(`/bridge/memory/${encodeURIComponent(String(target.id))}`, { method: "POST" });
+    if (del.status === 200 && del.body?.ok === true) {
+      log("忘掉一条记忆", `id=${target.id}`);
+      await say(`好，忘掉了这条：${String(target.content ?? "").replace(/\s+/g, " ").slice(0, 60)}`);
+      return;
+    }
+    log("删记忆失败", `status=${del.status} error=${String(del.body?.error ?? "")}`);
+    await say("没删掉，稍后再试。");
+    return;
+  }
+  if (cmd.kind === "memory") {
+    const r = await bridgeRequest("/bridge/memory", {
+      method: "POST",
+      body: { kind: "profile", content: cmd.content, source: "feishu" },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      log("记住了用户信息", `text=${text.slice(0, 40)}`);
+      await say(cmd.notice);
+      return;
+    }
+    log("记住用户信息失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没记上，稍后再跟我说一遍。");
+    return;
+  }
+  const r = await bridgeRequest("/bridge/profile", { method: "POST", body: cmd.patch });
+  if (r.status === 200 && r.body?.ok === true) {
+    log("改了个性化", `text=${text.slice(0, 40)}`);
+    await say(cmd.notice);
+    return;
+  }
+  log("改个性化失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+  await say("没改成，稍后再试一次。");
 }
 
 function briefText(value, max = 20) {
@@ -434,14 +531,194 @@ async function createTask(msg, text, state) {
   const m = /task_[0-9a-f]+/.exec(out);
   if (m) {
     if (state) state.taskCreated = true; // 只在真建成后标记：回执丢了记 done，别重跑建任务
-    const short = shortTaskId(m[0]);
-    const where = resolved.found
-      ? `这次在 ${workspace} 干活；`
-      : `没指定目录，这次在 ${workspace} 干活；`;
-    await say(`好，办完发你（#${short}）。${where}结果回 #${short} 查，要停就回「取消 #${short}」。`);
+    await say("好，我去办，办完在这儿说一声。");
   } else {
     await say(`没建成：${out.slice(0, 140)}`);
   }
+}
+
+function everyMinutesText(minutes) {
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return "按条件触发";
+  if (minutes % 1440 === 0) return minutes === 1440 ? "每天" : `每 ${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
+  return `每 ${minutes} 分钟`;
+}
+
+const SERVICE_LABEL = {
+  files: "文件", browser: "浏览器", logged_browser: "已登录浏览器", clean_browser: "干净浏览器",
+  desktop: "桌面", native_desktop: "本机桌面", wechat: "微信", wecom: "企微", feishu: "飞书",
+  email: "邮箱", exec: "命令", terminal: "终端", brain: "大脑", snapshot: "快照",
+  practice: "练习", dot_recall: "回忆", skillbook: "技能", todo_rules: "待办口径",
+};
+const CATEGORY_LABEL = { read: "读", write: "写", exec: "执行" };
+const DATA_CLASS_LABEL = {
+  credential: "凭据",
+  browser_session: "浏览器登录态",
+  chat_db: "聊天记录",
+  trading_account: "交易账户",
+};
+const DATA_CLASS_MODE = { ask: "每次问我", off: "拒绝", allow: "放行" };
+const serviceLabel = (key) => SERVICE_LABEL[key] ?? key;
+
+function formatTriggerList(body) {
+  const list = Array.isArray(body?.triggers) ? body.triggers : [];
+  if (list.length === 0) return "现在没有配置触发器。";
+  const lines = list.slice(0, 15).map((t) => {
+    const idx = Number(t.index) || 0;
+    const name = String(t.name ?? `触发器 ${idx}`);
+    const when = everyMinutesText(t.every_minutes);
+    return `${idx}. ${name}（${when}，${t.enabled === true ? "开着" : "已暂停"}）`;
+  });
+  const more = list.length > 15 ? `\n…还有 ${list.length - 15} 个` : "";
+  const on = list.filter((t) => t.enabled === true).length;
+  return (
+    `现在有 ${list.length} 个触发器，${on} 个开着：\n${lines.join("\n")}${more}\n` +
+    "要暂停或恢复就说「暂停触发器 1」或「恢复触发器 名字」。"
+  );
+}
+
+function formatPermissions(body) {
+  const tier = Number(body?.auto_approve_max_tier) || 0;
+  const tierText =
+    tier === 0
+      ? "关（每件事都要你点头）"
+      : `${tier} 档及以下直接办（5 档身份/钱、6 档危险永远问你）`;
+  const dc = body?.data_classes && typeof body.data_classes === "object" ? body.data_classes : {};
+  const dcLines = Object.keys(DATA_CLASS_LABEL)
+    .map((key) => `· ${DATA_CLASS_LABEL[key]}：${DATA_CLASS_MODE[String(dc[key] ?? "ask")] ?? String(dc[key] ?? "ask")}`)
+    .join("\n");
+  const sentinel = body?.sentinel && typeof body.sentinel === "object" ? body.sentinel : {};
+  const groups = { no: [], read: [], write: [], exec: [] };
+  for (const [key, perm] of Object.entries(sentinel)) {
+    if (!perm || typeof perm !== "object") continue;
+    const label = serviceLabel(key);
+    if (perm.read === true && perm.write === true) groups.no.push(label);
+    else if (perm.read === true) groups.read.push(label);
+    else if (perm.write === true) groups.write.push(label);
+    else if (perm.exec === true) groups.exec.push(label);
+  }
+  const sentinelLines = [];
+  if (groups.no.length > 0) sentinelLines.push(`· 可读可写：${groups.no.join("、")}`);
+  if (groups.read.length > 0) sentinelLines.push(`· 只读：${groups.read.join("、")}`);
+  if (groups.write.length > 0) sentinelLines.push(`· 只写：${groups.write.join("、")}`);
+  if (groups.exec.length > 0) sentinelLines.push(`· 只可执行：${groups.exec.join("、")}`);
+  return (
+    `自动同意：${tierText}\n` +
+    `敏感数据：\n${dcLines}\n` +
+    `工具权限：\n${sentinelLines.join("\n")}\n` +
+    "改自动同意：说「自动同意调到 2」或「关掉自动同意」。\n" +
+    "改工具权限：说「禁止微信写权限」「允许浏览器读权限」这类话。"
+  );
+}
+
+/** 触发器与权限设置命令（2026-12-15）：飞书白话查/改，全部经桥写回并留事件。 */
+async function handleSettingsCommand(msg, text, state, kind, cmd) {
+  const say = state?.send ?? ((t) => replyText(msg, t));
+  if (!privateAllowed(msg)) { await say(PRIVATE_ONLY_TEXT); return; }
+  if (cmd === null || typeof cmd !== "object") { await say("这句我没听明白。"); return; }
+
+  if (kind === "triggers") {
+    const r = await bridgeRequest("/bridge/triggers");
+    if (r.status !== 200 || r.body?.ok !== true) {
+      log("读触发器失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+      await say("触发器读不了，稍后再试。");
+      return;
+    }
+    await say(formatTriggerList(r.body));
+    return;
+  }
+  if (kind === "trigger_pause" || kind === "trigger_resume") {
+    const wantEnabled = kind === "trigger_resume";
+    const target = String(cmd.target ?? "").trim();
+    if (target === "") {
+      await say(`要${wantEnabled ? "恢复" : "暂停"}哪个触发器？先说「触发器」看列表，再说「${wantEnabled ? "恢复" : "暂停"}触发器 序号或名字」。`);
+      return;
+    }
+    const r = await bridgeRequest(`/bridge/triggers/${encodeURIComponent(target)}/state`, {
+      method: "POST",
+      body: { enabled: wantEnabled },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      const name = String(r.body?.trigger?.name ?? target);
+      if (r.body?.changed === false) await say(`${name} 本来就是${wantEnabled ? "开着" : "暂停"}的。`);
+      else await say(`${name} 已${wantEnabled ? "恢复" : "暂停"}。`);
+      return;
+    }
+    if (r.status === 404) {
+      const names = (Array.isArray(r.body?.triggers) ? r.body.triggers : [])
+        .slice(0, 10)
+        .map((t) => `${t.index}. ${t.name}`)
+        .join("、");
+      await say(`没找到触发器「${target}」${names === "" ? "" : `。现有：${names}`}`);
+      return;
+    }
+    if (r.status === 409) {
+      const names = (Array.isArray(r.body?.triggers) ? r.body.triggers : [])
+        .map((t) => `${t.index}. ${t.name}`)
+        .join("、");
+      await say(`「${target}」对上了多个触发器：${names}。请说序号或全名。`);
+      return;
+    }
+    log("改触发器失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没改成，稍后再试。");
+    return;
+  }
+  if (kind === "permissions") {
+    const r = await bridgeRequest("/bridge/permissions");
+    if (r.status !== 200 || r.body?.ok !== true) {
+      log("读权限失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+      await say("权限读不了，稍后再试。");
+      return;
+    }
+    await say(formatPermissions(r.body));
+    return;
+  }
+  if (kind === "auto_approve_help") {
+    await say("要开到几档？回「自动同意调到 4」（1~4，数字越大自动办的越多；0 是每件事都问你）。");
+    return;
+  }
+  if (kind === "auto_approve_set") {
+    const tier = Number(cmd.tier);
+    const r = await bridgeRequest("/bridge/settings", {
+      method: "POST",
+      body: { auto_approve_max_tier: tier },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      await say(
+        tier === 0
+          ? "好，自动同意已关：以后每件事都要你点头。"
+          : `好，自动同意开到 ${tier} 档：${tier} 档及以下直接办，5 档身份/钱和 6 档危险还是会问你。`,
+      );
+      return;
+    }
+    log("改自动同意失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没改成，稍后再试。");
+    return;
+  }
+  if (kind === "sentinel_set") {
+    const service = String(cmd.service ?? "");
+    const category = String(cmd.category ?? "");
+    if (service === "" || !["read", "write", "exec"].includes(category)) {
+      await say("没听明白要改哪个权限。");
+      return;
+    }
+    const r = await bridgeRequest("/bridge/permissions/sentinel", {
+      method: "POST",
+      body: { service, [category]: cmd.allowed === true },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      await say(`好，已${cmd.allowed === true ? "允许" : "禁止"}「${serviceLabel(service)}」${CATEGORY_LABEL[category]}操作。`);
+      return;
+    }
+    if (r.status === 400 && typeof r.body?.message === "string") {
+      await say(r.body.message.slice(0, 140));
+      return;
+    }
+    log("改工具权限失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没改成，稍后再试。");
+    return;
+  }
+  await say("这个设置命令我还没学会。");
 }
 
 const ws = new lark.WSClient({ appId: creds.appId, appSecret: creds.appSecret, domain: creds.domain, loggerLevel: "info" });

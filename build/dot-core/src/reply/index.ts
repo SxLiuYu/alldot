@@ -224,8 +224,8 @@ export function buildReplySystemPrompt(
   // 否则提示词里会出现两句「你是」）。persona 缺省时这一行与改造前逐字一致。
   const identityLine =
     persona === undefined || persona === null
-      ? "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。"
-      : `你是 ${persona.name}（${persona.avatar}），dot 的大脑，只回答用户问的这一句，直接给用户看。`;
+      ? "你是 Dot，用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。"
+      : `你是 ${persona.name}（${persona.avatar}），用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。`;
   // persona 的其余各行拼在规矩 1–6 之前；末尾固定一句「规矩优先」，风格要求不能改掉规矩。
   const personaLines =
     persona === undefined || persona === null
@@ -238,6 +238,7 @@ export function buildReplySystemPrompt(
   return [
     identityLine,
     ...personaLines,
+    "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；回复里不出现 alldot、任务号、工具名、步骤号、token 这类内部词。",
     "规矩：",
     "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
     "2) 不知道就说不知道，不要编。",

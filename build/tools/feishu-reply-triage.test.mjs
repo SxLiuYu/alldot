@@ -1,11 +1,11 @@
 // feishu-reply-triage.test.mjs —— 飞书消息分流与直答回落的验收。
 //
 // 覆盖（对应 feishu-ws 的三条要求）：
-// - 查询词命中且短（≤40 字）→ 直答，不建任务；
+// - 查询词命中（不分长短）→ 直答，不建任务；
 // - 动作词优先于查询词 → 建任务（run-dispatcher 参数不动的那条路）；
 // - 带日期词的动手指令（安排明天的会 / 明天发周报给老板）判 task，问日程/问安排判 direct；
 // - 直答失败/抛错 → 明确说查询没成功，不自动建任务；
-// - 状态问句仍先走 replyStatus；长查询与都不命中走建任务兜底。
+// - 状态问句仍先走 replyStatus；普通非命令消息默认走直答（模型自己判断）。
 // 第三轮（语义兜底闭环）：
 // - 「调整/排」漏判例句（下午把日程调整下 / 明天日程排一下）判 task；「安排」里的排不误伤；
 // - 直答模型回【要办】开头 → directAnswer 走回落建任务（intent 原话），不回说明文、不发「直答没成」；
@@ -21,7 +21,6 @@ import {
   classifyFeishuText,
   dispatchFeishuText,
   isTaskHandoff,
-  DIRECT_MAX_CHARS,
 } from "./feishu-reply-triage.mjs";
 
 function makeHandlers(overrides = {}) {
@@ -55,6 +54,34 @@ test("查询词命中且短 → 直答，不建任务", async () => {
   assert.deepEqual(calls.direct, ["日程给我"]);
   assert.equal(calls.task.length, 0, "直答成功不该建任务");
   assert.equal(calls.status, 0);
+});
+
+test("AC1：普通非命令短消息默认走直答，不建任务；明确动作词仍建任务；【要办】转建任务", async () => {
+  for (const text of ["你好", "在吗", "你是谁", "今天有点累"]) {
+    assert.equal(classifyFeishuText(text), "direct", text);
+    const { calls, handlers } = makeHandlers();
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "direct", fallback: false }, text);
+    assert.deepEqual(calls.direct, [text]);
+    assert.equal(calls.task.length, 0, `普通聊天不许建任务：${text}`);
+    assert.equal(calls.status, 0);
+  }
+  // 明确动作词仍走建任务
+  for (const text of ["帮我安排明天的会", "明天发周报给老板", "整理一下今天日程"]) {
+    assert.equal(classifyFeishuText(text), "task", text);
+    const { calls, handlers } = makeHandlers();
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "task", fallback: false }, text);
+    assert.equal(calls.direct.length, 0, `动作词消息不许直答：${text}`);
+  }
+  // 直答模型判断是办事 → 回【要办】开头 → dispatch 转建任务（intent 用用户原话）
+  const { calls, handlers } = makeHandlers({
+    direct: async () => (isTaskHandoff("【要办】帮用户把事情办了") ? { fallback: true } : true),
+  });
+  const r = await dispatchFeishuText("今天有点累", handlers);
+  assert.deepEqual(r, { route: "task", fallback: true });
+  assert.deepEqual(calls.task, ["今天有点累"]);
+  assert.equal(calls.fallbackNotice, 0, "【要办】是主动打回，不发「直答没成」");
 });
 
 test("动作词优先于查询词：含查询词的活也建任务", async () => {
@@ -113,16 +140,22 @@ test("状态问句先走 replyStatus，不进新分流", async () => {
   assert.equal(calls.task.length, 0);
 });
 
-test("长查询不直答；都不命中走建任务兜底", async () => {
-  const long = `今天日程${"啊".repeat(DIRECT_MAX_CHARS)}`;
-  assert.ok(long.length > DIRECT_MAX_CHARS);
-  assert.equal(classifyFeishuText(long), "task", "长查询交给工人");
-  assert.equal(classifyFeishuText("随便聊聊"), "task", "判不准建任务兜底");
+test("查询词不分长短都走直答（Muse 口径：模型自己判断）；普通非命令消息默认走直答", async () => {
+  const long = `今天日程${"啊".repeat(60)}`;
+  assert.ok(long.length > 40);
+  assert.equal(classifyFeishuText(long), "direct", "长查询也交给直答模型判断");
+  const { calls: longCalls, handlers: longHandlers } = makeHandlers();
+  const longR = await dispatchFeishuText(long, longHandlers);
+  assert.deepEqual(longR, { route: "direct", fallback: false });
+  assert.deepEqual(longCalls.direct, [long]);
+  assert.equal(longCalls.task.length, 0, "长查询不默认建任务");
+  assert.equal(classifyFeishuText("随便聊聊"), "direct", "普通聊天默认直答，由模型判断聊/答/办事");
   assert.equal(classifyFeishuText(""), "task");
   const { calls, handlers } = makeHandlers();
-  await dispatchFeishuText("随便聊聊", handlers);
-  assert.deepEqual(calls.task, ["随便聊聊"]);
-  assert.equal(calls.direct.length, 0);
+  const r = await dispatchFeishuText("随便聊聊", handlers);
+  assert.deepEqual(r, { route: "direct", fallback: false });
+  assert.deepEqual(calls.direct, ["随便聊聊"]);
+  assert.equal(calls.task.length, 0, "普通聊天不默认建任务");
 });
 
 // 2026-12-11 返工硬验收：带日期词的动手指令不许判查询（直答通道建不了任务，判 direct 活就丢）。
@@ -298,8 +331,9 @@ test("D2：短应答只有整条消息就这几个字才算纠正（2026-12-14 2
 test("D2：显式传 false 可以关掉（应急口子）", async () => {
   const { calls, handlers } = makeHandlers();
   const r = await dispatchFeishuText("不是我的活", handlers, { enableCorrectionShortCircuit: false });
-  assert.deepEqual(r, { route: "task", fallback: false }, "显式关：纠正语仍按兜底建任务");
-  assert.deepEqual(calls.task, ["不是我的活"]);
+  assert.deepEqual(r, { route: "direct", fallback: false }, "显式关：纠正语按普通消息走直答");
+  assert.deepEqual(calls.direct, ["不是我的活"]);
+  assert.deepEqual(calls.task, []);
   assert.equal(calls.correction, undefined, "关着不许碰纠正 handler");
 });
 
@@ -380,7 +414,7 @@ test("新命令先于旧分流：取消/查进度/待批命中，普通句子照
   assert.equal(classifyFeishuText("#a1b2c3d4 到哪了"), "task_status");
   assert.equal(classifyFeishuText("有什么要批的"), "approvals");
   assert.equal(classifyFeishuText("取消明天的会议"), "task", "带内容的取消仍是活");
-  assert.equal(classifyFeishuText("12345678"), "task", "裸数字不是命令");
+  assert.equal(classifyFeishuText("12345678"), "direct", "裸数字不是命令，按普通消息走直答");
 });
 
 test("形似取消不建任务，带号取消只走对应 handler", async () => {
@@ -438,7 +472,7 @@ test("陈述句：纯告知的短句 → 只回「收到」，不建任务不直
 test("陈述句：判不准的仍建任务兜底；带指派/后续要求/问句的也不拦（活不能丢）", async () => {
   const { calls, handlers } = makeHandlers({ statement: async () => assert.fail("不许短路") });
   for (const text of [
-    "随便聊聊",                 // 判不准：老规矩建任务
+    "随便聊聊",                 // 普通聊天：默认直答，但不是陈述句短路
     "配置已经更新了",           // 带动作词（更新）：宁可当活
     "邮件发过去了",             // 带动作词/查询词（发、邮件）：宁可当活
     "下午开会",                 // 不是告知句式
@@ -451,6 +485,64 @@ test("陈述句：判不准的仍建任务兜底；带指派/后续要求/问句
   ]) {
     assert.notEqual(classifyFeishuText(text), "statement", text);
   }
-  await dispatchFeishuText("随便聊聊", handlers);
-  assert.deepEqual(calls.task, ["随便聊聊"]);
+  await dispatchFeishuText("帮我看下 D:/项目/A", handlers);
+  assert.deepEqual(calls.task, ["帮我看下 D:/项目/A"]);
+});
+
+// 2026-12-15：下午那批权限/触发器/记忆白话命令「保留但不部署」：
+// 默认不接线，按普通消息处理；显式打开 enableSettingsCommands 才分流。
+test("个性化/记住：默认不接线；显式打开后走 profile 分流，判不准的仍直答", async () => {
+  for (const text of ["以后叫我小明", "你以后叫小刘", "说话简洁点", "语气直接点", "记住我叫小明"]) {
+    assert.notEqual(classifyFeishuText(text), "profile", `${text} 默认不接线`);
+    assert.equal(classifyFeishuText(text, { enableSettingsCommands: true }), "profile", text);
+  }
+  assert.equal(classifyFeishuText("说话简洁点"), "direct", "不接线时按普通消息走直答");
+  const got = [];
+  const { calls, handlers } = makeHandlers({
+    profile: async (t, cmd) => {
+      got.push({ t, cmd });
+    },
+  });
+  const r = await dispatchFeishuText("说话简洁点", handlers, { enableSettingsCommands: true });
+  assert.deepEqual(r, { route: "profile", fallback: false });
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].cmd.patch, { style: "concise" });
+  assert.equal(calls.task.length, 0);
+  assert.equal(calls.direct.length, 0);
+  // 判不准的不是设置：明天叫我起床、记住买牛奶走普通直答（模型识别要办会回【要办】打回建任务）
+  assert.notEqual(classifyFeishuText("明天叫我起床"), "profile");
+  assert.notEqual(classifyFeishuText("记住明天买牛奶"), "profile");
+  assert.equal(classifyFeishuText("明天叫我起床"), "direct");
+  assert.equal(classifyFeishuText("记住明天买牛奶"), "direct");
+});
+
+test("触发器/权限命令默认不接线；显式打开才认", () => {
+  const cases = [
+    ["触发器", "triggers"],
+    ["暂停触发器 1", "trigger_pause"],
+    ["权限", "permissions"],
+    ["自动同意调到 4", "auto_approve_set"],
+    ["禁止微信写权限", "sentinel_set"],
+  ];
+  for (const [text, kind] of cases) {
+    assert.notEqual(classifyFeishuText(text), kind, `${text} 默认不接线`);
+    assert.equal(classifyFeishuText(text, { enableSettingsCommands: true }), kind, text);
+  }
+});
+
+// 2026-12-15 09:00 真机：「企业微信解密还没做完吗」被「还没」截成查 alldot 状态，答非所问。
+test("数据源问句带「还没/进度」不抢去查自己状态：照常走直答或动作分流", async () => {
+  for (const text of ["企业微信解密还没做完吗", "企微进度怎么样了", "微信消息还没查吗", "邮箱还没处理完吗"]) {
+    assert.equal(classifyFeishuText(text), "direct", text);
+    const { calls, handlers } = makeHandlers();
+    const r = await dispatchFeishuText(text, handlers);
+    assert.deepEqual(r, { route: "direct", fallback: false }, text);
+    assert.equal(calls.status, 0, `数据源问句不能读 alldot 任务状态：${text}`);
+  }
+  // 明确提「任务/alldot」的仍查状态；不带数据源词的旧状态问句不变
+  for (const text of ["企微任务进度", "alldot 企微进度", "日程安排的进度", "在做什么", "还没做完吗"]) {
+    assert.equal(classifyFeishuText(text), "status", text);
+  }
+  // 带数据源的动手指令仍建任务
+  assert.equal(classifyFeishuText("帮我发个企微消息"), "task");
 });

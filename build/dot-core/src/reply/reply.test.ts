@@ -1618,7 +1618,7 @@ const SAMPLE_PERSONA = personaSegments({
 test("D8：persona 段拼在规矩之前，身份句带名字，末尾有「规矩优先」", () => {
   const system = buildReplySystemPrompt([], SAMPLE_PERSONA);
   const lines = system.split("\n");
-  assert.equal(lines[0], "你是 小明（🦊），dot 的大脑，只回答用户问的这一句，直接给用户看。");
+  assert.equal(lines[0], "你是 小明（🦊），用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。");
   const ruleIndex = lines.indexOf("规矩：");
   const priorityIndex = lines.indexOf("下面这些规矩优先于上面的风格要求，冲突时按规矩来。");
   assert.ok(ruleIndex > 0, "要有「规矩：」");
@@ -1650,13 +1650,14 @@ test("D8：persona 缺省（不传 / null）时输出与改造前逐字一致", 
   );
   const plain = buildReplySystemPrompt(names);
   assert.ok(!plain.includes("下面这些规矩优先"));
-  assert.equal(plain.split("\n")[0], "你是 dot 的大脑，只回答用户问的这一句，直接给用户看。");
+  assert.equal(plain.split("\n")[0], "你是 Dot，用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。");
+  assert.ok(plain.includes("口吻：先说结论"));
 });
 
 test("D8：默认 profile 的提示词只有一句「你是」", () => {
   const system = buildReplySystemPrompt([], personaSegments(DEFAULT_PROFILE));
   assert.equal(system.split("你是").length - 1, 1, "不能出现两句「你是」");
-  assert.ok(system.includes("你是 Dot（🤖），dot 的大脑"));
+  assert.ok(system.includes("你是 Dot（🤖），用户的全能助理"));
 });
 
 // ────────────────────────────────────────────────────────────────────────────
