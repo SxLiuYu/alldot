@@ -12,7 +12,7 @@
 // - 直答回复正常文本不受影响。
 // 第四轮拍板（数据源词归查询侧）：
 // - 直答通道自己挂齐企微/微信/邮箱/飞书群的只读查询工具，「查企微/查邮箱」判 direct 自己查；
-// - 动手词仍优先：「帮我发个企微消息」「发邮件给老板」判 task。
+// - 动作词仍优先：「发个企微消息」「发邮件给老板」判 task。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -254,7 +254,7 @@ test("硬验收：直答回复正常文本不受影响", async () => {
 });
 
 // 2026-12-11 第四轮拍板硬验收：企微/微信/邮箱/飞书由直答通道自己查（一个大脑一套工具，不靠回落建任务）。
-// 数据源词判 direct：「企微有什么新消息」「查下邮箱」走直答；动手词仍先于查询词（同一句话里带「发/帮我」判 task）。
+// 数据源词判 direct：「企微有什么新消息」「查下邮箱」走直答；动作词仍先于查询词（同一句话里带「发」判 task）。
 test("硬验收：查企微/邮箱/微信判 direct，动手指令仍先判 task", async () => {
   const directs = [
     "企微有什么新消息",
@@ -281,6 +281,22 @@ test("硬验收：查企微/邮箱/微信判 direct，动手指令仍先判 task
     const { calls, handlers } = makeHandlers();
     await dispatchFeishuText(text, handlers);
     assert.equal(calls.direct.length, 0, `动手指令不许直答：${text}`);
+  }
+});
+
+// 2026-12-15 真机：带「帮我」的只读请求被误判成任务（7 分半、6.3 万 token 才回结果）。
+// 「帮我」是泛词不是动作；移出动作词表后由直答模型判断，仍靠真实动词或【要办】兜底。
+test("「帮我看看」这类只读请求走直答，不再被「帮我」盲建任务", async () => {
+  const text = "帮我看看我邮箱里最近有什么重要的未读邮件";
+  assert.equal(classifyFeishuText(text), "direct");
+  const { calls, handlers } = makeHandlers();
+  const r = await dispatchFeishuText(text, handlers);
+  assert.deepEqual(r, { route: "direct", fallback: false });
+  assert.deepEqual(calls.direct, [text]);
+  assert.equal(calls.task.length, 0, "只读请求不许建任务");
+  // 真动作仍靠后面的动词建任务
+  for (const t of ["帮我删掉邮箱里的邮件", "帮我发个企微消息", "帮我订明天下午的会议室"]) {
+    assert.equal(classifyFeishuText(t), "task", t);
   }
 });
 
@@ -485,8 +501,8 @@ test("陈述句：判不准的仍建任务兜底；带指派/后续要求/问句
   ]) {
     assert.notEqual(classifyFeishuText(text), "statement", text);
   }
-  await dispatchFeishuText("帮我看下 D:/项目/A", handlers);
-  assert.deepEqual(calls.task, ["帮我看下 D:/项目/A"]);
+  await dispatchFeishuText("把报告改成日报", handlers);
+  assert.deepEqual(calls.task, ["把报告改成日报"]);
 });
 
 // 2026-12-15：下午那批权限/触发器/记忆白话命令「保留但不部署」：

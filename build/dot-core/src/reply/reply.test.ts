@@ -9,7 +9,7 @@
  * - 超 max_chars → truncated 且不超上限；没挂工具时调模型 tools=[]；提示词含两句规矩；
  * - 挂只读工具：tools 原样传、tool_calls 回灌、结果按 role=tool 回喂、usage 逐轮累加只记一行账；
  * - 工具执行抛错折成文本回喂、回答照出；模型一直要工具到轮数上限收尾；
- * - model_timeout 文案里的秒数由 REPLY_TIMEOUT_MS 派生（55 秒）；
+ * - model_timeout 文案里的秒数由 REPLY_TIMEOUT_MS 派生（当前 75 秒）；
  * - 【要办】协议：提示词含这条规矩，模型回【要办】开头文本原样透传（feishu-ws 靠前缀识别打回建任务）。
  */
 
@@ -729,7 +729,7 @@ function timeoutCapture(
 
 const BASE_CLOCK = Date.parse("2026-12-12T10:00:00Z");
 
-test("D1：首调传 55s；工具轮回喂按剩余预算传 min(剩余-余量, 55s)，并在 deadline 前返回", async () => {
+test("D1：首调传 55s；工具轮回喂按剩余预算传 min(剩余-余量, 75s)，并在 deadline 前返回", async () => {
   const db = makeDb();
   let clock = BASE_CLOCK;
   const cap = timeoutCapture(

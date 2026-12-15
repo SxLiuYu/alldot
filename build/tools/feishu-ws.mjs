@@ -274,8 +274,10 @@ async function directAnswer(msg, text, state) {
       method: "POST",
       headers: { "content-type": "application/json", "x-dot-bridge-token": token },
       body: JSON.stringify({
-        // reply 通道允许 2000 字：别沿用建任务那条 500 字截断，只防路由的 2000 上限。
+        // reply 通道允许 2000 字：别沿用建任务那条 500 字截断，所以必须显式传 max_chars；
+        // 不传时 routes 按 REPLY_DEFAULT_MAX_CHARS=500 截断（2026-12-15 真机：向量数据库回答被截断）。
         intent: text.trim().slice(0, 2000),
+        max_chars: 2000,
         via: "feishu-ws",
         context: [nowLine, history].filter((s) => s !== "").join("\n\n"),
       }),

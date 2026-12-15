@@ -48,11 +48,11 @@ function ev(i: number): PushEvent {
   return { key: `approval:apv_test_${i}`, kind: "approval", text: `要你批一下 ${i}` };
 }
 
-/** 2026-12-14：结果正文前置 8 位短号；断言旧文案时先剥掉它，并确认短号没丢。 */
+/** 2026-12-15：结果正文不再前置 8 位短号；断言旧文案时直接取正文，并确认没有旧前缀。 */
 function untagResult(text: string | undefined, taskId: string): string {
-  const tag = `#${shortTaskId(taskId)}\n`;
-  assert.ok(text?.startsWith(tag), `结果必须带短号 ${tag}：${text ?? ""}`);
-  return (text ?? "").slice(tag.length);
+  const t = text ?? "";
+  assert.equal(t.startsWith(`#${shortTaskId(taskId)}\n`), false, `结果不再带短号前缀：${t}`);
+  return t;
 }
 
 function lines(path: string): string[] {
@@ -498,14 +498,32 @@ test("pickPushEvents：结果正文完整推送；超 300 字不省略，超单�
     const parts = out.filter((e) => e.key.startsWith(`result:${massive}:part:`));
     assert.ok(parts.length > 1, `超过单条长度要分多条，实际 ${parts.length}`);
     assert.deepEqual(parts.map((e) => e.key), parts.map((_, i) => `result:${massive}:part:${i + 1}`));
-    const rebuilt = parts.map((e, i) => {
-      const prefix = `（${i + 1}/${parts.length} 段）\n`;
-      assert.ok(untagResult(e.text, massive).startsWith(prefix), `每段都要有连续序号：${e.key}`);
-      return untagResult(e.text, massive).slice(prefix.length);
-    }).join("");
+    const rebuilt = parts.map((e) => untagResult(e.text, massive)).join("");
     assert.equal(rebuilt, massiveText, "分段只能改消息包装，不能删任何正文");
+    assert.equal(parts.some((e) => /（\d+\/\d+ 段）/.test(e.text)), false, "不再带分段前缀");
     assert.match(parts[parts.length - 1]?.text ?? "", /最后一行：全部结束。$/);
     assert.equal(parts.some((e) => e.text.includes("…")), false, "分段后不许用省略号代替内容");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：结果去掉短号和分段前缀；Markdown 表格转成纯文本条目", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "查邮箱", state: "done" });
+    setTimestamps(t.db, id, isoAgo(600_000), isoAgo(300_000));
+    const text = "结果如下：\n| 邮箱 | 邮件 | 要点 |\n| --- | --- | --- |\n| Gmail | A | 未读 |\n| QQ | B | 安全 |\n看完就这些。";
+    appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text } });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const hit = out.find((e) => e.key === `result:${id}`);
+    assert.ok(hit);
+    assert.equal(hit.text.includes("#"), false, "不再带短号");
+    assert.equal(hit.text.includes("|"), false, "表格竖线不再露出来");
+    assert.ok(hit.text.includes("· Gmail：A：未读"));
+    assert.ok(hit.text.includes("· QQ：B：安全"));
+    assert.ok(hit.text.includes("看完就这些。"));
   } finally {
     t.cleanup();
   }
@@ -1149,7 +1167,8 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
       clock.advance(TEN_MIN); // 换桶 → 新 key
       await oneTick();
       assert.equal(sent.length, 1, "跨桶后发一条");
-      assert.match(sent[0] ?? "", new RegExp(`^还在办：#${shortTaskId(id)} 长任务`));
+      assert.match(sent[0] ?? "", /^还在办：长任务/);
+      assert.equal(sent[0]?.includes("#"), false, "进度文案不再带短号");
       assert.equal(lines(seenPath).length, 1, "progress key 落进 seen");
 
       await oneTick();
@@ -1533,9 +1552,11 @@ test("R2-L5 startPushLoop：长子结果 part1 成功、part2 失败一次 → �
   const clock = fakeClock("2026-12-03T12:00:00.000Z");
   const sentTexts: string[] = [];
   let part2Failures = 0;
+  let attempts = 0;
   const sender: PushSend = async (text) => {
     sentTexts.push(text);
-    if (/（2\/\d+ 段）/.test(text) && part2Failures === 0) {
+    attempts += 1;
+    if (attempts === 2 && part2Failures === 0) {
       part2Failures += 1;
       return { ok: false, detail: "模拟第二段失败" };
     }
@@ -1562,19 +1583,16 @@ test("R2-L5 startPushLoop：长子结果 part1 成功、part2 失败一次 → �
       appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
       await new Promise((r) => setTimeout(r, 150));
       const firstRound = [...sentTexts];
-      assert.ok(firstRound.some((x) => /（1\/\d+ 段）/.test(x)), "part1 要发");
-      assert.ok(firstRound.some((x) => /（2\/\d+ 段）/.test(x)), "part2 首轮要尝试");
-      assert.ok(firstRound.some((x) => /（3\/\d+ 段）/.test(x)), "part3 要发");
+      assert.ok(firstRound.length >= 3, `首轮至少三段都要尝试：${firstRound.length}`);
       assert.equal(part2Failures, 1);
+      assert.equal(firstRound.some((x) => /（\d+\/\d+ 段）/.test(x)), false, "不再带分段前缀");
 
       const beforeRetry = sentTexts.length;
       clock.advance(2_000);
       await new Promise((r) => setTimeout(r, 150));
       const retry = sentTexts.slice(beforeRetry);
-      assert.equal(retry.length, 1, `下一轮只补 part2：${JSON.stringify(retry.map((x) => x.slice(0, 24)))}`);
-      assert.match(retry[0]!, /（2\/\d+ 段）/);
-      assert.equal(sentTexts.filter((x) => /（1\/\d+ 段）/.test(x)).length, 1, "part1 不重发");
-      assert.equal(sentTexts.filter((x) => /（3\/\d+ 段）/.test(x)).length, 1, "part3 不重发");
+      assert.equal(retry.length, 1, `下一轮只补失败的那段：${JSON.stringify(retry.map((x) => x.slice(0, 24)))}`);
+      assert.equal(sentTexts.length, firstRound.length + 1, "只有失败的那段重试一次");
     } finally {
       stop();
     }
@@ -1614,9 +1632,10 @@ test("R2-L5 startPushLoop：长结果全部分段发完后不再占每父名额�
       const shortChild = addChild(t.db, parent, "子任务：短结论", "done", 600_000, 400_000);
       appendEvent(t.db, { task_id: shortChild, type: "worker_conclusion", payload: { text: "短结论" } });
       await new Promise((r) => setTimeout(r, 250));
-      assert.ok(sentTexts.some((x) => /（1\/\d+ 段）/.test(x)), "长结果 part1 要发");
-      assert.equal(sentTexts.filter((x) => /（1\/\d+ 段）/.test(x)).length, 1, "长结果各段只发一次");
-      assert.equal(sentTexts.filter((x) => x.includes("短结论")).length, 1, "长结果全部发完后，短结果要能补推且只推一次");
+      const longParts = sentTexts.filter((x) => x.includes("这是一条很长的子结论"));
+      assert.ok(longParts.length >= 2, `长结果要多段发：${longParts.length}`);
+      assert.equal(sentTexts.some((x) => /（\d+\/\d+ 段）/.test(x)), false, "不再带分段前缀");
+      assert.equal(sentTexts.filter((x) => x.includes("短结论") && !x.includes("这是一条很长")).length, 1, "长结果全部发完后，短结果要能补推且只推一次");
     } finally {
       stop();
     }
@@ -2012,7 +2031,7 @@ test("子任务失败推送：state_reason 优先、剥任务原文、空值退�
 
     const hit4 = out.find((e) => e.text.includes("子任务做完了"));
     assert.ok(hit4);
-    assert.match(hit4.text, /^#[0-9a-f]{8}\n（父任务 .* 的子任务 #[0-9a-f]{8}）\n子任务做完了$/);
+    assert.match(hit4.text, /^（父任务 .* 的子任务）\n子任务做完了$/);
   } finally {
     t.cleanup();
   }

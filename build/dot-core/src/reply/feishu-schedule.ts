@@ -42,7 +42,11 @@ export interface ScheduleToolOptions {
   /** 测试用：固定「现在」（今天/明天按本地日期算）。 */
   now?: () => Date;
   timeoutMs?: number;
+  /** 错误细节只记日志，不把飞书内部错误码塞给用户。 */
+  log?: (message: string) => void;
 }
+
+const FEISHU_AUTH_EXPIRED_CODES = new Set([99991663, 99991664]);
 
 function baseUrl(creds: FeishuCreds): string {
   return creds.domain === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
@@ -76,34 +80,48 @@ export function createScheduleToolRunner(opts: ScheduleToolOptions): ReplyToolRu
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const now = opts.now ?? (() => new Date());
+  const log = opts.log ?? (() => {});
   let token: { value: string; at: number } | null = null;
 
   async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-    if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
-      const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
+        const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const j = (await res.json()) as { code?: number; msg?: string; tenant_access_token?: string };
+        if (typeof j.tenant_access_token !== "string" || j.tenant_access_token === "") {
+          log(`换飞书 token 失败：${j.code ?? "?"} ${j.msg ?? ""}`.trim());
+          throw new Error("飞书日历授权失败，需要重新授权");
+        }
+        token = { value: j.tenant_access_token, at: Date.now() };
+      }
+      const res = await doFetch(`${baseUrl(creds)}/open-apis${path}`, {
+        method: init.method ?? "GET",
+        headers: {
+          authorization: `Bearer ${token.value}`,
+          ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      const j = (await res.json()) as { code?: number; msg?: string; tenant_access_token?: string };
-      if (typeof j.tenant_access_token !== "string" || j.tenant_access_token === "") {
-        throw new Error(`换飞书 token 失败：${j.code ?? "?"} ${j.msg ?? ""}`.trim());
+      const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
+      if (j.code === 0) return j.data as T;
+      log(`飞书日历接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
+      if (FEISHU_AUTH_EXPIRED_CODES.has(Number(j.code)) && attempt === 0) {
+        // 缓存的 tenant token 被服务端提前作废：清掉换一次新 token 再试，别让用户看到 99991663。
+        token = null;
+        continue;
       }
-      token = { value: j.tenant_access_token, at: Date.now() };
+      if (FEISHU_AUTH_EXPIRED_CODES.has(Number(j.code))) {
+        throw new Error("飞书日历授权失效，需要重新授权");
+      }
+      throw new Error("飞书日历接口出错，稍后再试");
     }
-    const res = await doFetch(`${baseUrl(creds)}/open-apis${path}`, {
-      method: init.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${token.value}`,
-        ...(init.body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
-    if (j.code !== 0) throw new Error(`飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
-    return j.data as T;
+    throw new Error("飞书日历接口出错，稍后再试");
   }
 
   async function querySchedule(day: "today" | "tomorrow"): Promise<string> {

@@ -40,10 +40,40 @@ export function shortTaskId(taskId: string): string {
   return at < 0 ? s.slice(0, 8) : s.slice(at + 5, at + 13);
 }
 
+/** Markdown 表格转纯文本条目：飞书文本消息不渲染表格，竖线会原样露出来。
+ *  表头行与分隔行丢掉，数据行变成「· 列1：列2：列3」。 */
+function markdownTablesToLines(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  const isRow = (s: string): boolean => /^\s*\|.*\|\s*$/.test(s);
+  const isSep = (s: string): boolean => /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(s);
+  let i = 0;
+  while (i < lines.length) {
+    if (isRow(lines[i]!) && i + 1 < lines.length && isSep(lines[i + 1]!)) {
+      i += 2;
+      while (i < lines.length && isRow(lines[i]!)) {
+        const cells = lines[i]!
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim())
+          .filter((c) => c !== "");
+        if (cells.length > 0) out.push(`· ${cells.join("：")}`);
+        i += 1;
+      }
+      continue;
+    }
+    out.push(lines[i]!);
+    i += 1;
+  }
+  return out.join("\n");
+}
+
 /** 结果正文：去掉工具输出围栏和纯文本不需要的 markdown 符号，但不截断正文。
  *  平台单条装不下时由 resultEvents 分段，不在此处补省略号。 */
 function toPushBody(text: string): string {
-  return text
+  return markdownTablesToLines(text)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^```[\s\S]*$/g, " ")
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
@@ -237,7 +267,7 @@ function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, 
   bits.push(spendText(sumSpend(db, t.id)));
   const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
   bits.push(`已跑 ${minutes} 分钟`);
-  return [`还在办：#${shortTaskId(t.id)} ${brief(t.intent)}`, bits.join("，")].join("\n");
+  return [`还在办：${brief(t.intent)}`, bits.join("，")].join("\n");
 }
 
 /** 推送抑制标记（2026-12-10 审查修复「没变化也推」）：写在任务 intent/declared_json 里的字面约定。
@@ -273,12 +303,12 @@ export interface PushEvent {
 }
 
 /** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
- *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。 */
+ *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。
+ *  2026-12-15：结果正文前不再加短号与「（i/n 段）」前缀——那是机器话，用户看不懂也不需要。 */
 function resultEvents(taskId: string, text: string): PushEvent[] {
   const t = text.trim();
-  const tag = `#${shortTaskId(taskId)}\n`;
   if (t.length <= PUSH_MESSAGE_CHARS) {
-    return [{ key: `result:${taskId}`, kind: "result", text: `${tag}${t}` }];
+    return [{ key: `result:${taskId}`, kind: "result", text: t }];
   }
   const parts: string[] = [];
   let start = 0;
@@ -300,7 +330,7 @@ function resultEvents(taskId: string, text: string): PushEvent[] {
   return parts.map((part, i): PushEvent => ({
     key: `result:${taskId}:part:${i + 1}`,
     kind: "result",
-    text: `${tag}（${i + 1}/${parts.length} 段）\n${part}`,
+    text: part,
   }));
 }
 
@@ -406,7 +436,7 @@ function childAbandonedAtMs(
  *  key 用 `result:child:<childId>`（分段时带 `:part:N`），与父任务的 key 不撞。 */
 function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
   const body = toPushBody(conclusion);
-  const tag = `（父任务 ${parentId} 的子任务 #${shortTaskId(t.id)}）`;
+  const tag = `（父任务 ${parentId} 的子任务）`;
   if (t.state === "done" && body !== "") {
     return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
   }

@@ -96,12 +96,19 @@ test("查明天：没有日程就明说，token 会复用（auth 只换一次）
   assert.equal(http.calls.filter((u) => u.includes("tenant_access_token")).length, 1, "token 缓存 100 分钟");
 });
 
-test("飞书接口报错/网络失败 → 「日程取不到：…」，不抛", async () => {
+test("飞书接口报错/网络失败 → 「日程取不到：…」，内部错误码不进用户文案、只进日志", async () => {
+  const logs: string[] = [];
   const denied = fakeFetch([], { primaryCode: 99991672 });
-  const runner = createScheduleToolRunner({ creds: CREDS, fetchImpl: denied.fetchImpl, now: () => NOW });
+  const runner = createScheduleToolRunner({
+    creds: CREDS,
+    fetchImpl: denied.fetchImpl,
+    now: () => NOW,
+    log: (m) => logs.push(m),
+  });
   const out = await runner.run(SCHEDULE_TOOL_NAME, '{"day":"today"}');
-  assert.ok(out.startsWith("日程取不到："), out);
-  assert.ok(out.includes("99991672"), out);
+  assert.equal(out, "日程取不到：飞书日历接口出错，稍后再试");
+  assert.equal(out.includes("99991672"), false, "内部错误码不露给用户");
+  assert.ok(logs.some((l) => l.includes("99991672")), "错误码保留在日志里");
 
   const broken = createScheduleToolRunner({
     creds: CREDS,
@@ -113,6 +120,47 @@ test("飞书接口报错/网络失败 → 「日程取不到：…」，不抛",
   const out2 = await broken.run(SCHEDULE_TOOL_NAME, '{"day":"today"}');
   assert.ok(out2.startsWith("日程取不到："), out2);
   assert.ok(out2.includes("connection refused"), out2);
+});
+
+test("缓存 token 失效（99991663）：清掉换新 token 重试一次，用户侧查到正常日程", async () => {
+  let tokenCalls = 0;
+  let primaryCalls = 0;
+  const impl = async (input: string | URL | Request): Promise<Response> => {
+    const u = String(input);
+    if (u.includes("/auth/v3/tenant_access_token/internal")) {
+      tokenCalls += 1;
+      return jsonResp({ code: 0, tenant_access_token: `tok_${tokenCalls}` });
+    }
+    if (u.includes("/calendar/v4/calendars/primary")) {
+      primaryCalls += 1;
+      if (primaryCalls === 1) return jsonResp({ code: 99991663, msg: "Invalid access token" });
+      return jsonResp({ code: 0, data: { calendar_id: "cal_1" } });
+    }
+    if (u.includes("/calendar/v4/calendars/cal_1/events")) return jsonResp({ code: 0, data: { items: [] } });
+    throw new Error(`意外的请求：${u}`);
+  };
+  const runner = createScheduleToolRunner({
+    creds: CREDS,
+    fetchImpl: impl as unknown as typeof fetch,
+    now: () => NOW,
+  });
+  const out = await runner.run(SCHEDULE_TOOL_NAME, '{"day":"today"}');
+  assert.equal(out, "2026-12-11（今天）没有日程。");
+  assert.equal(primaryCalls, 2, "失效后重试了一次");
+  assert.equal(tokenCalls, 2, "换了新 token 再试");
+
+  // 换完 token 还是失效：只给一句人话，不把 99991663 甩给用户。
+  const alwaysBad = createScheduleToolRunner({
+    creds: CREDS,
+    fetchImpl: (async (input: string | URL | Request): Promise<Response> => {
+      const u = String(input);
+      if (u.includes("/auth/v3/tenant_access_token/internal")) return jsonResp({ code: 0, tenant_access_token: "tok_x" });
+      return jsonResp({ code: 99991663, msg: "Invalid access token" });
+    }) as unknown as typeof fetch,
+    now: () => NOW,
+  });
+  const bad = await alwaysBad.run(SCHEDULE_TOOL_NAME, '{"day":"today"}');
+  assert.equal(bad, "日程取不到：飞书日历授权失效，需要重新授权");
 });
 
 test("未知工具名 / 坏参数如实回文本", async () => {

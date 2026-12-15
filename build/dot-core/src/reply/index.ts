@@ -11,7 +11,7 @@
  *   - 永不抛（返回 ReplyOutcome），调用方（bridge/routes.ts）只管按 status 回 HTTP。
  *
  * 超时口径（D1）：模型调用与工具执行共用同一个总墙钟预算（默认 150s），
- * 每次模型调用都传 per-call 超时（首调 55s，之后 min(剩余预算, 55s)），
+ * 每次模型调用都传 per-call 超时（首调 55s，之后 min(剩余预算, 75s)），
  * 预算不够（剩余 < 最小段）就**不发起**那一步，最后如实说「预算用尽」。
  *
  * 文案唯一生成器：replyErrorMessage()。routes 的校验错误与模型错误都从这里取字，
@@ -30,8 +30,8 @@ import {
 } from "../dispatch/local-worker.ts";
 import type { PersonaSegments } from "../personalize/index.ts";
 
-/** 模型 fetch 中止点（首调上限），也是文案里的默认秒数。 */
-export const REPLY_TIMEOUT_MS = 55_000;
+/** 工具轮之后模型调用的单次上限（2026-12-15 从 55s 抬到 75s：查完邮箱再组织答案常超过 55s），也是文案里的默认秒数。 */
+export const REPLY_TIMEOUT_MS = 75_000;
 /**
  * 单条直答的总墙钟预算（模型调用 + 工具执行，D1）：150s。
  * 比客户端 170s（bridge/upstream.ts 的 REPLY_CLIENT_TIMEOUT_MS）小 20s，
@@ -58,7 +58,7 @@ export const REPLY_MAX_INTENT_CHARS = 2000;
  * 工具轮数上限：每轮一次模型调用 + 一次工具回喂。2026-12-11 第四轮从 2 抬到 3：
  * 挂齐了日历/企微/邮箱/微信/飞书群五路只读查询后，问「企微、邮箱和微信各有什么」
  * 模型可能一路一路串行要工具（能并行要则一轮就够），三轮才够用。
- * 上限本身仍挡「模型反复要工具」把超时预算吃穿（每次 complete 最多 REPLY_TIMEOUT_MS=55s）。
+ * 上限本身仍挡「模型反复要工具」把超时预算吃穿（首调最多 55s，工具轮之后每次 complete 最多 REPLY_TIMEOUT_MS=75s）。
  */
 export const REPLY_MAX_TOOL_ROUNDS = 3;
 
@@ -118,7 +118,7 @@ export type ReplyFn = (input: ReplyInput) => Promise<ReplyOutcome>;
  * 文案唯一生成器（C 表逐字）。status 是**模型池实际回的 HTTP**（不是本通道返回的 502）。
  * model_failed 文案里要写模型池的状态码，所以单独用 status 参数传。
  * 第四个参数 `timeoutSec`（D1）只给 model_timeout 用：秒数取「最后一次实际发起调用的超时」，
- * 不传仍回默认 55 秒；`detail` 只在预算用尽这类有话说时拼进括号（模型池自己的 timeout 错误码
+ * 不传仍回默认秒数（REPLY_TIMEOUT_MS/1000）；`detail` 只在预算用尽这类有话说时拼进括号（模型池自己的 timeout 错误码
  * 不往用户文案里塞原始报错）。
  */
 export function replyErrorMessage(
@@ -238,7 +238,8 @@ export function buildReplySystemPrompt(
   return [
     identityLine,
     ...personaLines,
-    "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；回复里不出现 alldot、任务号、工具名、步骤号、token 这类内部词。",
+    "别人问起身份：用一两句说清自己是谁就够了，不要报功能清单。",
+    "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；闲聊就一两句，别列功能清单，别人没要清单时不要主动罗列一串能帮他做什么；回复里不出现 alldot、任务号、工具名、步骤号、token 这类内部词。",
     "规矩：",
     "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
     "2) 不知道就说不知道，不要编。",
@@ -265,8 +266,8 @@ function buildMessages(intent: string, context: string | undefined, systemPrompt
 }
 
 export const REPLY_TASK_HANDOFF_PREFIX = "【要办】";
-export const REPLY_TRUNCATE_NOTE = "（内容较长，已截断）";
-export const REPLY_TRUNCATE_ONLY = "内容较长，已截断；请让我分段回答。";
+export const REPLY_TRUNCATE_NOTE = "（内容有点长，先说到这）";
+export const REPLY_TRUNCATE_ONLY = "内容有点长，先说到这；请让我分段回答。";
 
 const REPLY_CLOSERS = new Set([")", "]", "}", "\"", "'", "」", "』", "”", "’", "】"]);
 const WEAK_REJECT_END = /[，、；：,;:（(「『“[\-—]$/;
