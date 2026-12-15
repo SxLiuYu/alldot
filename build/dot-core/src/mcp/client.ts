@@ -199,6 +199,17 @@ export class McpHttpClient {
     return this.sessionId;
   }
 
+  /** 服务端重启/会话过期后丢掉旧 session，下一次请求会重新 initialize。 */
+  private resetSession(): void {
+    this.sessionId = null;
+    this.negotiatedVersion = null;
+    this.init = null;
+  }
+
+  private isSessionLoss(res: McpFail): boolean {
+    return res.code === "not_found" || res.code === "unauthorized";
+  }
+
   private headersForRequest(): Record<string, string> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -290,9 +301,21 @@ export class McpHttpClient {
     const ready = await this.ensureInitialized();
     if (!ready.ok) return ready;
 
-    const id = this.nextId;
-    this.nextId += 1;
-    const res = await this.postMessage({ jsonrpc: "2.0", id, method: "tools/list", params: {} }, id);
+    const send = async (): Promise<McpResult<unknown>> => {
+      const id = this.nextId;
+      this.nextId += 1;
+      return this.postMessage({ jsonrpc: "2.0", id, method: "tools/list", params: {} }, id);
+    };
+    const hadSession = this.sessionId !== null;
+    let res = await send();
+    // 服务端重启后旧 mcp-session-id 会被拒（实测微信手 8933 重启回 404）：
+    // 丢旧 session 重新 initialize 再试一次，别让整只手一直 404 到重启网关。
+    if (!res.ok && hadSession && this.isSessionLoss(res)) {
+      this.resetSession();
+      const again = await this.ensureInitialized();
+      if (!again.ok) return again;
+      res = await send();
+    }
     if (!res.ok) return res;
     const result = res.result as { tools?: unknown } | null;
     const tools = Array.isArray(result?.tools) ? (result?.tools as McpToolInfo[]) : [];
@@ -303,12 +326,22 @@ export class McpHttpClient {
     const ready = await this.ensureInitialized();
     if (!ready.ok) return ready;
 
-    const id = this.nextId;
-    this.nextId += 1;
-    const res = await this.postMessage(
-      { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
-      id,
-    );
+    const send = async (): Promise<McpResult<unknown>> => {
+      const id = this.nextId;
+      this.nextId += 1;
+      return this.postMessage(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+        id,
+      );
+    };
+    const hadSession = this.sessionId !== null;
+    let res = await send();
+    if (!res.ok && hadSession && this.isSessionLoss(res)) {
+      this.resetSession();
+      const again = await this.ensureInitialized();
+      if (!again.ok) return again;
+      res = await send();
+    }
     if (!res.ok) return res;
 
     // MCP 的 tools/call 允许把「工具执行失败」放在 result.isError 里（JSON-RPC 本身是成功）。
