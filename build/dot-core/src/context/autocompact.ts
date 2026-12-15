@@ -40,9 +40,13 @@ export const DEFAULT_MICROCOMPACT_THRESHOLD_BUFFER_TOKENS = 2_000;
  * alldot 工人里会产生大段结果的工具；recall/skillbook 是只读小结果，不参与清理。
  * 2026-12-09 加 email：真机一单「读历史邮件建日程」读了 24 封（约 4.1 万字正文），
  * 之前 email 不在名单里，旧正文一条都清不掉，154 次模型调用每次都重发全部正文。
+ * 2026-12-15 加 feishu/wecom/wechat：真机一单「把今天的日程整理成清单发我」翻了
+ * 29 步（feishu 4、wecom 18、wechat 4），这三家的旧结果一条都没清，输入从 9K 涨到 36K，
+ * 30 次模型调用共 668K input token；和 email 一样是大结果工具，必须一起清。
  */
 export const MICROCOMPACT_COMPACTABLE_TOOLS = [
   "practice", "desktop", "logged_browser", "clean_browser", "files", "exec", "email",
+  "feishu", "wecom", "wechat",
 ] as const;
 
 // ── 类型 ─────────────────────────────────────────────────────────────────────

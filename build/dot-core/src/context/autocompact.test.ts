@@ -192,6 +192,36 @@ test("microcompact：清旧留新（保 5 组）、清过的不再清、省不�
   assert.equal(tiny.decision.reason, "below_min_savings");
 });
 
+test("microcompact：feishu/wecom/wechat 的旧结果也会清（2026-12-15 真机 29 步 66 万 token 的根因）", () => {
+  const names = ["feishu", "wecom", "wechat"];
+  const messages: WorkerMessage[] = [{ role: "system", content: "s" }];
+  for (let i = 1; i <= 10; i += 1) {
+    const name = names[i % names.length]!;
+    messages.push(
+      { role: "assistant", content: "", tool_calls: [{ id: `c${i}`, type: "function", function: { name, arguments: "{}" } }] },
+      { role: "tool", tool_call_id: `c${i}`, content: "z".repeat(6000) },
+    );
+  }
+  const result = maybeMicrocompactMessages({
+    messages,
+    config: { thresholdTokens: 1 },
+    resolveToolResultName: (m) => {
+      const n = Number((m.tool_call_id ?? "").replace("c", ""));
+      return n > 0 ? names[n % names.length] : undefined;
+    },
+  });
+  assert.equal(result.decision.reason, "applied");
+  assert.equal(result.decision.clearedMessageCount, 5, "最早的 5 组旧结果要清掉");
+  for (const id of ["c1", "c2", "c3", "c4", "c5"]) {
+    const msg = result.messages.find((m) => m.tool_call_id === id);
+    assert.equal(msg?.content, MICROCOMPACT_CLEARED_TOOL_RESULT, `${id} 应被清理`);
+  }
+  for (const id of ["c6", "c7", "c8", "c9", "c10"]) {
+    const msg = result.messages.find((m) => m.tool_call_id === id);
+    assert.equal(msg?.content.length, 6000, `${id} 最近 5 组要保留`);
+  }
+});
+
 // ── runLoop 集成 ─────────────────────────────────────────────────────────────
 
 function fixture(): { db: ReturnType<typeof makeTempDb>; config: DotCoreConfig; practiceRoot: string; cleanup: () => void } {
