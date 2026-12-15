@@ -3296,6 +3296,37 @@ export function readPoolEndpoint(configPath: string = join(homedir(), ".allbot",
 }
 
 /**
+ * 模型池（127.0.0.1:3065）实测会丢掉 system 角色消息（2026-12-15：带 system 问「你是谁」仍答
+ * 「我是 Claude Code」，把同样内容放 user 里才生效；直答提示词、persona、profile 记忆全在 system 里，
+ * 所以线上全部失效）。序列化时把 system 内容并进第一条 user 消息；没有 user 就补一条。
+ */
+function serializePoolMessages(messages: WorkerMessage[]): Array<Record<string, unknown>> {
+  const systemText = messages
+    .filter((m) => m.role === "system")
+    .map((m) => m.content.trim())
+    .filter((c) => c !== "")
+    .join("\n\n");
+  const rest = messages.filter((m) => m.role !== "system");
+  const out: Array<Record<string, unknown>> = [];
+  let injected = systemText === "";
+  for (const m of rest) {
+    let content = m.content;
+    if (!injected && m.role === "user") {
+      content = `${systemText}\n\n${content}`;
+      injected = true;
+    }
+    out.push({
+      role: m.role,
+      content,
+      ...(m.tool_call_id !== undefined ? { tool_call_id: m.tool_call_id } : {}),
+      ...(m.tool_calls !== undefined && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
+    });
+  }
+  if (!injected) out.unshift({ role: "user", content: systemText });
+  return out;
+}
+
+/**
  * 真实现：OpenAI 兼容的 chat/completions。
  * 第三个参数是地址/key 的取法，只为测试能注入（默认读 ~/.allbot/allbot.json 的 local 供应商）。
  */
@@ -3326,12 +3357,7 @@ export function createPoolModelComplete(
     }
     const body = {
       model,
-      messages: messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-        ...(m.tool_call_id !== undefined ? { tool_call_id: m.tool_call_id } : {}),
-        ...(m.tool_calls !== undefined && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
-      })),
+      messages: serializePoolMessages(messages),
       tools,
       tool_choice: "auto",
       max_tokens: maxTokens,
