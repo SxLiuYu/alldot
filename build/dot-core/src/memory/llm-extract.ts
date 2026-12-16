@@ -135,10 +135,11 @@ export function buildMemoryExtractionPrompt(input: {
     "- 用户明确说「记住…」「以后…」的立即存为 user 类",
     "- 「我是谁 / 住哪 / 用什么设备 / 长期习惯」这类稳定的人物信息存为 profile 类（不是 user）",
     "- 已经在已有记忆清单里的不要再存",
+    "- 每条候选都要带 quote：从上面「用户说过的话」里逐字复制的一小段连续原文；挑不到填空字符串 \"\"。不要复制结果摘要或 alldot 的回话，不要编消息编号、时间或原文里没有的字",
     "- 没有任何值得存的，只输出 NOTHING_TO_SAVE，不要解释",
     "",
     "有值得存的就输出一个 JSON 数组（不要 markdown 代码块之外的解释）：",
-    '[{"kind":"user|task|context|profile","content":"一句话记忆","scope":["触发词"],"confidence":0.8}]',
+    '[{"kind":"user|task|context|profile","content":"一句话记忆","scope":["触发词"],"confidence":0.8,"quote":"用户原话里的连续片段"}]',
     existing,
   ].filter(Boolean).join("\n");
 }
@@ -156,6 +157,8 @@ export interface MemoryCandidate {
   content: string;
   scope: string[];
   confidence: number;
+  /** 模型从用户原话里逐字复制的连续片段；挑不到为空。直答通道用它校验 user/profile 出处。 */
+  quote: string;
 }
 
 /** 从模型回复里解析记忆候选：支持 ```json 包裹；非法条目丢弃，不全盘失败。 */
@@ -187,7 +190,8 @@ export function parseMemoryCandidates(text: string): MemoryCandidate[] {
       : [];
     const confidenceRaw = Number(record.confidence);
     const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(1, confidenceRaw)) : 0.8;
-    out.push({ kind, content, scope, confidence });
+    const quote = typeof record.quote === "string" ? record.quote.trim().slice(0, 500) : "";
+    out.push({ kind, content, scope, confidence, quote });
   }
   return out;
 }
@@ -331,6 +335,7 @@ export function consolidateMemories(entries: readonly MemoryEntry[]): {
       status: existing.status,
       supersedes: existing.supersedes,
       valid_until: existing.valid_until,
+      quote: keepConfidence.quote,
     });
   }
   for (const entry of byKey.values()) merged.push(entry);

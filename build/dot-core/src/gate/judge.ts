@@ -578,6 +578,25 @@ function gitVerdict(
 }
 
 /**
+ * 判档按命令看待的工具名（exec 系 + 2026-12-15 的 bash 手）。runHandShell 的「代码执行手」
+ * 也认这一份名单，别在 hand.ts 里另写一份（2026-12-16 评估：名单分散在四处）。
+ * 注意：这里只看工具名字面；`action === "exec"` 的兼容判断留在 judgeTier 里。
+ */
+export const EXEC_TOOL_NAMES: readonly string[] = Object.freeze(["exec", "terminal", "shell", "bash"]);
+
+/**
+ * 引号内带中文的 token 被当备注从关键词匹配里拿掉后，真正命令式的危险写法仍要拦住
+ * （2026-12-16 评估：powershell "Remove-Item x -Recurse # 清理"、python -c "os.remove('x') # 删除"）。
+ */
+const STRONG_EXEC_DANGER_RE =
+  /\b(?:rm\s+-[a-z]+|del\s+\/[a-z]|rmdir\s+\/s|format\s+[a-z]:|reg(?:\.exe)?\s+(?:add|delete|import)|regedit|taskkill|shutdown(?:\.exe)?|stop-computer|restart-computer|diskpart|bcdedit|icacls|takeown|chmod|chown|sudo|runas|winget|Remove-Item|Stop-Process|Set-LocalUser|net\s+user|Invoke-Expression|os\.remove|os\.rmdir|os\.unlink|shutil\.rmtree|unlink(?:Sync)?)\b/i;
+
+/** 这个工具名是不是跑真实命令/代码的手（exec、bash 等）。 */
+export function isExecToolName(tool: string): boolean {
+  return EXEC_TOOL_NAMES.includes(tool);
+}
+
+/**
  * judgeTier(input)：返回档位、理由、规则 id、处置、side_effect。
  * 同一动作不同参数会落到不同档（例如 exec 的 git status=1、git commit=2、
  * node build.js=2、python -c=4、rm -rf=6），这是刻意行为。
@@ -586,7 +605,9 @@ export function judgeTier(input: GateInput): TierVerdict {
   const args = asArgsObject(input.args);
   const tool = String(input.tool ?? "").toLowerCase();
   const action = String(input.action ?? "").toLowerCase();
-  const isExecTool = tool === "exec" || tool === "terminal" || tool === "shell" || action === "exec";
+  // 2026-12-15：bash 手（FreeHand 风格完整 shell）与 exec 同走命令判定：
+  // 危险词/凭据/敏感数据照旧拒或出卡，shell 语法与非白名单落 4 档问。
+  const isExecTool = isExecToolName(tool) || action === "exec";
 
   // exec 字段先取出来：正文也要过 B.9 前几条（git 本地写→2、身份钱→5、危险→6），
   // 受保护程序也要从 program 认，不能等走到命令判定才看。
@@ -610,6 +631,23 @@ export function judgeTier(input: GateInput): TierVerdict {
   // 身份/钱仍按路径判（pathText 保留），读 password.txt 照样 5 档。
   const readonlyExecCommand = isExecTool && exec.tier === 1;
   const labels = labelText(input, args, exec.program, readonlyExecCommand ? [] : execArgs.label);
+  // 2026-12-16（审计第 5 条 + 评估整改）：引号开头且含中文的 token 视为「备注/文案」，
+  // 整块不参与关键词匹配（中文和英文词都算，例如 note 里写「弱口令登录成功拿到 OAuth token」）。
+  // 真机例子：巡检用 python -c 写游标，note 里的中文把整条命令判成 5 档失败（68 万 token）。
+  // 真实命令式写法的危险词另由 STRONG_EXEC_DANGER_RE 在原始命令上兜一道，
+  // `bash -c "rm -rf build*"`（引号内不含中文，不丢）和 `powershell "Remove-Item … # 清理"` 照样拦。
+  const droppedQuotedProse =
+    !readonlyExecCommand &&
+    execArgs.label.some((t) => /^["']/.test(t) && /[\u3400-\u9fff]/.test(t));
+  const labelsCjk = labelText(
+    input,
+    args,
+    exec.program,
+    readonlyExecCommand ? [] : execArgs.label.filter((t) => !(/^["']/.test(t) && /[\u3400-\u9fff]/.test(t))),
+  );
+  const rawExecText = [command ?? "", ...(argvInput ?? []).map(String)].join(" ");
+  const strongExecDanger = droppedQuotedProse && STRONG_EXEC_DANGER_RE.test(rawExecText);
+  const dangerHit = matchesWords(labelsCjk, DANGER) || strongExecDanger;
   const paths = pathText(input, args, execArgs.path);
 
   // 0) DENY 名单。配置外新出现的工具默认在拒的范围（B.1 白名单口径）。
@@ -671,7 +709,7 @@ export function judgeTier(input: GateInput): TierVerdict {
   //     「改写也要批准」不能放宽成「删除可以批准」。
   //     其余情况一律接管：读、files write、内联 python/node 写、git checkout -- 等。
   const dataClass = classifyDataClass(protectedPaths);
-  if (dataClass !== undefined && !matchesWords(labels, DANGER)) {
+  if (dataClass !== undefined && !dangerHit) {
     const mode = input.dataClasses?.[dataClass as keyof NonNullable<GateInput["dataClasses"]>] ??
       getDataClasses()[dataClass as keyof NonNullable<GateInput["dataClasses"]>] ?? "ask";
     if (mode === "off") {
@@ -702,12 +740,12 @@ export function judgeTier(input: GateInput): TierVerdict {
 
   // 3) 身份与钱：交还人手，不问（6.3「花钱永远在第 5 档交人」）。
   //    这一条也看路径：read_password.py、login.py 这类文件名本身就是身份动作的证据。
-  if (matchesWords(labels, IDENTITY_MONEY) || matchesWords(paths, IDENTITY_MONEY)) {
+  if (matchesWords(labelsCjk, IDENTITY_MONEY) || matchesWords(paths, IDENTITY_MONEY)) {
     return v(5, "identity_money", "涉及登录/密码/支付/验证码/生物验证，交还人手，任务停下等人说继续", "human", "unknown");
   }
 
   // 4) 删除/装卸/系统/注册表/凭据：直接拒（含 exec 正文里的 rm -rf、del /f）。
-  if (matchesWords(labels, DANGER)) {
+  if (dangerHit) {
     return v(6, "dangerous", "删除/装卸/系统/注册表/凭据类动作，直接拒且记账", "deny", "unknown");
   }
 
@@ -721,7 +759,7 @@ export function judgeTier(input: GateInput): TierVerdict {
   }
 
   // 6) 不可逆提交 / 电脑键鼠：每次问。
-  if (tool === "desktop" || tool === "computer" || matchesWords(labels, IRREVERSIBLE)) {
+  if (tool === "desktop" || tool === "computer" || matchesWords(labelsCjk, IRREVERSIBLE)) {
     return v(4, "irreversible", "不可逆提交或电脑上点鼠标键盘，按程序+一段操作每次问", "ask", "unknown");
   }
 

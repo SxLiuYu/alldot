@@ -94,6 +94,13 @@ export interface TierVerdict {
   exec?: ExecVerdict;
   /** A2 命中的敏感数据类别（credential / browser_session / chat_db / trading_account）。 */
   dataClass?: string;
+  /**
+   * 模型审批员的结论（用户口径 2026-12-16）：一般的执行/写操作由模型判断，只有不可逆或
+   * 影响大的才交用户。approved = 模型同意，放行；ask_user = 模型判定要用户批准；
+   * unavailable = 模型没给出可用结论，按要用户批准处理；required = 规则已写明不可逆，直接请用户批准。
+   * 没有这个字段 = 没有经过模型审批（开关关着，或不属于模型判断的范围）。
+   */
+  modelJudge?: "approved" | "ask_user" | "unavailable" | "required";
 }
 
 /** execArgVerdict 的结论。判不清时 refuseIfUnclear=true：4 档问不清就拒。 */

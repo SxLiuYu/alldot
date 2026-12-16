@@ -183,6 +183,14 @@ export {
   splitCommand,
 } from "./exec.ts";
 
+// 2026-12-15：FreeHand 风格 bash 手（完整 shell，工作区内 bash -lc）。
+export {
+  BASH_TOOL_NAME,
+  BASH_TOOL_DESCRIPTION,
+  BASH_TOOL_PARAMETERS,
+  runBashHand,
+} from "./bash.ts";
+
 export {
   createDesktopHand,
   normalizeDesktopAction,
@@ -250,6 +258,7 @@ export const IDENTITY_TRACKED_TOOLS = new Set<string>([
   PRACTICE_TOOL_NAME,
   "files",
   "exec",
+  "bash",
   "desktop",
   "logged_browser",
   "clean_browser",

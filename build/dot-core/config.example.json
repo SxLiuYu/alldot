@@ -6,7 +6,8 @@
     "inline_wait_ms": 90000,
     "ttl_hours": 24,
     "auto_approve_max_tier": 0,
-    "orphan_sweep_enabled": false
+    "orphan_sweep_enabled": false,
+    "model_judge_enabled": false
   },
   "desktop": {
     "batch_actions": 10,

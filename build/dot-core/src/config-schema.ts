@@ -38,6 +38,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.approvals.orphan_sweep_enabled,
           description: "孤儿卡扫描开关：检出「你批过、任务已结束」的卡并告知；默认关，只读不重放。打开前先处理掉历史积压的卡，否则第一轮会把积压的卡逐张推给你",
         },
+        model_judge_enabled: {
+          type: "boolean",
+          default: D.approvals.model_judge_enabled,
+          description: "模型审批：一般的执行、写操作由模型判断是否同意，只有不可逆、影响大的操作才请用户批准。默认关；模型给不出结论时一律请用户批准",
+        },
       },
     },
     desktop: {
@@ -338,7 +343,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         feishu_app_chat_id: {
           type: "string",
           default: D.notify.feishu_app_chat_id,
-          description: "应用机器人发推送的目标会话 chat_id（oc_ 开头）；配了推送优先走应用机器人，失败回落 webhook。凭据复用 allbot.json 的 channels.feishu",
+          description: "应用机器人发推送的目标会话 chat_id（oc_ 开头）；配了推送优先走应用机器人，失败回落 webhook。凭据复用 allbot.json 的 channels.feishu。也必须填和机器人单聊的会话 id：飞书手的 send_file/send_image 只发到这里，配成群 id 会被当成「发给用户本人」跳过模型审批",
         },
         child_result_when_parent_done: {
           type: "boolean",

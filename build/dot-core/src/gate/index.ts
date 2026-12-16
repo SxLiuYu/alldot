@@ -37,3 +37,14 @@ export {
   type GateApprovalResult,
   type GateDecision,
 } from "./approval.ts";
+export {
+  MODEL_JUDGE_TIMEOUT_MS,
+  buildModelJudgePrompt,
+  parseModelJudgeReply,
+  runModelJudge,
+  looksLikeOutboundOrSystem,
+  type ModelJudgeRequest,
+  type ModelJudgeVerdict,
+  type ModelJudgeDecision,
+  type ApprovalJudge,
+} from "./model-judge.ts";

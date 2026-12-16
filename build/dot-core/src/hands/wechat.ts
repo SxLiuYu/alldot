@@ -23,6 +23,7 @@ import { existsSync } from "node:fs";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
 import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
+import { dataAge, withDataAge } from "./data-age.ts";
 
 export const WECHAT_TOOL_NAME = "wechat";
 
@@ -186,6 +187,37 @@ function textOf(value: unknown): string | undefined {
 function intOf(value: unknown, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+/**
+ * wx_chats / wx_history 的 MCP 正文是 JSON；从结构化字段里取最新一条消息的时间。
+ * chats 用 last_ts、history 用 ts（都是秒级）。拿不到就返回 null，调用方如实标 stale。
+ * list/messages/read 走微信界面实时 UIA，没有这种时间字段，不在这里假装算一个。
+ */
+export function wechatCacheAsOf(text: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const seconds: number[] = [];
+  const collect = (list: unknown, key: string): void => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (item === null || typeof item !== "object") continue;
+      const v = (item as Record<string, unknown>)[key];
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) seconds.push(Math.floor(v));
+    }
+  };
+  collect(obj["chats"], "last_ts");
+  collect(obj["messages"], "ts");
+  if (seconds.length === 0) return null;
+  const ms = Math.max(...seconds) * 1000;
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
 }
 
 /** 动作参数白名单裁剪：只把 wechat-mcp 认识的键递过去。 */
@@ -397,10 +429,15 @@ export function createWechatHand(deps: HandDeps, opts: WechatHandOptions = {}): 
         throw new WechatMcpError("mcp_failed", `微信 MCP 调不动 ${tool}：${res.detail}`);
       }
       const text = toolResultText(res.result);
-      return {
+      const base = {
         summary: text === "" ? `${ctx.action} 完成（微信没回正文）` : text,
         data: { action: ctx.action, tool, params: ctx.params, text: text.slice(0, 4000) },
       };
+      // 只有走 wxdb 解密缓存的 chats/history 能拿到数据时间；界面实时读的不标 stale。
+      if (ctx.action === "chats" || ctx.action === "history") {
+        return withDataAge(base, dataAge({ asOf: wechatCacheAsOf(text) }));
+      }
+      return base;
     },
 
     approvalCard(action, _req, ctx, task, verdict) {

@@ -37,6 +37,7 @@ import { snapshotDir } from "../rollback/index.ts";
 import { declaredWorkspaceOf } from "../hands/index.ts";
 import { checkContract, nextDeliverable } from "../plan/contract.ts";
 import type { DriftCheckResult } from "../drift/index.ts";
+import { declaredAuxCalls } from "../task-declared.ts";
 import type { SettleOutcome } from "./settle.ts";
 
 /** 预算触发线：花到上限的八成就算「该重排了」。 */
@@ -158,6 +159,9 @@ export async function afterSettle(
     report.skipped.push("任务不存在");
     return report;
   }
+  // 任务声明不做附加模型调用（只读巡检等，2026-12-16 优化）：阶段小结、跑偏裁判都跳过，
+  // 省下的都是实打实的模型调用（一次巡检 23 万 token，很大一部分花在这两处）。
+  const auxCalls = declaredAuxCalls(task);
 
   // ── 1) 里程碑完成：快照 → 小结 → 推进 ───────────────────────────────────
   if (input.outcome === "done" && task.milestone_id !== null && task.milestone_id !== undefined) {
@@ -182,7 +186,9 @@ export async function afterSettle(
     }
 
     // b. 阶段小结：写了才进下一轮的注入（src/context/inject.ts 读 milestones.summary）。
-    if (deps.complete === undefined) {
+    if (!auxCalls) {
+      report.skipped.push("阶段小结：任务声明不做附加模型调用（aux_calls=false）");
+    } else if (deps.complete === undefined) {
       report.skipped.push("阶段小结：没有可用的模型调用");
     } else {
       try {
@@ -256,7 +262,9 @@ export async function afterSettle(
   // 2026-11-26 审计 S3-验收6：原来包在 milestone_id != null 里，生产没里程碑永远跑不到。
   if (input.outcome === "done") {
     const milestoneId = task.milestone_id ?? "";
-    if (deps.judgeDrift === undefined) {
+    if (!auxCalls) {
+      report.skipped.push("跑偏裁判：任务声明不做附加模型调用（aux_calls=false）");
+    } else if (deps.judgeDrift === undefined) {
       report.skipped.push("跑偏裁判：没有接裁判");
     } else {
       try {

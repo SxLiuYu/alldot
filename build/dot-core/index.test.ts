@@ -138,7 +138,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余六只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "practice", "todo_rules", "wechat", "wecom"],
+      ["bash", "clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "practice", "todo_rules", "wechat", "wecom"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);
@@ -147,7 +147,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     };
     assert.equal(optionalOf("practice"), false, "practice 要默认可见（以前就是 optional:false）");
     assert.equal(optionalOf("dot_recall"), false, "dot_recall 也要默认可见，否则模型看不到它");
-    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "todo_rules"]) {
+    for (const name of ["files", "exec", "bash", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "todo_rules"]) {
       assert.equal(optionalOf(name), true, `${name} 只给本机工人用，保持 optional`);
     }
     const practiceTool = h.tools.find((t) => t.name === "practice");
@@ -560,7 +560,7 @@ test("主动监控接线：定时触发器建任务时带上工作区（触发�
     assert.equal(rows.length, 1, "定时触发器首次应建恰好 1 条任务");
     const declared = JSON.parse(rows[0]!.declared_json) as { workspace?: string };
     assert.equal(declared.workspace, triggerWs, "触发器自己的 workspace 优先");
-    assert.equal(rows[0]!.budget_tokens, 80_000, "主动任务要带默认预算上限，防止跑飞");
+    assert.equal(rows[0]!.budget_tokens, null, "主动任务不设 token 预算上限（用户 2026-12-16 口径）");
   } finally {
     h.cleanup();
   }

@@ -126,6 +126,38 @@ test("click：落第 4 档出请示卡，且不真的调 MCP", async () => {
   }
 });
 
+test("move / scroll：第 3 档可回放放行，不出请示卡、不送模型审批（2026-12-16 性能）", async () => {
+  const f = makeFixture({
+    judgeApproval: async () => {
+      throw new Error("move/scroll 不该送模型审批");
+    },
+  });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "把页面往下滚一点，再把鼠标移开" });
+    const { transport, calls } = makeDesktopTransport(() => ({ content: [{ type: "text", text: "ok" }] }));
+    const hand = createDesktopHand(f.deps, { transport });
+    const moveOut = await hand.run({ action: "move", params: { x: 10, y: 20 }, taskId });
+    assert.equal(moveOut.ok, true, moveOut.text);
+    assert.equal(moveOut.tier, 3);
+    assert.equal(moveOut.rule, "desktop_reversible");
+    const scrollOut = await hand.run({ action: "scroll", params: { direction: "down", amount: 3 }, taskId });
+    assert.equal(scrollOut.ok, true, scrollOut.text);
+    assert.equal(scrollOut.tier, 3);
+    assert.equal(listApprovals(f.deps.db).length, 0, "不出卡");
+    assert.ok(calls.some((c) => c.name === "Move"), "真的调了 Move");
+    assert.ok(calls.some((c) => c.name === "Scroll"), "真的调了 Scroll");
+    // 包着别的动作（click）的复合步骤不降档
+    const combo = await hand.run({
+      action: "move",
+      params: { actions: [{ action: "click", params: { x: 1, y: 2 } }] },
+      taskId,
+    });
+    assert.equal(combo.code, "awaiting_approval", "复合步骤里有 click，保持第 4 档出卡");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("受保护程序：进程名或窗口名命中 → 第 6 档直接拒，不动手不出单", async () => {
   const f = makeFixture();
   try {

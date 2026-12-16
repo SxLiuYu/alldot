@@ -57,7 +57,7 @@ test("查询词命中且短 → 直答，不建任务", async () => {
 });
 
 test("AC1：普通非命令短消息默认走直答，不建任务；明确动作词仍建任务；【要办】转建任务", async () => {
-  for (const text of ["你好", "在吗", "你是谁", "今天有点累"]) {
+  for (const text of ["你好", "在吗", "你是谁", "今天有点累", "帮我整理一下思路", "工作好多，有点焦虑"]) {
     assert.equal(classifyFeishuText(text), "direct", text);
     const { calls, handlers } = makeHandlers();
     const r = await dispatchFeishuText(text, handlers);

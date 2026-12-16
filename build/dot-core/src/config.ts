@@ -68,6 +68,13 @@ export interface DotCoreConfig {
      * 默认开；经桥的推送循环 `pickOptions.orphanSweepEnabled` 传进去。扫描只读，不重放。
      */
     orphan_sweep_enabled: boolean;
+    /**
+     * 模型审批（用户口径 2026-12-16）：一般的执行、写操作由模型判断是否同意；
+     * 只有不可逆、影响大的操作才请用户批准。默认关（关着时行为与原来完全一致）。
+     * 开着时，规则判不清、要问人、会被直接拒的动作，以及跑代码但拍不了快照的 exec/bash，
+     * 先交给模型判断；模型说不可逆、影响大，或者给不出结论，才出请示卡。
+     */
+    model_judge_enabled: boolean;
   };
   desktop: {
     batch_actions: number;
@@ -348,7 +355,13 @@ export function defaultConfig(): DotCoreConfig {
     vision: { enabled: false },
     // orphan_sweep_enabled 默认关：真实账本里有几十张历史遗留的「批过没执行」卡，默认开会在升级后第一轮
     // 连推一大批提醒；要开先清掉积压，或在配置里显式打开。
-    approvals: { inline_wait_ms: 90000, ttl_hours: 24, auto_approve_max_tier: 0, orphan_sweep_enabled: false },
+    approvals: {
+      inline_wait_ms: 90000,
+      ttl_hours: 24,
+      auto_approve_max_tier: 0,
+      orphan_sweep_enabled: false,
+      model_judge_enabled: false,
+    },
     desktop: {
       batch_actions: 10,
       exclude_processes: [],
@@ -597,6 +610,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "ttl_hours",
       "auto_approve_max_tier",
       "orphan_sweep_enabled",
+      "model_judge_enabled",
     ]);
     if (a["inline_wait_ms"] !== undefined) {
       out.approvals.inline_wait_ms = numberAt(
@@ -620,6 +634,9 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (a["orphan_sweep_enabled"] !== undefined) {
       out.approvals.orphan_sweep_enabled = boolAt(`${path}.approvals.orphan_sweep_enabled`, a["orphan_sweep_enabled"]);
+    }
+    if (a["model_judge_enabled"] !== undefined) {
+      out.approvals.model_judge_enabled = boolAt(`${path}.approvals.model_judge_enabled`, a["model_judge_enabled"]);
     }
   }
 

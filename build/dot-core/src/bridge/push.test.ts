@@ -2155,3 +2155,130 @@ test("有步骤的 done 和 failed 文案逐字不变", () => {
     t.cleanup();
   }
 });
+
+// ── 跑偏裁判结论进结果推送（2026-12-16）────────────────────────────────────
+/** 造一条 drift_verdict：字段照 src/drift/index.ts 的 recordDriftVerdict 落库形状。 */
+function addDrift(
+  db: ReturnType<typeof makeTempDb>["db"],
+  taskId: string,
+  verdict: "on_track" | "off_track" | "unclear",
+  why: string,
+): void {
+  appendEvent(db, {
+    task_id: taskId,
+    type: "drift_verdict",
+    payload: {
+      task_id: taskId,
+      milestone_id: `ms_${taskId}`,
+      verdict,
+      why,
+      suggest: "",
+      called_model: true,
+      truncated: false,
+      dropped_steps: 0,
+      reason_recorded: verdict === "off_track",
+    },
+  });
+}
+
+test("结果推送：done 任务最新 drift_verdict 是 off_track → 正文带复核提示和理由（2026-12-16）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "整理归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    const conclusion = "归档完成，共 12 份";
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: conclusion } });
+    addDrift(t.db, done, "off_track", "步骤方向明显偏离任务意图，收尾在整理无关目录");
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${done}`);
+    assert.ok(hit, "done 任务照常进候选");
+    assert.match(hit.text, /需要复核/);
+    assert.match(hit.text, /off_track/);
+    assert.match(hit.text, /步骤方向明显偏离任务意图/);
+    assert.ok(hit.text.includes(conclusion), `原正文照常带上：${hit.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结果推送：最新 drift_verdict 是 on_track（更早一条是 off_track）→ 不带复核提示", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "整理归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    const conclusion = "归档完成，共 12 份";
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: conclusion } });
+    addDrift(t.db, done, "off_track", "早先判跑偏的理由");
+    addDrift(t.db, done, "on_track", "");
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${done}`);
+    assert.ok(hit);
+    assert.equal(hit.text.includes("需要复核"), false, `只看最新一条：${hit.text}`);
+    assert.equal(untagResult(hit.text, done), conclusion, "正文逐字不变");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结果推送：drift_verdict 是 unclear 或没有事件 → 正文完全不变", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const unclear = createTask(t.db, { intent: "查归档", state: "done" });
+    setTimestamps(t.db, unclear, isoAgo(600_000), isoAgo(300_000));
+    const conclusion = "归档在 x.json";
+    appendEvent(t.db, { task_id: unclear, type: "worker_conclusion", payload: { text: conclusion } });
+    addDrift(t.db, unclear, "unclear", "原料不够");
+    const none = createTask(t.db, { intent: "查归档", state: "done" });
+    setTimestamps(t.db, none, isoAgo(600_000), isoAgo(290_000));
+    appendEvent(t.db, { task_id: none, type: "worker_conclusion", payload: { text: conclusion } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    for (const id of [unclear, none]) {
+      const hit = out.find((e) => e.key === `result:${id}`);
+      assert.ok(hit, `任务 ${id} 要进候选`);
+      assert.equal(hit.text.includes("需要复核"), false, `${id} 不该带复核提示：${hit.text}`);
+      assert.equal(untagResult(hit.text, id), conclusion, "正文逐字不变");
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结果推送：failed 任务即使 drift_verdict 是 off_track → 不带复核提示", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const bad = createTask(t.db, { intent: "跑一遍体检", state: "failed", state_reason: "工作区不存在" });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    addDrift(t.db, bad, "off_track", "跑偏理由不该套到失败任务上");
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.match(hit.text, /没做成/);
+    assert.match(hit.text, /原因：工作区不存在/);
+    assert.equal(hit.text.includes("需要复核"), false, `失败任务不套跑偏提示：${hit.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结果推送：复核提示的理由截到约 120 字，不把整段理由搬上推送", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "整理归档", state: "done" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "归档完成" } });
+    addDrift(t.db, done, "off_track", "偏".repeat(200));
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${done}`);
+    assert.ok(hit);
+    assert.ok(hit.text.includes("偏".repeat(120)), "前 120 字保留");
+    assert.equal(hit.text.includes("偏".repeat(121)), false, "超过 120 字的部分不带上来");
+  } finally {
+    t.cleanup();
+  }
+});

@@ -45,7 +45,7 @@ export const DEFAULT_MICROCOMPACT_THRESHOLD_BUFFER_TOKENS = 2_000;
  * 30 次模型调用共 668K input token；和 email 一样是大结果工具，必须一起清。
  */
 export const MICROCOMPACT_COMPACTABLE_TOOLS = [
-  "practice", "desktop", "logged_browser", "clean_browser", "files", "exec", "email",
+  "practice", "desktop", "logged_browser", "clean_browser", "files", "exec", "bash", "email",
   "feishu", "wecom", "wechat",
 ] as const;
 

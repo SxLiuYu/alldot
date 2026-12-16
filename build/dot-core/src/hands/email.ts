@@ -680,6 +680,14 @@ export function createEmailHand(deps: HandDeps, opts: EmailRunnerOptions = {}): 
       };
     },
 
+    // 发信前给模型审批员看正文开头（2026-12-16 优化：主题键里只放正文指纹，模型看不到要发什么）。
+    approvalMaterials(action, _req, ctx) {
+      if (action !== "send") return [];
+      const body = typeof ctx.params.body === "string" ? ctx.params.body : "";
+      const subject = typeof ctx.params.subject === "string" ? ctx.params.subject : "";
+      return body.trim() === "" ? [] : [{ label: `邮件正文（主题：${subject || "(无主题)"}）`, text: body }];
+    },
+
     snapshotTarget() {
       return null;
     },

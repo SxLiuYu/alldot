@@ -60,6 +60,50 @@ const PERMISSION_CATEGORY_WORDS = [
   ["写", "write"],
 ];
 
+const DATA_CLASS_ALIASES = new Map([
+  ["凭据", "credential"], ["密钥", "credential"], ["credential", "credential"],
+  ["浏览器登录态", "browser_session"], ["浏览器", "browser_session"], ["登录态", "browser_session"],
+  ["browser_session", "browser_session"],
+  ["聊天记录", "chat_db"], ["聊天数据", "chat_db"], ["聊天", "chat_db"], ["chat_db", "chat_db"],
+  ["交易账户", "trading_account"], ["股票账户", "trading_account"], ["交易", "trading_account"],
+  ["trading_account", "trading_account"],
+]);
+const DATA_CLASS_CN = "浏览器登录态|浏览器|登录态|聊天记录|聊天数据|聊天|交易账户|股票账户|交易|凭据|密钥";
+const DATA_MODE_RE = "允许|放行|禁止|拒绝|关闭|关掉|每次问|询问|问我";
+const DATA_MODE_WORDS = new Map([
+  ["允许", "allow"], ["放行", "allow"],
+  ["禁止", "off"], ["拒绝", "off"], ["关闭", "off"], ["关掉", "off"],
+  ["每次问", "ask"], ["询问", "ask"], ["问我", "ask"],
+]);
+
+/** 「新建触发器 名称 | 每60分钟 | 任务：...」或「新建触发器 名称 每60分钟 任务：...」 */
+function parseTriggerCreate(rawRest) {
+  const raw = String(rawRest ?? "").trim();
+  if (raw === "") return null;
+  const parts = raw.split(/[|｜]/).map((x) => x.trim()).filter((x) => x !== "");
+  let name = "";
+  let taskTemplate = "";
+  let every = null;
+  if (parts.length >= 3) {
+    name = parts[0];
+    every = /每\s*(\d+)\s*(分钟|小时)/.exec(parts[1]);
+    taskTemplate = parts.slice(2).join(" ").replace(/^任务(?:内容|描述|模板)?\s*[：:]?\s*/, "").trim();
+  } else {
+    every = /每\s*(\d+)\s*(分钟|小时)/.exec(raw);
+    const taskMatch = /任务(?:内容|描述|模板)?\s*[：:]\s*(.+)$/.exec(raw);
+    taskTemplate = taskMatch === null ? "" : taskMatch[1].trim();
+    if (every !== null && taskMatch !== null) {
+      const cut = Math.min(every.index, taskMatch.index);
+      name = raw.slice(0, cut).replace(/^名称\s*[：:]?\s*/, "").replace(/[，,。；;:：\s]+$/u, "").trim();
+    }
+  }
+  if (name === "" || taskTemplate === "" || every === null) return null;
+  const rawMinutes = Number(every[1]) * (every[2] === "小时" ? 60 : 1);
+  const minutes = Number.isFinite(rawMinutes) ? rawMinutes : 0;
+  if (minutes < 10) return null;
+  return { kind: "trigger_create", name: name.slice(0, 40), everyMinutes: Math.min(43200, Math.floor(minutes)), taskTemplate: taskTemplate.slice(0, 500) };
+}
+
 /** 命令文字归一：去 @、全角 #、尾部语气词/标点、task_ 前缀、十六进制小写。 */
 export function normalizeCommandText(text) {
   let t = String(text ?? "").trim().replace(/@_user_\d+/g, "").replace(/＃/g, "#").trim();
@@ -104,7 +148,33 @@ export function parseFeishuCommand(text) {
 
   if (/^(有什么要批的|待批|要批的|审批清单)$/.test(t)) return { kind: "approvals" };
 
-  // ── 触发器：列 / 暂停 / 恢复 ──
+  // ── 设置帮助 / 成本 / 数据开关 ──
+  if (/^(帮助|设置帮助|命令帮助|使用帮助|怎么设置|设置命令|有哪些命令|命令列表|设置|你能控制什么)$/.test(t)) {
+    return { kind: "help" };
+  }
+  let cm = /^(?:查|看看|看|查一下)?\s*(?:最近\s*)?(?:(\d+)\s*天)?\s*(?:的)?\s*(?:花了多少(?:\s*(?:钱|token))?|成本|花费|费用|token)(?:\s*token)?$/i.exec(t);
+  if (cm === null) cm = /^(?:成本|花费|费用|花费查询)(?:\s*(\d+)\s*天)?$/.exec(t);
+  if (cm === null && /^(?:哪个|哪个是|哪个触发器|哪个定时任务).*(?:最贵|最花钱|花得最多|烧钱最多)$/.test(t)) {
+    return { kind: "cost", days: 30 };
+  }
+  if (cm !== null) {
+    const days = cm[1] === undefined || cm[1] === "" ? 7 : Math.max(1, Math.min(90, Number(cm[1])));
+    return { kind: "cost", days };
+  }
+  if (/^(数据开关|数据权限|敏感数据|数据分类|数据设置)$/.test(t)) return { kind: "data_classes" };
+  let dm = new RegExp(`^(?:把|将)?(${DATA_CLASS_CN})(?:数据|权限|消息)?(?:设为|改成|改为|调成|设成|设置成)?\\s*(${DATA_MODE_RE})$`).exec(t);
+  if (dm === null) dm = new RegExp(`^(${DATA_MODE_RE})(${DATA_CLASS_CN})(?:数据|权限|消息)?$`).exec(t);
+  if (dm !== null) {
+    const a = dm[1];
+    const b = dm[2];
+    const clsWord = DATA_CLASS_ALIASES.has(a) ? a : b;
+    const modeWord = DATA_MODE_WORDS.has(a) ? a : b;
+    const cls = DATA_CLASS_ALIASES.get(clsWord);
+    const mode = DATA_MODE_WORDS.get(modeWord);
+    if (cls !== undefined && mode !== undefined) return { kind: "data_class_set", cls, mode };
+  }
+
+  // ── 触发器：列 / 暂停 / 恢复 / 改间隔 / 新建 / 删除 ──
   if (/^(触发器|定时任务|触发器列表|定时任务列表|查看触发器|看看触发器|有哪些触发器|看触发器|我的触发器)$/.test(t)) {
     return { kind: "triggers" };
   }
@@ -120,6 +190,23 @@ export function parseFeishuCommand(text) {
   if (tm !== null) return { kind: "trigger_resume", target: tm[1].trim().replace(/^#/, "") };
   tm = new RegExp(`^(?:触发器|定时任务)[\\s:：]*(.+?)\\s*(?:${TRIGGER_RESUME_VERBS})$`).exec(t);
   if (tm !== null) return { kind: "trigger_resume", target: tm[1].trim().replace(/^#/, "") };
+
+  // 新建/删除/改间隔：只认明确句式，判不准交回普通消息或设问。
+  let tc = /^(?:新建|创建|新增|加一个|加个)\s*(?:触发器|定时任务)\s*[:：]?\s*(.+)$/.exec(t);
+  if (tc !== null) {
+    const parsed = parseTriggerCreate(tc[1]);
+    if (parsed !== null) return parsed;
+  }
+  let td = /^(?:删除|删掉|删了|去掉|移除)\s*(?:触发器|定时任务)\s*[:：]?\s*(.+)$/.exec(t);
+  if (td !== null) return { kind: "trigger_delete", target: td[1].trim().replace(/^#/, "") };
+  let tu = /^(?:把|将)?(?:触发器|定时任务)\s+(.+?)\s*(?:改成|改为|调整为|调到|设为|设置成)\s*每\s*(\d+)\s*(分钟|小时)(?:一次)?$/.exec(t);
+  if (tu === null) tu = /^(?:修改|改)\s*(?:触发器|定时任务)\s+(.+?)\s*(?:为|成)?\s*每\s*(\d+)\s*(分钟|小时)(?:一次)?$/.exec(t);
+  if (tu !== null) {
+    const minutes = Number(tu[2]) * (tu[3] === "小时" ? 60 : 1);
+    if (Number.isFinite(minutes) && minutes >= 10) {
+      return { kind: "trigger_update", target: tu[1].trim().replace(/^#/, ""), everyMinutes: Math.min(43200, Math.floor(minutes)) };
+    }
+  }
 
   // ── 权限：总览 / 自动同意档 / 工具读写执行开关 ──
   if (/^(权限|权限设置|我的权限|当前权限|审批设置|审批权限|看权限|看看权限|设置权限)$/.test(t)) {

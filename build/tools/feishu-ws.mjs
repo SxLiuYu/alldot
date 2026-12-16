@@ -163,9 +163,9 @@ const handleCardAction = createCardActionHandler({
 
 const dedupe = new FeishuDedupeStore({ filePath: DEDUPE_FILE, log });
 
-// 下午那批权限/触发器/记忆白话命令（2026-12-15）：用户拍板「保留但不部署」，默认不接线。
-// 代码保留在文件下方，以后要上线设 DOT_FEISHU_SETTINGS_COMMANDS=1 即可。
-const settingsCommandsEnabled = process.env.DOT_FEISHU_SETTINGS_COMMANDS === "1";
+// 权限/触发器/记忆/成本/帮助白话命令（2026-12-16）：默认接线，飞书私聊里直接可用；
+// 要应急关掉设 DOT_FEISHU_SETTINGS_COMMANDS=0（保留 =1 的旧写法也能强制打开）。
+const settingsCommandsEnabled = process.env.DOT_FEISHU_SETTINGS_COMMANDS !== "0";
 
 const processMessage = createMessageProcessor({
   log,
@@ -279,6 +279,8 @@ async function directAnswer(msg, text, state) {
         intent: text.trim().slice(0, 2000),
         max_chars: 2000,
         via: "feishu-ws",
+        // 来源消息编号：网关把它透传给直答记忆提炼，记忆条目里存 message_id 做出处（2026-12-16 评估）。
+        ...(typeof msg.message_id === "string" && msg.message_id !== "" ? { message_id: msg.message_id } : {}),
         context: [nowLine, history].filter((s) => s !== "").join("\n\n"),
       }),
       signal: AbortSignal.timeout(170_000),
@@ -562,6 +564,50 @@ const DATA_CLASS_LABEL = {
 const DATA_CLASS_MODE = { ask: "每次问我", off: "拒绝", allow: "放行" };
 const serviceLabel = (key) => SERVICE_LABEL[key] ?? key;
 
+function formatTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000000) return `${(v / 100000000).toFixed(2)} 亿`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1)} 万`;
+  return String(v);
+}
+
+const SETTINGS_HELP_TEXT =
+  "飞书私聊里可以直接说这些：\n" +
+  "· 人设：「你以后叫小刘」「头像换成🦊」「说话简洁点」「以后用英文回复」。\n" +
+  "· 记忆：「记住我喜欢喝咖啡」「以后叫我小明」「你记得我什么」「忘掉 喝咖啡」。\n" +
+  "· 定时任务：「触发器」看列表；「暂停触发器 每日体检」「恢复触发器 1」；「把触发器 每日体检 改成每 60 分钟」；「新建触发器 名称 | 每60分钟 | 任务：要做什么」；「删掉触发器 名称」。\n" +
+  "· 权限：「权限」看总览；「自动同意调到 2」「关掉自动同意」；「禁止微信写权限」「允许浏览器读权限」；「数据开关」。\n" +
+  "· 成本：「成本」「最近 7 天花费」。\n" +
+  "· 任务：「取消 #短号」「#短号 进度」「有什么要批的」。\n" +
+  "查进度和设置这类消息不会建任务。";
+
+function formatCostSummary(body) {
+  const list = Array.isArray(body?.by_trigger) ? body.by_trigger : [];
+  const total = list.reduce((acc, x) => acc + (Number(x?.tokens) || 0), 0);
+  const days = Number(body?.days) || 7;
+  const top = list.slice(0, 6).map((x) => {
+    const name = String(x?.trigger ?? "未知");
+    const failed = Number(x?.failed) || 0;
+    const extra = Number(x?.max) > 0 ? `，中位 ${formatTokens(x?.median)}、最高 ${formatTokens(x?.max)}` : "";
+    return `· ${name}：${formatTokens(x?.tokens)} token（${Number(x?.tasks) || 0} 单${failed > 0 ? `，失败 ${failed}` : ""}${extra}）`;
+  });
+  return (
+    `最近 ${days} 天共花 ${formatTokens(total)} token（${Number(body?.total_tasks) || 0} 个根任务）。\n` +
+    (top.length === 0 ? "这段时间还没有任务花费。" : `按来源：\n${top.join("\n")}`)
+  );
+}
+
+function formatDataClasses(body) {
+  const dc = body?.data_classes && typeof body.data_classes === "object" ? body.data_classes : {};
+  const lines = Object.keys(DATA_CLASS_LABEL).map(
+    (key) => `· ${DATA_CLASS_LABEL[key]}：${DATA_CLASS_MODE[String(dc[key] ?? "ask")] ?? String(dc[key] ?? "ask")}`,
+  );
+  return (
+    `敏感数据开关：\n${lines.join("\n")}\n` +
+    "改法：「把聊天记录设为拒绝」「允许交易账户」「聊天数据改成每次问」。"
+  );
+}
+
 function formatTriggerList(body) {
   const list = Array.isArray(body?.triggers) ? body.triggers : [];
   if (list.length === 0) return "现在没有配置触发器。";
@@ -575,7 +621,7 @@ function formatTriggerList(body) {
   const on = list.filter((t) => t.enabled === true).length;
   return (
     `现在有 ${list.length} 个触发器，${on} 个开着：\n${lines.join("\n")}${more}\n` +
-    "要暂停或恢复就说「暂停触发器 1」或「恢复触发器 名字」。"
+    "要暂停或恢复就说「暂停触发器 1」或「恢复触发器 名字」；改间隔说「把触发器 名字 改成每 60 分钟」；删掉说「删掉触发器 名字」；新建说「新建触发器 名字 | 每60分钟 | 任务：要做什么」。"
   );
 }
 
@@ -694,6 +740,113 @@ async function handleSettingsCommand(msg, text, state, kind, cmd) {
       return;
     }
     log("改自动同意失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没改成，稍后再试。");
+    return;
+  }
+  if (kind === "trigger_update") {
+    const target = String(cmd.target ?? "").trim();
+    if (target === "") {
+      await say("要改哪个触发器？先说「触发器」看列表，再说「把触发器 名字 改成每 60 分钟」。");
+      return;
+    }
+    const r = await bridgeRequest("/bridge/triggers", {
+      method: "POST",
+      body: { key: target, every_minutes: Number(cmd.everyMinutes) },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      await say(`好，${String(r.body?.trigger?.name ?? target)} 改成每 ${everyMinutesText(r.body?.trigger?.every_minutes).replace(/^每 /, "")} 了。`);
+      return;
+    }
+    if (r.status === 404 || r.status === 409) {
+      await say(String(r.body?.message ?? "没找到这个触发器。").slice(0, 160));
+      return;
+    }
+    log("改触发器失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没改成，稍后再试。");
+    return;
+  }
+  if (kind === "trigger_create") {
+    const r = await bridgeRequest("/bridge/triggers", {
+      method: "POST",
+      body: {
+        name: String(cmd.name ?? "").trim(),
+        every_minutes: Number(cmd.everyMinutes),
+        task_template: String(cmd.taskTemplate ?? "").trim(),
+        enabled: true,
+      },
+    });
+    if ((r.status === 200 || r.status === 201) && r.body?.ok === true) {
+      await say(`好，建了触发器「${String(r.body?.trigger?.name ?? cmd.name)}」，每 ${everyMinutesText(r.body?.trigger?.every_minutes).replace(/^每 /, "")} 跑一次。`);
+      return;
+    }
+    if (r.status === 400 && typeof r.body?.message === "string") {
+      await say(r.body.message.slice(0, 140));
+      return;
+    }
+    log("建触发器失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没建成，稍后再试。");
+    return;
+  }
+  if (kind === "trigger_delete") {
+    const target = String(cmd.target ?? "").trim();
+    if (target === "") {
+      await say("要删哪个触发器？先说「触发器」看列表，再说「删掉触发器 名字」。");
+      return;
+    }
+    const r = await bridgeRequest(`/bridge/triggers/${encodeURIComponent(target)}`, { method: "DELETE" });
+    if (r.status === 200 && r.body?.ok === true) {
+      await say(`删了触发器「${String(r.body?.deleted?.name ?? target)}」。`);
+      return;
+    }
+    if ((r.status === 404 || r.status === 409) && typeof r.body?.message === "string") {
+      await say(r.body.message.slice(0, 160));
+      return;
+    }
+    log("删触发器失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+    await say("没删成，稍后再试。");
+    return;
+  }
+  if (kind === "cost") {
+    const days = Math.max(1, Math.min(90, Number(cmd.days) || 7));
+    const r = await bridgeRequest(`/bridge/cost/summary?days=${days}`);
+    if (r.status !== 200 || r.body?.ok !== true) {
+      log("查成本失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+      await say("成本暂时查不了，稍后再试。");
+      return;
+    }
+    await say(formatCostSummary(r.body));
+    return;
+  }
+  if (kind === "help") {
+    await say(SETTINGS_HELP_TEXT);
+    return;
+  }
+  if (kind === "data_classes") {
+    const r = await bridgeRequest("/bridge/data-classes");
+    if (r.status !== 200 || r.body?.ok !== true) {
+      log("读数据开关失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
+      await say("数据开关读不了，稍后再试。");
+      return;
+    }
+    await say(formatDataClasses(r.body));
+    return;
+  }
+  if (kind === "data_class_set") {
+    const cls = String(cmd.cls ?? "");
+    const mode = String(cmd.mode ?? "");
+    if (!cls || !mode) {
+      await say("没听明白要改哪个数据开关。");
+      return;
+    }
+    const r = await bridgeRequest("/bridge/data-classes", {
+      method: "POST",
+      body: { data_classes: { [cls]: mode } },
+    });
+    if (r.status === 200 && r.body?.ok === true) {
+      await say(`好，${DATA_CLASS_LABEL[cls] ?? cls}改成「${DATA_CLASS_MODE[mode] ?? mode}」了。`);
+      return;
+    }
+    log("改数据开关失败", `status=${r.status} error=${String(r.body?.error ?? "")}`);
     await say("没改成，稍后再试。");
     return;
   }

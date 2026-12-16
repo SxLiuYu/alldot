@@ -44,6 +44,10 @@ export interface MemoryEntry {
   supersedes?: string;
   /** 过期时间 ISO（永久 = undefined）。 */
   valid_until?: string;
+  /** 直答提炼的用户本人记忆：用户原话出处（去掉首尾包裹引号）；老条目没有这个字段。 */
+  quote?: string;
+  /** 来源消息编号（2026-12-16 评估补：有就存，没有就缺省；老条目没有这个字段）。 */
+  message_id?: string;
 }
 
 export interface MemorySearchResult {
@@ -117,6 +121,8 @@ export class MemoryStore {
       status?: MemoryStatus;
       supersedes?: string;
       valid_until?: string;
+      quote?: string;
+      message_id?: string;
     } = {},
   ): MemoryEntry {
     const entry: MemoryEntry = {
@@ -130,6 +136,8 @@ export class MemoryStore {
       status: opts.status,
       supersedes: opts.supersedes,
       valid_until: opts.valid_until,
+      quote: opts.quote,
+      ...(opts.message_id === undefined ? {} : { message_id: opts.message_id }),
     };
     this.reload(); // 写前对齐磁盘，避免拿旧快照整文件覆写别的实例后来的删除/新增
     this.entries.push(entry);
@@ -392,9 +400,9 @@ export function buildMemoryContext(
   const parts: string[] = [];
   const sections = opts.sections ?? ["profile", "user", "experience"];
 
-  // 用户档案（稳定信息：身份/环境/长期习惯）。按字数预算取，不按固定条数截。
+  // 用户档案（稳定信息：身份/环境/长期习惯）。按 600 字预算取，最多 8 条（2026-12-16 从 4 提到 8，避免低置信度身份被挤掉）。
   if (sections.includes("profile")) {
-    const profiles = takeWithin(store.profileEntries(), (e) => e.content, 600, 4);
+    const profiles = takeWithin(store.profileEntries(), (e) => e.content, 600, 8);
     if (profiles.length > 0) {
       parts.push("## 用户档案（稳定信息）");
       for (const p of profiles) {

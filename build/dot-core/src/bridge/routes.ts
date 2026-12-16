@@ -32,7 +32,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -461,6 +461,54 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         steps: number | null;
       }>;
 
+    // 按触发器聚合（只读）：source='proactive' 从 source_ref 取 trigger 名；其他来源归「非主动任务」。
+    // 用窗口内全部根任务另查一遍，不受 taskRows 200 行截断影响。
+    const breakdownRows = db
+      .prepare(
+        `SELECT t.source, t.state, t.source_ref, COALESCE(s.tokens, 0) AS tokens
+         FROM tasks t
+         LEFT JOIN (
+           SELECT task_id, SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
+           FROM spend_ledger
+           WHERE task_id IS NOT NULL AND created_at >= ? AND created_at <= ?
+           GROUP BY task_id
+         ) s ON s.task_id = t.id
+         WHERE t.updated_at >= ? AND t.updated_at <= ?
+           AND (t.parent_id IS NULL OR t.parent_id = '')`,
+      )
+      .all(fromIso, toIso, fromIso, toIso) as Array<{
+        source: string | null;
+        state: string | null;
+        source_ref: string | null;
+        tokens: number | null;
+      }>;
+    const byTriggerMap = new Map<string, { trigger: string; tokens: number; tokensList: number[]; tasks: number; failed: number }>();
+    for (const row of breakdownRows) {
+      let trigger = "非主动任务";
+      if (row.source === "proactive") {
+        trigger = "(未知触发器)";
+        try {
+          const ref = row.source_ref === null ? null : (JSON.parse(row.source_ref) as { trigger?: unknown });
+          if (ref !== null && typeof ref.trigger === "string" && ref.trigger.trim() !== "") trigger = ref.trigger.trim();
+        } catch { /* 旧数据坏 JSON 归未知 */ }
+      }
+      const cur = byTriggerMap.get(trigger) ?? { trigger, tokens: 0, tokensList: [], tasks: 0, failed: 0 };
+      const t = Number(row.tokens ?? 0);
+      cur.tokens += t;
+      cur.tokensList.push(t);
+      cur.tasks += 1;
+      if (row.state === "failed") cur.failed += 1;
+      byTriggerMap.set(trigger, cur);
+    }
+    const by_trigger = [...byTriggerMap.values()]
+      .map(({ tokensList, ...rest }) => {
+        const sorted = [...tokensList].sort((a, b) => a - b);
+        const mid = sorted.length === 0 ? 0 : sorted[Math.floor((sorted.length - 1) / 2)]!;
+        const median = sorted.length === 0 ? 0 : sorted.length % 2 === 1 ? mid : Math.round((sorted[sorted.length / 2 - 1]! + sorted[sorted.length / 2]!) / 2);
+        return { ...rest, max: sorted.length === 0 ? 0 : sorted[sorted.length - 1]!, median };
+      })
+      .sort((a, b) => b.tokens - a.tokens || a.trigger.localeCompare(b.trigger));
+
     sendJson(res, 200, {
       ok: true,
       days,
@@ -468,6 +516,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       to: toIso,
       daily,
       total_tasks: totalTasks,
+      by_trigger,
       truncated: totalTasks > taskRows.length,
       tasks: taskRows.map((row) => ({
         id: row.id,
@@ -1217,6 +1266,9 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       budget_tokens: typeof cond["budgetTokens"] === "number" ? cond["budgetTokens"] : null,
       last_fired: typeof t["lastFired"] === "string" ? t["lastFired"] : null,
       cooldown_sec: typeof t["cooldownSec"] === "number" ? t["cooldownSec"] : null,
+      allowed_tools: Array.isArray(cond["allowedTools"]) ? cond["allowedTools"] : null,
+      aux_calls: typeof cond["auxCalls"] === "boolean" ? cond["auxCalls"] : null,
+      collector: typeof cond["collector"] === "string" ? cond["collector"] : null,
     };
   }
 
@@ -1230,22 +1282,238 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     }
   }
 
+  /** 按序号/名字/id/前缀找触发器；返回匹配到的下标。 */
+  function matchTriggerIndices(list: Array<Record<string, unknown>>, raw: string): number[] {
+    const publicList = list.map((t, i) => publicTrigger(t, i));
+    const numeric = /^#?(\d+)$/.exec(raw);
+    if (numeric !== null) {
+      const idx = Number(numeric[1]) - 1;
+      return idx >= 0 && idx < list.length ? [idx] : [];
+    }
+    const lower = raw.toLowerCase();
+    return publicList
+      .map((t, i) => ({ t, i }))
+      .filter(({ t }) => {
+        const id = typeof t.id === "string" ? t.id.toLowerCase() : "";
+        const name = typeof t.name === "string" ? t.name.toLowerCase() : "";
+        return id === lower || name === lower || id.startsWith(lower);
+      })
+      .map(({ i }) => i);
+  }
+
+  /** 写触发器文件前留一份 .bak 备份（固定名，只保留最近一次），再覆盖写入。 */
+  function writeTriggersFile(list: Array<Record<string, unknown>>): { ok: true; backup: string | null } | { ok: false; error: string } {
+    let backup: string | null = null;
+    try {
+      if (existsSync(triggersPath)) {
+        backup = `${triggersPath}.bak`;
+        copyFileSync(triggersPath, backup);
+      }
+      writeFileSync(triggersPath, JSON.stringify(list, null, 2), "utf8");
+      return { ok: true, backup };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  function clampEveryMinutes(raw: unknown): number | null | undefined {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+    return Math.max(10, Math.floor(raw));
+  }
+
   async function handleTriggers(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== "GET") {
-      res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+    if (req.method === "GET") {
+      const list = readTriggersFile();
+      const triggers = list.map((t, i) => publicTrigger(t, i));
+      sendJson(res, 200, {
+        ok: true,
+        triggers,
+        count: triggers.length,
+        enabled_count: triggers.filter((t) => t.enabled === true).length,
+        path: triggersPath,
+        note: "查 GET /triggers；新建 POST /triggers；改 POST /triggers {key, ...}；暂停/恢复 POST /triggers/<序号或名字>/state；删 DELETE /triggers/<序号或名字>。监控每轮重读 triggers.json，改完不用重启。",
+      });
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "GET, POST", "Content-Length": "0" });
       res.end();
       return;
     }
+    const body = bodyRecord(await readJsonBody(req));
     const list = readTriggersFile();
-    const triggers = list.map((t, i) => publicTrigger(t, i));
-    sendJson(res, 200, {
-      ok: true,
-      triggers,
-      count: triggers.length,
-      enabled_count: triggers.filter((t) => t.enabled === true).length,
-      path: triggersPath,
-      note: "暂停/恢复：POST /triggers/<序号或名字>/state {enabled:true|false}；监控每轮会重读 triggers.json，改完不用重启。",
+    const keyRaw = optionalString(body.key) ?? optionalString(body.id) ?? optionalString(body.target);
+    let idx = -1;
+    if (keyRaw !== undefined && keyRaw.trim() !== "") {
+      const matches = matchTriggerIndices(list, keyRaw.trim());
+      if (matches.length === 0) {
+        sendJson(res, 404, { ok: false, error: "trigger_not_found", message: `没找到触发器「${keyRaw}」`, triggers: list.map((t, i) => publicTrigger(t, i)) });
+        return;
+      }
+      if (matches.length > 1) {
+        sendJson(res, 409, { ok: false, error: "trigger_ambiguous", message: `「${keyRaw}」对上了多个触发器，请说序号或全名`, triggers: matches.map((i) => publicTrigger(list[i]!, i)) });
+        return;
+      }
+      idx = matches[0]!;
+    }
+    const every = clampEveryMinutes(body.every_minutes ?? body.everyMinutes);
+    if (every === null) {
+      sendJson(res, 400, { ok: false, error: "bad_every_minutes", message: "every_minutes 要是分钟数（至少 10）" });
+      return;
+    }
+    const taskTemplateRaw = optionalString(body.task_template) ?? optionalString(body.taskTemplate);
+    const nameRaw = optionalString(body.name);
+    const cooldownRaw = body.cooldown_sec ?? body.cooldownSec;
+    let cooldownSec: number | undefined;
+    if (cooldownRaw !== undefined) {
+      if (typeof cooldownRaw !== "number" || !Number.isFinite(cooldownRaw) || cooldownRaw < 0) {
+        sendJson(res, 400, { ok: false, error: "bad_cooldown", message: "cooldown_sec 要是非负数字" });
+        return;
+      }
+      cooldownSec = Math.floor(cooldownRaw);
+    }
+    const allowedRaw = body.allowed_tools ?? body.allowedTools;
+    let allowedTools: string[] | undefined;
+    if (allowedRaw !== undefined) {
+      if (!Array.isArray(allowedRaw) || allowedRaw.some((x) => typeof x !== "string" || x.trim() === "")) {
+        sendJson(res, 400, { ok: false, error: "bad_allowed_tools", message: "allowed_tools 要是非空字符串数组" });
+        return;
+      }
+      allowedTools = (allowedRaw as string[]).map((x) => x.trim());
+    }
+    const workspaceRaw = body.workspace;
+    let workspace: string | undefined;
+    if (workspaceRaw !== undefined) {
+      if (typeof workspaceRaw !== "string") {
+        sendJson(res, 400, { ok: false, error: "bad_workspace", message: "workspace 要是字符串" });
+        return;
+      }
+      workspace = workspaceRaw.trim();
+    }
+    const auxRaw = body.aux_calls ?? body.auxCalls;
+    if (auxRaw !== undefined && typeof auxRaw !== "boolean") {
+      sendJson(res, 400, { ok: false, error: "bad_aux_calls", message: "aux_calls 要是 true 或 false" });
+      return;
+    }
+    const collectorRaw = body.collector;
+    let collector: string | undefined;
+    if (collectorRaw !== undefined) {
+      if (typeof collectorRaw !== "string" || collectorRaw.trim().length > 40) {
+        sendJson(res, 400, { ok: false, error: "bad_collector", message: "collector 要是 ≤40 字的字符串（例如 work_monitor）" });
+        return;
+      }
+      collector = collectorRaw.trim();
+    }
+    let created: Record<string, unknown>;
+    if (idx === -1) {
+      if (nameRaw === undefined || nameRaw.trim() === "") {
+        sendJson(res, 400, { ok: false, error: "bad_name", message: "新建触发器要给 name" });
+        return;
+      }
+      if (taskTemplateRaw === undefined || taskTemplateRaw.trim() === "") {
+        sendJson(res, 400, { ok: false, error: "bad_task_template", message: "新建触发器要给 task_template" });
+        return;
+      }
+      const cond: Record<string, unknown> = { everyMinutes: every ?? 60 };
+      if (workspace !== undefined && workspace !== "") cond.workspace = workspace;
+      if (allowedTools !== undefined) cond.allowedTools = allowedTools;
+      if (auxRaw !== undefined) cond.auxCalls = auxRaw;
+      if (collector !== undefined && collector !== "") cond.collector = collector;
+      created = {
+        id: `trg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: nameRaw.trim(),
+        type: "schedule",
+        enabled: body.enabled === false ? false : true,
+        condition: cond,
+        taskTemplate: taskTemplateRaw.trim(),
+        cooldownSec: cooldownSec ?? 3600,
+        created_at: new Date().toISOString(),
+      };
+      list.push(created);
+    } else {
+      const existing = list[idx]!;
+      const cond = bodyRecord(existing.condition);
+      if (nameRaw !== undefined) {
+        if (nameRaw.trim() === "") {
+          sendJson(res, 400, { ok: false, error: "bad_name", message: "name 不能为空" });
+          return;
+        }
+        existing.name = nameRaw.trim();
+      }
+      if (taskTemplateRaw !== undefined) {
+        if (taskTemplateRaw.trim() === "") {
+          sendJson(res, 400, { ok: false, error: "bad_task_template", message: "task_template 不能为空" });
+          return;
+        }
+        existing.taskTemplate = taskTemplateRaw.trim();
+      }
+      if (every !== undefined) cond.everyMinutes = every;
+      if (workspace !== undefined) {
+        if (workspace === "") delete cond.workspace;
+        else cond.workspace = workspace;
+      }
+      if (allowedTools !== undefined) cond.allowedTools = allowedTools;
+      if (auxRaw !== undefined) cond.auxCalls = auxRaw;
+      if (collector !== undefined) {
+        if (collector === "") delete cond.collector;
+        else cond.collector = collector;
+      }
+      existing.condition = cond;
+      if (cooldownSec !== undefined) existing.cooldownSec = cooldownSec;
+      if (typeof body.enabled === "boolean") existing.enabled = body.enabled;
+      created = existing;
+    }
+    const written = writeTriggersFile(list);
+    if (!written.ok) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${triggersPath}：${written.error}` });
+      return;
+    }
+    const pub = publicTrigger(created, list.indexOf(created));
+    appendEvent(dbOf(), {
+      type: idx === -1 ? "trigger_created" : "trigger_changed",
+      task_id: null,
+      payload: { trigger_id: pub.id, name: pub.name, every_minutes: pub.every_minutes, via: "bridge" },
     });
+    sendJson(res, idx === -1 ? 201 : 200, {
+      ok: true,
+      trigger: pub,
+      created: idx === -1,
+      backup_path: written.backup,
+      message: idx === -1 ? `已新建触发器「${String(pub.name)}」` : `已更新触发器「${String(pub.name)}」`,
+    });
+  }
+
+  async function handleTriggerDelete(req: IncomingMessage, res: ServerResponse, key: string): Promise<void> {
+    if (req.method !== "DELETE") {
+      res.writeHead(405, { Allow: "DELETE", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    const raw = key.trim();
+    const list = readTriggersFile();
+    const matches = matchTriggerIndices(list, raw);
+    if (matches.length === 0) {
+      sendJson(res, 404, { ok: false, error: "trigger_not_found", message: `没找到触发器「${raw}」`, triggers: list.map((t, i) => publicTrigger(t, i)) });
+      return;
+    }
+    if (matches.length > 1) {
+      sendJson(res, 409, { ok: false, error: "trigger_ambiguous", message: `「${raw}」对上了多个触发器，请说序号或全名`, triggers: matches.map((i) => publicTrigger(list[i]!, i)) });
+      return;
+    }
+    const removed = list.splice(matches[0]!, 1)[0]!;
+    const written = writeTriggersFile(list);
+    if (!written.ok) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${triggersPath}：${written.error}` });
+      return;
+    }
+    const pub = publicTrigger(removed, matches[0]!);
+    appendEvent(dbOf(), {
+      type: "trigger_deleted",
+      task_id: null,
+      payload: { trigger_id: pub.id, name: pub.name, via: "bridge" },
+    });
+    sendJson(res, 200, { ok: true, deleted: pub, backup_path: written.backup, message: `已删除触发器「${String(pub.name)}」` });
   }
 
   async function handleTriggerState(req: IncomingMessage, res: ServerResponse, key: string): Promise<void> {
@@ -1301,10 +1569,9 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     const next = body["enabled"] as boolean;
     const before = trigger["enabled"] === true;
     trigger["enabled"] = next;
-    try {
-      writeFileSync(triggersPath, JSON.stringify(list, null, 2), "utf8");
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${triggersPath}：${(err as Error).message}` });
+    const written = writeTriggersFile(list);
+    if (!written.ok) {
+      sendJson(res, 500, { ok: false, error: "write_failed", message: `写不进 ${triggersPath}：${written.error}` });
       return;
     }
     const pub = publicTrigger(trigger, idx);
@@ -1883,6 +2150,13 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       via = body.via;
     }
 
+    // 来源消息编号（可选，2026-12-16 评估）：只做出处，不合法就忽略，不影响直答。
+    let messageId: string | undefined;
+    if (typeof body.message_id === "string") {
+      const trimmed = body.message_id.trim();
+      if (trimmed !== "" && trimmed.length <= 128 && /^[A-Za-z0-9_:.-]+$/.test(trimmed)) messageId = trimmed;
+    }
+
     if (deps.reply === undefined) {
       sendJson(res, 503, {
         ok: false,
@@ -1893,7 +2167,13 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       return;
     }
 
-    const outcome = await deps.reply({ intent, ...(context === undefined ? {} : { context }), maxChars, via });
+    const outcome = await deps.reply({
+      intent,
+      ...(context === undefined ? {} : { context }),
+      maxChars,
+      via,
+      ...(messageId === undefined ? {} : { messageId }),
+    });
     if (outcome.ok) {
       sendJson(res, 200, {
         ok: true,
@@ -2028,6 +2308,18 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           return true;
         }
         await handleTriggerState(req, res, key);
+        return true;
+      }
+      const triggerItem = /^\/triggers\/([^/]+)$/.exec(rest);
+      if (triggerItem !== null) {
+        let key: string;
+        try {
+          key = decodeURIComponent(triggerItem[1] ?? "");
+        } catch {
+          sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
+          return true;
+        }
+        await handleTriggerDelete(req, res, key);
         return true;
       }
       if (rest === "/models") {

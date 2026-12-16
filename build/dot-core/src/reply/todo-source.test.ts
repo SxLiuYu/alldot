@@ -474,7 +474,7 @@ test("三态 none：四个来源都 ok 且一条没有 → 「本来没有」", 
   assert.equal(d.state, "none");
   assert.ok(d.answer.includes("最近 7 天没有你的待办"));
   assert.ok(d.answer.includes("四个来源都查过了"));
-  assert.ok(d.answer.includes("日程和 alldot 自己的执行任务不算待办"));
+  assert.ok(d.answer.includes("日程和执行任务不算待办"));
 });
 
 test("三态 all_done：四个来源都 ok、有已完成 → 「都做完了」", () => {
@@ -1169,8 +1169,8 @@ test("R2-PERF-1：出处单条限长、来源 detail 限长、第一条也受字
 
 // ── W1/W2：微信自发消息跳过、partial 三态、无 partial 时逐字回归（全假数据） ─────
 
-const ITEM_LINE = "1. [企业微信 12-11 10:00] 麻烦你明天把周报发我（判定：指向我「麻烦你」+ 动作「报」+ 时限/交付物「明天」；出处 wecom:c1/1）";
-const TAIL = "（日程和 alldot 自己的执行任务不算待办。）";
+const ITEM_LINE = "1. [企业微信 12-11 10:00] 麻烦你明天把周报发我";
+const TAIL = "（日程和执行任务不算待办。）";
 const ITEM_HEAD = "还剩 1 条个人待办（最近 7 天）：";
 
 /** 微信「只读到一部分」的四来源夹具：只有微信非 ok。 */
@@ -1545,7 +1545,8 @@ test("党支部优先：同时命中显式与总是提醒时，没有请求信�
   }));
   assert.equal(c.items.length, 1);
   assert.equal(c.items[0]!.text, "党支部舆情监测工作通知");
-  assert.ok(c.answer.includes("判定：规则主题命中（总是提醒）"), c.answer);
+  assert.ok(!c.answer.includes("判定："), `用户可见回答不能带内部判定：${c.answer}`);
+  assert.ok(!c.answer.includes("wecom:"), `用户可见回答不能带出处编号：${c.answer}`);
   assert.ok(!c.answer.includes("指向我「规则」"), c.answer);
 });
 

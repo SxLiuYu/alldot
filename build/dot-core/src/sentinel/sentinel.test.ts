@@ -51,6 +51,19 @@ test("sentinel：exec 只允许 exec 类", () => {
   }
 });
 
+test("sentinel：bash 默认允许 exec 类（2026-12-15 真机漏注册被拒）", () => {
+  const f = fixture();
+  try {
+    const v = f.sentinel.check("bash", undefined);
+    assert.equal(v.allowed, true);
+    assert.equal(v.category, "exec");
+    assert.equal(f.sentinel.check("bash", "exec").allowed, true);
+    assert.equal(f.sentinel.check("bash", "read").allowed, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("sentinel：todo_rules show 读、update 写；未知服务仍拒", () => {
   const f = fixture();
   try {

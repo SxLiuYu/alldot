@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { getArtifact, listApprovals, listSteps, migrate } from "../ledger/index.ts";
+import { getArtifact, listApprovals, listSnapshots, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { runExecHand, splitCommand } from "./exec.ts";
@@ -637,13 +637,13 @@ test("命令手：管道接 sed -n 'A,Bp' 读取形态（第十二轮 rg | sed �
   }
 });
 
-test("命令手：第 2 档 exec 的步骤 args 里 snapshot=unavailable_exec，且 null 快照目标有 warn（2026-12-02）", async () => {
+test("命令手：第 2 档 exec 动手前给整个工作区拍快照，步骤 args 里 snapshot=workspace（2026-12-16）", async () => {
   const f = fixture();
   const workspace = f.workspace;
+  const snapsRoot = mkdtempSync(join(tmpdir(), "dot-exec-snaps-"));
   try {
-    // exec 手的 gateInput 不传 workspace，judge 自然判不到第 2 档（会落 workspace_unknown）；
-    // 这里注入一个返回第 2 档（handling="snapshot"）的 judge，验证 stepArgs 的账本口径：
-    // exec 改动面事前不可知，snapshot 必须写 unavailable_exec 而不是共享默认的 planned。
+    // exec 改动面事前不可知，逐文件快照拍不了；2026-12-16 起第 2 档改由手壳给整个
+    // 工作区拍整目录快照（能恢复），账本步骤 args 记 snapshot=workspace。
     const taskId = taskWithWorkspace(f, workspace);
     writeFileSync(join(workspace, "build.js"), "// 无副作用\n", "utf8");
     const logs: Array<["info" | "warn" | "error", string]> = [];
@@ -659,7 +659,7 @@ test("命令手：第 2 档 exec 的步骤 args 里 snapshot=unavailable_exec，
       {
         db: f.db.db,
         config: f.config,
-        snapshotsRoot: join(workspace, ".snap"),
+        snapshotsRoot: snapsRoot,
         judge: snapshotJudge,
         logger: (level, message) => logs.push([level, message]),
       },
@@ -667,6 +667,9 @@ test("命令手：第 2 档 exec 的步骤 args 里 snapshot=unavailable_exec，
     );
     assert.equal(out.ok, true, out.text);
     assert.equal(out.tier, 2, `注入 judge 应判第 2 档：${out.tier}/${out.rule}`);
+    assert.ok(out.snapshotRef !== null && out.snapshotRef !== undefined, "第 2 档命令动手前要拍到工作区快照");
+    const snaps = listSnapshots(f.db.db, taskId);
+    assert.equal(snaps.length, 1, "账本里要有一条快照行，可据它恢复");
 
     const steps = listSteps(f.db.db, taskId);
     assert.equal(steps.length, 1);
@@ -675,14 +678,17 @@ test("命令手：第 2 档 exec 的步骤 args 里 snapshot=unavailable_exec，
     const artifact = getArtifact(f.db.db, argsRef!);
     assert.equal(artifact.found, true, "args artifact 应存在");
     const parsed = JSON.parse(String(artifact.content)) as { snapshot?: string };
-    assert.equal(parsed.snapshot, "unavailable_exec", `args artifact snapshot=${parsed.snapshot}（应 unavailable_exec，不是 planned）`);
-
-    // 可观测性：snapshotTarget() 返回 null 时 hand.ts 必须打 warn，不能静默当拍过。
+    assert.equal(parsed.snapshot, "workspace", `args artifact snapshot=${parsed.snapshot}（应 workspace）`);
     assert.ok(
-      logs.some(([level, message]) => level === "warn" && message.includes("快照目标为 null")),
-      `日志里没有 null 快照目标的 warn：${JSON.stringify(logs)}`,
+      logs.some(([level, message]) => level === "info" && message.includes("命令前已给工作区拍快照")),
+      `日志里要有一条已拍快照的记录：${JSON.stringify(logs)}`,
     );
   } finally {
+    try {
+      rmSync(snapsRoot, { recursive: true, force: true });
+    } catch {
+      /* 清理失败不影响 */
+    }
     f.cleanup();
   }
 });

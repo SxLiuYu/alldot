@@ -310,3 +310,22 @@ test("memory：界面删条目后工人整理 replaceAll 不复活已删记忆�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("memory：profile 注入上限 8 条（600 字内），第 5 条身份信息不会被挤掉", () => {
+  const f = fixture();
+  try {
+    f.store.add("profile", "用户叫于金泽，在集成运维部工作", { confidence: 0.7, source: "user-said" });
+    f.store.add("profile", "用户希望被称为 Jinze", { confidence: 0.8, source: "user-said" });
+    f.store.add("profile", "用户偏好文件交付", { confidence: 0.8, source: "user-said" });
+    f.store.add("profile", "用户偏好截图交付", { confidence: 0.8, source: "user-said" });
+    f.store.add("profile", "用户在党支部", { confidence: 0.95, source: "user-said" });
+    const ctx = buildMemoryContext(f.store, "你好", { sections: ["profile"] });
+    assert.ok(ctx.includes("于金泽"), "第 5 条低置信度身份也要注入");
+    assert.ok(ctx.includes("Jinze"));
+    const bullets = ctx.split("\n").filter((l) => l.startsWith("- "));
+    assert.equal(bullets.length, 5);
+  } finally {
+    f.cleanup();
+  }
+});

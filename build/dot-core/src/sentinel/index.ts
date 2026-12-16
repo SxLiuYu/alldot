@@ -54,6 +54,9 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   email: { read: true, write: true, exec: false },
   exec: { read: false, write: false, exec: true },
   terminal: { read: false, write: false, exec: true },
+  // 2026-12-15：FreeHand 风格 bash 手。默认与 exec 同口径（只允许 exec 类），
+  // 漏在默认策略里时 Sentinel 会按「未知服务」直接拒（真机实测）。
+  bash: { read: false, write: false, exec: true },
   brain: { read: true, write: true, exec: false },
   snapshot: { read: true, write: false, exec: false },
   practice: { read: true, write: true, exec: false },

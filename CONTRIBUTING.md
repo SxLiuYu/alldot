@@ -56,6 +56,6 @@ git push origin feat/你的分支
 
 ## 安全边界
 
-- 第 5/6 档（身份、钱、危险操作）永远要人确认，不接受配置放宽。
-- 只读命令里出现 `post`/`delete`/`token` 等词不应误判危险，相关回归测试在 `gate/gate.test.ts`。
-- 命令手不经过 shell，通配符与管道是显式实现的子集，不要引入任意 shell 执行。
+- 第 5/6 档（身份、钱、危险操作）要人确认；唯一例外是用户 2026-12-16 定的模型审批员：`approvals.model_judge_enabled` 打开时，只靠关键词命中的 `dangerous`（第 6 档）/`identity_money`（第 5 档）交模型判断（`src/gate/model-judge.ts` + `src/hands/hand.ts` 的 `applyModelJudge`）。同一套口径下还有三类也交模型：规则判不清的第 4 档 `ask`（`browser_submit`/`git_push`/`git_destructive` 除外，它们永远请用户）、跑代码但拍不了逐文件快照的 exec/bash 第 2 档、以及第 1 档只读命令碰到用户个人目录（Documents/Desktop/Downloads/Pictures/Videos/Music/OneDrive/桌面/文档/下载/图片/音乐/视频 或家目录）。凭据文件、dot 自己的配置与账本、受保护程序仍直接拒、不交模型；敏感数据、调用方点名必批的动作、手自己声明 `approvalPolicy` 的动作照旧请用户；exec/bash 的命令或它运行的脚本命中对外发送、改系统特征、或脚本超过 256KB 没读全时，模型同意也改请用户（代码兜底）。闸门的硬边界拒绝（凭据、dot 自己、受保护程序、DENY 名单）直接让任务失败、不改可恢复；可恢复的拒绝（Sentinel、任务工具白名单、bad_action 等）回给模型换做法，同一错误连续 5 次停下问人。
+- 只读命令里出现 `post`/`delete`/`token` 等词不应误判危险，相关回归测试在 `gate/gate.test.ts`。引号内且含中文的参数按备注看，不参与关键词匹配（`gate/quoted-note.test.ts`）；真实命令式的危险写法（`Remove-Item`/`rm -`/`os.remove` 等）另有强特征兜底。
+- 命令手不经过 shell，通配符与管道是显式实现的子集，不要引入任意 shell 执行。例外：`hands/bash.ts`（2026-12-15 用户要求引入的 FreeHand 风格 bash 手）在工作区里用 `bash -lc` 执行完整命令，仍走 runHandShell 七步壳、规则闸门与审批；再加别的 shell 类手前先改这一条。

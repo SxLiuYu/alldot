@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildWorkerPrompt } from "./prompt.ts";
+import { buildWorkerPrompt, FREEHAND_WORKER_PROMPT } from "./prompt.ts";
 import type { TaskRow } from "../ledger/index.ts";
 
 const task = {
@@ -29,6 +29,30 @@ test("派发器追加给工人的说明：不再写死只能用 practice", () =>
   assert.match(extraSystemPrompt, /desktop/, "要提到电脑手");
   assert.match(extraSystemPrompt, /files/, "要提到文件手");
   assert.match(extraSystemPrompt, /不许用 practice 假装做完/, "要明确禁止糊弄");
+  assert.match(extraSystemPrompt, /bash/, "要提到 bash 手");
+});
+
+test("造工具/写脚本任务追加 FreeHand 提示词；普通查询不追加", () => {
+  const calendar = buildWorkerPrompt({
+    id: "task_calendar",
+    intent: "把今天的日程整理成一份清单",
+    declared_json: null,
+    restated: null,
+    state: "running",
+  } as unknown as TaskRow);
+  assert.match(calendar.extraSystemPrompt, /bash/, "普通任务也看得到 bash 手");
+  assert.doesNotMatch(calendar.extraSystemPrompt, /你是一个能自己造工具的编码工人/);
+
+  const toolmaking = buildWorkerPrompt({
+    id: "task_tool",
+    intent: "帮我写一个 python 脚本并造工具，统计工作区里的文件",
+    declared_json: null,
+    restated: null,
+    state: "running",
+  } as unknown as TaskRow);
+  assert.ok(toolmaking.extraSystemPrompt.includes(FREEHAND_WORKER_PROMPT));
+  assert.match(toolmaking.extraSystemPrompt, /你是一个能自己造工具的编码工人/);
+  assert.match(toolmaking.extraSystemPrompt, /bash -lc/);
 });
 
 test("批准后重排：提示词点名「这几步已经批了，原样再调一次」", () => {

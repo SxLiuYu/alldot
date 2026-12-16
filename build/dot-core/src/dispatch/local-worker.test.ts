@@ -2268,11 +2268,13 @@ test("microcompact 用配置里的绝对阈值：历史一大就清旧工具结�
         toolCalls: [{ id: `c${toolResults}`, name: "files", arguments: JSON.stringify({ action: "read", path: `f${toolResults}.txt` }) }],
       };
     };
+    let fakeCalls = 0;
     const fakeHand = {
       name: "files",
       description: "假 files，返回大结果",
       parameters: { type: "object", properties: {} },
-      run: async () => ({ ok: true, code: "ok", text: bigResult }),
+      // 每次结果略有不同（2026-12-16：完全相同的大结果会被「无新信息」守门提前收口）。
+      run: async () => ({ ok: true, code: "ok", text: `${bigResult} ${fakeCalls++}` }),
     };
     const rt = createLocalWorkerRuntime({
       db: f.db.db,

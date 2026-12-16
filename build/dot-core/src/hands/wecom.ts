@@ -43,6 +43,7 @@ import type {
   HandSpec,
 } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
+import { dataAge, withDataAge, type DataAgeInfo } from "./data-age.ts";
 
 export const WECOM_TOOL_NAME = "wecom";
 
@@ -805,6 +806,12 @@ export function wecomStaleness(
   };
 }
 
+/** 解密快照的数据时间：取三本本地库最新的 mtime；源库更新或缓存太旧都算 stale。 */
+function wecomDataAge(refresher: WecomRefresher, paths: WecomPaths): DataAgeInfo {
+  const st = refresher.staleness(paths);
+  return dataAge({ asOf: st.liveMtime > 0 ? st.liveMtime : null, stale: st.stale });
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1136,48 +1143,11 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
 
     async act(action, _req, ctx): Promise<HandActResult> {
       const typed = action as WecomAction;
-      try {
-        if (typed === "send") {
-          // 发送走零侵入驱动 CLI：白名单 + 标题 OCR 核对都在驱动里做，这里只转发。
-          const to = String(ctx.params["to"] ?? "");
-          const text = String(ctx.params["text"] ?? "");
-          const dry = ctx.params["dry_run"] === true;
-          const args = ["send", "--to", to, "--text", text];
-          if (dry) args.push("--dry-run");
-          const out = parseDriverOutcome(driverRunner(driverPath, args));
-          const sent = out["sent"] === true;
-          const title = typeof out["verified_title"] === "string" ? out["verified_title"].trim() : "";
-          return {
-            summary: dry
-              ? `预检通过：会发到「${to}」（标题核对：${title === "" ? "无" : title}），尚未发送`
-              : `已发送到「${to}」（标题核对：${title === "" ? "无" : title}）`,
-            data: { action: typed, to, dry_run: dry, sent, verified_title: title },
-          };
-        }
-        if (typed === "status") {
-          return { summary: statusText(ctx.paths), data: { action: typed } };
-        }
-        if (typed === "refresh") {
-          const force = ctx.params["force"] === true;
-          const stale = refresher.staleness(ctx.paths);
-          const res = await refresher.refresh(force);
-          const lines = [
-            res.ok
-              ? res.skipped === true
-                ? "解密库本来就是新快照（源库没变），没有重刷"
-                : "已把加密源库重新解密到本地快照"
-              : `刷新失败：${res.reason ?? "原因不明"}`,
-          ];
-          if (typeof res.messages === "number") {
-            const latest = typeof res.latest === "number" && res.latest > 0 ? `，最新 ${fmtTime(res.latest)}` : "";
-            lines.push(`消息 ${res.messages} 条${latest}`);
-          }
-          if (typeof res.conversations === "number") {
-            lines.push(`会话 ${res.conversations} 个，用户 ${res.users ?? "?"} 个`);
-          }
-          if (typeof res.elapsed === "number") lines.push(`耗时 ${res.elapsed}s`);
-          if (!res.ok) lines.push(refreshNote(res, stale));
-          return { summary: lines.join("\n"), data: { action: typed, refresh: res } };
+      // 读类动作的原始结果（不含数据时间）；出口统一包一次 withDataAge（2026-12-16 评估：
+      // 原来 status/chats/read/history/search 六处各自包，重复且容易漏）。
+      const readTyped = async (t: WecomAction): Promise<{ summary: string; data: Record<string, unknown> }> => {
+        if (t === "status") {
+          return { summary: statusText(ctx.paths), data: { action: t } };
         }
         // 读之前自检一次：源库比快照新就自动刷；刷不动就照旧读，并在下面说明滞后。
         const fresh = await ensureFresh(ctx.paths, refresher, false);
@@ -1185,13 +1155,13 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
         const conversations = listConversations(ctx.paths);
         const byId = new Map(conversations.map((c) => [c.id, c.name]));
 
-        if (typed === "chats") {
+        if (t === "chats") {
           const limit = intOf(ctx.params["limit"], 50);
           const picked = conversations.slice(0, limit);
           if (picked.length === 0) {
             return {
               summary: "会话库为空或不存在（session.db）；只能按 conversation_id 直接读消息" + note,
-              data: { action: typed, chats: [], refresh: fresh.res },
+              data: { action: t, chats: [], refresh: fresh.res },
             };
           }
           const lines = picked.map((c, i) => {
@@ -1201,11 +1171,11 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
           const head = `企业微信会话 ${conversations.length} 个，列出最近 ${picked.length} 个：`;
           return {
             summary: [head, ...lines].join("\n") + note,
-            data: { action: typed, total: conversations.length, chats: picked, refresh: fresh.res },
+            data: { action: t, total: conversations.length, chats: picked, refresh: fresh.res },
           };
         }
 
-        if (typed === "read" || typed === "history") {
+        if (t === "read" || t === "history") {
           const conv = resolveConversation(
             conversations,
             textOf(ctx.params["name"]),
@@ -1215,13 +1185,13 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
             throw new WecomQueryError("conversation_not_found", "没有这个会话；先跑 chats 看名字");
           }
           const text = readMessages(ctx.paths, conv, {
-            limit: intOf(ctx.params["limit"], typed === "history" ? 200 : 30),
+            limit: intOf(ctx.params["limit"], t === "history" ? 200 : 30),
             since: ctx.params["since"] as number | undefined,
             until: ctx.params["until"] as number | undefined,
           });
           return {
             summary: `「${conv.name || conv.id}」\n${text}` + note,
-            data: { action: typed, conversation: conv, text: text.slice(0, 8000), refresh: fresh.res },
+            data: { action: t, conversation: conv, text: text.slice(0, 8000), refresh: fresh.res },
           };
         }
 
@@ -1250,7 +1220,7 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
         if (hits.length === 0) {
           return {
             summary: `最近 ${ctx.params["days"]} 天没有含「${keyword}」的消息` + note,
-            data: { action: typed, hits: [], refresh: fresh.res },
+            data: { action: t, hits: [], refresh: fresh.res },
           };
         }
         const lines = hits.map((h) => {
@@ -1259,8 +1229,52 @@ export function createWecomHand(deps: HandDeps, opts: WecomHandOptions = {}): We
         });
         return {
           summary: `命中 ${hits.length} 条（最多显示 ${ctx.params["limit"]} 条）：\n${lines.join("\n")}` + note,
-          data: { action: typed, hits, refresh: fresh.res },
+          data: { action: t, hits, refresh: fresh.res },
         };
+      };
+      try {
+        if (typed === "send") {
+          // 发送走零侵入驱动 CLI：白名单 + 标题 OCR 核对都在驱动里做，这里只转发。
+          const to = String(ctx.params["to"] ?? "");
+          const text = String(ctx.params["text"] ?? "");
+          const dry = ctx.params["dry_run"] === true;
+          const args = ["send", "--to", to, "--text", text];
+          if (dry) args.push("--dry-run");
+          const out = parseDriverOutcome(driverRunner(driverPath, args));
+          const sent = out["sent"] === true;
+          const title = typeof out["verified_title"] === "string" ? out["verified_title"].trim() : "";
+          return {
+            summary: dry
+              ? `预检通过：会发到「${to}」（标题核对：${title === "" ? "无" : title}），尚未发送`
+              : `已发送到「${to}」（标题核对：${title === "" ? "无" : title}）`,
+            data: { action: typed, to, dry_run: dry, sent, verified_title: title },
+          };
+        }
+        if (typed === "refresh") {
+          const force = ctx.params["force"] === true;
+          const stale = refresher.staleness(ctx.paths);
+          const res = await refresher.refresh(force);
+          const lines = [
+            res.ok
+              ? res.skipped === true
+                ? "解密库本来就是新快照（源库没变），没有重刷"
+                : "已把加密源库重新解密到本地快照"
+              : `刷新失败：${res.reason ?? "原因不明"}`,
+          ];
+          if (typeof res.messages === "number") {
+            const latest = typeof res.latest === "number" && res.latest > 0 ? `，最新 ${fmtTime(res.latest)}` : "";
+            lines.push(`消息 ${res.messages} 条${latest}`);
+          }
+          if (typeof res.conversations === "number") {
+            lines.push(`会话 ${res.conversations} 个，用户 ${res.users ?? "?"} 个`);
+          }
+          if (typeof res.elapsed === "number") lines.push(`耗时 ${res.elapsed}s`);
+          if (!res.ok) lines.push(refreshNote(res, stale));
+          return { summary: lines.join("\n"), data: { action: typed, refresh: res } };
+        }
+        // 读类动作：刷新后再取一次 mtime（刷成功就报新时间，刷不动就报旧快照的时间），出口统一带数据时间。
+        const raw = await readTyped(typed);
+        return withDataAge(raw, wecomDataAge(refresher, ctx.paths));
       } catch (err) {
         if (err instanceof WecomQueryError) throw err;
         throw new WecomQueryError("query_failed", `读企业微信库失败：${(err as Error).message}`);

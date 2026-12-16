@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { decideApproval, listApprovals, listSteps, migrate } from "../ledger/index.ts";
+import { decideApproval, getArtifact, listApprovals, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import type { HandDeps } from "./hand.ts";
 import { defaultConfig } from "../config.ts";
@@ -267,6 +267,62 @@ test("端到端：search 按关键词找，跨会话带会话名", async () => {
   }
 });
 
+test("读结果带数据时间：缓存新鲜时 data_as_of 有值、stale=false", async () => {
+  const f = makeFixture();
+  const lib = writeLibraries(Math.floor(Date.now() / 1000));
+  const now = Date.now();
+  const refresher: WecomRefresher = {
+    staleness: () => ({ stale: false, sourceMtime: now, liveMtime: now, lagSec: 0 }),
+    async refresh() { return { ok: true, skipped: true }; },
+  };
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看看企微会话的数据时间" });
+    const hand = createWecomHand(f.deps, { paths: lib.paths, refresher });
+
+    const out = await hand.run({ taskId, action: "chats", params: { limit: 10 } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /数据时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}（本地缓存）$/);
+    assert.doesNotMatch(out.text, /可能不是最新/);
+
+    const art = getArtifact(f.deps.db, out.resultRef ?? "");
+    assert.equal(art.found, true);
+    const data = (JSON.parse(String(art.found ? art.content ?? "" : "")) as { data?: Record<string, unknown> }).data ?? {};
+    assert.match(String(data["data_as_of"]), /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(data["stale"], false);
+  } finally {
+    lib.cleanup();
+    f.cleanup();
+  }
+});
+
+test("读结果带数据时间：缓存超过 15 分钟未刷新就标 stale=true", async () => {
+  const f = makeFixture();
+  const lib = writeLibraries(Math.floor(Date.now() / 1000));
+  const now = Date.now();
+  const old = now - 20 * 60_000;
+  const refresher: WecomRefresher = {
+    staleness: () => ({ stale: false, sourceMtime: old, liveMtime: old, lagSec: 0 }),
+    async refresh() { return { ok: true, skipped: true }; },
+  };
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读旧企微快照" });
+    const hand = createWecomHand(f.deps, { paths: lib.paths, refresher });
+
+    const out = await hand.run({ taskId, action: "read", params: { name: "项目群", limit: 5 } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /数据时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}（本地缓存），可能不是最新$/);
+    assert.match(out.text, /明天九点开会/);
+
+    const art = getArtifact(f.deps.db, out.resultRef ?? "");
+    const data = (JSON.parse(String(art.found ? art.content ?? "" : "")) as { data?: Record<string, unknown> }).data ?? {};
+    assert.equal(data["data_as_of"], new Date(old).toISOString());
+    assert.equal(data["stale"], true);
+  } finally {
+    lib.cleanup();
+    f.cleanup();
+  }
+});
+
 test("库不存在：如实「干不了」，不写步骤、不出审批", async () => {
   const f = makeFixture();
   try {
@@ -387,6 +443,8 @@ test("刷新失败：照旧读快照，结果里明说滞后了多久", async ()
     assert.match(out.text, /密钥不对/);
     assert.match(out.text, /旧快照/);
     assert.match(out.text, /滞后约 10 分钟/);
+    assert.match(out.text, /数据时间：/);
+    assert.match(out.text, /可能不是最新/);
   } finally {
     lib.cleanup();
     f.cleanup();

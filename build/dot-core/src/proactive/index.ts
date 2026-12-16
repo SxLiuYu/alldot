@@ -68,6 +68,14 @@ export interface Trigger {
      *  主动任务没人盯着，模板写得含糊时模型会一直换做法；不给上限的话
      *  第一版模板真机烧到 15 万 token 才被人叫停。 */
     budgetTokens?: number;
+    /** 建任务时写进 declared 的可用工具白名单（2026-12-16 优化）：只给这几只工具，代码强制。
+     *  只读巡检写 ["wecom","email","files"]，模型看不到也用不了 bash 之类。 */
+    allowedTools?: string[];
+    /** false = 这个触发器建的任务不做拆计划、阶段小结、跑偏裁判这些附加模型调用。默认 true。 */
+    auxCalls?: boolean;
+    /** 前置采集器（2026-12-16）：周期巡检写 "work_monitor" 时，先确定性取企微/邮箱增量，
+     *  没有新增就不建任务、不调模型；有新增只把 ≤7KB 摘要交给模型。 */
+    collector?: "work_monitor" | string;
   };
   /** 触发后执行的任务描述模板（支持 {{}} 插值）。 */
   taskTemplate: string;

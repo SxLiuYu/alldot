@@ -33,6 +33,10 @@
           "orphan_sweep_enabled": {
             "type": "boolean",
             "default": false
+          },
+          "model_judge_enabled": {
+            "type": "boolean",
+            "default": false
           }
         }
       },

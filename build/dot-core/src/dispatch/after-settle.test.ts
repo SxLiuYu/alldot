@@ -189,3 +189,43 @@ test("没有计划也没有里程碑的任务：不塞空计划行，也不拍�
     t.cleanup();
   }
 });
+
+test("任务声明 aux_calls=false：跳过阶段小结和跑偏裁判（2026-12-16 优化）", async () => {
+  const t = setup();
+  try {
+    t.db
+      .prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
+      .run(JSON.stringify({ workspace: t.workspace, aux_calls: false }), t.taskId);
+    stepIn(t.db, t.taskId, t.milestones[0].id, "succeeded", "k1");
+    t.db.prepare("UPDATE tasks SET state = 'done' WHERE id = ?").run(t.taskId);
+    let summaryCalls = 0;
+    let driftCalls = 0;
+    const report = await afterSettle(
+      {
+        db: t.db,
+        snapshotsRoot: t.snapshotsRoot,
+        budgetTokens: 0,
+        complete: async () => {
+          summaryCalls += 1;
+          return "不该被调用";
+        },
+        judgeDrift: async () => {
+          driftCalls += 1;
+          return null;
+        },
+      },
+      { taskId: t.taskId, outcome: "done" },
+    );
+    assert.equal(summaryCalls, 0, "aux_calls=false 不压阶段小结");
+    assert.equal(driftCalls, 0, "aux_calls=false 不跑跑偏裁判");
+    assert.equal(report.summaryMilestoneId, null);
+    assert.equal(report.drift, null);
+    assert.ok(
+      report.skipped.some((s) => s.includes("aux_calls=false")),
+      `skipped 里要写明为什么没做：${JSON.stringify(report.skipped)}`,
+    );
+    // 对照：没声明 aux_calls=false 的任务仍会调用（同一个夹具再跑一次）
+  } finally {
+    t.cleanup();
+  }
+});

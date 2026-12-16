@@ -12,6 +12,10 @@
  * - 只收 profile / user 两类；profile 条要过 `isProfileShaped`（kind=profile 也能过）；
  *   user 条不许 `[禁止]` 开头、source 不落 `^task:` / `^llm:task_`（与 isLongTermPreference 同口径，
  *   它是 MemoryStore 的私有方法，这里按同一口径自己判，不 import）；
+ * - 这两类「用户本人」的候选必须带 quote：去掉首尾空白/成对引号后，quote 要能在
+ *   本轮 userText 里逐字找到连续子串，否则按 reason=quote 丢掉；出处存进记忆条目的 quote 字段。
+ *   来源消息编号（messageId）由调用方（桥路由 ← 飞书入站事件）透传，有就一起存 message_id；
+ *   没传（比如旧调用方）只存 quote 与 source，不编编号；其余类（task/context）维持原规则；
  * - 形态不通过的候选要可见：落 `profile_candidate_rejected` 事件，只记原因与 sha256，不记原话；
  * - 每次最多 1 条（取 confidence 最高），source 固定 `reply:<via>`，confidence 0.7；
  * - 冷却查最近一条 `reply_memory_extracted` 事件的 ts（跨重启有效）。用 `scanEventsDesc`
@@ -59,6 +63,8 @@ export interface ReplyExtractDeps {
   }>;
   /** 来源通道（如 feishu-ws / api），落进 source 的 `reply:<via>`。 */
   via: string;
+  /** 来源消息编号（飞书入站 message_id 一类）；没传就不写 message_id，不编。 */
+  messageId?: string;
   userText: string;
   replyText: string;
   cooldownSec: number;
@@ -93,6 +99,31 @@ function isUsableUserCandidate(candidate: MemoryCandidate, source: string): bool
   if (candidate.content.startsWith("[禁止]")) return false;
   if (/^task:/.test(source) || /^llm:task_/.test(source)) return false;
   return true;
+}
+
+/** 剥掉 quote 外层空白与成对引号（全角/半角都认）；只动首尾，不改内部空白。 */
+function unwrapQuote(quote: string): string {
+  const pairs: ReadonlyArray<readonly [string, string]> = [
+    ["「", "」"], ["『", "』"], ["“", "”"], ["‘", "’"], ['"', '"'], ["'", "'"],
+  ];
+  let text = quote.trim();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [left, right] of pairs) {
+      if (text.length >= left.length + right.length && text.startsWith(left) && text.endsWith(right)) {
+        text = text.slice(left.length, text.length - right.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return text;
+}
+
+/** 用户本人候选的原话出处：quote 必须是本轮 userText 的连续子串；剥壳后的片段落库。 */
+function userQuoteOf(candidate: MemoryCandidate, userText: string): string | null {
+  const quote = unwrapQuote(candidate.quote);
+  return quote !== "" && userText.includes(quote) ? quote : null;
 }
 
 /** 造一个候选对应的 MemoryEntry 形状（只用于形态校验，不落盘）。 */
@@ -184,6 +215,15 @@ export async function extractFromReply(deps: ReplyExtractDeps): Promise<ReplyExt
         });
         continue;
       }
+      if ((candidate.kind === "user" || candidate.kind === "profile") && userQuoteOf(candidate, deps.userText) === null) {
+        rejected += 1;
+        appendEvent(deps.db, {
+          type: "profile_candidate_rejected",
+          task_id: null,
+          payload: { kind: candidate.kind, reason: "quote", content_sha256: sha256(candidate.content) },
+        });
+        continue;
+      }
       accepted.push(candidate);
     }
 
@@ -192,11 +232,14 @@ export async function extractFromReply(deps: ReplyExtractDeps): Promise<ReplyExt
     }
     // 每次最多 1 条：取 confidence 最高（并列取解析顺序靠前的）。
     const best = accepted.reduce((a, b) => (b.confidence > a.confidence ? b : a));
+    const bestQuote = best.kind === "user" || best.kind === "profile" ? userQuoteOf(best, deps.userText) : null;
 
     deps.store.add(best.kind, best.content, {
       scope: best.scope,
       confidence: 0.7,
       source,
+      quote: bestQuote ?? undefined,
+      ...(deps.messageId === undefined ? {} : { message_id: deps.messageId }),
     });
     appendEvent(deps.db, {
       type: "reply_memory_extracted",
@@ -205,6 +248,7 @@ export async function extractFromReply(deps: ReplyExtractDeps): Promise<ReplyExt
         kind: best.kind,
         content_sha256: sha256(best.content),
         via: deps.via,
+        message_id: deps.messageId ?? null,
         model: deps.model ?? null,
       },
     });

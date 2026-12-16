@@ -27,6 +27,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { TaskRow } from "../ledger/index.ts";
+import { declaredWorkspaceOfTask, declaredWorkspaceOfValue } from "../task-declared.ts";
 import {
   PRACTICE_MAX_LIST_ENTRIES,
   PRACTICE_MAX_WRITE_BYTES,
@@ -80,31 +81,9 @@ export function normalizeFilesAction(action: unknown): FilesAction | null {
 
 export const FILES_ACTION_HELP = "action 只支持 list / mkdir / write / read";
 
-/** declared 里认作工作区的键（declaredWorkspaceOf 与闸的 declaredWorkspaceOfValue 共用，别维护两份）。 */
-const DECLARED_WORKSPACE_KEYS = ["workspace", "root", "workdir", "dir"] as const;
-
-/** 从任务的 declared_json 里读工作区（与 src/context/anchor.ts 认同一批键）。 */
+/** 从任务的 declared_json 里读工作区（解析在 task-declared.ts，与 hand.ts 共用一份）。 */
 export function declaredWorkspaceOf(task: TaskRow): string | null {
-  const raw = task.declared_json;
-  if (typeof raw !== "string" || raw.trim() === "") return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-  for (const key of DECLARED_WORKSPACE_KEYS) {
-    const value = obj[key];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
-  }
-  const paths = obj["paths"];
-  if (Array.isArray(paths)) {
-    const first = paths.find((p) => typeof p === "string" && p.trim() !== "");
-    if (typeof first === "string") return first.trim();
-  }
-  return null;
+  return declaredWorkspaceOfTask(task);
 }
 
 interface FilesContext {
@@ -222,22 +201,6 @@ function fileObjectEvidence(text: string): string {
   return text
     .replace(/https?:\/\/[^\s，。；、,;:'"<>|]+/gi, " ")
     .replace(/\b\d{4}\/\d{1,2}(?:\/\d{1,2})?\b/g, " ");
-}
-
-/** 从 declared 对象（非 TaskRow）里读工作区，键与 declaredWorkspaceOf 认的一致。 */
-function declaredWorkspaceOfValue(declared: unknown): string | null {
-  if (declared === null || typeof declared !== "object" || Array.isArray(declared)) return null;
-  const obj = declared as Record<string, unknown>;
-  for (const key of DECLARED_WORKSPACE_KEYS) {
-    const value = obj[key];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
-  }
-  const paths = obj["paths"];
-  if (Array.isArray(paths)) {
-    const first = paths.find((p) => typeof p === "string" && p.trim() !== "");
-    if (typeof first === "string") return first.trim();
-  }
-  return null;
 }
 
 /**
@@ -424,6 +387,13 @@ const filesSpec: HandSpec<FilesContext> = {
           ? createHash("sha256").update(req.content, "utf8").digest("hex")
           : null,
     };
+  },
+
+  // 写文件前给模型审批员看要写的内容开头（2026-12-16 优化：主题键里只放内容哈希，模型看不到写了什么）。
+  approvalMaterials(action, req) {
+    if (action !== "write") return [];
+    const content = typeof req.content === "string" ? req.content : "";
+    return content.trim() === "" ? [] : [{ label: `写入内容（${req.path ?? "没写路径"}）`, text: content }];
   },
 
   validate(action, req, ctx) {

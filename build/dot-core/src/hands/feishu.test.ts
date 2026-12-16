@@ -769,6 +769,50 @@ test("发图片：上传 /im/v1/images（multipart）再发消息，msg_type=ima
   }
 });
 
+test("接上模型审批员：发给用户本人的图片不送模型审批，照上线前的做法按档位自动同意", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  const dir = mkdtempSync(join(tmpdir(), "feishu-send-"));
+  const png = join(dir, "shot.png");
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 4;
+    config.notify.feishu_app_chat_id = "oc_self";
+    let judged = 0;
+    const deps: HandDeps = {
+      db: tmp.db,
+      config,
+      // 真实模型对「把截图发给用户」会判 ask_user（2026-12-16 实测两次都这样）；
+      // 但 send_image / send_file 只能发到用户自己的飞书（chat_id 参数会被丢掉），不该问它。
+      judgeApproval: async () => {
+        judged += 1;
+        return { decision: "ask_user", impact: "high", irreversible: true, reason: "对外发送图片" };
+      },
+    };
+    const { impl } = fakeFetch((url) =>
+      url.includes("tenant_access_token")
+        ? OK_TOKEN
+        : url.includes("/im/v1/images")
+          ? { code: 0, data: { image_key: "img_key_1" } }
+          : { code: 0, data: { message_id: "om_1" } },
+    );
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+    const taskId = createTask(tmp.db, { intent: "打开设置页截个图发给我" });
+    const out = await hand.run({ taskId, action: "send_image", params: { path: png } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.equal(judged, 0, "不送模型审批");
+    const events = tmp.db
+      .prepare("SELECT type FROM events WHERE task_id = ? AND type = 'approval_auto_approved'")
+      .all(taskId) as unknown as Array<{ type: string }>;
+    assert.equal(events.length, 1, "照上线前的做法按档位自动同意");
+    assert.equal(listApprovals(tmp.db).some((a) => a.status === "pending"), false, "没有留给用户的卡");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    tmp.cleanup();
+  }
+});
+
 test("发文件：上传 /im/v1/files（带 file_name）再发消息，msg_type=file；超 30MB 拒", async () => {
   const tmp = makeTempDb();
   migrate(tmp.db);

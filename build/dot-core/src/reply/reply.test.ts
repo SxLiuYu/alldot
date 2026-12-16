@@ -1618,7 +1618,7 @@ const SAMPLE_PERSONA = personaSegments({
 test("D8：persona 段拼在规矩之前，身份句带名字，末尾有「规矩优先」", () => {
   const system = buildReplySystemPrompt([], SAMPLE_PERSONA);
   const lines = system.split("\n");
-  assert.equal(lines[0], "你是 小明（🦊），用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。");
+  assert.equal(lines[0], "你是 小明（🦊），在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。");
   const ruleIndex = lines.indexOf("规矩：");
   const priorityIndex = lines.indexOf("下面这些规矩优先于上面的风格要求，冲突时按规矩来。");
   assert.ok(ruleIndex > 0, "要有「规矩：」");
@@ -1650,14 +1650,14 @@ test("D8：persona 缺省（不传 / null）时输出与改造前逐字一致", 
   );
   const plain = buildReplySystemPrompt(names);
   assert.ok(!plain.includes("下面这些规矩优先"));
-  assert.equal(plain.split("\n")[0], "你是 Dot，用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。");
+  assert.equal(plain.split("\n")[0], "你是 Dot，在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。");
   assert.ok(plain.includes("口吻：先说结论"));
 });
 
 test("D8：默认 profile 的提示词只有一句「你是」", () => {
   const system = buildReplySystemPrompt([], personaSegments(DEFAULT_PROFILE));
   assert.equal(system.split("你是").length - 1, 1, "不能出现两句「你是」");
-  assert.ok(system.includes("你是 Dot（🤖），用户的全能助理"));
+  assert.ok(system.includes("你是 Dot（🤖），在飞书里陪用户聊天的助理"));
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1740,7 +1740,7 @@ test("D9：同进程写一条记忆后，下一次直答就注入到（每请求
 test("D9：不注入 extract 时不多调模型；注入后成功返回才提炼", async () => {
   const db = makeDb();
   const cap = fakeComplete(async () => ({ text: "好。", toolCalls: [] }));
-  const seen: Array<{ userText: string; replyText: string; via: string }> = [];
+  const seen: Array<{ userText: string; replyText: string; via: string; messageId?: string }> = [];
   const without = createReplyService({ db, complete: cap.complete });
   await without({ intent: "问一句", maxChars: 500, via: "api" });
   assert.equal(cap.calls.length, 1, "没注入 extract 就只有直答那一次调用");
@@ -1752,12 +1752,13 @@ test("D9：不注入 extract 时不多调模型；注入后成功返回才提炼
       seen.push(input);
     },
   });
-  const out = await withExtract({ intent: "问一句", maxChars: 500, via: "api" });
+  const out = await withExtract({ intent: "问一句", maxChars: 500, via: "api", messageId: "om_123" });
   assert.equal(out.ok, true);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(seen.length, 1);
   assert.equal(seen[0]?.via, "api");
   assert.equal(seen[0]?.replyText, "好。");
+  assert.equal(seen[0]?.messageId, "om_123", "消息编号要透传给记忆提炼（2026-12-16 评估）");
 });
 
 
@@ -1890,7 +1891,7 @@ test("M4 附录裁定：超过 300 字的工具结果按句界截断，带说明
 
 const PARTIAL_DETAIL = "读了 5 个会话，其中 1 个没读成";
 const PARTIAL_ANSWER =
-  `查到的来源里没有还没做的事，但微信只读到一部分（${PARTIAL_DETAIL}），剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。\n（日程和 alldot 自己的执行任务不算待办。）`;
+  `查到的来源里没有还没做的事，但微信只读到一部分（${PARTIAL_DETAIL}），剩下的事项可能不全，所以我不能说『本来没有』或『都完成了』。\n（日程和执行任务不算待办。）`;
 const PARTIAL_SOURCES_VIEW = [
   { source: "邮箱", status: "ok" },
   { source: "微信", status: "partial", detail: PARTIAL_DETAIL },
@@ -1977,4 +1978,64 @@ test("R-D collection === null：安全句逐字等于「待办没查成」，不
     "这次待办没查全：待办没查成，所以我给不了完整结论。你稍后再问一次。",
     "collection 为 null 时空集合分支不能把「待办」弄丢",
   );
+});
+
+
+// ── 2026-12-16：情绪/闲聊不挂工具、出口清洗内部字段 ─────────────────────────
+test("情绪/闲聊句：即使挂了工具也不传给模型，且提示词说明不要查数据", async () => {
+  const db = makeDb();
+  let sawTools: unknown[] | null = null;
+  let sawSystem = "";
+  const complete: ModelComplete = async ({ messages, tools }) => {
+    sawTools = tools;
+    sawSystem = String(messages[0]?.content ?? "");
+    return { text: "听着就累，先歇会儿，别硬撑。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+  };
+  const runner: ReplyToolRunner = {
+    tools: [{ type: "function", function: { name: "query_personal_todo" } }, { type: "function", function: { name: "query_schedule" } }],
+    async run() { return "不该被调用"; },
+  };
+  const reply = createReplyService({ db, complete, toolRunner: runner });
+  const out = await reply({ intent: "工作好多，有点焦虑", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  assert.deepEqual(sawTools, [], "情绪句首调不能挂工具");
+  assert.ok(sawSystem.includes("情绪或闲聊"), "提示词要说明这是情绪/闲聊");
+});
+
+test("情绪句：今天有点累不会被识别成需要查日程", async () => {
+  const db = makeDb();
+  let sawTools: unknown[] = [];
+  const reply = createReplyService({
+    db,
+    complete: async ({ tools }) => {
+      sawTools = tools;
+      return { text: "嗯，今天先缓一缓。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+    toolRunner: {
+      tools: [{ type: "function", function: { name: "query_personal_todo" } }],
+      async run() { return "不该被调用"; },
+    },
+  });
+  const out = await reply({ intent: "今天有点累", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  assert.deepEqual(sawTools, []);
+});
+
+test("出口清洗：内部判定/出处字段从直答最终文本里消失", async () => {
+  const db = makeDb();
+  const reply = createReplyService({
+    db,
+    complete: async () => ({
+      text: "今天还有一件事要办（判定：指向我「你」+ 动作「发」+ 时限/交付物「今天」；出处 wecom:c1/1）：把周报发我。",
+      toolCalls: [],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }),
+  });
+  const out = await reply({ intent: "今天还有什么事", maxChars: 500, via: "feishu-ws" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.ok(!out.reply.includes("判定："), out.reply);
+  assert.ok(!out.reply.includes("出处"), out.reply);
+  assert.ok(!out.reply.includes("wecom:"), out.reply);
+  assert.ok(out.reply.includes("把周报发我"), out.reply);
 });

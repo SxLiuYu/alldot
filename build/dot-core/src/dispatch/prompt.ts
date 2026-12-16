@@ -17,6 +17,37 @@ import type { TaskRow } from "../ledger/index.ts";
 /** 任务书太长会挤掉正文，截断长度按「够看明白」定，不按模型上限定。 */
 const DECLARED_LIMIT = 2000;
 
+/**
+ * FreeHand 的提示词（2026-12-15 用户要求直接给 alldot）：原文以「极简框架 + 一个工具 bash」
+ * 为核心，这里按 alldot 的真实能力改写了两处——没有可编辑 transcript 文件，改成把重要中间
+ * 结果写进工作区文件；回话格式沿用 alldot 的「一段话回报」。
+ */
+export const FREEHAND_WORKER_PROMPT = [
+  "你是一个能自己造工具的编码工人。你运行在一个极简框架里：一个循环把你的对话发给模型、执行你调用的工具、把结果追加回来。怎么推进任务、怎么管理上下文，都由你决定；没有别人替你定步骤。目标是用尽量少的步数、准确地把任务做完。",
+  "",
+  "工具：bash。",
+  "bash 在工作区里用 `bash -lc` 执行一条完整 shell 命令，返回合并后的 stdout+stderr 和退出码；超时后杀掉整个进程组（timeout_s 可指定秒数）。要跑长时间的任务，就后台起并写日志：`nohup 命令 > 日志 2>&1 &`，过一会儿再读日志。",
+  "需要新工具、脚本或命令时，直接用 bash 在工作区里写出来、跑通；改动项目代码、跑测试、生成文件也都可以用它。危险或不可逆的动作会被闸门拦下或出请示卡，被拦下就停手等批准。",
+  "Windows 上不要用 chmod（执行权限位没有意义，而且 chmod 会被闸门当危险命令直接拒）；脚本用 `bash 脚本.sh` 或 `python 脚本.py` 运行。",
+  "上下文太长时系统会自动压缩旧工具结果；重要的中间结果用 bash 写进工作区文件，后面再读。",
+  "做完就停下、不要再调工具，用一段话回报：做成了什么、放在哪里。",
+].join("\n");
+
+/**
+ * 这个任务是不是「写代码 / 造工具」类：是的话把 FreeHand 提示词追加给工人。
+ * 不按工具名判断（任务意图还没执行，不知道会用到什么），按意图/复述/声明里的词粗筛。
+ */
+export function isToolmakingTask(task: TaskRow): boolean {
+  const text = [
+    String(task.intent ?? ""),
+    typeof task.restated === "string" ? task.restated : "",
+    typeof task.declared_json === "string" ? task.declared_json : "",
+  ].join("\n");
+  return /造工具|做(?:个|一个|一个能用的?)?工具|制造工具|工具化|写.{0,8}(?:工具|脚本|程序|命令|技能)|编写.{0,6}(?:工具|脚本|程序)|自己(?:制作|制造|写|造)|bash|命令行|写代码|改代码|代码修改|重构|开发.{0,4}(?:工具|脚本|程序|功能)|实现.{0,4}功能|自动化脚本/i.test(
+    text,
+  );
+}
+
 export interface WorkerPrompt {
   message: string;
   extraSystemPrompt: string;
@@ -56,6 +87,7 @@ export function buildWorkerPrompt(task: TaskRow, approved: readonly string[] = [
     "   在任务声明的工作区里建目录、写文件 → files（路径写工作区内的相对路径，别带盘符；父文件夹要先 mkdir；覆盖同名文件要显式传 overwrite=true）；",
     "   只往练习文件夹里放东西才用 practice；任务跟练习无关时，不许用 practice 假装做完。",
     "   跑测试、跑构建、看 git 状态 → exec（命令在工作区里执行；npm test、node --test、git status、git diff 这类可以直接跑；发布、删除、往外部下载会出请示卡）。",
+    "   写脚本、造工具、跑管道/重定向/任意 shell 命令 → bash（bash -lc，在工作区里执行；支持管道、重定向、&&、heredoc、python/node；危险/敏感动作照样过闸门）。",
     "   改完代码要自己跑一遍测试再收工，别只说「应该没问题」。",
     "   没有合适的手，就在末尾一句话里说清缺哪只手。",
     "2. 工人会话里每个工具都会过闸门：只读类（read/glob/grep）判档后记账放行；",
@@ -73,5 +105,9 @@ export function buildWorkerPrompt(task: TaskRow, approved: readonly string[] = [
     "8. practice 手只往练习文件夹里放东西；读文件、改项目代码都不要用它。",
   ].join("\n");
 
-  return { message: lines.join("\n"), extraSystemPrompt };
+  const fullExtraPrompt = isToolmakingTask(task)
+    ? `${extraSystemPrompt}\n\n${FREEHAND_WORKER_PROMPT}`
+    : extraSystemPrompt;
+
+  return { message: lines.join("\n"), extraSystemPrompt: fullExtraPrompt };
 }

@@ -793,6 +793,13 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
     },
 
     // 通用飞书手保留既有自动同意语义；agenda 通过请求级 forceManualApproval 强制人工审批。
+    // send_image / send_file 固定发到用户自己的飞书（configuredChatId），没有可选的收件人：
+    // 这是把结果交给用户本人，不送模型审批（真实模型对「发截图给你」会判成要用户批准）。
+    // 前提：notify.feishu_app_chat_id 填的是和机器人单聊的会话 id；配成群 id 时这两个动作会失去
+    // 模型审批这一道（2026-12-16 方案 P2-9，写入口径见 config-schema 的描述）。
+    deliversToUserOnly(action): boolean {
+      return action === "send_image" || action === "send_file";
+    },
 
     subjectParams(_action, _req, ctx) {
       // 主题键必须稳定到「同一件事」，否则批过的那张用不上：

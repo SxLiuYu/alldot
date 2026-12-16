@@ -1,6 +1,7 @@
 /**
- * createPoolModelComplete 的请求序列化：模型池会丢掉 system 角色消息（2026-12-15 真机实测），
- * 所以 system 内容必须并进第一条 user 消息，否则直答提示词、persona、profile 记忆全部失效。
+ * createPoolModelComplete 的请求序列化：2026-12-16 起 Agent2API 对未识别客户端（UA=node）
+ * 加了透传 system 的提示词规则（alldot-other-passthrough），alldot 按原角色发送 system；
+ * 规则被删或 Agent2API 改回全局 custom 时需要改回「system 并进第一条 user」。
  */
 
 import test from "node:test";
@@ -35,19 +36,20 @@ async function captureBody(messages: WorkerMessage[]): Promise<SeenBody> {
   }
 }
 
-test("system 并进第一条 user 消息，请求里不再有 system 角色", async () => {
+test("system 按 system 角色原样发出，user 消息内容不变", async () => {
   const body = await captureBody([
     { role: "system", content: "你是 Dot，不要报功能清单。" },
     { role: "user", content: "你是谁？" },
   ]);
-  assert.equal(body.messages.some((m) => m.role === "system"), false);
-  assert.equal(body.messages.length, 1);
-  assert.equal(body.messages[0]?.role, "user");
-  assert.ok(body.messages[0]?.content.includes("你是 Dot，不要报功能清单。"));
-  assert.ok(body.messages[0]?.content.endsWith("你是谁？"));
+  assert.deepEqual(
+    body.messages.map((m) => m.role),
+    ["system", "user"],
+  );
+  assert.equal(body.messages[0]?.content, "你是 Dot，不要报功能清单。");
+  assert.equal(body.messages[1]?.content, "你是谁？");
 });
 
-test("工具轮消息保留 assistant/tool 角色，system 只并一次", async () => {
+test("工具轮消息保留 system/assistant/tool 角色和 tool_call_id", async () => {
   const body = await captureBody([
     { role: "system", content: "系统规则" },
     { role: "user", content: "查日程" },
@@ -60,16 +62,37 @@ test("工具轮消息保留 assistant/tool 角色，system 只并一次", async 
   ]);
   assert.deepEqual(
     body.messages.map((m) => m.role),
-    ["user", "assistant", "tool"],
+    ["system", "user", "assistant", "tool"],
   );
-  assert.equal(body.messages[0]?.content, "系统规则\n\n查日程");
-  assert.equal(body.messages[2]?.tool_call_id, "c1");
+  assert.equal(body.messages[0]?.content, "系统规则");
+  assert.equal(body.messages[1]?.content, "查日程");
+  assert.equal(body.messages[3]?.tool_call_id, "c1");
 });
 
-test("没有 system 时原样发送；只有 system 时补一条 user", async () => {
+test("多条 system 按原顺序保留", async () => {
+  const body = await captureBody([
+    { role: "system", content: "规则一" },
+    { role: "system", content: "规则二" },
+    { role: "user", content: "你好" },
+  ]);
+  assert.deepEqual(
+    body.messages.map((m) => m.role),
+    ["system", "system", "user"],
+  );
+  assert.equal(body.messages[0]?.content, "规则一");
+  assert.equal(body.messages[1]?.content, "规则二");
+});
+
+test("没有 system 时原样发送；只有 system 时补一条 user；空 system 不发", async () => {
   const plain = await captureBody([{ role: "user", content: "你好" }]);
   assert.deepEqual(plain.messages, [{ role: "user", content: "你好" }]);
 
   const systemOnly = await captureBody([{ role: "system", content: "只有规则" }]);
   assert.deepEqual(systemOnly.messages, [{ role: "user", content: "只有规则" }]);
+
+  const emptySystem = await captureBody([
+    { role: "system", content: "   " },
+    { role: "user", content: "你好" },
+  ]);
+  assert.deepEqual(emptySystem.messages, [{ role: "user", content: "你好" }]);
 });

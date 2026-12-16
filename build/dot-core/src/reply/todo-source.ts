@@ -772,18 +772,11 @@ function fmtWhen(iso: string): string {
 
 function itemLine(n: number, item: TodoCandidate): string {
   const where = `${TODO_SOURCE_LABELS[item.source]} ${fmtWhen(item.occurredAt)}`;
-  const isRuleReminder = item.matched.addressee === "规则" && item.matched.action === "总是提醒";
-  const why = isRuleReminder
-    ? "判定：规则主题命中（总是提醒）"
-    : `判定：指向我「${item.matched.addressee}」+ 动作「${item.matched.action}」+ 时限/交付物「${item.matched.due}」`;
-  // 出处太多会把一行撑爆（PERF-1）：最多列 6 个、单条限长，其余用「等 N 处」交代。
-  const refsShown = item.mergedRefs.slice(0, 6).map((r) => clip(r, TODO_REF_MAX_CHARS));
-  const more = item.mergedRefs.length > refsShown.length ? `等 ${item.mergedRefs.length} 处` : "";
-  const refs = refsShown.length > 0 ? `；出处 ${refsShown.join("、")}${more}` : "";
-  return `${n}. [${where}] ${item.snippet}（${why}${refs}）`;
+  // 用户版只留来源、时间和原话；判定依据与出处编号留在结构化条目里，不进对话。
+  return `${n}. [${where}] ${item.snippet}`;
 }
 
-const TODO_TAIL = "（日程和 alldot 自己的执行任务不算待办。）";
+const TODO_TAIL = "（日程和执行任务不算待办。）";
 
 /**
  * 企微快照滞后的说明文字（设计 D12 来源表：滞后不是失败，但要说出来）。

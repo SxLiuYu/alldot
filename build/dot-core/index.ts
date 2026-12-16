@@ -19,7 +19,7 @@
  */
 
 import { dirname, join } from "node:path";
-import { statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   migrate,
@@ -56,6 +56,13 @@ import {
 } from "./src/config.ts";
 import { DOT_CORE_CONFIG_SCHEMA } from "./src/config-schema.ts";
 import {
+  MODEL_JUDGE_TIMEOUT_MS,
+  modelJudgeMemoKey,
+  runModelJudge,
+  type ApprovalJudge,
+  type ModelJudgeVerdict,
+} from "./src/gate/model-judge.ts";
+import {
   Heartbeat,
   heartbeatPathIn,
   IdentityTable,
@@ -74,10 +81,14 @@ import {
   TODO_RULES_TOOL_PARAMETERS,
   runFilesHand,
   runExecHand,
+  runBashHand,
   resolveWecomPaths,
   EXEC_TOOL_NAME,
   EXEC_TOOL_DESCRIPTION,
   EXEC_TOOL_PARAMETERS,
+  BASH_TOOL_NAME,
+  BASH_TOOL_DESCRIPTION,
+  BASH_TOOL_PARAMETERS,
   registerIdentityHook,
   registerBuiltinHooks,
   type BuiltinGovernor,
@@ -113,10 +124,12 @@ import {
 import { createRecallPluginTool, RECALL_TOOL_NAME, registerAnchorHook } from "./src/context/index.ts";
 import { afterSettle, createZCodeForeman, Dispatcher } from "./src/dispatch/index.ts";
 import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatch/local-worker.ts";
+import { checkPoolSystemAtStartup } from "./src/dispatch/pool-system-check.ts";
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
+import { buildWorkDigest } from "./src/proactive/collect.ts";
 import {
   ingestAgendaSource,
   type IngestResult,
@@ -136,7 +149,7 @@ import { extractFromReply } from "./src/memory/reply-extract.ts";
 import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
 import { createFeishuImToolRunner, fetchFeishuImRecentMessages } from "./src/reply/feishu-im.ts";
 import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
-import { createEmailQueryToolRunner, listEmailMessages } from "./src/reply/email-query.ts";
+import { createEmailQueryToolRunner, listEmailMessages, type EmailMessageRow } from "./src/reply/email-query.ts";
 import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "./src/reply/wechat-query.ts";
 import { createPersonalTodoToolRunner, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
 import { readRecentMessages, wecomStaleness } from "./src/hands/wecom.ts";
@@ -421,6 +434,61 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 同时进工人的工具表；哪一只建不起来只少那一只。
   // 自动同意档位要能改完马上生效（改 config.json 后最多 20 秒），不用为它重启网关。
   const liveAutoApprove = createLiveAutoApproveMaxTier(configFile, config.approvals.auto_approve_max_tier);
+  // 模型审批员（用户口径 2026-12-16）：一般的执行、写操作由模型判断是否同意，只有不可逆、
+  // 影响大的操作才请用户批准。开关关着（默认）时 handDeps 不带 judgeApproval，行为与原来完全一致。
+  // 同一任务里同样的调用只问模型一次；键含完整参数和脚本内容（避免长命令截断串判、改了脚本还复用旧判定）；
+  // 模型没给出结论的不缓存；回答不合格时重问一次（retries: 1），仍没结论照旧请用户批准（2026-12-16 方案 P2）。
+  const poolJudge = createPoolModelComplete(config, undefined, undefined, {
+    // 审批回答是一个短 JSON（实测约 60 token）；上限给 300，模型啰嗦时早点截住（2026-12-16 性能）。
+    maxTokens: 300,
+    timeoutMs: MODEL_JUDGE_TIMEOUT_MS,
+  });
+  const judgeMemo = new Map<string, ModelJudgeVerdict>();
+  const judgeApproval: ApprovalJudge | undefined = config.approvals.model_judge_enabled
+    ? async (req) => {
+        // 缓存键：任务/工具/动作/完整参数/脚本/内容摘录都进键（2026-12-16 评估：materials 也进键）。
+        const key = modelJudgeMemoKey(req);
+        const cached = judgeMemo.get(key);
+        if (cached !== undefined) return cached;
+        const verdict = await runModelJudge(
+          req,
+          async (prompt, timeoutMs) => {
+            const turn = await poolJudge({
+              messages: [{ role: "user", content: prompt }],
+              tools: [],
+              // 重试与原调用共用 25 秒总预算：每次用剩下的时间（2026-12-16 评估修）。
+              timeoutMs: timeoutMs ?? MODEL_JUDGE_TIMEOUT_MS,
+            });
+            // 模型审批的花费记到这个任务名下：账本里查得到每一次判断用了多少。
+            if (turn.usage !== undefined) {
+              try {
+                recordSpend(db, {
+                  task_id: req.taskId,
+                  model: "approval-judge",
+                  input_tokens: turn.usage.input_tokens,
+                  output_tokens: turn.usage.output_tokens,
+                });
+              } catch {
+                // 记不上不影响审批结论
+              }
+            }
+            return turn.text;
+          },
+          { retries: 1, budgetMs: MODEL_JUDGE_TIMEOUT_MS },
+        );
+        if (verdict !== null) {
+          if (judgeMemo.size >= 2000) judgeMemo.clear();
+          judgeMemo.set(key, verdict);
+        }
+        return verdict;
+      }
+    : undefined;
+  log(
+    "info",
+    judgeApproval === undefined
+      ? "模型审批：关（规则判不清的动作按原口径处理）"
+      : "模型审批：开（一般的执行/写操作由模型判断；不可逆、影响大或模型没结论的才请用户批准）",
+  );
   const handDeps: HandDeps = {
     db,
     config,
@@ -429,6 +497,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     snapshotsRoot,
     logger: log,
     liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses },
+    ...(judgeApproval === undefined ? {} : { judgeApproval }),
   };
   const handTools: HandToolSpec[] = [];
   const addHand = (name: string, make: () => HandToolSpec): void => {
@@ -460,6 +529,14 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     description: EXEC_TOOL_DESCRIPTION,
     parameters: EXEC_TOOL_PARAMETERS,
     run: (req, overrides) => runExecHand(handDeps, req, overrides),
+  }));
+  // FreeHand 风格的 bash 手（2026-12-15）：完整 shell，能写脚本/造工具/跑任意命令。
+  // 仍走同一套七步与闸门（judge 把 bash 当 exec 类判档，危险/凭据/敏感数据照旧拦或出卡）。
+  addHand(BASH_TOOL_NAME, () => ({
+    name: BASH_TOOL_NAME,
+    description: BASH_TOOL_DESCRIPTION,
+    parameters: BASH_TOOL_PARAMETERS,
+    run: (req, overrides) => runBashHand(handDeps, req, overrides),
   }));
   addHand(DESKTOP_TOOL_NAME, () => {
     // 20 秒（MCP 客户端默认）在复杂屏幕上不够：真机账本里 Snapshot/Screenshot 连续超时把任务打死。
@@ -746,7 +823,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   };
   // 记忆提炼（D9）：显式注入；开关关着就不注入（回到今天的行为，不多花一次模型调用）。
   const replyExtract = config.reply.memory_extract_enabled
-    ? async (input: { userText: string; replyText: string; via: string }): Promise<void> => {
+    ? async (input: { userText: string; replyText: string; via: string; messageId?: string }): Promise<void> => {
         await extractFromReply({
           store: getMemoryStore(),
           db,
@@ -759,6 +836,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             return turn.usage === undefined ? { text: turn.text } : { text: turn.text, usage: turn.usage };
           },
           via: input.via,
+          ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
           userText: input.userText,
           replyText: input.replyText,
           cooldownSec: config.reply.memory_extract_cooldown_sec,
@@ -883,6 +961,34 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     "info",
     `已挂桥路由（token ${paths.tokenPath}，keep ${paths.keepPath}，说人话改写 ${say === undefined ? "关" : "开"}）`,
   );
+
+  // ── 8b) 模型池 system 透传自检（只打日志，不阻塞启动）───────────────────
+  // 2026-12-16：alldot 的 system 消息靠 Agent2API 的提示词规则 `client is other → passthrough`
+  // 透传；规则被删 / Agent2API 升级重置 / 全局兜底改成非 custom / 降级期都会悄悄把 system 换掉。
+  // 只在主份做（同一个进程会装多份 dot-core）；没有 local 配置（隔离测试环境）时静默跳过。
+  if (isPrimary) {
+    void checkPoolSystemAtStartup({ timeoutMs: 2_000 })
+      .then((result) => {
+        if (result === null) return;
+        if (result.ok) {
+          log(
+            "info",
+            `模型池 system 透传自检通过（规则 ${result.ruleId ?? "?"}；兜底 ${result.fallbackMode ?? "?"}；降级 ${result.degradeActive ? "开" : "关"}）`,
+          );
+        } else if (!result.reachable) {
+          log(
+            "warn",
+            `模型池 system 透传自检没做成（不影响启动）：${result.problems.join("；")}。alldot 的 system 是否透传未确认；跑 node build/tools/check-pool-system.mjs 看详情`,
+          );
+        } else {
+          log(
+            "warn",
+            `模型池 system 透传自检未通过：${result.problems.join("；")}。alldot 的 system 可能被 Agent2API 替换；跑 node build/tools/check-pool-system.mjs 看详情`,
+          );
+        }
+      })
+      .catch((err: unknown) => log("warn", `模型池 system 透传自检出错（不影响启动）：${(err as Error).message}`));
+  }
 
   // ── 9) 派发：加载时起取活循环，gateway_start / gateway_stop 兜底 ────────
   // 理由同上（延迟加载 → 钩子已经过去了）。start() 幂等，两条路径都跑只会多一行日志。
@@ -1205,6 +1311,105 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           return;
         }
         try {
+          // 2026-12-16：周期巡检的前置确定性采集。先按游标取企微/邮箱增量（≤7KB 摘要），
+          // 没有新增直接返回：不建任务、不调模型、不推送；有新增把摘要附进 intent，
+          // 完整快照另存 state/proactive/，模型只负责据此写总结，不再自己翻原始消息。
+          let collectorSuffix = "";
+          let collectorMeta: { emails: number; wecom: number; snapshotPath: string | null } | null = null;
+          let pendingCursor: { path: string; dir: string; sinceIso: string } | null = null;
+          if (trigger.condition.collector === "work_monitor") {
+            const nowD = new Date();
+            const everyMinRaw = Number(trigger.condition.everyMinutes);
+            const everyMin = Number.isFinite(everyMinRaw) && everyMinRaw >= 10 ? everyMinRaw : 120;
+            const stateDir = join(paths.dotDir, "state");
+            const cursorPath = join(stateDir, `collector-${trigger.id}.json`);
+            let sinceMs = nowD.getTime() - everyMin * 60_000;
+            try {
+              const raw = JSON.parse(readFileSync(cursorPath, "utf8")) as { sinceIso?: unknown };
+              const t = typeof raw.sinceIso === "string" ? Date.parse(raw.sinceIso) : NaN;
+              if (Number.isFinite(t) && t > 0) sinceMs = t;
+            } catch { /* 没有游标就按一个周期回看 */ }
+            // 回看最多 7 天，避免坏游标或长期没跑时一次拉爆。
+            sinceMs = Math.max(sinceMs, nowD.getTime() - 7 * 86_400_000);
+            const notes: string[] = [];
+            let emailOk = false;
+            let emails: EmailMessageRow[] = [];
+            let wecomOk = false;
+            let wecomItems: ReturnType<typeof readRecentMessages> = [];
+            let emailNotConfigured = false;
+            let wecomNotConfigured = false;
+            if (config.wecom.enabled !== false && wecomTodoDbPresent()) {
+              try {
+                wecomItems = readRecentMessages(wecomTodoPaths, {
+                  since: Math.floor(sinceMs / 1000),
+                  limit: 80,
+                  conversations: 10,
+                });
+                wecomOk = true;
+                const lag = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
+                if (lag !== undefined) notes.push(lag);
+              } catch (err) {
+                notes.push(`企业微信读取失败：${err instanceof Error ? err.message : String(err)}`);
+              }
+            } else {
+              wecomNotConfigured = true;
+              notes.push("企业微信没开或解密库不在");
+            }
+            const emailRes = await listEmailMessages({
+              since: new Date(sinceMs).toISOString().slice(0, 10),
+              limit: 50,
+            });
+            if (emailRes.ok === true) {
+              emailOk = true;
+              emails = emailRes.items;
+            } else {
+              if (emailRes.status === "not_configured") emailNotConfigured = true;
+              notes.push(`邮箱没查成：${emailRes.detail ?? emailRes.status}`);
+            }
+            if (emailOk || wecomOk) {
+              const allSettled = (emailOk || emailNotConfigured) && (wecomOk || wecomNotConfigured);
+              const built = buildWorkDigest({
+                sinceMs,
+                nowMs: nowD.getTime(),
+                emails,
+                wecom: wecomItems,
+                notes,
+              });
+              if (!built.hasNew && allSettled) {
+                try {
+                  mkdirSync(stateDir, { recursive: true });
+                  writeFileSync(cursorPath, JSON.stringify({ sinceIso: nowD.toISOString() }), "utf8");
+                } catch (err) {
+                  log("warn", `写采集游标失败（不影响本轮跳过）：${err instanceof Error ? err.message : String(err)}`);
+                }
+                log("info", `主动监控触发器 ${trigger.name} 预采集没有新增（邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}），不建任务`);
+                return;
+              }
+              if (built.hasNew) {
+                let snapshotPath: string | null = null;
+                try {
+                  const snapDir = join(stateDir, "proactive");
+                  mkdirSync(snapDir, { recursive: true });
+                  snapshotPath = join(snapDir, `collect-${trigger.id}-${nowD.getTime()}.json`);
+                  writeFileSync(snapshotPath, built.snapshot, "utf8");
+                } catch (err) {
+                  log("warn", `写采集快照失败（摘要仍会传给任务）：${err instanceof Error ? err.message : String(err)}`);
+                }
+                collectorSuffix =
+                  `\n\n【本次预采集摘要】\n${built.digest}` +
+                  (snapshotPath === null ? "" : `\n（完整数据在 ${snapshotPath}）`) +
+                  "\n（这是程序按游标取的增量摘要：直接据此总结，不要重新翻旧聊天或邮件。）";
+                collectorMeta = { emails: built.counts.emails, wecom: built.counts.wecom, snapshotPath };
+                // 有来源失败时不推进游标，宁可下轮重复摘要也不漏掉失败来源的增量。
+                if (allSettled) pendingCursor = { path: cursorPath, dir: stateDir, sinceIso: nowD.toISOString() };
+                log("info", `主动监控触发器 ${trigger.name} 预采集新增：邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}，摘要 ${built.digest.length} 字${allSettled ? "" : "（有来源没查成，游标不推进）"}`);
+              } else {
+                log("warn", `主动监控触发器 ${trigger.name} 预采集没有新增但有来源没查成，不推进游标，回落普通任务`);
+              }
+            } else {
+              log("warn", `主动监控触发器 ${trigger.name} 预采集两个来源都不可用，回落普通任务`);
+            }
+          }
           // 主动任务必须自带工作区：default_workspace 的兜底只对 explore 子任务生效
           // （local-worker.ts 的 agentType === "explore"），普通任务不带就报
           // workspace_missing。触发器自己写了 workspace 就用它的（要读别的目录时），
@@ -1215,25 +1420,52 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             typeof triggerWorkspace === "string" && triggerWorkspace.trim() !== ""
               ? triggerWorkspace
               : config.dispatch.default_workspace;
-          // 主动任务没人盯着，给个默认预算上限：模板写得含糊时模型会一直换做法，
-          // 不给上限第一版模板真机烧到 15 万 token 才被人叫停。正常一次 3～4 个
-          // 里程碑约 3～4 万 token，留一倍余量取 8 万。
-          const declaredBudget = Number(trigger.condition.budgetTokens);
-          const budgetTokens = Number.isFinite(declaredBudget) && declaredBudget > 0
-            ? Math.floor(declaredBudget)
-            : 80_000;
+          // 用户 2026-12-16 口径：主动任务不设 token 预算上限（「设置预算任务完不成了，影响体验」）。
+          // 触发器和旧配置里的 budgetTokens 不再转成任务预算，避免任务跑到一半被预算停掉。
           const row = createTask(db, {
-            intent: trigger.taskTemplate,
-            budget_tokens: budgetTokens,
+            intent: trigger.taskTemplate + collectorSuffix,
+            budget_tokens: null,
             declared: {
               proactive: true,
               trigger_id: trigger.id,
               trigger_type: trigger.type,
               ...(typeof workspace === "string" && workspace.trim() !== "" ? { workspace } : {}),
+              // 2026-12-16 优化：触发器可声明这个任务只允许用哪几只工具、要不要附加模型调用
+              // （只读巡检写 allowedTools:["wecom","email","files"]、auxCalls:false）。
+              ...(Array.isArray(trigger.condition.allowedTools) && trigger.condition.allowedTools.length > 0
+                ? {
+                    allowed_tools: trigger.condition.allowedTools
+                      .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+                      .map((x) => x.trim()),
+                  }
+                : {}),
+              ...(trigger.condition.auxCalls === false ? { aux_calls: false } : {}),
             },
             source: "proactive",
             source_ref: { via: "proactive", trigger: trigger.name },
           });
+          if (pendingCursor !== null) {
+            try {
+              mkdirSync(pendingCursor.dir, { recursive: true });
+              writeFileSync(pendingCursor.path, JSON.stringify({ sinceIso: pendingCursor.sinceIso }), "utf8");
+            } catch (err) {
+              log("warn", `写采集游标失败（下轮可能重复摘要）：${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+          if (collectorMeta !== null) {
+            try {
+              appendEvent(db, {
+                type: "proactive_collected",
+                task_id: row.id,
+                payload: {
+                  trigger: trigger.name,
+                  emails: collectorMeta.emails,
+                  wecom: collectorMeta.wecom,
+                  snapshot_path: collectorMeta.snapshotPath,
+                },
+              });
+            } catch { /* 事件写不进不影响任务 */ }
+          }
           log("info", `主动监控触发器 ${trigger.name} 建了任务 ${row.id}`);
         } catch (err) {
           // 建任务失败必须抛：监控要在事件落盘且任务建出后才推进 UID/网页基线。

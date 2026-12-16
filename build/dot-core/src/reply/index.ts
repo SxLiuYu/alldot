@@ -67,6 +67,8 @@ export interface ReplyInput {
   context?: string;
   maxChars: number;
   via: string;
+  /** 来源消息编号（可选；2026-12-16 评估：透传给记忆提炼做出处）。 */
+  messageId?: string;
 }
 
 export type ReplyErrorCode =
@@ -224,8 +226,8 @@ export function buildReplySystemPrompt(
   // 否则提示词里会出现两句「你是」）。persona 缺省时这一行与改造前逐字一致。
   const identityLine =
     persona === undefined || persona === null
-      ? "你是 Dot，用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。"
-      : `你是 ${persona.name}（${persona.avatar}），用户的全能助理，直接回答用户这一句，就像在飞书里跟熟人说话。`;
+      ? "你是 Dot，在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。"
+      : `你是 ${persona.name}（${persona.avatar}），在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。`;
   // persona 的其余各行拼在规矩 1–6 之前；末尾固定一句「规矩优先」，风格要求不能改掉规矩。
   const personaLines =
     persona === undefined || persona === null
@@ -233,7 +235,7 @@ export function buildReplySystemPrompt(
       : [...persona.rest, "下面这些规矩优先于上面的风格要求，冲突时按规矩来。"];
   // 规则 6 分两套文案（D12）：挂了待办工具就只认它给的三态结论；没挂就照旧如实说没接来源。
   const rule6 = mountedToolNames.includes("query_personal_todo")
-    ? "6) 个人待办只认 query_personal_todo 给的结论。用户问待办时必须调它，并照它给的口径和措辞转述，不要自己推断『本来没有』或『全部完成』，不要把日程、聊天记录、邮件正文或 alldot 自己的执行任务当待办。工具说某些来源没查成，就点名说哪些没查成。"
+    ? "6) 个人待办只认 query_personal_todo 给的结论。用户问待办时必须调它，并照它给的口径和措辞转述，不要自己推断『本来没有』或『全部完成』，不要把日程、聊天记录、邮件正文或 alldot 自己的执行任务当待办。工具说某些来源没查成，就点名说哪些没查成。回复里不要出现判定依据、出处编号、哈希或工具名。"
     : "6) 日程、聊天记录、邮件和 alldot 自己的执行任务都不是用户个人待办。当前没有接入可靠的个人待办来源；用户问待办时，不能根据日历为空、没查到消息或内部任务状态推断『本来没有』或『全部完成』。直接说『我目前没接你的个人待办来源，没法确认今天是没有、都完成了，还是还有剩余』；查到的日程可以另外说明，但不能把它当待办。";
   return [
     identityLine,
@@ -246,6 +248,7 @@ export function buildReplySystemPrompt(
     "3) 用人话短答，一两句能说清就别长篇。",
     rule4,
     "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
+    "5.1) 用户先表达情绪（累、焦虑、烦）再问数据：先用半句接住情绪，再查再答；纯情绪不查数据。",
     missingLine,
     rule6,
   ].join("\n");
@@ -253,6 +256,43 @@ export function buildReplySystemPrompt(
 
 /** 全部工具挂上时的提示词（测试与没注入 toolRunner 时共用这份文字）。 */
 export const REPLY_SYSTEM_PROMPT = buildReplySystemPrompt(REPLY_QUERY_TOOLS.map((t) => t.name));
+
+/**
+ * 纯情绪/闲聊识别（2026-12-16）：这类句子不查数据、不调工具，直接用一两句回应。
+ * 只要带数据/办事线索就返回 false，仍然把工具交给模型判断，避免把查询误当闲聊。
+ */
+export const REPLY_DATA_HINT_RE =
+  /(日程|日历|会议|安排|待办|todo|要做|没做|完成|邮件|邮箱|微信|企微|企业微信|飞书|消息|群|记录|查|看看|列|汇总|总结|报告|几点|什么时候|有没有|哪些|发我|帮我|提醒|通知|文件|工资|报销|审批)/i;
+export const REPLY_SMALLTALK_RE =
+  /(累(?!计|积)|焦虑|(?<!麻)烦|难受|开心|高兴|难过|郁闷|压力|崩溃|困(?!难|境)|无聊|辛苦|好忙|工作好多|心情|感觉|睡不着|不想上班|想哭|生气|委屈|孤独|迷茫|撑不住|你好|在吗|早上好|早安|晚安|谢谢|你是谁|你叫什么|聊聊|陪我|笑话)/;
+
+export function isSmallTalkNoTools(intent: string): boolean {
+  const t = intent.trim();
+  if (t === "") return false;
+  if (REPLY_DATA_HINT_RE.test(t)) return false;
+  return REPLY_SMALLTALK_RE.test(t);
+}
+
+/** 出口兜底清洗：去掉工具/内部判定留下的字段、出处编号与哈希，不让它们出现在用户可见回复里。 */
+export function sanitizeReplyForUser(raw: string): string {
+  let s = raw;
+  // 整段「（判定：…；出处 …）」或「（…；出处 wecom:…）」
+  s = s.replace(/[（(]判定：(?:[^（）()\n]|[（(][^（）()\n]*[）)])*[）)]/g, "");
+  s = s.replace(/[（(][^（）()\n]*(?:(?:[（(][^（）()\n]*[）)])[^（）()\n]*)*[；;]\s*出处\s+(?:[^（）()\n]|[（(][^（）()\n]*[）)])*[）)]/g, "");
+  // 没包在括号里的残留
+  s = s.replace(/判定：指向我[^；。\n]*[；;]?\s*/g, "");
+  s = s.replace(/出处\s+(?:wecom|email|wechat|feishu|schedule|todo):[^\s，。；、）)]+/gi, "");
+  s = s.replace(/\b(?:wecom|email|wechat|feishu):[A-Za-z0-9_#/.\-]+/gi, "");
+  // 任务号、步骤号、内部工具名也不进用户可见文本
+  s = s.replace(/\btask_[0-9a-f]{6,}\b/gi, "");
+  s = s.replace(/\b(?:query_[a-z_]+|dot_recall|skillbook)\b/g, "");
+  s = s.replace(/步骤\s*\d+/g, "");
+  s = s.replace(/\btoken\b/gi, "用量");
+  // 清理标签残留与多余空行
+  s = s.replace(/[（(]\s*[）)]/g, "");
+  s = s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return s;
+}
 
 function buildMessages(intent: string, context: string | undefined, systemPrompt: string): WorkerMessage[] {
   const user =
@@ -347,7 +387,7 @@ export function truncateReplyText(
 }
 
 function cleanReply(raw: string, maxChars: number): { text: string; truncated: boolean } {
-  const text = raw.trim();
+  const text = sanitizeReplyForUser(raw);
   if (text.length === 0) return { text: "", truncated: false };
   return truncateReplyText(text, maxChars);
 }
@@ -529,7 +569,7 @@ export interface ReplyServiceDeps {
    * 直答成功后异步提炼记忆（D9）。显式注入：不传就不提炼（既有测试不会多出模型调用）。
    * 类型是 `void | Promise<void>`（N6）：实现方可以同步返回，调用方先 Promise.resolve 再 .catch。
    */
-  extract?: (input: { userText: string; replyText: string; via: string }) => void | Promise<void>;
+  extract?: (input: { userText: string; replyText: string; via: string; messageId?: string }) => void | Promise<void>;
   now?: () => Date;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -627,8 +667,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       return left >= min ? left : null;
     };
     const messages = buildMessages(input.intent, context, systemPrompt);
+    const noTools = isSmallTalkNoTools(input.intent);
+    if (noTools && messages[0] !== undefined) {
+      messages[0].content = `${String(messages[0].content)}
+这句话是情绪或闲聊：不要查数据、不要调工具，直接用一两句自然回应。`;
+    }
     const runner = deps.toolRunner;
-    const tools = runner?.tools ?? [];
+    const tools = noTools ? [] : (runner?.tools ?? []);
     const maxToolRounds = deps.maxToolRounds ?? REPLY_MAX_TOOL_ROUNDS;
     const usage = { input_tokens: 0, output_tokens: 0 };
     let usageMissing = false;
@@ -903,6 +948,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       }
     }
 
+    // 出口兜底：护栏替换/模型转述后再清理一次内部字段与出处编号。
+    replyText = sanitizeReplyForUser(replyText);
+
     // 只写 spend_ledger + events；task_id 恒为 NULL（recordSpend 对 null 不碰 tasks）。
     // 账本写入各自 try/catch：DB 异常不能打破「永不抛」契约（桥回 500）。
     // 模型本身的失败语义在上面已经折成 ReplyOutcome，这里只兜账本。
@@ -948,7 +996,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
     if (deps.extract !== undefined) {
       try {
         void Promise.resolve(
-          deps.extract({ userText: input.intent, replyText, via: input.via }),
+          deps.extract({
+            userText: input.intent,
+            replyText,
+            via: input.via,
+            ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
+          }),
         ).catch((err: unknown) => {
           log("warn", `直答记忆提炼失败（不影响直答）：${err instanceof Error ? err.message : String(err)}`);
         });

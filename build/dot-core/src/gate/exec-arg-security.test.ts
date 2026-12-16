@@ -154,12 +154,13 @@ test("judgeTier 工作区口径：工作区外 payload 判超范围，未知范�
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// 5. 账本口径：exec 手第 2 档写 unavailable_exec，并在日志里承认没拍快照
+// 5. 账本口径：exec 手第 2 档记 snapshot=workspace，动手前给工作区拍整目录快照（2026-12-16）
 // ────────────────────────────────────────────────────────────────────────────
 
-test("exec 手第 2 档：步骤 args 的 snapshot=unavailable_exec，且 warn 记录快照目标为 null", async () => {
+test("exec 手第 2 档：步骤 args 的 snapshot=workspace，动手前拍到工作区快照", async () => {
   const t = makeTempDb();
   const workspace = mkdtempSync(join(tmpdir(), "dot-exec-arg-ws-"));
+  const snapsRoot = mkdtempSync(join(tmpdir(), "dot-exec-arg-snaps-"));
   try {
     migrate(t.db);
     const taskId = createTask(t.db, { intent: "跑一下构建" });
@@ -168,11 +169,11 @@ test("exec 手第 2 档：步骤 args 的 snapshot=unavailable_exec，且 warn �
       .run(JSON.stringify({ workspace }), taskId);
     writeFileSync(join(workspace, "build.js"), "// 无副作用\n", "utf8");
 
-    const warnings: string[] = [];
+    const infos: string[] = [];
     const deps = {
       db: t.db,
       config: defaultConfig(),
-      snapshotsRoot: join(workspace, ".snap"),
+      snapshotsRoot: snapsRoot,
       judge: () => ({
         tier: 2 as const,
         reason: "测试注入：工作区内写",
@@ -182,13 +183,14 @@ test("exec 手第 2 档：步骤 args 的 snapshot=unavailable_exec，且 warn �
         judgeNeeded: false,
       }),
       logger: (level: "info" | "warn" | "error", message: string) => {
-        if (level === "warn") warnings.push(message);
+        if (level === "info") infos.push(message);
       },
     };
 
     const out = await runExecHand(deps, { taskId, action: "run", params: { cmd: "node build.js" } });
     assert.equal(out.ok, true, out.text);
     assert.equal(out.tier, 2, `注入 judge 应判第 2 档：${out.tier}/${out.rule}`);
+    assert.ok(out.snapshotRef !== null && out.snapshotRef !== undefined, "命令动手前要拍到工作区快照");
 
     const steps = listSteps(t.db, taskId);
     assert.equal(steps.length, 1);
@@ -197,17 +199,14 @@ test("exec 手第 2 档：步骤 args 的 snapshot=unavailable_exec，且 warn �
     const artifact = getArtifact(t.db, argsRef!);
     assert.equal(artifact.found, true, "args artifact 应存在");
     const parsed = JSON.parse(String(artifact.content)) as { snapshot?: string };
-    assert.equal(
-      parsed.snapshot,
-      "unavailable_exec",
-      `args artifact snapshot=${parsed.snapshot}（应 unavailable_exec，不是 planned）`,
-    );
+    assert.equal(parsed.snapshot, "workspace", `args artifact snapshot=${parsed.snapshot}（应 workspace）`);
     assert.ok(
-      warnings.some((m) => m.includes("快照目标为 null")),
-      `warn 应记录快照目标为 null，实际 warnings=${JSON.stringify(warnings)}`,
+      infos.some((m) => m.includes("命令前已给工作区拍快照")),
+      `info 日志应记一条已拍快照，实际 infos=${JSON.stringify(infos)}`,
     );
   } finally {
     t.cleanup();
     rmSync(workspace, { recursive: true, force: true });
+    rmSync(snapsRoot, { recursive: true, force: true });
   }
 });

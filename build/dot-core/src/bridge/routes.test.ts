@@ -79,6 +79,8 @@ async function startHarness(
     deployFn?: BridgeRouteDeps["deployFn"];
     /** 固定时钟：成本汇总按窗口过滤，测试要把 now 钉住。 */
     now?: () => Date;
+    /** /triggers 读写的 triggers.json；不给就用 ~/.allbot/dot/triggers.json（测试别碰它）。 */
+    triggersPath?: string;
   } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-bridge-routes-"));
@@ -122,6 +124,7 @@ async function startHarness(
     ...(opts.replyFactory === undefined ? {} : { reply: opts.replyFactory(db) }),
     ...(opts.deployFn === undefined ? {} : { deployFn: opts.deployFn }),
     ...(opts.now === undefined ? {} : { now: opts.now }),
+    ...(opts.triggersPath === undefined ? {} : { triggersPath: opts.triggersPath }),
   };
   const handler = createBridgeRouteHandler(deps);
   const server: Server = createServer((req, res) => {
@@ -1592,6 +1595,118 @@ test("POST /tasks/<id>/cancel：父任务取消级联停子任务并撤销未决
     assert.equal(getTask(h.db, child.id)?.state, "cancelled");
     assert.equal(getTask(h.db, child.id)?.state_reason, "feishu_cancelled");
     assert.equal(getApproval(h.db, approval.id)?.status, "revoked");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+
+// ── 2026-12-16：触发器 CRUD（飞书私聊控制入口） ──────────────────────────────
+
+test("POST/DELETE /triggers：新建、改间隔、写前备份、删掉，并留事件", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-triggers-route-"));
+  const triggersPath = join(dir, "triggers.json");
+  writeFileSync(
+    triggersPath,
+    JSON.stringify([
+      {
+        id: "trg_health",
+        name: "每日体检",
+        type: "schedule",
+        enabled: true,
+        condition: { everyMinutes: 1440, workspace: "C:/data", allowedTools: ["files"] },
+        taskTemplate: "体检一下",
+        cooldownSec: 3600,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    ]),
+    "utf8",
+  );
+  const h = await startHarness({ triggersPath });
+  try {
+    const list = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/triggers`);
+    assert.equal(list.status, 200);
+    assert.equal(list.json.triggers[0].name, "每日体检");
+
+    const upd = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/triggers`, {
+      key: "每日体检",
+      every_minutes: 60,
+      allowed_tools: ["wecom", "email", "files"],
+    });
+    assert.equal(upd.status, 200);
+    assert.equal(upd.json.trigger.every_minutes, 60);
+    assert.deepEqual(upd.json.trigger.allowed_tools, ["wecom", "email", "files"]);
+    assert.ok(existsSync(`${triggersPath}.bak`), "写前要备份");
+    const ev = h.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'trigger_changed'").get() as { n: number };
+    assert.ok(ev.n >= 1, "改触发器要留事件");
+
+    const created = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/triggers`, {
+      name: "巡检",
+      every_minutes: 120,
+      task_template: "汇总新增消息",
+      workspace: "C:/work",
+      allowed_tools: ["wecom", "email", "files"],
+      aux_calls: false,
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.trigger.name, "巡检");
+    assert.equal(created.json.trigger.aux_calls, false);
+
+    const tooShort = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/triggers`, {
+      name: "太短",
+      every_minutes: 5,
+      task_template: "x",
+    });
+    assert.equal(tooShort.status, 201, "低于 10 分钟按 10 分钟钳住");
+    assert.equal(tooShort.json.trigger.every_minutes, 10);
+
+    const del = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/triggers/${encodeURIComponent("巡检")}`);
+    assert.equal(del.status, 200);
+    assert.equal(del.json.deleted.name, "巡检");
+    const after = JSON.parse(readFileSync(triggersPath, "utf8")) as Array<{ name: string }>;
+    assert.ok(!after.some((t) => t.name === "巡检"));
+    assert.ok(after.some((t) => t.name === "每日体检"));
+    const evDel = h.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'trigger_deleted'").get() as { n: number };
+    assert.ok(evDel.n >= 1);
+
+    const miss = await call(h, "DELETE", `${BRIDGE_ROUTE_BASE}/triggers/${encodeURIComponent("没这个")}`);
+    assert.equal(miss.status, 404);
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /cost/summary 带 by_trigger：按触发器汇总 token、任务数、失败数", async () => {
+  const h = await startHarness({ now: () => COST_NOW });
+  try {
+    parkSeedTask(h);
+    const add = (trigger: string, state: string, tokens: number, updated: string): void => {
+      const t = createTask(h.db, {
+        intent: "主动任务",
+        declared: {},
+        source: "proactive",
+        source_ref: { via: "proactive", trigger },
+        state: "done",
+      });
+      h.db.prepare("UPDATE tasks SET state = ?, updated_at = ?, created_at = ? WHERE id = ?").run(state, updated, updated, t.id);
+      h.db.prepare(
+        "INSERT INTO spend_ledger (id, task_id, input_tokens, output_tokens, created_at) VALUES (?, ?, ?, 0, ?)",
+      ).run(`spend_${t.id}`, t.id, tokens, updated);
+    };
+    add("企微+邮箱工作监控", "done", 800, "2026-12-09T10:00:00Z");
+    add("企微+邮箱工作监控", "failed", 200, "2026-12-09T11:00:00Z");
+    add("AI 动态晨报", "done", 500, "2026-12-08T10:00:00Z");
+
+    const res = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/cost/summary?days=7`);
+    assert.equal(res.status, 200);
+    const by = res.json.by_trigger as Array<{ trigger: string; tokens: number; tasks: number; failed: number }>;
+    const monitor = by.find((x) => x.trigger === "企微+邮箱工作监控");
+    assert.ok(monitor !== undefined);
+    assert.equal(monitor.tokens, 1000);
+    assert.equal(monitor.tasks, 2);
+    assert.equal(monitor.failed, 1);
+    assert.equal(by.find((x) => x.trigger === "AI 动态晨报")?.tokens, 500);
   } finally {
     await h.cleanup();
   }

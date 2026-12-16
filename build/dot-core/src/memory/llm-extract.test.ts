@@ -40,17 +40,20 @@ test("提炼提示词：带已有记忆清单、任务上下文与 NOTHING_TO_SA
   assert.match(prompt, /用户偏好深色主题/);
   assert.match(prompt, /NOTHING_TO_SAVE/);
   assert.match(prompt, /以后报告都用中文写/);
+  assert.match(prompt, /quote.*用户原话/s, "提示词要模型给每条候选带原话 quote");
 });
 
 test("候选解析：fenced/plain 都认、非法条目丢弃、字段收敛", () => {
-  const fenced = "```json\n[{\"kind\":\"user\",\"content\":\"偏好中文\",\"scope\":[\"中文\"],\"confidence\":1.5},{\"kind\":\"bad\",\"content\":\"x\"},{\"kind\":\"task\",\"content\":\"\"}]\n```";
+  const fenced = "```json\n[{\"kind\":\"user\",\"content\":\"偏好中文\",\"scope\":[\"中文\"],\"confidence\":1.5,\"quote\":\"偏好中文\"},{\"kind\":\"bad\",\"content\":\"x\"},{\"kind\":\"task\",\"content\":\"\"}]\n```";
   const parsed = parseMemoryCandidates(fenced);
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0]?.confidence, 1);
   assert.deepEqual(parsed[0]?.scope, ["中文"]);
+  assert.equal(parsed[0]?.quote, "偏好中文");
 
   const plain = '[{"kind":"context","content":"机器是 Windows"}]';
   assert.equal(parseMemoryCandidates(plain).length, 1);
+  assert.equal(parseMemoryCandidates(plain)[0]?.quote, "", "没给 quote 就空字符串，由直答入口决定丢不丢");
 
   assert.deepEqual(parseMemoryCandidates("NOTHING_TO_SAVE"), []);
   assert.deepEqual(parseMemoryCandidates("模型胡说八道，没有 JSON"), []);
@@ -108,8 +111,8 @@ test("整理：只合并完全重复、scope 并集、置信度取高、时间�
 
 test("整理：较晚条目置信度更高时，content/confidence/source 取高者，id/created_at 取最早者", () => {
   const entries = [
-    { id: "early", kind: "user" as const, content: "偏好中文", scope: ["旧"], confidence: 0.4, source: "s-early", created_at: "2026-01-01" },
-    { id: "late", kind: "user" as const, content: "偏好  中文 ", scope: ["新"], confidence: 0.95, source: "s-late", created_at: "2026-06-01" },
+    { id: "early", kind: "user" as const, content: "偏好中文", scope: ["旧"], confidence: 0.4, source: "s-early", created_at: "2026-01-01", quote: "旧原话" },
+    { id: "late", kind: "user" as const, content: "偏好  中文 ", scope: ["新"], confidence: 0.95, source: "s-late", created_at: "2026-06-01", quote: "新原话" },
   ];
   const result = consolidateMemories(entries);
   assert.equal(result.merged, 1);
@@ -120,6 +123,7 @@ test("整理：较晚条目置信度更高时，content/confidence/source 取高
   assert.equal(merged.content, "偏好  中文 ", "content 取置信度高者的原文（含其空白差异）");
   assert.equal(merged.confidence, 0.95);
   assert.equal(merged.source, "s-late", "source 跟着高置信度内容走");
+  assert.equal(merged.quote, "新原话", "quote 出处跟着高置信度内容走");
   assert.deepEqual(merged.scope.sort(), ["新", "旧"]);
 });
 

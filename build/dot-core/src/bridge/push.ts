@@ -30,7 +30,34 @@ const PUSH_MESSAGE_CHARS = 1500;
 
 function brief(text: string, max = BRIEF): string {
   const one = text.replace(/\s+/g, " ").trim();
-  return one.length > max ? `${one.slice(0, max)}…` : one;
+  return one.length <= max ? one : `${one.slice(0, max)}…`;
+}
+
+/**
+ * 跑偏裁判的结论写进 drift_verdict 事件：理由字段是 why（不是 reason），兼容读 reason。
+ * 取该任务最近一条（queryEvents 是 seq 升序，取 seq 最大的）；只有它判 off_track 才给
+ * 复核提示，on_track / unclear / 没事件都返回 null，推送正文一个字不改。
+ */
+function latestDriftReviewLine(db: ReturnType<typeof openLedger>, taskId: string): string | null {
+  try {
+    let latest: { seq: number; verdict: string; why: string } | null = null;
+    for (const row of queryEvents(db, { type: "drift_verdict", taskId, limit: 200 })) {
+      try {
+        const payload = JSON.parse(row.payload_json) as { verdict?: unknown; why?: unknown; reason?: unknown };
+        const verdict = typeof payload.verdict === "string" ? payload.verdict : "";
+        const rawWhy = typeof payload.why === "string" ? payload.why : payload.reason;
+        const why = typeof rawWhy === "string" ? rawWhy : "";
+        if (latest === null || row.seq > latest.seq) latest = { seq: row.seq, verdict, why };
+      } catch {
+        /* 单条解析不了就跳过，不能让整条推送丢掉 */
+      }
+    }
+    if (latest === null || latest.verdict !== "off_track") return null;
+    return `⚠ 需要复核：这轮跑偏裁判认为是 off_track——${brief(latest.why, 120) || "（没写理由）"}`;
+  } catch {
+    /* 读事件失败就只推原正文，不连累整条推送 */
+  }
+  return null;
 }
 
 /** 8 位任务短号：和状态清单、飞书回执用同一截法。child 前缀也取真任务号那一段。 */
@@ -597,9 +624,12 @@ export function pickPushEvents(
       if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
       // 工具输出围栏不当正文；清理后保留完整结果，单条装不下就分段。
       const body = toPushBody(resultText);
+      // 跑偏裁判说跑偏时，done 的结果正文前面加一行复核提示；别的终态、别的结论不动。
+      const driftReview = done ? latestDriftReviewLine(db, t.id) : null;
+      const withReview = (text: string): string => (driftReview === null ? text : `${driftReview}\n${text}`);
       // 完成且有正文：正文本身就是结论，直接推正文；正文为空才退回标题式。
       if (done && body !== "") {
-        out.push(...resultEvents(t.id, body));
+        out.push(...resultEvents(t.id, withReview(body)));
         continue;
       }
       // 零步骤 done：工人没调工具、直接回的那句话就是答复，上面已经按正文推出去了；
@@ -619,7 +649,7 @@ export function pickPushEvents(
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
       const tail = failureReason(t.intent, t.state_reason, body);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
-      out.push(...resultEvents(t.id, text));
+      out.push(...resultEvents(t.id, withReview(text)));
     }
     // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
     // 被截掉的记一行日志，不静默丢。L5：已经推过的子结果不占名额（按 seen 游标跳过），

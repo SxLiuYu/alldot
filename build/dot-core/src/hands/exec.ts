@@ -410,7 +410,7 @@ const MAX_TIMEOUT_MS = 300_000;
 // 24K 字符约 6K tokens，相对 131072 的上下文窗口是安全余量。
 const MAX_OUTPUT_CHARS = 24_000;
 
-interface ExecContext {
+export interface ExecContext {
   /** 工作区绝对路径。 */
   root: string;
   /** 实际 cwd（绝对）。 */
@@ -717,7 +717,7 @@ function normalizeAction(action: unknown): string | null {
   return null;
 }
 
-function contextOf(deps: HandDeps, task: TaskRow, req: HandRequest): ExecContext {
+export function execContextOf(deps: HandDeps, task: TaskRow, req: HandRequest): ExecContext {
   const root = declaredWorkspaceOf(task);
   if (root === null) {
     throw new PracticeError("workspace_missing", "任务没声明工作区（declared.workspace）：命令不知道该在哪儿跑");
@@ -760,7 +760,7 @@ const execSpec: HandSpec<ExecContext> = {
       params["__pipe"] = { ...pipe.pipe, original: originalCmd };
     }
     try {
-      const ctx = contextOf(_deps, task, req);
+      const ctx = execContextOf(_deps, task, req);
       // 通配符展开：`rg -n "daily" backend/*.py` 这类写法在无 shell 环境里是死路。
       // 只读程序 + 引号外 token 才展开，展开结果仍是工作区内相对路径。
       const globbed = expandGlobsInCommand(commandOf(req), ctx.cwd);
@@ -841,10 +841,9 @@ const execSpec: HandSpec<ExecContext> = {
   },
 
   stepArgs(action, req, ctx, extra) {
-    // 账本说真话：exec 的第 2 档（verdict.handling="snapshot"）承诺先快照再放行，
-    // 但 snapshotTarget() 固定返回 null（改动面事前不可知），实际不拍快照。
-    // 与 builtin.ts 的内置 exec 口径对齐，把 snapshot 写成 unavailable_exec，
-    // 而不是共享默认分支的 "planned"（那只在真快照时才成立）。
+    // 账本说真话：exec 改动面事前不可知，逐文件快照拍不了（snapshotTarget() 返回 null）；
+    // 2026-12-16 起第 2 档改为在手壳里给整个任务工作区拍整目录快照（见 hand.ts），
+    // 所以 snapshot 记 workspace（工作区快照），不再是 unavailable_exec。
     const cmd = commandOf(req);
     return {
       action,
@@ -852,7 +851,7 @@ const execSpec: HandSpec<ExecContext> = {
       approval_id: extra.approvalId,
       cmd,
       cwd: ctx.cwdRel,
-      snapshot: extra.verdict.handling === "snapshot" ? "unavailable_exec" : "not_required",
+      snapshot: extra.verdict.handling === "snapshot" ? "workspace" : "not_required",
     };
   },
 

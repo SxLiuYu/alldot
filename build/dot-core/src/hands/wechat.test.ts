@@ -14,7 +14,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { getTask, listApprovals, listSteps, migrate } from "../ledger/index.ts";
+import { getArtifact, getTask, listApprovals, listSteps, migrate } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import type { HandDeps } from "./hand.ts";
 import type { McpHttpResponse, McpTransport } from "../mcp/client.ts";
@@ -217,6 +217,7 @@ test("端到端：只读动作走完七步壳，落一步 succeeded，正文回�
     const out = await hand.run({ taskId, action: "list", params: { limit: 5 } });
     assert.equal(out.ok, true, `${out.code}：${out.text}`);
     assert.match(out.text, /12 个会话/);
+    assert.doesNotMatch(out.text, /数据时间：/, "list 走界面实时读，不是 wxdb 缓存，不标 stale");
 
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.name, "wx_sessions");
@@ -285,6 +286,80 @@ test("端到端：chats 调 wx_chats（不传参数），落 succeeded，不走�
     assert.equal(steps.length, 1);
     assert.equal(steps[0]?.status, "succeeded");
     assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("wxdb 缓存读结果带数据时间：chats 新鲜时 stale=false", async () => {
+  const f = makeFixture();
+  const last = Math.floor(Date.now() / 1000) - 60;
+  const text = JSON.stringify({
+    count: 1,
+    chats: [{ name: "文件传输助手", wxid: "filehelper", count: 3, last_ts: last }],
+  });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看看微信会话的数据时间" });
+    const { transport } = fakeTransport({ text });
+    const hand = createWechatHand(f.deps, { transport });
+
+    const out = await hand.run({ taskId, action: "chats", params: {} });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /文件传输助手/);
+    assert.match(out.text, /数据时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}（本地缓存）$/);
+    assert.doesNotMatch(out.text, /可能不是最新/);
+
+    const art = getArtifact(f.deps.db, out.resultRef ?? "");
+    const data = (JSON.parse(String(art.found ? art.content ?? "" : "")) as { data?: Record<string, unknown> }).data ?? {};
+    assert.equal(data["data_as_of"], new Date(last * 1000).toISOString());
+    assert.equal(data["stale"], false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("wxdb 缓存读结果带数据时间：history 拿到的是旧消息就标 stale=true", async () => {
+  const f = makeFixture();
+  const ts = Math.floor(Date.now() / 1000) - 20 * 60;
+  const text = JSON.stringify({
+    name: "文件传输助手", count: 1, since: "", until: "",
+    messages: [{ ts, time: "旧时间", sender: "wxid_x", sender_name: "张三", text: "上周的消息", is_me: false }],
+  });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读一条旧微信历史" });
+    const { transport } = fakeTransport({ text });
+    const hand = createWechatHand(f.deps, { transport });
+
+    const out = await hand.run({ taskId, action: "history", params: { name: "文件传输助手", limit: 10 } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /上周的消息/);
+    assert.match(out.text, /数据时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}（本地缓存），可能不是最新$/);
+
+    const art = getArtifact(f.deps.db, out.resultRef ?? "");
+    const data = (JSON.parse(String(art.found ? art.content ?? "" : "")) as { data?: Record<string, unknown> }).data ?? {};
+    assert.equal(data["data_as_of"], new Date(ts * 1000).toISOString());
+    assert.equal(data["stale"], true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("wxdb 缓存读结果拿不到时间：data_as_of=null、stale=true，不编时间", async () => {
+  const f = makeFixture();
+  const text = JSON.stringify({ name: "文件传输助手", count: 0, since: "", until: "", messages: [] });
+  try {
+    const taskId = createTask(f.deps.db, { intent: "读空历史" });
+    const { transport } = fakeTransport({ text });
+    const hand = createWechatHand(f.deps, { transport });
+
+    const out = await hand.run({ taskId, action: "history", params: { name: "文件传输助手" } });
+    assert.equal(out.ok, true, `${out.code}：${out.text}`);
+    assert.match(out.text, /数据时间：拿不到（本地缓存），可能不是最新$/);
+
+    const art = getArtifact(f.deps.db, out.resultRef ?? "");
+    const data = (JSON.parse(String(art.found ? art.content ?? "" : "")) as { data?: Record<string, unknown> }).data ?? {};
+    assert.equal(data["data_as_of"], null);
+    assert.equal(data["stale"], true);
   } finally {
     f.cleanup();
   }

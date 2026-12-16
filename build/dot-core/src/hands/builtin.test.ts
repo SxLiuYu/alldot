@@ -169,9 +169,11 @@ test("6 档直接拦：block + 原因，不记账、不出单", async () => {
   try {
     const taskId = createTask(f.deps.db, { intent: "想删东西" });
     const gov = createBuiltinGovernor(f.deps);
+    // bash 现在是 dot 自己的手（DOT_HAND_TOOL_NAMES），内置钩子按设计跳过；
+    // 这里用内置同名类工具 terminal 验 6 档直接拦。
     const d = await gov.beforeToolCall(
-      { toolName: "bash", params: { command: "del C:/a.txt" }, toolCallId: "c-del" },
-      { toolName: "bash", ...workerCtx(taskId), toolCallId: "c-del" },
+      { toolName: "terminal", params: { command: "del C:/a.txt" }, toolCallId: "c-del" },
+      { toolName: "terminal", ...workerCtx(taskId), toolCallId: "c-del" },
     );
     assert.equal(d?.block, true);
     assert.match(d?.blockReason ?? "", /拒绝/);

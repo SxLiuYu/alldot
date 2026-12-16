@@ -428,7 +428,7 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
       };
     },
 
-    adjustVerdict(verdict, action) {
+    adjustVerdict(verdict, action, req) {
       if (isDesktopReadOnly(action) && verdict.tier === 4 && verdict.rule === "irreversible") {
         return {
           tier: 1,
@@ -438,6 +438,23 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
           sideEffect: "safe",
           judgeNeeded: false,
         };
+      }
+      // 2026-12-16 性能：移动鼠标、滚动这类不会提交任何东西的普通界面操作降为可逆放行，
+      // 不再每次等模型审批（一次 1.5–4 秒）。复合步骤（params.actions 等）要求每一步都是这两类，
+      // 防止用 move/scroll 包一层别的动作（click/type/key）绕过闸门。
+      if (verdict.tier === 4 && verdict.rule === "irreversible") {
+        const steps = expandDesktopSteps(action as DesktopAction, asRecord(req?.params));
+        const plain = steps.length > 0 && steps.every((s) => s.action === "move" || s.action === "scroll");
+        if (plain) {
+          return {
+            tier: 3,
+            rule: "desktop_reversible",
+            reason: "电脑上的移动/滚动（可逆、不提交），放行记账",
+            handling: "allow",
+            sideEffect: "replayable",
+            judgeNeeded: false,
+          };
+        }
       }
       return verdict;
     },

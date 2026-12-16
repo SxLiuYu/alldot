@@ -16,6 +16,7 @@
  * 于是 scheduler 一行都不用改：把 subagent 换成这个就行。
  */
 
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,6 +27,8 @@ import {
   resolveProfileModelDetailed,
 } from "./profile-models.ts";
 export { DEFAULT_MODEL, DEFAULT_MODEL_ENDPOINT } from "./profile-models.ts";
+import { readPoolEndpoint } from "./pool-endpoint.ts";
+export { readPoolEndpoint } from "./pool-endpoint.ts";
 import { createMilestone, createTask, getTask, listOpenApprovals, revokeApproval, setTaskState, updateMilestone, type LedgerDb, type StepRow, type TaskRow } from "../ledger/index.ts";
 import { beginStep, computeSubjectKey, endStep, putArtifact, getArtifact, appendEvent, listSteps } from "../ledger/index.ts";
 import {
@@ -73,6 +76,7 @@ import type { ZCodeForeman } from "./zcode-foreman.ts";
 import { StartQueue, DEFAULT_MAX_WAITING } from "./background-queue.ts";
 import { NEEDS_INPUT_PREFIX, REPEAT_LIMIT } from "./settle.ts";
 import { ProgressTracker } from "../progress/index.ts";
+import { declaredAllowedTools, declaredAuxCalls } from "../task-declared.ts";
 
 /** 与 scheduler.USER_CONTROL_PREFIX 同值；这里不反向 import scheduler 避免循环依赖。 */
 const USER_CONTROL_ERR_PREFIX = "[user_control]";
@@ -397,14 +401,39 @@ export { REPEAT_LIMIT };
  * 纯问答/纯分析任务靠它兜底，不会无限转；dispatch.pushback_no_action=false 可整体关掉。
  */
 export const NO_ACTION_PUSHBACK_LIMIT = 2;
-/** 模型调用失败（超时/网络）时的总尝试次数。只用于瞬时错误；http 4xx 不重试。 */
+/** 模型调用失败（超时/网络/429/502 等瞬时错误）时的总尝试次数（最多重试 2 次）。 */
 export const MODEL_CALL_ATTEMPTS = 3;
+
+/** 工具结果进模型上下文的上限（字符）。完整内容照旧写在 artifacts 里，靠 dot_recall 取。 */
+export const TOOL_RESULT_MODEL_MAX_CHARS = 6_000;
+
+/** 把工具结果裁到进模型的上限；完整原文不进模型，避免每轮重复重发几十 KB。 */
+export function clipToolResultForModel(text: string, maxChars = TOOL_RESULT_MODEL_MAX_CHARS): string {
+  if (maxChars <= 0 || text.length <= maxChars) return text;
+  let cut = maxChars;
+  // 不切开 UTF-16 代理对
+  if (cut > 0 && cut < text.length) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return (
+    `${text.slice(0, cut)}\n\n…（结果太长，只显示前面 ${cut} 字；完整内容已存进任务产物，` +
+    "需要细节时用 dot_recall 按步骤/明细编号取，不要重复同一个调用。）"
+  );
+}
+
+/** 哪些模型池错误值得再用同一档重试：超时、断网、429/502/503/504。4xx（除 429）不重试。 */
+export function isRetryableModelError(err: unknown): boolean {
+  if (!(err instanceof ModelPoolError)) return false;
+  if (err.kind === "timeout" || err.kind === "unreachable") return true;
+  return err.kind === "http" && err.status !== null && [429, 502, 503, 504].includes(err.status);
+}
 
 /**
  * 工具名别名 → 我们的手。2026-11-30 真机：deepseek 按训练里的习惯喊 `command`
  * （第八轮第 59 步「没有这个工具：command」），白白吃一步还把上下文搞乱。
- * 只做名字归一，参数照旧按 exec 的 schema 校验；`shell`/`bash` 也指到 exec，
- * 它那条「这里不经过 shell」的报错正是模型需要看到的。
+ * 只做名字归一，参数照旧按 exec 的 schema 校验；`bash` 现在有自己的手（完整 shell），
+ * 不再指到 exec；`shell` 仍指到 exec，它那条「这里不经过 shell」的报错正是模型需要看到的。
  */
 export const TOOL_ALIASES: Record<string, string> = {
   command: "exec",
@@ -412,10 +441,45 @@ export const TOOL_ALIASES: Record<string, string> = {
   exec_command: "exec",
   execute: "exec",
   shell: "exec",
-  bash: "exec",
   cmd: "exec",
   terminal: "exec",
 };
+
+/** 工具声明（OpenAI 形状 {type:"function",function:{name}}）里的名字；认不出返回 null。 */
+function toolDeclName(decl: unknown): string | null {
+  if (decl === null || typeof decl !== "object") return null;
+  const fn = (decl as { function?: unknown }).function;
+  if (fn === null || typeof fn !== "object") return null;
+  const name = (fn as { name?: unknown }).name;
+  return typeof name === "string" ? name : null;
+}
+
+/**
+ * 渠道手的只读动作（2026-12-16 优化）：跨轮已读清单也收这些工具。
+ * 只收真正只读的动作；send / open / create / cancel / refresh 等有副作用的动作不短路。
+ */
+const CHANNEL_READONLY_ACTIONS: Record<string, ReadonlySet<string>> = {
+  wecom: new Set(["status", "chats", "read", "history", "search"]),
+  email: new Set(["accounts", "list", "read"]),
+  wechat: new Set(["list", "chats", "read", "history"]),
+  feishu: new Set(["calendars", "events", "chats", "messages"]),
+};
+
+/**
+ * 渠道读动作的「同一个读」匹配键：工具 + 动作 + 关键参数。
+ * limit 这类每轮可能变的分页参数不进键（同一份查 30 条和 50 条算同一个读）。
+ */
+function channelReadKey(tool: string, action: string, inner: Record<string, unknown>): string {
+  const stable = Object.keys(inner)
+    .filter((k) => k !== "action" && k !== "limit")
+    .sort()
+    .map((k) => {
+      const v = inner[k];
+      return `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`;
+    })
+    .join("&");
+  return `${tool}|${action}|${stable}`;
+}
 
 
 /** 意图里显式写了产物扩展名（.md/.py/…）＝要交付文件的结构证据之一。 */
@@ -881,6 +945,8 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     sectionText = "";
   }
 
+  const has = (name: string): boolean => toolNames.includes(name);
+  const hasBrowser = has("clean_browser") || has("logged_browser");
   return [
     "你是 dot 的工人，只做当前这一个任务。规矩：",
     `0) 现在是 ${nowText}（北京时间）。要算日期时间就按这个算，别为了问日期去开浏览器或桌面。`,
@@ -892,8 +958,9 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
       "数字、路径、文件名原样保留；里程碑、步骤号、工具名这些内部术语不进给用户的回复，除非用户问；" +
       "发出去的话不用 markdown 排版（加粗、标题、列表符号都不用，聊天里是纯文本）；" +
       "说完结果就收，结尾不加「需要我帮你…吗」这类客服式问句，除非任务本身要求给选项。",
+    "5.1) 用户先表达情绪（累、焦虑、烦），后面又问数据或要办事：先用半句接住情绪，再把事办完；纯情绪不查数据。",
     "6) 按任务挑对手，不要一律用 practice：",
-    ...(toolNames.includes("todo_rules")
+    ...(has("todo_rules")
       ? [
           "   · 用户在陈述长期口径（以后 / 每次都 / 长期：什么事要提醒、什么不用提醒、哪个群先忽略）→ todo_rules：" +
             "先 show 看现状，再 update 提交改动（会出请示卡）。出卡后本轮就结束，不要重复调用；" +
@@ -902,20 +969,45 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
             "一次性的、带具体日期的提醒不写口径。show 的内容只用于核对改动，不要复述到给用户的回话里。",
         ]
       : []),
-    "   · 打开网页、搜索、看页面内容、点网页上的按钮、填表单、截图 → clean_browser（不需要登录）或 logged_browser（要你已经登录的网站）",
-    "   · 点桌面上别的程序、往别的程序里打字、看窗口 → desktop",
-    "   · 读微信消息、按名字找会话、发微信 → wechat（发消息会出请示卡）",
-    "   · 看飞书日历/日程、建日程、取消日程、把截图/文件发到用户飞书 → feishu（建和取消、发图片/文件都会出请示卡；",
-    "     发图片用 send_image、发文件用 send_file，params 里给 path；只发用户本人，不能指定别人）",
-    "   · 在真实位置（桌面 / 文档 / 下载 / 图片 / 任务里点名的路径）建目录、写文件、读文件 → files，path 写名字就行",
-    "   · 只往练习文件夹里放东西 → practice",
-    "   · 任务是真实位置（桌面/文档/下载/图片）的活时，不许用 practice 假装做完：往练习夹里建等于没做，",
-    "     2026-11-25 真机上就是这么「建好了」但桌面上什么都没有的。",
-    "   · 读代码、写代码、改配置、看项目文件 → 一律用 files 的 read / write / list。",
-    "     不要用浏览器打开本地文件（file: 协议被拦），不要用桌面截图看代码——2026-11-26 真机上工人",
-    "     读完目录后去开浏览器和桌面想「看一眼代码」，browser 报 file: 被拦、desktop 超时，白花 6 步。",
-    "     只读分析代码时，用 exec 的 cat / rg / sed 看就行；别用 node -e 或 python -c 动态执行源码——",
-    "     那会被判成执行性动作弹审批，命令里带 dot 路径时还会被直接拒，白耗步骤（2026-11-30 真机）。",
+    ...(hasBrowser
+      ? [
+          "   · 打开网页、搜索、看页面内容、点网页上的按钮、填表单、截图 → clean_browser（不需要登录）或 logged_browser（要你已经登录的网站）",
+        ]
+      : []),
+    ...(has("desktop") ? ["   · 点桌面上别的程序、往别的程序里打字、看窗口 → desktop"] : []),
+    ...(has("wechat") ? ["   · 读微信消息、按名字找会话、发微信 → wechat（发消息会出请示卡）"] : []),
+    ...(has("feishu")
+      ? [
+          "   · 看飞书日历/日程、建日程、取消日程、把截图/文件发到用户飞书 → feishu（建和取消、发图片/文件都会出请示卡；",
+          "     发图片用 send_image、发文件用 send_file，params 里给 path；只发用户本人，不能指定别人）",
+        ]
+      : []),
+    ...(has("files")
+      ? ["   · 在真实位置（桌面 / 文档 / 下载 / 图片 / 任务里点名的路径）建目录、写文件、读文件 → files，path 写名字就行"]
+      : []),
+    ...(has("practice") ? ["   · 只往练习文件夹里放东西 → practice"] : []),
+    ...(has("practice") && has("files")
+      ? ["   · 任务是真实位置（桌面/文档/下载/图片）的活时，不许用 practice 假装做完：往练习夹里建等于没做，2026-11-25 真机上就是这么「建好了」但桌面上什么都没有的。"]
+      : []),
+    ...(has("bash")
+      ? [
+          "   · 要写脚本、造工具、跑管道/重定向/任意 shell 命令 → bash（bash -lc，在工作区里执行；" +
+            "支持 heredoc、python/node、自己写的脚本；Windows 上别用 chmod，用 bash 脚本.sh / python 脚本.py 运行；删除/装软件/改权限会被闸门直接拒）。",
+        ]
+      : []),
+    ...(has("files") ? ["   · 读代码、写代码、改配置、看项目文件 → 一律用 files 的 read / write / list。"] : []),
+    ...(has("files") && hasBrowser
+      ? [
+          "     不要用浏览器打开本地文件（file: 协议被拦），不要用桌面截图看代码——2026-11-26 真机上工人",
+          "     读完目录后去开浏览器和桌面想「看一眼代码」，browser 报 file: 被拦、desktop 超时，白花 6 步。",
+        ]
+      : []),
+    ...(has("exec") || has("bash")
+      ? [
+          "     只读分析代码时，用 exec 的 cat / rg / sed 看就行；真正要跑脚本、造工具或执行代码就用 bash（同样过闸门）。",
+          "     别用 node -e 或 python -c 动态执行源码——那会被判成执行性动作弹审批，命令里带 dot 路径时还会被直接拒（2026-11-30 真机）。",
+        ]
+      : []),
     "7) 点击、输入、提交这类动作会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
     "7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files。",
     "     不要为了「先看一眼」去开浏览器或桌面——2026-11-25 真机上，建一条飞书日程之前先开了干净浏览器和桌面，" +
@@ -2078,6 +2170,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     const seenCalls = new Map<string, number>();
     /** 每个调用上一次的正文；重复时原样再喂一遍（同一任务自己的上一次）。 */
     const lastResults = new Map<string, string>();
+    // 结果哈希守门：不同参数/不同工具但返回完全相同的正文，也算没进展（≥2 次就收口）。
+    let lastResultDigest: string | null = null;
+    let sameResultStreak = 0;
     /**
      * 同一类错误连击（2026-12-09）。seenCalls 只认「工具名+参数完全一样」的重复，
      * 换着参数踩同一个坑它看不见。账本实测 task_42790111e8abc3b4d76f0890：exec
@@ -2106,6 +2201,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           })();
           let action = "";
           let label = "";
+          let matchKey = "";
+          const outerTool = typeof s.tool === "string" ? s.tool : "";
           if (argsText !== null) {
             try {
               const outer = JSON.parse(argsText) as Record<string, unknown>;
@@ -2116,19 +2213,32 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
                 outer["args"] !== null && typeof outer["args"] === "object" && !Array.isArray(outer["args"])
                   ? (outer["args"] as Record<string, unknown>)
                   : outer;
-              action = typeof inner["action"] === "string" ? inner["action"] : "";
-              label =
-                (typeof inner["path"] === "string" && inner["path"]) ||
-                (typeof inner["pattern"] === "string" && inner["pattern"]) ||
-                (typeof inner["query"] === "string" && inner["query"]) ||
-                "(没写路径)";
+              action = typeof inner["action"] === "string" ? inner["action"].trim().toLowerCase() : "";
+              // 渠道手只读动作（2026-12-16 优化）：wecom/email/wechat/feishu 的同一个读跨轮复用，
+              // 键＝工具+动作+关键参数（见 channelReadKey）。之后在 dispatch 里短路，不重复查接口。
+              const channelActions = CHANNEL_READONLY_ACTIONS[outerTool];
+              if (channelActions !== undefined && channelActions.has(action) && outerTool !== "") {
+                matchKey = channelReadKey(outerTool, action, inner);
+                const brief = Object.keys(inner)
+                  .filter((k) => k !== "action" && k !== "limit")
+                  .sort()
+                  .map((k) => `${k}=${String(inner[k]).slice(0, 40)}`)
+                  .join(", ");
+                label = `${outerTool} ${action}${brief === "" ? "" : `（${brief}）`}`;
+              } else {
+                label =
+                  (typeof inner["path"] === "string" && inner["path"]) ||
+                  (typeof inner["pattern"] === "string" && inner["pattern"]) ||
+                  (typeof inner["query"] === "string" && inner["query"]) ||
+                  "(没写路径)";
+                // 只收文件读类动作；写动作不短路（overwrite 同一路径是正常操作）。
+                // 匹配键用「动作|路径」，不复刻手内部的 subject_key——实测手那边对 req
+                // 做过规范化，两边算出来的哈希对不上（2026-11-30 调试：同一动作三个不同哈希）。
+                if (["read", "list", "glob", "grep"].includes(action)) matchKey = `${action}|${label}`;
+              }
             } catch { continue; }
           }
-          // 只收读类动作；写动作不短路（overwrite 同一路径是正常操作）。
-          if (!["read", "list", "glob", "grep"].includes(action)) continue;
-          // 匹配键用「动作|路径」，不复刻手内部的 subject_key——实测手那边对 req
-          // 做过规范化，两边算出来的哈希对不上（2026-11-30 调试：同一动作三个不同哈希）。
-          const matchKey = `${action}|${label}`;
+          if (matchKey === "") continue;
           const cur = priorReads.get(matchKey);
           if (cur === undefined) priorReads.set(matchKey, { label, resultRef: s.result_ref, count: 1 });
           else cur.count += 1;
@@ -2140,8 +2250,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
     // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
     const explore = sub.readOnlyJudge === true;
-    const decls = sub.isSub ? (explore ? readOnlyDecls : toolDecls) : parentDecls;
-    const names = sub.isSub ? (explore ? readOnlyNames : toolNames) : parentNames;
+    const baseDecls = sub.isSub ? (explore ? readOnlyDecls : toolDecls) : parentDecls;
+    const baseNames = sub.isSub ? (explore ? readOnlyNames : toolNames) : parentNames;
+    // 任务声明的可用工具白名单（2026-12-16 优化，审计第 2 条）：declared_json.allowed_tools
+    // 写了就只把这几只工具交给模型（工具目录跟着缩小），硬调名单外的工具在下面 dispatch 里再拒一次。
+    // 没声明 = 不限制（旧行为）。只读巡检的触发器声明 ["wecom","email","files"]，不给 bash。
+    const allowedTools = declaredAllowedTools(task);
+    const decls =
+      allowedTools === null
+        ? baseDecls
+        : baseDecls.filter((d) => {
+            const n = toolDeclName(d);
+            return n !== null && allowedTools.includes(n);
+          });
+    const names = allowedTools === null ? baseNames : baseNames.filter((n) => allowedTools.includes(n));
     const budget = sub.maxSteps ?? maxSteps;
     const runHandDeps = explore
       ? {
@@ -2498,7 +2620,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           } catch (err) {
             callError = err as Error;
             const kind = err instanceof ModelPoolError ? err.kind : "unreachable";
-            const retryable = kind === "timeout" || kind === "unreachable";
+            const retryable = isRetryableModelError(err);
             if (!retryable || attempt >= MODEL_CALL_ATTEMPTS) break;
             log(
               "warn",
@@ -2726,6 +2848,33 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             log("info", `工人（${task.id}）第 ${step} 步把工具名 ${call.name} 认成 ${aliasTarget}`);
             call.name = aliasTarget;
           }
+          // 任务声明的可用工具白名单（2026-12-16 优化）：模型硬调名单外的工具就地拒掉并回给模型，
+          // 不落成 task failed，也不算一步失败——只让它换允许的工具重来。
+          if (allowedTools !== null && !allowedTools.includes(call.name)) {
+            const refuseText = `本任务不允许使用 ${call.name}；只允许用：${allowedTools.join(" / ")}。请改用允许的工具。`;
+            log("warn", `工人（${task.id}）第 ${step} 步要了任务不允许的工具 ${call.name}（允许：${allowedTools.join(",")}）`);
+            recordCallStep(
+              task,
+              call,
+              {
+                ok: false,
+                code: "bad_action",
+                text: refuseText,
+                taskId: task.id,
+                stepId: null,
+                approvalId: null,
+                tier: 1,
+                rule: "task_tool_whitelist",
+                sideEffect: "safe",
+                resultRef: null,
+                snapshotRef: null,
+              },
+              step,
+            );
+            lastResults.set(`${call.name}|${call.arguments}`, refuseText);
+            messages.push({ role: "tool", tool_call_id: call.id, content: refuseText });
+            continue;
+          }
           const hand = handByName.get(call.name);
           const isRecall = enableRecall && call.name === RECALL_TOOL_NAME;
           const isSkillbook = enableSkills && call.name === SKILLBOOK_TOOL_NAME;
@@ -2807,59 +2956,76 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             });
             continue;
           }
-          // ── 跨 run 已读短路（2026-11-30 适配 deepseek 的重读惯性）──────────────
+          // ── 跨 run 已读短路（2026-11-30 适配 deepseek 的重读惯性；2026-12-16 扩到渠道只读动作）──
           // 同上 priorReads 的注释：任务重排后模型会把整套文件重读一遍，账本实测同一
           // 文件读 48 次。这里在「本 run 第一次又要求读同一个文件」时不再执行手，
           // 直接把上次读到的正文原样喂回去，并明确要求动笔。subjectKey 必须与
           // files 手的 subjectParams（{action, path, overwrite}）逐字一致，否则永不命中。
           // 只读类才短路；写类（overwrite 同一路径）是正常操作，不拦。
-          if (call.name === "files" && hand !== undefined && priorReads.size > 0) {
-            const readArgs = argsOf(call);
-            const readAction = typeof readArgs["action"] === "string" ? readArgs["action"] : "";
-            const readPath = typeof readArgs["path"] === "string" ? readArgs["path"] : "";
-            const dedupeKey = `files|${call.arguments}`;
-            if ((readAction === "read" || readAction === "list") && readPath !== "" && !executedThisRun.has(dedupeKey)) {
-              const prior = priorReads.get(`${readAction}|${readPath}`);
-              if (prior !== undefined) {
-                // 上次的正文取不出来就别短路：把这次当没读过，让工人真读一遍（2026-12-09：
-                // 回「（上次读到的内容已被回收）」还要求「不要再读它」，等于给假占位又堵死重做）。
-                const priorBody = (() => {
-                  try {
-                    const art = getArtifact(deps.db, prior.resultRef);
-                    return art.found && art.content !== null ? art.content : null;
-                  } catch {
-                    return null;
-                  }
-                })();
-                if (priorBody === null) {
-                  log("warn", `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：上步结果不可恢复，需重做，这次真执行`);
-                } else {
-                  executedThisRun.add(dedupeKey);
-                  // 短路内容取自 artifacts 原文，和真正执行 files 手一样按不可信数据边界处理。
-                  // 注入侦测只记账不拦截。
-                  const wrappedPrior = wrapUntrusted(call.name, priorBody);
-                  const injectionHit = scanUntrusted(call.name, priorBody);
-                  if (injectionHit !== null) {
-                    try {
-                      appendEvent(deps.db, {
-                        task_id: task.id,
-                        type: "injection_suspected",
-                        payload: { step, tool: call.name, pattern: injectionHit, preview: priorBody.slice(0, 200), cross_run: true },
-                      });
-                    } catch { /* 账本失败不影响对话 */ }
-                    log("warn", `工人（${task.id}）第 ${step} 步 files ${readAction} 跨轮已读内容命中注入话术（${injectionHit}），已按数据边界处理`);
-                  }
-                  const notice =
-                    `（${prior.label} 在这个任务的之前轮次已经读过 ${prior.count} 次——里程碑推进后任务重排，` +
-                    `你又从头读了一遍。这次不再重复执行，直接给你上次读到的内容）\n\n${wrappedPrior}\n\n` +
-                    "这些内容你已经掌握了。**现在动笔写交付物**，不要再读它，也不要再读别的文件来「再确认一遍」。";
-                  lastResults.set(`${call.name}|${call.arguments}`, notice);
-                  messages.push({ role: "tool", tool_call_id: call.id, content: notice });
-                  log(
-                    "info",
-                    `工人（${task.id}）第 ${step} 步 files ${readAction} ${prior.label}：跨轮已读（历史 ${prior.count} 次），跳过不再执行`,
-                  );
-                  continue;
+          // 2026-12-16：wecom/email/wechat/feishu 的同一个只读动作跨轮也复用上次结果
+          // （键＝channelReadKey，见上面的注释），不再重复查外部接口。
+          const reusePriorRead = (
+            prior: { label: string; resultRef: string; count: number },
+            dedupeKey: string,
+            who: string,
+          ): boolean => {
+            // 上次的正文取不出来就别短路：把这次当没读过，让工人真读一遍（2026-12-09：
+            // 回「（上次读到的内容已被回收）」还要求「不要再读它」，等于给假占位又堵死重做）。
+            const priorBody = (() => {
+              try {
+                const art = getArtifact(deps.db, prior.resultRef);
+                return art.found && art.content !== null ? art.content : null;
+              } catch {
+                return null;
+              }
+            })();
+            if (priorBody === null) {
+              log("warn", `工人（${task.id}）第 ${step} 步 ${who}：上步结果不可恢复，需重做，这次真执行`);
+              return false;
+            }
+            executedThisRun.add(dedupeKey);
+            // 短路内容取自 artifacts 原文，和真正执行一样按不可信数据边界处理。
+            // 注入侦测只记账不拦截。
+            const wrappedPrior = wrapUntrusted(call.name, priorBody);
+            const injectionHit = scanUntrusted(call.name, priorBody);
+            if (injectionHit !== null) {
+              try {
+                appendEvent(deps.db, {
+                  task_id: task.id,
+                  type: "injection_suspected",
+                  payload: { step, tool: call.name, pattern: injectionHit, preview: priorBody.slice(0, 200), cross_run: true },
+                });
+              } catch { /* 账本失败不影响对话 */ }
+              log("warn", `工人（${task.id}）第 ${step} 步 ${who} 跨轮已读内容命中注入话术（${injectionHit}），已按数据边界处理`);
+            }
+            const notice =
+              `（${prior.label} 在这个任务的之前轮次已经读过 ${prior.count} 次——里程碑推进后任务重排，` +
+              `你又从头读了一遍。这次不再重复执行，直接给你上次读到的内容）\n\n${wrappedPrior}\n\n` +
+              "这些内容你已经掌握了。**现在动笔写交付物**，不要再读它，也不要再读别的文件来「再确认一遍」。";
+            lastResults.set(`${call.name}|${call.arguments}`, notice);
+            messages.push({ role: "tool", tool_call_id: call.id, content: notice });
+            log("info", `工人（${task.id}）第 ${step} 步 ${who}：跨轮已读（历史 ${prior.count} 次），跳过不再执行`);
+            return true;
+          };
+          if (hand !== undefined && priorReads.size > 0) {
+            if (call.name === "files") {
+              const readArgs = argsOf(call);
+              const readAction = typeof readArgs["action"] === "string" ? readArgs["action"] : "";
+              const readPath = typeof readArgs["path"] === "string" ? readArgs["path"] : "";
+              const dedupeKey = `files|${call.arguments}`;
+              if ((readAction === "read" || readAction === "list") && readPath !== "" && !executedThisRun.has(dedupeKey)) {
+                const prior = priorReads.get(`${readAction}|${readPath}`);
+                if (prior !== undefined && reusePriorRead(prior, dedupeKey, `files ${readAction} ${prior.label}`)) continue;
+              }
+            } else {
+              const channelActions = CHANNEL_READONLY_ACTIONS[call.name];
+              if (channelActions !== undefined) {
+                const cArgs = argsOf(call);
+                const cAction = typeof cArgs["action"] === "string" ? cArgs["action"].trim().toLowerCase() : "";
+                const dedupeKey = `${call.name}|${call.arguments}`;
+                if (channelActions.has(cAction) && !executedThisRun.has(dedupeKey)) {
+                  const prior = priorReads.get(channelReadKey(call.name, cAction, cArgs));
+                  if (prior !== undefined && reusePriorRead(prior, dedupeKey, prior.label)) continue;
                 }
               }
             }
@@ -2902,18 +3068,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 上步结果不可恢复，重复调用放行重做`);
           }
           // Sentinel 权限检查：按服务粒度拦截不允许的操作（在闸门六档之前）
+          // 2026-12-16 优化（审计第 5 条）：被 Sentinel 拒也当一次正常的「做不了」走下面的统一记账——
+          // 落一条步骤、回给模型换做法、同一错误连续 5 次停下问人；不再只回一句话不落账。
+          let sentinelRefusal: string | null = null;
           try {
             const { getSentinel } = await import("../sentinel/index.ts");
             const sentinel = getSentinel();
             const verdict = sentinel.check(call.name, sentinelActionForCall(call.name, call.arguments));
             if (!verdict.allowed) {
-              log("warn", `工人（${task.id}）第 ${step} 步被 Sentinel 拒绝：${call.name}（${verdict.reason}）`);
-              messages.push({
-                role: "tool",
-                tool_call_id: call.id,
-                content: `Sentinel 权限拒绝：${verdict.reason}。请联系用户调整权限策略。`,
-              });
-              continue;
+              sentinelRefusal = verdict.reason ?? "权限策略不允许";
             }
           } catch { /* Sentinel 不可用时放行 */ }
           // 工人不是宿主会话，不会触发 before_tool_call 钩子，身份表里没有这次调用。
@@ -2921,7 +3084,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           // 这里按宿主钩子的同一份形状补登记：只登记本次 toolCallId → 只能被取一次；
           // 归属写死成本任务，参数里的 task_id 改不了它（resolveTask 会拒不一致）。
           const identityTable = deps.handDeps?.identity;
-          if (identityTable !== undefined) {
+          if (identityTable !== undefined && sentinelRefusal === null) {
             try {
               identityTable.remember(call.id, {
                 sessionKey: `task:${task.id}`,
@@ -2932,16 +3095,37 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               log("warn", `工人（${task.id}）第 ${step} 步身份登记失败：${(err as Error).message}`);
             }
           }
-          // 真正动手才算：practice 与各手；recall/skillbook 是查资料，不计入。
-          if (call.name === "practice" || hand !== undefined) realActionCalls += 1;
-          const outcome =
-            call.name === "practice"
-              ? await executePractice(task.id, call, runHandDeps)
-              : isRecall
-                ? executeRecall(task.id, call)
-                : isSkillbook
-                  ? executeSkillbookCall(task.id, call)
-                  : await executeHand(hand as HandToolSpec, task.id, call, runHandOverrides);
+          let outcome: HandOutcome;
+          if (sentinelRefusal !== null) {
+            log("warn", `工人（${task.id}）第 ${step} 步被 Sentinel 拒绝：${call.name}（${sentinelRefusal}）`);
+            // 用 bad_action 而不是 denied：denied 在 HARD_FAIL_CODES 里会立刻判任务失败，
+            // 这里给模型一次换做法的机会，连击到 5 次才停下问人（在下面统一处理）。
+            outcome = {
+              ok: false,
+              code: "bad_action",
+              text: `Sentinel 权限拒绝：${sentinelRefusal}。请联系用户调整权限策略。`,
+              taskId: task.id,
+              stepId: null,
+              approvalId: null,
+              tier: 1,
+              rule: "sentinel",
+              sideEffect: "safe",
+              errorCode: "sentinel_denied",
+              resultRef: null,
+              snapshotRef: null,
+            };
+          } else {
+            // 真正动手才算：practice 与各手；recall/skillbook 是查资料，不计入。
+            if (call.name === "practice" || hand !== undefined) realActionCalls += 1;
+            outcome =
+              call.name === "practice"
+                ? await executePractice(task.id, call, runHandDeps)
+                : isRecall
+                  ? executeRecall(task.id, call)
+                  : isSkillbook
+                    ? executeSkillbookCall(task.id, call)
+                    : await executeHand(hand as HandToolSpec, task.id, call, runHandOverrides);
+          }
           // 有持久效果才算「写过」：files write/mkdir、practice 写、会改东西的命令。
           // 读类动作 sideEffect 是 safe，不算。失败的动作不认（写失败不算交付）。
           if (outcome.ok && outcome.sideEffect !== "safe") writeActionCalls += 1;
@@ -2974,7 +3158,24 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           // skillbook 是本地技能库，可信内容保持豁免；recall 取回的是账本里的 artifacts 原文
           // （外部内容，可能夹带注入话术），和普通手一样必须包边界并扫描。
           // 侦测只记账不拦截——防御靠数据边界与系统规则，事件供事后审计。
-          const wrappedBody = isSkillbook ? body : wrapUntrusted(call.name, body);
+          // dot_recall 是模型按编号取回的产物正文，不裁（裁了就无法取完整内容）；其余大结果裁到 6000 字。
+          const bodyForModel = isRecall ? body : clipToolResultForModel(body);
+          const wrappedBody = isSkillbook ? bodyForModel : wrapUntrusted(call.name, bodyForModel);
+          // 只有「大段结果」完全一样才算无新信息：短回执（「已完成」「没有新消息」）换动作时
+          // 本来就可能是同一句，不能拿它判打转（2026-12-16 测试：小回执误伤正常收工）。
+          if (wrappedBody.length >= 500) {
+            const resultDigest = createHash("sha256").update(wrappedBody).digest("hex");
+            if (resultDigest === lastResultDigest) sameResultStreak += 1;
+            else {
+              lastResultDigest = resultDigest;
+              sameResultStreak = 1;
+            }
+            if (sameResultStreak >= 2) {
+              const detail = `[无新信息·结果重复] 连续 ${sameResultStreak} 次工具返回相同结果（${call.name}）`;
+              log("warn", `工人（${task.id}）结果没有新信息，收口：${detail}`);
+              return await wrapUp(task, messages, detail, complete, activeModel);
+            }
+          }
           if (!isSkillbook) {
             const injectionHit = scanUntrusted(call.name, outcome.text);
             if (injectionHit !== null) {
@@ -3078,7 +3279,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         try {
           const { listMilestones } = await import("../ledger/index.ts");
           const existing = listMilestones(deps.db, task.id);
-          if (existing.length === 0) {
+          // 只读巡检这类任务在声明里写 aux_calls=false：不拆计划、不压阶段小结、不跑跑偏裁判
+          // （2026-12-16 优化，审计第 4 条：一次巡检 23 万 token，多数花在这些附加模型调用上）。
+          if (existing.length === 0 && declaredAuxCalls(task)) {
             // ModelComplete 签名 ({messages, tools}) => ModelTurn，
             // PlanComplete 签名 (prompt) => string，用适配器桥接。
             const planComplete = (prompt: string): Promise<string> =>
@@ -3283,48 +3486,29 @@ function taskIdOf(sessionKey: string | undefined, message: string): string {
   return byMsg !== null ? byMsg[1] ?? "" : "";
 }
 
-/** 读本机模型池的地址与 key（与 allbot 的 local 供应商同一份配置）。 */
-export function readPoolEndpoint(configPath: string = join(homedir(), ".allbot", "allbot.json")): { baseUrl: string; apiKey: string } {
-  const raw = JSON.parse(readFileSync(configPath, "utf8")) as {
-    models?: { providers?: { local?: { baseUrl?: string; apiKey?: string } } };
-  };
-  const local = raw.models?.providers?.local;
-  const baseUrl = (local?.baseUrl ?? DEFAULT_MODEL_ENDPOINT).replace(/\/$/, "");
-  const apiKey = local?.apiKey ?? "";
-  if (apiKey === "" || apiKey === "local") {
-    throw new Error("模型池的 key 还是占位符：跑 node build/tools/apply-allbot-config.mjs --api-key <key>");
-  }
-  return { baseUrl, apiKey };
-}
-
 /**
- * 模型池（127.0.0.1:3065）实测会丢掉 system 角色消息（2026-12-15：带 system 问「你是谁」仍答
- * 「我是 Claude Code」，把同样内容放 user 里才生效；直答提示词、persona、profile 记忆全在 system 里，
- * 所以线上全部失效）。序列化时把 system 内容并进第一条 user 消息；没有 user 就补一条。
+ * 模型池（127.0.0.1:3065）的 Agent2API 默认把 system 消息替换成它内置的编码助手提示词。
+ * 2026-12-16 已在本机 Agent2API 的「系统提示词规则」里加了一条 `client is other → passthrough`
+ * （规则 id `alldot-other-passthrough`），alldot 的 Node 请求（UA=node，识别为 other）现在原样透传
+ * system。所以这里按原角色发出，不再把 system 并进第一条 user。
+ * 如果那条规则被删掉或 Agent2API 改回全局 custom，system 会再次被替换，需要改回并进 user 的写法。
+ * 只有 system 没有对话消息时仍补一条 user，避免发出没有 user 消息的请求。
  */
 function serializePoolMessages(messages: WorkerMessage[]): Array<Record<string, unknown>> {
-  const systemText = messages
-    .filter((m) => m.role === "system")
-    .map((m) => m.content.trim())
-    .filter((c) => c !== "")
-    .join("\n\n");
-  const rest = messages.filter((m) => m.role !== "system");
   const out: Array<Record<string, unknown>> = [];
-  let injected = systemText === "";
-  for (const m of rest) {
-    let content = m.content;
-    if (!injected && m.role === "user") {
-      content = `${systemText}\n\n${content}`;
-      injected = true;
-    }
+  for (const m of messages) {
+    if (m.role === "system" && m.content.trim() === "") continue;
     out.push({
       role: m.role,
-      content,
+      content: m.content,
       ...(m.tool_call_id !== undefined ? { tool_call_id: m.tool_call_id } : {}),
       ...(m.tool_calls !== undefined && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
     });
   }
-  if (!injected) out.unshift({ role: "user", content: systemText });
+  if (out.length > 0 && out.every((m) => m.role === "system")) {
+    const systemText = out.map((m) => String(m.content).trim()).filter((c) => c !== "").join("\n\n");
+    return [{ role: "user", content: systemText }];
+  }
   return out;
 }
 

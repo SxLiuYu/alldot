@@ -67,10 +67,17 @@ export const SETTINGS_COMMAND_KINDS = new Set([
   "triggers",
   "trigger_pause",
   "trigger_resume",
+  "trigger_update",
+  "trigger_create",
+  "trigger_delete",
   "permissions",
   "auto_approve_set",
   "auto_approve_help",
   "sentinel_set",
+  "cost",
+  "help",
+  "data_classes",
+  "data_class_set",
 ]);
 
 /**
@@ -118,6 +125,8 @@ export function classifyFeishuText(text, opts = {}) {
     return "correction";
   }
   if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t) && !isDataSourceStatusQuestion(t)) return "status";
+  // 「帮我整理一下思路」是聊天/梳理，不是派活；文件、日程类的整理仍走任务。
+  if (/整理(?:一下)?(?:思路|想法|头绪|语言|措辞)/.test(t)) return "direct";
   if (ACTION_RE.test(t)) return "task";
   if (QUERY_RE.test(t)) return "direct";
   if (opts.enableCorrectionShortCircuit !== false && looksLikeStatement(t)) return "statement";
@@ -175,11 +184,7 @@ export async function dispatchFeishuText(text, handlers, opts = {}) {
     return { route: "profile", fallback: false };
   }
   // 触发器/权限设置类命令（2026-12-15）：统一交给 handlers.command(kind, text, command)。
-  if (
-    ["triggers", "trigger_pause", "trigger_resume", "permissions", "auto_approve_set", "auto_approve_help", "sentinel_set"].includes(
-      kind,
-    )
-  ) {
+  if (SETTINGS_COMMAND_KINDS.has(kind)) {
     const command = parseFeishuCommand(text);
     if (typeof handlers.command === "function") await handlers.command(kind, text, command);
     else if (typeof handlers.commandNotReady === "function") await handlers.commandNotReady(kind, text);

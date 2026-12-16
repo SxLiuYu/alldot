@@ -26,7 +26,9 @@
  * 最小手（practice）是这个接口的第一个实例，`runPracticeHand` 保持原签名。
  */
 
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, resolve, sep } from "node:path";
 import {
   beginStep,
   computeSubjectKey,
@@ -51,6 +53,11 @@ import {
 } from "../ledger/index.ts";
 import { createApproval, decideApproval, judgeTier } from "../gate/index.ts";
 import type { GateInput, Handling, TierVerdict } from "../gate/types.ts";
+import { looksLikeOutboundOrSystem, HINT_LIMIT, INTENT_LIMIT, SCRIPT_EXCERPT_LIMIT } from "../gate/model-judge.ts";
+import type { ApprovalJudge, MaterialExcerpt, ModelJudgeVerdict, ScriptExcerpt } from "../gate/model-judge.ts";
+import { isExecToolName } from "../gate/judge.ts";
+import { declaredAllowedTools, declaredWorkspaceOfTask } from "../task-declared.ts";
+import { snapshotDir } from "../rollback/fs-snapshot.ts";
 import type { DotCoreConfig } from "../config.ts";
 import {
   PracticeError,
@@ -88,6 +95,7 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "feishu",
   "email",
   "exec",
+  "bash",
   "todo_rules",
 ]);
 /**
@@ -243,6 +251,12 @@ export interface HandDeps {
     autoApproveMaxTier: () => number;
     refreshDataClasses?: () => void;
   };
+  /**
+   * 模型审批员（用户口径 2026-12-16）。给了才启用：规则判不清、要问人、会被直接拒的动作，
+   * 以及跑代码但不拍快照的 exec/bash，先交给它判断是不是不可逆或影响很大。
+   * 普通操作由它同意；不可逆或大影响的、以及它给不出结论的，照旧请用户批准。
+   */
+  judgeApproval?: ApprovalJudge;
 }
 
 export interface HandApprovalFields {
@@ -401,6 +415,19 @@ export interface HandSpec<C = unknown> {
    * 跨任务不豁免：同类键只在同 task_id 里查（ledger.findAskOnceApproval）。
    */
   approvalPolicy?(action: string, req: HandRequest, ctx: C): ApprovalPolicy;
+  /**
+   * 这一步是不是只会把内容交给用户本人，没有可选的第三方收件人。是的话不送模型审批
+   * （用户口径 2026-12-16：普通操作不用用户批；发给用户本人的交付不算对外发送），
+   * 按上线前的做法处理：第 4 档在自动同意上限以内就自动同意。
+   * 例：飞书 send_file / send_image 固定发到用户自己的飞书。
+   */
+  deliversToUserOnly?(action: string, req: HandRequest, ctx: C): boolean;
+  /**
+   * 送模型审批时附带的内容摘录（2026-12-16 优化）：邮件正文、文件写入内容等——
+   * 主体键里为了不带全文只放了哈希，模型看到参数时看不到「到底要发/写什么」。
+   * 只附前 MATERIAL_EXCERPT_LIMIT 字；没声明或返回空数组就不附。
+   */
+  approvalMaterials?(action: string, req: HandRequest, ctx: C): MaterialExcerpt[];
   /** 主题键参数（同一动作重发必须得到同一个 key）。 */
   subjectParams(action: string, req: HandRequest, ctx: C): unknown;
   /** 快照目标；null = 不拍（例如只读）。抛错按 snapshot_failed 处理。 */
@@ -684,8 +711,11 @@ function acquireApproval<C>(
   //   · "always"/"ask_once" 策略不自动同意（见 approvalPolicy）：写类脚本、弹窗确认、
   //     企微 send 这些要人点头的，auto_approve_max_tier 压不住；
   //   · 每一次自动同意都落一条 approval_auto_approved 事件，账本里查得到是谁放的。
+  // 模型审批员判定「要交人」、模型没给出结论、或规则已写明不可逆时，不走按档位的自动同意
+  // （用户口径 2026-12-16：只有不可逆、影响大的才由用户审批，这些正是要交人的那几类）。
+  const modelSaysAsk = verdict.modelJudge !== undefined && verdict.modelJudge !== "approved";
   const autoMax =
-    policyMode === "auto"
+    policyMode === "auto" && !modelSaysAsk
       ? Math.min(
           4,
           Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
@@ -718,6 +748,304 @@ function acquireApproval<C>(
     return { mode: "execute", approvalId: row.id, created: true, row };
   }
   return { mode: "wait", approvalId: row.id, created: true, row };
+}
+
+/**
+ * 规则已经写明「不可逆 / 大影响」的动作：不交给模型判断，也不按档位自动同意，直接请用户批准。
+ * 用户口径（2026-12-16）：一般的执行、写操作由模型判断是否同意；只有不可逆、影响大的才由用户审批。
+ */
+const ALWAYS_USER_RULES: ReadonlySet<string> = new Set(["browser_submit", "git_push", "git_destructive"]);
+
+/**
+ * 规则直接拒或交还人手的条目里，只有这两条可以交给模型重新判断（它们靠关键词命中，
+ * 「备注里写了登录」「给脚本加执行权限」都会撞上）。凭据文件、dot 自己的配置和账本、
+ * 受保护程序这些硬边界不重判，照旧直接拒。
+ */
+const JUDGEABLE_DENY_RULES: ReadonlySet<string> = new Set(["dangerous", "identity_money"]);
+
+function appendJudgeEvent(db: LedgerDb, taskId: string, type: string, payload: Record<string, unknown>): void {
+  try {
+    appendEvent(db, { type, task_id: taskId, payload });
+  } catch {
+    // 账本写不进不影响审批结论；步骤行里仍带着档位与规则。
+  }
+}
+
+/** 工作区外的只读命令只对这些目录送模型（2026-12-16 方案 P1-4）：用户个人资料目录。 */
+const PERSONAL_DIR_NAMES: readonly string[] = Object.freeze([
+  "Documents",
+  "Desktop",
+  "Downloads",
+  "Pictures",
+  "Videos",
+  "Music",
+  "OneDrive",
+  "桌面",
+  "文档",
+  "下载",
+  "图片",
+  "音乐",
+  "视频",
+]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 命令或参数里有没有引用用户个人目录（或家目录本身）。
+ * 只读命令（闸门第 1 档 exec_readonly 放行）碰到这些路径时送模型判断；其余只读照旧不打扰。
+ */
+export function touchesPersonalDirs(text: string): boolean {
+  // JSON.stringify 把 Windows 路径里的 `\` 写成 `\\`（2026-12-16 评估实测：不先归并时
+  // `C:\\Users\\user\\Documents` 归一成 `c://users//user//documents`，匹配不上 `home/dir`）。
+  const norm = String(text ?? "").replace(/\\\\/g, "/").replace(/\\/g, "/").toLowerCase();
+  const home = (homedir() || "").replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+  if (home !== "") {
+    for (const name of PERSONAL_DIR_NAMES) {
+      const dir = name.toLowerCase();
+      if (norm.includes(`${home}/${dir}`) || norm.includes(`~/${dir}`)) return true;
+    }
+    const homeRe = new RegExp(`(?:^|[\\s"'(=,])${escapeRegExp(home)}/?(?=$|[\\s"');,|&/])`);
+    if (homeRe.test(norm)) return true;
+  }
+  return /(?:^|[\s"'(=,])~(?:$|[\s"'),;|&])/.test(norm);
+}
+
+function workspaceRootOf(task: TaskRow): string | null {
+  return declaredWorkspaceOfTask(task);
+}
+
+const SCRIPT_EXCERPT_MAX = 3;
+const SCRIPT_READ_BYTES = 256 * 1024;
+/** 会运行脚本/代码的解释器或壳；只有命令里出现它们才去读工作区脚本（`cat x.py` 不读）。 */
+const SCRIPT_RUNNERS = new Set([
+  "bash", "sh", "zsh", "pwsh", "powershell", "cmd", "cmd.exe",
+  "python", "python3", "py", "node", "deno", "bun", "tsx", "ts-node", "ruby", "perl", "php",
+]);
+
+/** 这条命令是不是用解释器/壳在跑东西（按 shell 分隔符切段，看每段第一个词）。 */
+function runsScript(paramsText: string): boolean {
+  let text = String(paramsText ?? "");
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const cmd = typeof parsed["command"] === "string"
+      ? parsed["command"]
+      : typeof parsed["cmd"] === "string"
+        ? (parsed["cmd"] as string)
+        : null;
+    if (cmd !== null) text = cmd;
+  } catch {
+    // 不是 JSON 就按原文扫
+  }
+  for (const seg of text.split(/(?:&&|\|\||[;|\n()])/)) {
+    const first = (seg.match(/[^\s"'`]+/) ?? [""])[0].replace(/^.*[\\/]/, "").toLowerCase();
+    if (SCRIPT_RUNNERS.has(first)) return true;
+  }
+  return false;
+}
+
+/**
+ * 命令里引用到的、任务工作区里的脚本文件（`bash tools/x.sh`、`python x.py` 一类），读出内容给模型看。
+ * 只读任务工作区内的普通文件（最多读 256KB）；读不到、不是文件、不在工作区里都不算。
+ * 返回的 text 是读到的全文（兜底特征按它扫）；提示词里由 fence 只放前 SCRIPT_EXCERPT_LIMIT 字，标 truncated。
+ * （2026-12-16 评估：审批员此前看不到脚本内容，写个脚本再运行就能绕过审批。）
+ */
+export function collectScriptExcerpts(paramsText: string, workspaceRoot: string | null): ScriptExcerpt[] {
+  if (workspaceRoot === null || workspaceRoot === "") return [];
+  // 2026-12-16 评估：只在这条命令确实用解释器/壳跑东西时才读脚本；`cat x.py`、`rg x.js`
+  // 只是拿文件名当参数，不该把文件内容也附进审批材料。
+  if (!runsScript(paramsText)) return [];
+  const root = resolve(workspaceRoot);
+  const tokens = String(paramsText ?? "").match(/[^\s"'`;&|<>()]+/g) ?? [];
+  const seen = new Set<string>();
+  const out: ScriptExcerpt[] = [];
+  for (const token of tokens) {
+    if (out.length >= SCRIPT_EXCERPT_MAX) break;
+    if (!/\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|ps1|bat|cmd)$/i.test(token)) continue;
+    const abs = isAbsolute(token) ? resolve(token) : resolve(root, token);
+    if (abs !== root && !abs.startsWith(root + sep)) continue;
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    try {
+      const st = statSync(abs);
+      if (!st.isFile() || st.size === 0) continue;
+      const len = Math.min(st.size, SCRIPT_READ_BYTES);
+      const buf = Buffer.alloc(len);
+      const fd = openSync(abs, "r");
+      let got = 0;
+      try {
+        got = readSync(fd, buf, 0, len, 0);
+      } finally {
+        closeSync(fd);
+      }
+      const full = buf.subarray(0, got).toString("utf8");
+      const rel = abs.slice(root.length + 1).replace(/\\/g, "/");
+      const oversized = st.size > len;
+      out.push({
+        path: rel === "" ? abs : rel,
+        text: full,
+        truncated: full.length > SCRIPT_EXCERPT_LIMIT || oversized,
+        // 2026-12-16 评估：>256KB 的脚本只读了开头，尾部没看全——审批不能靠「没看全的脚本」放行。
+        ...(oversized ? { oversized: true } : {}),
+      });
+    } catch {
+      // 读不了就不带（模型仍能看到命令本身）
+    }
+  }
+  return out;
+}
+
+/**
+ * 模型审批（接在规则判档之后、拒绝与审批之前）。返回新的判定；返回 null = 这一步不归模型判断。
+ *
+ * 交给模型判断的四类：
+ *   1) 规则判不清、要问人的（第 4 档）——规则已写明不可逆的那几条除外；
+ *   2) 规则按关键词直接拒或交还人手的 dangerous / identity_money；
+ *   3) exec / bash 要跑代码但拍不了快照的（第 2 档）；
+ *   4) 工作区外的只读命令（闸门第 1 档放行）碰到用户个人目录的（2026-12-16 方案 P1-4）。
+ * 不送给模型判断的：四类敏感数据、调用方点名必须人批、手自己声明了审批策略的动作（ask_once / always），
+ * 这几类照旧请用户批准；只会发给用户本人的动作（deliversToUserOnly）照旧按档位自动同意。
+ *
+ * 给模型的参数材料由 buildModelJudgePrompt 头尾截断并标「参数已截断」；代码兜底和缓存键用完整参数。
+ * 参数引用到的工作区脚本会一起读给模型看，兜底也扫脚本内容（2026-12-16 评估补洞）。
+ *
+ * 结论：
+ *   · approve    → 放行。原本就是「先快照再放行」的保持原样；原本要问人或被拒的按放行处理。
+ *   · ask_user   → 请用户批准，并且不再按档位自动同意。
+ *   · 没有结论   → 请用户批准（不替用户放行）。
+ */
+interface ModelJudgeCall<C> {
+  deps: HandDeps;
+  task: TaskRow;
+  spec: HandSpec<C>;
+  verdict: TierVerdict;
+  action: string;
+  req: HandRequest;
+  ctx: C;
+  log: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+async function applyModelJudge<C>({
+  deps,
+  task,
+  spec,
+  verdict,
+  action,
+  req,
+  ctx,
+  log,
+}: ModelJudgeCall<C>): Promise<TierVerdict | null> {
+  const judgeApproval = deps.judgeApproval;
+  if (judgeApproval === undefined) return null;
+
+  // 只会把结果交给用户本人的动作（发到用户自己的飞书）不送审，按上线前的做法处理。
+  if (spec.deliversToUserOnly?.(action, req, ctx) === true) return null;
+
+  const forcedAlways =
+    req.forceManualApproval === true ||
+    spec.forceManualApproval?.(action, req, ctx) === true ||
+    verdict.dataClass !== undefined;
+  // 手自己声明了审批策略的动作保持「第一回必须人批」，不交给模型：浏览器里会改动网页的脚本
+  // （ask_once）、弹窗确认（always）、改待办口径（always）。这些是用户 2026-12-10 定的规则。
+  const policyMode = spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto";
+  if (forcedAlways || policyMode !== "auto") return null;
+
+  if (verdict.handling === "ask" && ALWAYS_USER_RULES.has(verdict.rule)) {
+    return { ...verdict, modelJudge: "required" };
+  }
+
+  const isCodeExec = isExecToolName(spec.toolName);
+  // 完整参数文本（不截断）：代码兜底和审批缓存键都看全文；给模型的材料由 buildModelJudgePrompt 截成头尾并标截断。
+  const argsText = JSON.stringify(spec.subjectParams(action, req, ctx) ?? {});
+  const judgeableDeny =
+    JUDGEABLE_DENY_RULES.has(verdict.rule) && (verdict.handling === "deny" || verdict.handling === "human");
+  // 工作区外的只读命令闸门第 1 档放行；碰到用户个人目录时也送模型（2026-12-16 方案 P1-4）。
+  const personalReadOnly =
+    isCodeExec && verdict.rule === "exec_readonly" && verdict.handling === "allow" && touchesPersonalDirs(argsText);
+  const needsJudge =
+    verdict.handling === "ask" ||
+    judgeableDeny ||
+    (isCodeExec && verdict.handling === "snapshot") ||
+    personalReadOnly;
+  if (!needsJudge) return null;
+
+  // 命令引用到的工作区脚本：读出来给模型看，兜底也会扫它（2026-12-16 方案 P0-2）。
+  const scripts = isCodeExec ? collectScriptExcerpts(argsText, workspaceRootOf(task)) : [];
+  // 这一步要写 / 要发送的内容摘录（邮件正文、文件写入内容等，2026-12-16 优化审计第 10 条）。
+  const materials = (spec.approvalMaterials?.(action, req, ctx) ?? []).filter((m) => typeof m.text === "string" && m.text.trim() !== "");
+  let decision: ModelJudgeVerdict | null;
+  try {
+    decision = await judgeApproval({
+      taskId: task.id,
+      intent: String(task.intent ?? "").slice(0, INTENT_LIMIT),
+      tool: spec.toolName,
+      action,
+      argsText,
+      rule: verdict.rule,
+      tier: verdict.tier,
+      reason: verdict.reason,
+      workspaceHint: typeof task.declared_json === "string" ? task.declared_json.slice(0, HINT_LIMIT) : "",
+      ...(scripts.length > 0 ? { scripts } : {}),
+      ...(materials.length > 0 ? { materials } : {}),
+    });
+  } catch (err) {
+    log("warn", `${spec.toolName}/${action} 模型审批出错，改请用户批准：${(err as Error).message}`);
+    decision = null;
+  }
+
+  const eventBase = {
+    tool: spec.toolName,
+    action,
+    rule: verdict.rule,
+    tier: verdict.tier,
+    args: argsText.slice(0, 300),
+  };
+  // 代码兜底：命令本身或它会运行的脚本明显是在对外发送、发布或改系统时，模型放行也不算，改请用户批准
+  // （真实模型对「发邮件」这类命令的判断不稳定，见 model-judge.ts 的说明；这里扫完整参数和脚本全文）。
+  const backstopText = scripts.length > 0 ? `${argsText}\n${scripts.map((s) => s.text).join("\n")}` : argsText;
+  if (decision !== null && decision.decision === "approve" && isCodeExec && looksLikeOutboundOrSystem(backstopText)) {
+    decision = {
+      decision: "ask_user",
+      impact: "high",
+      irreversible: true,
+      reason: `命令或它运行的脚本命中对外发送或改系统的特征，改请用户批准（模型原判：${decision.reason}）`,
+    };
+  }
+  // 2026-12-16 评估：脚本超过 256KB 时只读了开头，尾部的风险看不到——模型同意也不算，改请用户批准。
+  if (decision !== null && decision.decision === "approve" && scripts.some((s) => s.oversized === true)) {
+    decision = {
+      decision: "ask_user",
+      impact: "high",
+      irreversible: true,
+      reason: `命令会运行的脚本超过 256KB、只读了开头没看全，改请用户批准（模型原判：${decision.reason}）`,
+    };
+  }
+  if (decision !== null && decision.decision === "approve") {
+    appendJudgeEvent(deps.db, task.id, "model_judge_approved", {
+      ...eventBase,
+      impact: decision.impact,
+      irreversible: decision.irreversible,
+      reason: decision.reason,
+    });
+    log("info", `${spec.toolName}/${action} 模型审批同意（${decision.impact}）：${decision.reason}`);
+    return verdict.handling === "snapshot"
+      ? { ...verdict, modelJudge: "approved" }
+      : { ...verdict, tier: 4, handling: "allow", sideEffect: "unknown", modelJudge: "approved" };
+  }
+
+  const kind = decision === null ? "unavailable" : "ask_user";
+  appendJudgeEvent(deps.db, task.id, decision === null ? "model_judge_unavailable" : "model_judge_ask_user", {
+    ...eventBase,
+    reason: decision === null ? "" : decision.reason,
+  });
+  log(
+    "info",
+    decision === null
+      ? `${spec.toolName}/${action} 模型审批没有结论，改请用户批准`
+      : `${spec.toolName}/${action} 模型审批判定要用户批准（${decision.impact}）：${decision.reason}`,
+  );
+  return { ...verdict, tier: 4, handling: "ask", sideEffect: "unknown", judgeNeeded: true, modelJudge: kind };
 }
 
 /** 单次调用可换的依赖：只让调用方（如 explore 只读代理）换判档，别的都沿用这只手自己的。 */
@@ -770,6 +1098,18 @@ export async function runHandShell<C>(
     );
   }
 
+  // ── 2.1) 任务声明的可用工具白名单（2026-12-16 优化，审计第 2 条）────────────────
+  // declared_json.allowed_tools 写了就只允许用这几只工具。工人 dispatch 已经拒过一次，
+  // 这里在手壳再兜一层：别的入口（审批放行后重排、直接调用、子代理）也绕不过去。
+  // 返回 read_only 而不是 denied：让模型知道这只手在本任务里不能用，换允许的工具继续。
+  const allowedTools = declaredAllowedTools(task);
+  if (allowedTools !== null && !allowedTools.includes(spec.toolName)) {
+    log("warn", `${spec.toolName} 不在任务 ${task.id} 声明的可用工具里（${allowedTools.join(",")}），拒绝执行`);
+    return refusal("read_only", `本任务不允许使用 ${spec.toolName}；只允许用：${allowedTools.join(" / ")}。`, {
+      taskId: task.id,
+    });
+  }
+
   // ── 2.5) 动作归一化 ─────────────────────────────────────────────────────
   const action = spec.normalize(req);
   if (action === null) {
@@ -810,6 +1150,11 @@ export async function runHandShell<C>(
   if (spec.adjustVerdict !== undefined) {
     verdict = spec.adjustVerdict(verdict, action, req, ctx);
   }
+  // ── 3.2) 模型审批 ─────────────────────────────────────────────────────────
+  // 规则判不清、要问人、会被直接拒的，以及跑代码但拍不了快照的 exec/bash，
+  // 先交给模型判断是不是不可逆或影响很大（开关关着时这里什么也不做）。
+  const judged = await applyModelJudge({ deps, task, spec, verdict, action, req, ctx, log });
+  if (judged !== null) verdict = judged;
   const base = { taskId: task.id, tier: verdict.tier, rule: verdict.rule, sideEffect: verdict.sideEffect };
 
   if (verdict.tier === 6 || verdict.handling === "deny") {
@@ -1001,13 +1346,35 @@ export async function runHandShell<C>(
             snapshotRef = row.id;
             log("info", `已快照 ${target.label}（snapshot ${row.id}）`);
           }
+        } else if (isExecToolName(spec.toolName)) {
+          // 2026-12-16 优化（审计第 4 条）：exec / bash 的改动面事前不可知，不再一句「不拍快照」了事。
+          // 动手前给整个任务工作区拍一份整目录快照（同一任务同一里程碑复用同一份），
+          // 账本里可查、能恢复；拍不了（太大等）只警告、照常执行，不把任务卡死。
+          const wsRoot =
+            typeof gateInput.workspace === "string" && gateInput.workspace !== ""
+              ? gateInput.workspace
+              : workspaceRootOf(task);
+          if (wsRoot === null || deps.snapshotsRoot === undefined) {
+            log("warn", `第 2 档动作没有可用的工作区快照根：${spec.toolName}/${action} 不拍快照，只记账`);
+          } else {
+            try {
+              const snap = snapshotDir(
+                { db: deps.db, snapshotsRoot: deps.snapshotsRoot },
+                { taskId: task.id, milestoneId: task.milestone_id, sourcePath: wsRoot, label: "pre-command" },
+              );
+              snapshotRef = snap.snapshot.id;
+              log(
+                "info",
+                `${spec.toolName}/${action} 命令前已给工作区拍快照（snapshot ${snap.snapshot.id}${snap.reused ? "，复用本里程碑已拍的那份" : ""}）`,
+              );
+            } catch (err) {
+              log("warn", `命令前拍工作区快照失败，继续执行不拍快照：${(err as Error).message}`);
+            }
+          }
         } else {
           // 第 2 档承诺「先快照再放行」，但手声明快照目标不存在（例如 exec 改动面
           // 事前不可知）：不拍快照。这个空快照要能在日志里看得见，否则会被当成正常拍过。
           log("warn", `第 2 档动作的快照目标为 null：${spec.toolName}/${action} 不拍快照，只记账`);
-          if (spec.toolName === "exec") {
-            log("warn", `第 2 档 exec 没有逐文件快照目标，不拍快照`);
-          }
         }
       } catch (err) {
         const message = (err as Error).message;
