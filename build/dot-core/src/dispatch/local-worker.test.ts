@@ -349,6 +349,64 @@ test("本机工人：额外的手（desktop 等）会被列进工具表，并按
   }
 });
 
+test("本机工人：手回 awaiting_approval 后不再多调一次模型收尾（2026-12-17 提速）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "打开设置", state: "running" });
+    const fakeHand = {
+      name: "desktop",
+      description: "假手",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" } } },
+      async run(req: { taskId?: string }) {
+        const target = req.taskId ?? taskId;
+        setTaskState(f.db.db, target, "awaiting_approval", {
+          reason: "等审批 #apv_test",
+          blocked_on: { type: "human", reason: "等审批 #apv_test", approval_ids: ["apv_test"] },
+        });
+        return {
+          ok: false,
+          code: "awaiting_approval" as const,
+          errorCode: "awaiting_approval",
+          text: "已出请示卡 #apv_test（新建，pending），批准后重新调用同一动作即可执行。",
+          taskId: target,
+          stepId: null,
+          approvalId: "apv_test",
+          tier: 4,
+          rule: "test.write",
+          sideEffect: "safe",
+          resultRef: null,
+          snapshotRef: null,
+        } as never;
+      },
+    };
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "c1", name: "desktop", arguments: JSON.stringify({ action: "run" }) }] },
+      { text: "多余的收尾回合，不该被调用", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeHand as never],
+      maxSteps: 3,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "打开设置" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok");
+    assert.equal(seen.length, 1, "出请示卡后不应该再调一次模型收尾");
+    const conclusions = f.db.db
+      .prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'worker_conclusion' ORDER BY seq DESC")
+      .all(taskId) as Array<{ payload_json: string }>;
+    assert.equal(conclusions.length, 1);
+    assert.match(JSON.parse(conclusions[0]?.payload_json ?? "{}").text ?? "", /apv_test/);
+    assert.equal(getTask(f.db.db, taskId)?.state, "awaiting_approval");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("本机工人：顶层参数也交给手（模型不给 params 嵌套时不能丢）", async () => {
   const f = fixture();
   try {
@@ -4306,6 +4364,10 @@ test("D11：坏 strong id → 实际请求体里是回退值，一次 run 只记
 
     assert.ok(stub.bodies.length >= 1, "至少要发一次模型请求");
     assert.equal(stub.bodies[0]?.model, DEFAULT_MODEL, "坏 id 在发请求前就换回安全值");
+    // 2026-12-17 提速：收尾记忆提炼改成后台跑，waitForRun 先返回，稍等它发出请求再断言。
+    for (let i = 0; i < 100 && stub.bodies.length < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     assert.ok(
       stub.bodies.length >= 2,
       `收尾提炼还会再取一次模型（实际 ${stub.bodies.length} 次请求）`,
@@ -4320,6 +4382,57 @@ test("D11：坏 strong id → 实际请求体里是回退值，一次 run 只记
     assert.equal(payload.fallback, DEFAULT_MODEL);
   } finally {
     stub.restore();
+    tiers.cleanup();
+    f.cleanup();
+  }
+});
+
+test("本机工人：收尾记忆提炼挂住也不占 run 结果（2026-12-17 提速）", async () => {
+  const f = fixture();
+  const tiers = tierFixture({ cheap: DEFAULT_MODEL, balanced: DEFAULT_MODEL, strong: DEFAULT_MODEL }, [DEFAULT_MODEL]);
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "已处理完成" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // 收尾提炼的模型请求很慢（1 秒）；run 结果不该等它。用有限延迟而不是永挂，
+    // 免得调用侧 180 秒超时定时器把测试进程拖住。
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    return new Response(JSON.stringify({ choices: [{ message: { content: "NOTHING_TO_SAVE" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    // 简单只读查询：auto-plan 不问模型，第 1 次请求就是工人主循环，第 2 次是收尾记忆提炼。
+    const taskId = createTask(f.db.db, { intent: "查一下最近的文件，只回一行字：结果是什么", state: "running" });
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      poolEndpoint: () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 3,
+      tierMapPath: tiers.modelsPath,
+      allbotConfigPath: tiers.allbotPath,
+    });
+    const { runId } = await rt.run({
+      sessionKey: `task:${taskId}`,
+      message: "查一下最近的文件，只回一行字：结果是什么",
+    });
+    const result = await Promise.race([
+      rt.waitForRun({ runId, timeoutMs: 4000 }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
+    ]);
+    assert.notEqual(result, null, "收尾记忆提炼挂住时 run 的结果也不能被卡住");
+    assert.equal(result?.status, "ok");
+    assert.ok(calls >= 1, "主循环模型确实调过");
+  } finally {
+    globalThis.fetch = realFetch;
     tiers.cleanup();
     f.cleanup();
   }

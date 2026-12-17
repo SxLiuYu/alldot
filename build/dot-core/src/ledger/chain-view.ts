@@ -39,28 +39,30 @@ export interface StepChainStatus {
   trackedCount: number;
 }
 
-/**
- * 逐行核对：steps 表每一行都要能在链上找到最后一份快照，且逐字段一致；
- * 链上有快照但表里没行 = 被删了（missing_row，最多报一条，不刷屏）。
- */
-export function verifyStepsChain(db: LedgerDb): StepChainStatus {
-  const events = db
-    .prepare(
-      `SELECT seq, type, payload_json FROM events
-       WHERE type IN ('step_started','step_ended','step_interrupted','step_rolled_back')
-       ORDER BY seq ASC`,
-    )
-    .all() as Array<{ seq?: number; type?: string; payload_json?: string }>;
+export interface StepLatestEntry {
+  snapshot: StepSnapshot;
+  seq: number;
+}
 
-  const latest = new Map<string, { snapshot: StepSnapshot; seq: number }>();
+/** 把一批 step_* 事件换算成每个步骤的最新快照（按给定顺序覆盖，后者胜）。 */
+export function collectStepSnapshots(
+  events: Array<{ seq?: number; payload_json?: string }>,
+): Map<string, StepLatestEntry> {
+  const latest = new Map<string, StepLatestEntry>();
   for (const ev of events) {
     const payload = parseJsonOrNull(ev.payload_json ?? null);
     const snapshot = readStepSnapshot(payload);
     if (snapshot === null || typeof snapshot.id !== "string") continue;
     latest.set(snapshot.id, { snapshot, seq: Number(ev.seq ?? 0) });
   }
+  return latest;
+}
 
-  const rows = db.prepare("SELECT * FROM steps").all() as unknown as StepRow[];
+/** 拿快照表与 steps 表现有行逐行比对，返回链与业务表是否一致。 */
+export function compareStepsWithSnapshots(
+  latest: Map<string, StepLatestEntry>,
+  rows: StepRow[],
+): StepChainStatus {
   const seen = new Set<string>();
   const issues: StepChainIssue[] = [];
 
@@ -95,6 +97,24 @@ export function verifyStepsChain(db: LedgerDb): StepChainStatus {
     rowCount: rows.length,
     trackedCount: latest.size,
   };
+}
+
+/**
+ * 逐行核对：steps 表每一行都要能在链上找到最后一份快照，且逐字段一致；
+ * 链上有快照但表里没行 = 被删了（missing_row，最多报一条，不刷屏）。
+ */
+export function verifyStepsChain(db: LedgerDb): StepChainStatus {
+  const events = db
+    .prepare(
+      `SELECT seq, type, payload_json FROM events
+       WHERE type IN ('step_started','step_ended','step_interrupted','step_rolled_back')
+       ORDER BY seq ASC`,
+    )
+    .all() as Array<{ seq?: number; type?: string; payload_json?: string }>;
+
+  const latest = collectStepSnapshots(events);
+  const rows = db.prepare("SELECT * FROM steps").all() as unknown as StepRow[];
+  return compareStepsWithSnapshots(latest, rows);
 }
 
 export interface LedgerVerifyResult {

@@ -45,6 +45,7 @@ import {
 import { createApproval as createApprovalRow, createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { Dispatcher } from "./scheduler.ts";
+import { signalDispatcherWake } from "./wake.ts";
 import { settleTask, type SettleOutcome } from "./settle.ts";
 import { resumeAfterDecision } from "./resume.ts";
 import { taskIdFromSessionKey } from "../hands/identity.ts";
@@ -105,6 +106,7 @@ function makeDispatcher(
     verify?: () => { ok: boolean; detail: string };
     afterSettle?: (input: { taskId: string; outcome: SettleOutcome }) => Promise<unknown>;
     now?: () => number;
+    lockKey?: string;
   } = {},
 ): Dispatcher {
   return new Dispatcher({
@@ -116,6 +118,7 @@ function makeDispatcher(
     now: extra.now,
     verify: extra.verify ?? (() => ({ ok: true, detail: "测试里跳过完整性校验" })),
     ...(extra.afterSettle === undefined ? {} : { afterSettle: extra.afterSettle }),
+    ...(extra.lockKey === undefined ? {} : { lockKey: extra.lockKey }),
   });
 }
 
@@ -291,8 +294,44 @@ test("派发：结算之后跑收尾钩子，拿到的是结算后的结论", as
       },
     });
     await dispatcher.tickOnce();
+    await dispatcher.waitForBackground();
 
     assert.deepEqual(seen, [{ taskId, outcome: "done" }]);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("派发：afterSettle 慢不阻塞 tick 返回，也不阻塞下一个排队任务（2026-12-17 提速）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const first = createTask(t.db, { intent: "第一条", source: "test" });
+    succeededStep(t.db, first, 0, 1);
+    const second = createTask(t.db, { intent: "第二条", source: "test" });
+    succeededStep(t.db, second, 0, 1);
+
+    let afterStarted = 0;
+    const releases: Array<() => void> = [];
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 1 }), fakeRuntime(), {
+      afterSettle: async () => {
+        afterStarted += 1;
+        await new Promise<void>((resolve) => { releases.push(resolve); });
+      },
+    });
+
+    const raced = await Promise.race([
+      dispatcher.tickOnce().then((report) => ({ kind: "tick" as const, report })),
+      new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 300)),
+    ]);
+    assert.equal(raced.kind, "tick", "tick 不该等 afterSettle 跑完才返回");
+    if (raced.kind === "tick") assert.equal(raced.report.results[0]?.taskId, first);
+
+    const secondReport = await dispatcher.tickOnce();
+    assert.equal(secondReport.results[0]?.taskId, second, "afterSettle 没跑完也能派下一个任务");
+    assert.equal(afterStarted >= 1, true);
+    for (const release of releases) release();
+    await dispatcher.waitForBackground();
   } finally {
     t.cleanup();
   }
@@ -1736,6 +1775,62 @@ test("tickOnce：task 锁还活着时不关孤儿单，任务仍 awaiting_approv
 
     assert.equal(listApprovals(t.db, { task_id: taskId })[0]?.status, "executing");
     assert.equal(getTask(t.db, taskId)?.state, "awaiting_approval");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 12. 事件驱动唤醒（2026-12-17 提速）─────────────────────────────────────
+
+test("派发：一个任务收尾后自唤醒立刻派下一个，不等 interval（2026-12-17 提速）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const first = createTask(t.db, { intent: "第一条", source: "test" });
+    succeededStep(t.db, first, 0, 1);
+    const second = createTask(t.db, { intent: "第二条", source: "test" });
+    succeededStep(t.db, second, 0, 1);
+
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 1, interval_ms: 60_000 }), fake);
+    try {
+      dispatcher.start();
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline && fake.calls.length < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(fake.calls.length, 2, "第一条做完就该立刻领第二条，不该等 60 秒 interval");
+      assert.equal(getTask(t.db, second)?.state, "done");
+    } finally {
+      dispatcher.stop();
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("派发：跨进程 wake 文件能立刻叫醒 idle 派发器（2026-12-17 提速）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ interval_ms: 60_000 }), fake, { lockKey: t.path });
+    try {
+      dispatcher.start();
+      // 先让启动时那次立即 tick 空转完，再建任务并发跨进程唤醒信号。
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(fake.calls.length, 0);
+      const taskId = createTask(t.db, { intent: "被唤醒的任务", source: "test" });
+      succeededStep(t.db, taskId, 0, 1);
+      signalDispatcherWake(t.path);
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && fake.calls.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(fake.calls.length, 1, "写 wake 文件后派发器应在 250ms 级内醒来，不等 60 秒");
+    } finally {
+      dispatcher.stop();
+    }
   } finally {
     t.cleanup();
   }

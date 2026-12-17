@@ -212,38 +212,9 @@ export async function afterSettle(
       }
     }
 
-    // c. 推进：把里程碑标 done、指针挪到下一个（最后一个就挪成 null）。
-    try {
-      const advanced = advanceMilestone(deps.db, { taskId: input.taskId, milestoneId });
-      report.advancedTo = advanced.milestone?.id ?? null;
-      log(
-        "info",
-        advanced.finished
-          ? `任务 ${input.taskId} 最后一个里程碑完成（任务状态由结算决定）`
-          : `任务 ${input.taskId} 推进到里程碑 ${advanced.milestone?.seq}. ${advanced.milestone?.title}`,
-      );
-
-      // d. 还有下一段就必须把任务放回 queued：done 是终态，派发器只捞 queued，
-      //    否则「任务 done、当前里程碑 active」这种状态永远没人接着跑（只做了第一段）。
-      //    bumpEpoch：下一段是新一段活，幂等键要换新，不能复用上一轮 run 的结果。
-      if (advanced.milestone !== null) {
-        const back = requeueTask(deps.db, input.taskId, {
-          reason: `里程碑 ${milestoneId} 完成，接着做 ${advanced.milestone.seq}. ${advanced.milestone.title}`,
-          bumpEpoch: true,
-          expect: ["done"],
-        });
-        report.requeued = back !== null;
-        if (back === null) {
-          report.skipped.push("推进到下一段但任务没放回队列（状态不是 done？）");
-          log("warn", `任务 ${input.taskId} 推进到下一段，但没能放回 queued（状态 ${task?.state ?? "?"}）`);
-        } else {
-          log("info", `任务 ${input.taskId} 已放回 queued 做下一段（run_epoch=${back.run_epoch}）`);
-        }
-      }
-    } catch (err) {
-      report.skipped.push(`里程碑没推进：${(err as Error).message}`);
-      log("warn", `任务 ${input.taskId} 推进里程碑失败：${(err as Error).message}`);
-    }
+    // c. 推进（里程碑标 done、指针挪到下一个）与 d. 放回 queued 统一挪到函数末尾（见第 4 节）：
+    // afterSettle 现在在后台跑，如果在这里先 requeue，后面跑偏裁判（会调模型、可能写
+    // state_reason）还没结束时，派发器就可能领走下一段，裁判结果会打到下一段头上。
 
     // d. 重排点：里程碑完成。只记触发与理由，不编新清单（没有计划模型）。
     report.replans.push(
@@ -342,6 +313,46 @@ export async function afterSettle(
         dedupeKey: "[重排:budget_over_80]",
       }),
     );
+  }
+
+  // ── 4) 里程碑推进与放回队列：放在所有模型调用之后（2026-12-17 提速） ─────
+  // afterSettle 改后台跑后，先 requeue 会让下一段在跑偏裁判还没结束时就被派发器领走；
+  // 把推进留到这里，判完再放回 queued，既不影响下一段被及时捡起（scheduler 收尾后 wake），
+  // 也不会让裁判结果写到下一段头上。
+  if (input.outcome === "done" && task.milestone_id !== null && task.milestone_id !== undefined) {
+    const milestoneId = task.milestone_id;
+    try {
+      const advanced = advanceMilestone(deps.db, { taskId: input.taskId, milestoneId });
+      const next = advanced.milestone;
+      report.advancedTo = next?.id ?? null;
+      log(
+        "info",
+        next === null
+          ? `任务 ${input.taskId} 最后一个里程碑完成（任务状态由结算决定）`
+          : `任务 ${input.taskId} 推进到里程碑 ${next.seq}. ${next.title}`,
+      );
+
+      // 还有下一段就必须把任务放回 queued：done 是终态，派发器只捞 queued，
+      // 否则「任务 done、当前里程碑 active」这种状态永远没人接着跑（只做了第一段）。
+      // bumpEpoch：下一段是新一段活，幂等键要换新，不能复用上一轮 run 的结果。
+      if (next !== null) {
+        const back = requeueTask(deps.db, input.taskId, {
+          reason: `里程碑 ${milestoneId} 完成，接着做 ${next.seq}. ${next.title}`,
+          bumpEpoch: true,
+          expect: ["done"],
+        });
+        report.requeued = back !== null;
+        if (back === null) {
+          report.skipped.push("推进到下一段但任务没放回队列（状态不是 done？）");
+          log("warn", `任务 ${input.taskId} 推进到下一段，但没能放回 queued（状态 ${task?.state ?? "?"}）`);
+        } else {
+          log("info", `任务 ${input.taskId} 已放回 queued 做下一段（run_epoch=${back.run_epoch}）`);
+        }
+      }
+    } catch (err) {
+      report.skipped.push(`里程碑没推进：${(err as Error).message}`);
+      log("warn", `任务 ${input.taskId} 推进里程碑失败：${(err as Error).message}`);
+    }
   }
 
   return report;

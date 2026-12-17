@@ -16,8 +16,9 @@
  *   任务还停在 awaiting_approval）。到期按 A.6 的口径算「不同意」，任务随之终止。
  * - 会话超时按「等满 session_timeout_ms」算，不是按 `waitForRun` 一次的返回算。
  *   一次 waitForRun 超时只说明「这个窗口内没结束」，运行可能还在跑，所以继续等。
- * - 完整性校验**每轮要派任务前都跑一次、不缓存**（审核指出过缓存到 stop/start 的问题：
- *   启动之后账本中途断链，缓存的「通过」会让派发继续）。空转不扫全链，只在有活要派时查。
+ * - 完整性校验**每轮要派任务前都跑一次**（2026-12-17 起默认增量：首次/每 5 分钟全量，
+ *   中间只复算新增事件并比对步骤表；发现不一致立刻作废缓存、下次全量重查）。空转不扫全链，
+ *   只在有活要派时查。
  *
  * 已知限制（如实写）：
  * - 一次 tick 领到 max_concurrent 个任务后就等它们全部结束才进下一轮；长会话期间
@@ -54,7 +55,9 @@ import {
   type TaskRow,
   type TaskState,
 } from "../ledger/index.ts";
+import { IncrementalLedgerVerifier } from "../ledger/incremental-verify.ts";
 import { resumeAfterDecision } from "./resume.ts";
+import { readWakeStamp } from "./wake.ts";
 import { budgetDay, isRetryDue, reservedOfSource, retryStateOf } from "../agenda/budget.ts";
 import { AGENT_EXTRACTION_RETRY_MARKER, AGENT_PROPOSAL_RETRY_MARKER } from "../agenda/coordinator.ts";
 import type { DotCoreConfig } from "../config.ts";
@@ -179,20 +182,16 @@ function ownerRegistry(): DispatchOwnerRegistry {
   return created;
 }
 
-function defaultVerify(db: LedgerDb): DispatchVerifyResult {
-  try {
-    const result = verifyLedger(db);
-    if (result.ok) return { ok: true, detail: `链 ${result.chain.count} 条、步 ${result.steps.rowCount} 行都对得上` };
-    return {
-      ok: false,
-      detail:
-        `完整性校验失败（chain.ok=${result.chain.ok}，brokenAt=${String(result.chain.brokenAt)}，` +
-        `steps.ok=${result.steps.ok}，问题 ${result.steps.issues.length} 处）：不派发，先修账本`,
-    };
-  } catch (err) {
-    return { ok: false, detail: `完整性校验抛错：${(err as Error).message}（不派发）` };
-  }
+function formatVerifyResult(result: ReturnType<typeof verifyLedger>): DispatchVerifyResult {
+  if (result.ok) return { ok: true, detail: `链 ${result.chain.count} 条、步 ${result.steps.rowCount} 行都对得上` };
+  return {
+    ok: false,
+    detail:
+      `完整性校验失败（chain.ok=${result.chain.ok}，brokenAt=${String(result.chain.brokenAt)}，` +
+      `steps.ok=${result.steps.ok}，问题 ${result.steps.issues.length} 处）：不派发，先修账本`,
+  };
 }
+
 
 export class Dispatcher {
   private readonly db: LedgerDb;
@@ -214,6 +213,16 @@ export class Dispatcher {
   private lastCheckOk: boolean | null = null;
   private refusalLogged = false;
   private runtimeErrorLogged = false;
+  /** 2026-12-17：afterSettle 等收尾放后台跑，不占派发 tick；测试和停机可等它们收口。 */
+  private readonly background = new Set<Promise<void>>();
+  /** 2026-12-17：wake() 在 tick 进行中被调用时记住，tick 一结束立刻再扫一轮。 */
+  private wakeRequested = false;
+  /** tick 代际：防止「tick 刚要收尾排 interval」把同一刻 wake() 设的 0ms 定时器覆盖掉。 */
+  private wakeGeneration = 0;
+  private wakeWatch: ReturnType<typeof setInterval> | null = null;
+  private lastWakeStamp: string | null = null;
+  /** 跨进程唤醒轮询间隔（毫秒）。 */
+  private static readonly WAKE_POLL_MS = 250;
 
   constructor(deps: DispatcherDeps) {
     this.db = deps.db;
@@ -222,7 +231,19 @@ export class Dispatcher {
     this.log = deps.logger ?? (() => {});
     this.now = deps.now ?? (() => Date.now());
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    this.verify = deps.verify ?? (() => defaultVerify(this.db));
+    if (deps.verify !== undefined) {
+      this.verify = deps.verify;
+    } else {
+      // 2026-12-17 提速：默认走增量校验（首次 + 每 5 分钟全量，其余只查新增事件与步骤表）。
+      const incremental = new IncrementalLedgerVerifier(this.db);
+      this.verify = () => {
+        try {
+          return formatVerifyResult(incremental.verify());
+        } catch (err) {
+          return { ok: false, detail: `完整性校验抛错：${(err as Error).message}（不派发）` };
+        }
+      };
+    }
     this.waitSliceMs = Math.max(1, deps.waitSliceMs ?? DEFAULT_WAIT_SLICE_MS);
     this.afterSettle = deps.afterSettle ?? null;
     this.lockKey = deps.lockKey ?? null;
@@ -422,6 +443,34 @@ export class Dispatcher {
       `派发器启动：每 ${this.config.dispatch.interval_ms}ms 扫一次 queued，` +
         `单会话上限 ${this.config.dispatch.session_timeout_ms}ms，一次最多 ${this.config.dispatch.max_concurrent} 个`,
     );
+    // 跨进程唤醒：审批决定可能由 8799 的 dot-bridge 写账本，这里盯 wake 文件。
+    // lockKey 在线上就是账本路径（index.ts 传 paths.ledgerPath），wake 文件与账本同目录。
+    const wakeKey = this.lockKey;
+    if (wakeKey !== null) {
+      this.lastWakeStamp = readWakeStamp(wakeKey);
+      this.wakeWatch = setInterval(() => {
+        const stamp = readWakeStamp(wakeKey);
+        if (stamp === null || stamp === this.lastWakeStamp) return;
+        this.lastWakeStamp = stamp;
+        this.wake();
+      }, Dispatcher.WAKE_POLL_MS);
+      const handle = this.wakeWatch as unknown as { unref?: () => void };
+      if (typeof handle.unref === "function") handle.unref();
+    }
+    this.schedule(0);
+  }
+
+  /**
+   * 马上叫醒派发器扫一轮（2026-12-17 提速）。
+   * tick 正在跑时只记标记，tick 一结束就 0 延迟再扫，不等 interval_ms。
+   */
+  wake(): void {
+    if (!this.started) return;
+    this.wakeGeneration += 1;
+    if (this.ticking) {
+      this.wakeRequested = true;
+      return;
+    }
     this.schedule(0);
   }
 
@@ -431,6 +480,11 @@ export class Dispatcher {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.wakeWatch !== null) {
+      clearInterval(this.wakeWatch);
+      this.wakeWatch = null;
+    }
+    this.wakeRequested = false;
     // 只有持有者才放锁：另一份实例 stop 时不该把别人的锁放掉。
     if (this.lockKey !== null) {
       const registry = ownerRegistry();
@@ -453,6 +507,7 @@ export class Dispatcher {
   }
 
   private async runScheduled(): Promise<void> {
+    const generationAtStart = this.wakeGeneration;
     try {
       const report = await this.tickOnce();
       if (report.status === "dispatching") {
@@ -471,12 +526,20 @@ export class Dispatcher {
       // 定时器里抛出去就是未处理的 rejection；这里收住，下一轮照常。
       this.log("error", `派发 tick 抛错（下一轮继续）：${(err as Error).message}`);
     } finally {
-      if (this.started) this.schedule(this.config.dispatch.interval_ms);
+      if (this.started) {
+        // tick 进行中或 tick 刚结束的缝隙里有人 wake 过，都立即再扫一轮，不被 interval 覆盖。
+        if (this.wakeRequested || this.wakeGeneration !== generationAtStart) {
+          this.wakeRequested = false;
+          this.schedule(0);
+        } else {
+          this.schedule(this.config.dispatch.interval_ms);
+        }
+      }
     }
   }
 
   private preflight(): DispatchVerifyResult {
-    // 不缓存结论：启动后账本中途断链也要立刻停手（审核指出过缓存到 stop/start 的问题）。
+    // 默认实现是增量校验（首次 + 每 5 分钟全量，其余增量）；注入 verify 的测试每轮都跑它。
     // 只在「本轮真要派任务」时调用，空转不扫全链。
     const result = this.verify();
     if (!result.ok) {
@@ -703,6 +766,7 @@ export class Dispatcher {
         declared: { kind: "suggest", workspace: ws },
         source: "suggest",
       });
+      this.wake();
     } catch (err) {
       if (getTask(this.db, taskId) !== null) {
         markApprovalExecuted(this.db, id, true);
@@ -1137,7 +1201,7 @@ export class Dispatcher {
       this.log("error", `任务 ${taskId} agenda 更新 worker 行失败：${errorMessageOf(err)}`);
     }
     const outcome = this.agendaOutcomeOf(finalState);
-    await this.runAfterSettle(taskId, outcome);
+    this.runAfterSettle(taskId, outcome);
     return {
       taskId,
       workerId,
@@ -1194,7 +1258,7 @@ export class Dispatcher {
     } catch (err) {
       this.log("error", `任务 ${taskId} agenda 失败收尾更新 worker 行失败：${errorMessageOf(err)}`);
     }
-    await this.runAfterSettle(taskId, state === "failed" ? "failed" : "left");
+    this.runAfterSettle(taskId, state === "failed" ? "failed" : "left");
     return {
       taskId,
       workerId,
@@ -1299,16 +1363,38 @@ export class Dispatcher {
     return "left";
   }
 
-  private async runAfterSettle(
+  /**
+   * 2026-12-17 提速：afterSettle（里程碑小结、跑偏裁判）可能要调两次模型（实测 4–11s），
+   * 以前在 finish 里 await，把整个派发 tick 拖住。这里放后台跑，不占 tick、不挡下一个任务；
+   * 任务状态和锁在调用前已经收好。失败只记日志。
+   */
+  private runAfterSettle(
     taskId: string,
     outcome: WorkerRunReport["outcome"],
     dbOpen = this.isDbOpen(),
-  ): Promise<void> {
+  ): void {
     if (this.afterSettle === null || outcome === "left" || !dbOpen) return;
-    try {
-      await this.afterSettle({ taskId, outcome });
-    } catch (err) {
-      this.log("warn", `任务 ${taskId} 结算之后收尾失败：${(err as Error).message}`);
+    const hook = this.afterSettle;
+    const job = Promise.resolve()
+      .then(() => hook({ taskId, outcome }))
+      .then(() => undefined)
+      .catch((err: unknown) => {
+        this.log("warn", `任务 ${taskId} 结算之后收尾失败：${(err as Error).message}`);
+      })
+      .finally(() => {
+        // afterSettle 可能把任务推进到下一段并放回 queued；醒了马上扫。
+        this.wake();
+      });
+    this.background.add(job);
+    void job.finally(() => {
+      this.background.delete(job);
+    });
+  }
+
+  /** 等所有后台收尾跑完（测试用；也让停机时能确认收口）。 */
+  async waitForBackground(): Promise<void> {
+    while (this.background.size > 0) {
+      await Promise.allSettled([...this.background]);
     }
   }
 
@@ -1441,8 +1527,10 @@ export class Dispatcher {
     }
 
     // 结算之后：里程碑快照 → 阶段小结 → 推进里程碑 → 记重排点（src/dispatch/after-settle.ts）。
-    // 状态已经定完、锁已经放开才开始跑，所以这里再慢也不会把任务卡在 running。
-    await this.runAfterSettle(taskId, outcome, dbOpen);
+    // 状态已经定完、锁已经放开才开始跑；2026-12-17 起放后台，不等它跑完再结束 tick。
+    this.runAfterSettle(taskId, outcome, dbOpen);
+    // 这个任务收尾后可能还有 queued（包括审批重排的新一轮）：立刻叫醒，不等 5s 轮询。
+    this.wake();
 
     return { taskId, workerId, sessionKey, runId, outcome, state, detail: reason ?? "" };
   }

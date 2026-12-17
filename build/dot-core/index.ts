@@ -901,12 +901,16 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     : undefined;
   // 自我优化要落地的目录：仓库根（本文件在 build/dot-core/ 下，往上一级就是仓库根）
   const selfImproveRoot = fileURLToPath(new URL("../../", import.meta.url)).replace(/[\/]+$/, "");
+  // 2026-12-17 提速：桥路由建任务/批审批后立刻叫醒派发器。Dispatcher 在下面才创建，
+  // 这里先留一个可变引用，调用发生时它已经赋值。
+  let wakeDispatcher: (() => void) | null = null;
   registerBridgeRoutes(
     api as unknown as Parameters<typeof registerBridgeRoutes>[0],
     {
       db,
       tokenPath: paths.tokenPath,
       keepPath: paths.keepPath,
+      onWorkQueued: () => wakeDispatcher?.(),
       // 部署补丁要查开关（deploy.ts 里 fail-closed：不给配置就当关着）
       selfImproveConfig: config,
       // /settings 读写的就是 dot 自己的 config.json（用实际加载的那个路径，不是默认路径）
@@ -1298,6 +1302,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       return report;
     },
   });
+  wakeDispatcher = () => dispatch.wake();
   dispatch.start();
   registerHookCompat(api, "gateway_start", () => dispatch.start(), "dot-core.dispatch.start");
 
@@ -1484,6 +1489,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             source: "proactive",
             source_ref: { via: "proactive", trigger: trigger.name },
           });
+          dispatch.wake();
           if (pendingCursor !== null) {
             try {
               mkdirSync(pendingCursor.dir, { recursive: true });

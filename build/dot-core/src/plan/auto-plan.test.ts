@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { migrate, listMilestones, listPlans } from "../ledger/index.ts";
-import { autoPlan } from "./auto-plan.ts";
+import { autoPlan, isSimpleReadonlyQuery } from "./auto-plan.ts";
 import { makeTempDb, createTask } from "../ledger/test-helpers.ts";
 
 function fixture() {
@@ -488,4 +488,44 @@ test("D14 消费者：dispatch.max_auto_milestones=1 → 模型回 3 个只建 1
   } finally {
     f.cleanup();
   }
+});
+
+test("autoPlan：参数里的「limit 给 3）」不算编号步骤，简单 list 任务不调模型（2026-12-17 提速）", async () => {
+  const f = fixture();
+  try {
+    const intent =
+      "用 phone_task 的 list 动作（params 里 limit 给 3）看手机上最近 3 个任务，" +
+      "把任务号、状态、目标原样回报。不要用 exec、不要翻文件，做完就收工。";
+    assert.equal(isSimpleReadonlyQuery(intent), true, "参数数字后面的全角括号不是分步编号");
+    const taskId = createTask(f.db, { intent });
+    let planCalled = false;
+    const result = await autoPlan(f.db, taskId, async () => {
+      planCalled = true;
+      return '[{"title":"a","done_when":"a 完成"},{"title":"b","done_when":"b 完成"}]';
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(planCalled, false, "简单只读任务不该再调模型拆计划");
+    assert.equal(result.milestones.length, 1);
+    assert.equal(listMilestones(f.db, taskId).length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("auto-plan 分步编号仍识别：行首/句子边界的 1) 2) 照旧算多阶段（回归）", () => {
+  assert.equal(
+    isSimpleReadonlyQuery("1) 查日志 2) 把结果告诉我，只回一行字：结果是什么"),
+    false,
+    "1) 是行首编号，应判成多阶段",
+  );
+  assert.equal(
+    isSimpleReadonlyQuery("查日志，只回一行字：结果是什么"),
+    true,
+    "去掉编号后同一句是简单只读查询",
+  );
+  assert.equal(
+    isSimpleReadonlyQuery("（1）查一下日志（2）把结果告诉我，只回一行字：结果是什么"),
+    true,
+    "全角括号包裹的数字不算分步编号（只认行首/分隔符后的 1) 2)）",
+  );
 });

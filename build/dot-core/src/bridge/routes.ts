@@ -192,6 +192,8 @@ export interface BridgeRouteDeps {
    * index.ts 注入 createReplyService(...)；桥本身永远不建任务、不记账。
    */
   reply?: ReplyFn;
+  /** 2026-12-17 提速：任务创建/重排后立刻叫醒派发器（不等 5s 轮询）。 */
+  onWorkQueued?: () => void;
   now?: () => Date;
 }
 
@@ -596,6 +598,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       budget_tokens: budgetTokens,
       parent_id: optionalString(body.parent_id) ?? null,
     });
+    deps.onWorkQueued?.();
     const summary = await taskSummary(db, row, say);
     sendJson(res, 201, {
       ok: true,
@@ -687,6 +690,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     // 审批有结论后必须把任务放回队列：派发出来的工人会话是一次性的，
     // 会话结束后没人会重调那个被拦的动作（审核实测过这条死路）。
     const resume = changed ? resumeAfterDecision(db, approvalId) : null;
+    if (changed) deps.onWorkQueued?.();
     // 自我优化的第二段/第三段入口：审批一落定就交给 index.ts 那边决定要不要生成补丁、要不要上机。
     // 返回值放进 decided，桥据此告诉用户「上机成功/失败」，不再只记网关日志。
     let decided: { ok: boolean; reason: string } | null = null;
@@ -1835,6 +1839,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
             sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 状态已变，没重排成` });
             return;
           }
+          deps.onWorkQueued?.();
           sendJson(res, 200, {
             ok: true,
             task: await taskSummary(db, requeuedAfterHit, say),
@@ -1939,6 +1944,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 状态已变，没重排成` });
           return;
         }
+        deps.onWorkQueued?.();
         sendJson(res, 200, {
           ok: true,
           task: await taskSummary(db, recreated, say),
@@ -1959,6 +1965,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       sendJson(res, 409, { ok: false, error: "resume_raced", message: `任务 ${taskId} 刚刚被别人改过，没重排成` });
       return;
     }
+    deps.onWorkQueued?.();
     sendJson(res, 200, {
       ok: true,
       task: await taskSummary(db, row, say),

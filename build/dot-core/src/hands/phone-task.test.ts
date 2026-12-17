@@ -2,7 +2,7 @@
  * src/hands/phone-task.test.ts —— 手机任务手的验收（言出 MCP 用假 transport）。
  *
  * 钉住：
- * 1. 动作别名、参数裁剪与限幅（goal 4000 / answer 2000 / steer 4000 / wait 1..20 / list 1..50）；
+ * 1. 动作别名、参数裁剪与限幅（goal 4000 / answer 2000 / steer 4000 / wait 1..45 / list 1..50）；
  * 2. 三个只读动作：1 档 allow、无审批、MCP 工具名与参数正确、摘要带状态、artifact 不含 token；
  * 3. 四个写动作：先出卡、批准前不碰 MCP；批准后执行；下一次再出卡（不吃自动同意与同类免卡）；
  * 4. 拒绝后不执行，再调仍然出卡；
@@ -164,7 +164,8 @@ test("参数裁剪：按手机侧上限截断与限幅，多余键不递", () =>
     goal: "打开设置",
     conversation: CONVERSATION,
   });
-  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 99 }), { task_id: "t1", timeout_s: 20 });
+  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 99 }), { task_id: "t1", timeout_s: 45 });
+  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1" }), { task_id: "t1", timeout_s: 45 });
   assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 0 }), { task_id: "t1", timeout_s: 1 });
   assert.deepEqual(filterPhoneTaskParams("list", { limit: 999 }), { limit: 50 });
   assert.deepEqual(filterPhoneTaskParams("list", {}), { limit: 10 });

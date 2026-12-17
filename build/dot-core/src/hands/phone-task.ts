@@ -7,7 +7,7 @@
  * allbot-src/mobile/.../mcp/McpTaskTools.kt 与 RemoteTaskService.kt：
  *   run → mika_run_task（goal ≤4000，conversation 形如 mcp-<uuid>）
  *   status → mika_task_status（task_id）
- *   wait → mika_wait_task（task_id，timeout_s 1..50；这里限 1..20，给 MCP 客户端 30 秒超时留余量）
+ *   wait → mika_wait_task（task_id，timeout_s 1..50；这里限 1..45；只有 wait 用 60 秒客户端超时，relay 65 秒）
  *   answer → mika_answer（task_id，text ≤2000）
  *   steer → mika_steer_task（task_id，text ≤4000）
  *   cancel → mika_cancel_task（task_id）
@@ -75,13 +75,15 @@ export const PHONE_TASK_ANSWER_MAX = 2_000;
 export const PHONE_TASK_STEER_MAX = 4_000;
 export const PHONE_TASK_LIST_DEFAULT = 10;
 export const PHONE_TASK_LIST_MAX = 50;
-/** 手机侧 wait 上限 50 秒；这里再压到 20，MCP 客户端默认 30 秒超时不会先炸。 */
-export const PHONE_TASK_WAIT_DEFAULT_S = 20;
-export const PHONE_TASK_WAIT_MAX_S = 20;
+/** 手机侧 wait 上限 50 秒；这里放到 45 秒，MCP 客户端 60 秒超时留足余量（2026-12-17 提速）。 */
+export const PHONE_TASK_WAIT_DEFAULT_S = 45;
+export const PHONE_TASK_WAIT_MAX_S = 45;
+/** 只有 phone_task wait 调用用这条超时（wait 最多 45 秒，60 秒比它长又短于 relay 的 65 秒）。 */
+export const PHONE_TASK_MCP_TIMEOUT_MS = 60_000;
 
 export const PHONE_TASK_ACTION_HELP =
   "手机任务只认这些动作：list（最近任务，可带 limit 1..50 默认 10）/ " +
-  "status（一个任务的状态，要 task_id）/ wait（等它变化，要 task_id，可带 timeout_s 1..20 默认 20）/ " +
+  "status（一个任务的状态，要 task_id）/ wait（等它变化，要 task_id，可带 timeout_s 1..45 默认 45）/ " +
   "run（把事交给手机上的言出做，要 goal，可选 conversation）/ " +
   "answer（回答任务里的提问，要 task_id、text）/ steer（给运行中的任务补要求，要 task_id、text）/ " +
   "cancel（取消任务，要 task_id）。list/status/wait 直接做；run/answer/steer/cancel 每次都要人点同意。";
@@ -396,13 +398,22 @@ function approvalCardOf(action: PhoneTaskAction, params: Record<string, unknown>
 
 /** 造一只手机任务手。token 每次调用现读；变化时重建 MCP client。 */
 export function createPhoneTaskHand(deps: HandDeps, opts: PhoneTaskHandOptions = {}): PhoneTaskHand {
-  const phoneMcp = createPhoneMcpClient({
+  const baseClient = {
     mcpUrl: opts.mcpUrl ?? deps.config.phone.mcp_url,
     tokenFile: opts.tokenFile ?? deps.config.phone.token_file,
     token: opts.token,
     transport: opts.transport,
+  };
+  const phoneMcp = createPhoneMcpClient({
+    ...baseClient,
     timeoutMs: opts.timeoutMs,
     clientName: "dot-core-phone-task",
+  });
+  // 只给 wait 用 60 秒超时；list/status/run 等仍走默认 30 秒，卡死时不会多等 30 秒。
+  const waitMcp = createPhoneMcpClient({
+    ...baseClient,
+    timeoutMs: opts.timeoutMs ?? PHONE_TASK_MCP_TIMEOUT_MS,
+    clientName: "dot-core-phone-task-wait",
   });
   const { mcpUrl, tokenFile } = phoneMcp;
 
@@ -467,7 +478,8 @@ export function createPhoneTaskHand(deps: HandDeps, opts: PhoneTaskHandOptions =
 
     async act(action, _req, ctx): Promise<HandActResult> {
       const typed = action as PhoneTaskAction;
-      const out = await phoneMcp.call(PHONE_TASK_TOOL_MAP[typed], ctx.params);
+      const client = typed === "wait" ? waitMcp : phoneMcp;
+      const out = await client.call(PHONE_TASK_TOOL_MAP[typed], ctx.params);
       if (!out.ok) throw new PhoneTaskHandError(out.code, phoneMcp.redact(out.detail));
       return render(typed, out.data);
     },

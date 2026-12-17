@@ -60,6 +60,7 @@ import {
 } from "./approval-forward.ts";
 import { buildApprovalCard } from "./feishu-card.ts";
 import { resumeAfterDecision } from "../dispatch/resume.ts";
+import { signalDispatcherWake } from "../dispatch/wake.ts";
 import { createFixEnvironment, runFixAction, type FixEnvironment } from "./fix.ts";
 import {
   handleMcpBody,
@@ -1168,6 +1169,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       } catch (err) {
         logger(`[dot-bridge] 审批 ${id} 收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
       }
+      // 审批决定是 dot-bridge 进程写的账本：用 wake 文件叫醒网关里的派发器，不等 5s 轮询。
+      signalDispatcherWake(paths.ledgerPath);
       sendJson(res, 200, {
         ok: true,
         decision: result.decision,
@@ -1319,6 +1322,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       } catch (err) {
         logger(`[dot-bridge] 审批 ${approvalId}（点链接）收口失败（派发器下一轮补偿）：${errorMessage(err)}`);
       }
+      signalDispatcherWake(paths.ledgerPath);
       sendHtml(res, 200, approvalResultHtml({
         ok: true,
         title: decision === "agree" ? "已同意" : "已拒绝",

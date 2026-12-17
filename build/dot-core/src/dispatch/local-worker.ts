@@ -3231,6 +3231,12 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               (outcome.errorCode === undefined ? "" : `/${outcome.errorCode}`) +
               (stepId === null ? "" : `，步骤 ${stepId}`),
           );
+          // 2026-12-17 提速：出请示卡后任务已转 awaiting_approval，等批准重排时会重发同一次调用。
+          // 这里再问模型一次收尾只会多花 0.55–1.96s 并占着任务锁，直接按手返回的原文收工。
+          if (!outcome.ok && outcome.code === "awaiting_approval") {
+            log("info", `工人（${task.id}）第 ${step} 步出请示卡（${outcome.approvalId ?? "待批"}），不再多调一次模型`);
+            return { status: "ok", text: outcome.text };
+          }
           // 硬失败：不再让模型换手硬试，也不再多花一轮让它总结 ——
           // 原话已经在 outcome.text 里，直接如实收尾（任务判失败，原因写清）。
           const hardCode = outcome.errorCode;
@@ -3415,7 +3421,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               }
             }
           } catch { /* 不影响 */ }
-          try {
+          const runMemoryPostProcess = async (): Promise<void> => {
             const { getMemoryStore } = await import("../memory/index.ts");
             const { autoExtract } = await import("../memory/auto-extract.ts");
             const { extractWithModel, evaluateAutoConsolidateTiming, consolidateMemories } = await import("../memory/llm-extract.ts");
@@ -3474,7 +3480,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             } else {
               writeMemoryTimings({ ...timings, lastScanAtMs: now });
             }
-          } catch { /* 不影响 */ }
+          };
+          if (deps.complete === undefined) {
+            // 2026-12-17 提速：生产路径的记忆提炼/整理放后台，不再把任务锁压在模型调用上
+            // （审批重排时旧工人占锁 3.21–6.99s 里就包含这一段）。
+            void runMemoryPostProcess().catch((err) => {
+              log("warn", `工人（${task.id}）收尾记忆处理失败：${(err as Error).message}`);
+            });
+          } else {
+            try {
+              await runMemoryPostProcess();
+            } catch (err) {
+              log("warn", `工人（${task.id}）收尾记忆处理失败：${(err as Error).message}`);
+            }
+          }
           return result;
         });
       runs.set(runId, entry);
