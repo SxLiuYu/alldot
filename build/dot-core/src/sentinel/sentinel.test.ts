@@ -197,3 +197,24 @@ test("sentinel：getSentinel 接受临时 policyPath", () => {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test("sentinel：手机两只手在默认策略里（漏了会被当未知服务直接拒）", () => {
+  const f = fixture();
+  try {
+    // phone 只读：读动作放行，写动作不归它。
+    assert.equal(f.sentinel.check("phone", "status").allowed, true);
+    assert.equal(f.sentinel.check("phone", "screen").allowed, true);
+    assert.equal(f.sentinel.check("phone", "apps").allowed, true);
+    assert.equal(f.sentinel.check("phone", "notifications").allowed, true);
+    assert.equal(f.sentinel.check("phone", "calls").allowed, true);
+    // phone_task：看任务/等任务放行，下发/回答/补充/取消算写（放行，真正的审批在闸门里）。
+    assert.equal(f.sentinel.check("phone_task", "list").allowed, true);
+    assert.equal(f.sentinel.check("phone_task", "status").allowed, true);
+    assert.equal(f.sentinel.check("phone_task", "wait").allowed, true);
+    assert.equal(f.sentinel.check("phone_task", "run").allowed, true);
+    assert.equal(f.sentinel.check("phone_task", "cancel").allowed, true);
+    assert.equal(f.sentinel.check("phone_task", "exec").allowed, false);
+  } finally {
+    f.cleanup();
+  }
+});

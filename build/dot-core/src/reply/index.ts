@@ -170,6 +170,7 @@ export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = O
   { name: "query_wechat", can: "微信的会话和消息（走界面读，可能慢）" },
   { name: "query_feishu_im", can: "飞书群的列表和群消息" },
   { name: "query_personal_todo", can: "邮箱、微信、企业微信、飞书四个来源里的个人待办（三态口径）" },
+  { name: "query_phone", can: "手机上的状态、当前屏幕文字、已装应用、最近通知和通话状态（通过言出 APK，只读）" },
 ]);
 
 /**
@@ -183,6 +184,7 @@ export const TOOL_SOURCE_LABELS: Readonly<Record<string, string>> = Object.freez
   query_wechat: "微信",
   query_feishu_im: "飞书",
   query_personal_todo: "待办",
+  query_phone: "手机",
 });
 
 export function toolSourceLabel(name: string): string {

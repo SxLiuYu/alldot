@@ -114,6 +114,46 @@ export {
 } from "./wecom.ts";
 
 export {
+  createPhoneHand,
+  adjustPhoneVerdict,
+  filterPhoneParams,
+  isPhoneReadOnly,
+  normalizePhoneAction,
+  PHONE_ACTION_HELP,
+  PHONE_ACTIONS,
+  PHONE_DEFAULT_MCP_URL,
+  PHONE_DEFAULT_TOKEN_FILE,
+  PHONE_READONLY_ACTIONS,
+  PHONE_TOOL_MAP,
+  PHONE_TOOL_NAME,
+  PhoneHandError,
+  type PhoneAction,
+  type PhoneHand,
+  type PhoneHandOptions,
+} from "./phone.ts";
+
+export {
+  createPhoneTaskHand,
+  adjustPhoneTaskVerdict,
+  filterPhoneTaskParams,
+  isPhoneTaskReadOnly,
+  isPhoneTaskWrite,
+  normalizePhoneTaskAction,
+  validatePhoneTaskRequest,
+  formatPhoneTaskSummary,
+  PHONE_TASK_ACTION_HELP,
+  PHONE_TASK_ACTIONS,
+  PHONE_TASK_READONLY_ACTIONS,
+  PHONE_TASK_WRITE_ACTIONS,
+  PHONE_TASK_TOOL_MAP,
+  PHONE_TASK_TOOL_NAME,
+  PhoneTaskHandError,
+  type PhoneTaskAction,
+  type PhoneTaskHand,
+  type PhoneTaskHandOptions,
+} from "./phone-task.ts";
+
+export {
   createFeishuHand,
   readFeishuCreds,
   readFeishuCredsFromFile,
@@ -264,6 +304,8 @@ export const IDENTITY_TRACKED_TOOLS = new Set<string>([
   "clean_browser",
   "wechat",
   "wecom",
+  "phone",
+  "phone_task",
   "feishu",
   "email",
   "todo_rules",

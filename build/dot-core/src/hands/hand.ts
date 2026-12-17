@@ -92,6 +92,8 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "clean_browser",
   "wechat",
   "wecom",
+  "phone",
+  "phone_task",
   "feishu",
   "email",
   "exec",
@@ -295,6 +297,7 @@ export type HandCode =
   | "practice_root_missing"
   | "workspace_missing"
   | "denied"
+  | "disabled"
   | "read_only"
   | "human_required"
   | "awaiting_approval"

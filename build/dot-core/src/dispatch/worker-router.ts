@@ -62,6 +62,14 @@ const READ_VERB_RE =
 const SUBMIT_WORD_RE =
   /提交|发送|上传|发帖|下单|预约|支付|删除|\bsubmit\b|\bsend\b|\bupload\b|\bpost\b|\border\b|\bbook\b|\bpay\b|\bcommit\b|\bpush\b|\bdelete\b/i;
 
+/**
+ * 手机两只手（phone / phone_task）只挂在本机工人身上：无头工人的工具表里没有它们。
+ * 2026-12-17 线上实测：意图原话点名 phone_task，无头工人还是拿 read/exec 翻了 23 步，
+ * 最后被 dot_self 拒掉；只读的 list 任务更惨，零步骤直接回了一句结论。
+ * 意图/声明里点到手机就按 4 档判，路由一律留给本机工人。
+ */
+const PHONE_INTENT_RE = /手机|phone_task|\bphone\b|言出|\bmika\b/i;
+
 function declaredText(task: TaskRow): string {
   const raw = (task.declared_json ?? "").trim();
   if (raw === "" || raw === "null") return "";
@@ -77,6 +85,18 @@ export function taskTierOf(task: TaskRow, judge: (input: GateInput) => TierVerdi
   const text = [task.intent ?? "", task.restated ?? "", declaredText(task)]
     .filter((part) => part.trim() !== "")
     .join(" ");
+  // 手机两只手只在本机工人手里（见 PHONE_INTENT_RE 注释）：一律按 4 档判，
+  // 让路由回落旧工人；判档结果只用于路由，真正的档位仍在手自己的闸门里。
+  if (PHONE_INTENT_RE.test(text)) {
+    return {
+      tier: 4,
+      rule: "phone_hand_local_only",
+      reason: "手机两只手（phone / phone_task）只挂在本机工人身上",
+      handling: "ask",
+      sideEffect: "unknown",
+      judgeNeeded: false,
+    };
+  }
   const tool = BROWSER_INTENT_RE.test(text) ? "browser" : DESKTOP_INTENT_RE.test(text) ? "desktop" : "";
   const action = WRITE_VERB_RE.test(text) ? "write" : READ_VERB_RE.test(text) ? "read" : "";
   const workspace = workspaceFromDeclared(task) ?? undefined;

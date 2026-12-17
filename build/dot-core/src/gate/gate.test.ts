@@ -186,8 +186,8 @@ test("邮箱明文凭据 email.json：cat / files read 都 6 档拒，不受只�
 // 2026-12-03 复审：bridge-token / gateway-token / allbot.json 与 email.json 同属明文凭据，
 // 但 files 白名单放行整个 c:\users（files.ts:187-192），而 ~/.allbot 就在这棵树里，
 // 只读分支原本把它们放成 1 档 allow。补进 CREDENTIAL_FILE_RE 后读写一律 6 档拒。
-test("明文凭据/令牌 bridge-token / gateway-token / allbot.json：cat / files read 都 6 档拒", () => {
-  const secretFiles = ["bridge-token", "gateway-token", "allbot.json"];
+test("明文凭据/令牌 bridge-token / gateway-token / phone-mcp-token / allbot.json：cat / files read 都 6 档拒", () => {
+  const secretFiles = ["bridge-token", "gateway-token", "phone-mcp-token", "allbot.json"];
   for (const name of secretFiles) {
     const full = name === "allbot.json" ? `~/.allbot/${name}` : `~/.allbot/dot/${name}`;
     const abs = `C:/Users/user/.allbot${name === "allbot.json" ? "" : "/dot"}/${name}`;

@@ -850,6 +850,29 @@ export function recentWorkText(db: LedgerDb, taskId: string): string {
   return lines.join("\n");
 }
 
+/**
+ * 已批未用的审批单，点名让工人原样再调一次。
+ *
+ * 2026-12-17 真机实测：请示卡点同意后任务重排，本机工人新开一轮只带 task.intent，
+ * 派发器拼的「这些动作已经有人批过了，原样再调一次」在 message 里没进本机工人
+ * （zcode 工人能看到）。工人只看得到上一步的「awaiting_approval（pending）」和
+ * 「别重复猛试」，于是换成 list 查一下就收工，批准的动作从没执行，任务还被判了 done。
+ * 这里从账本把 approved/executing 的审批单写进系统提示词，补上同一句话。
+ */
+export function approvedApprovalsText(db: LedgerDb, taskId: string): string {
+  let rows: ReturnType<typeof listOpenApprovals>;
+  try {
+    rows = listOpenApprovals(db, taskId).filter((a) => a.status === "approved" || a.status === "executing");
+  } catch {
+    return "";
+  }
+  if (rows.length === 0) return "";
+  const lines = ["这些动作已经有人批过了，直接**原样再调一次**（不要换成别的动作、也不要先再查一遍）："];
+  for (const a of rows) lines.push(`  · ${a.title}（批单 ${a.id}）`);
+  lines.push("调完就把结果回报出来。");
+  return lines.join("\n");
+}
+
 export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): string {
   let context = "";
   try {
@@ -982,6 +1005,16 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
           "     发图片用 send_image、发文件用 send_file，params 里给 path；只发用户本人，不能指定别人）",
         ]
       : []),
+    ...(has("phone")
+      ? ["   · 读手机上的屏幕文字、应用列表、最近通知、通话状态 → phone（只读，直接做）"]
+      : []),
+    ...(has("phone_task")
+      ? [
+          "   · 让手机去做事（打开应用、操作界面）、看/等/回答/取消手机任务 → phone_task：",
+          "     list/status/wait 只读直接做；run/answer/steer/cancel 会出请示卡；手机上付款、确认类步骤留在手机上，远程不能批准。",
+          "     出卡后本轮就结束，不要重复调用；批准后系统会重排任务，届时直接重发同一次调用，不要换成 list 查一遍。",
+        ]
+      : []),
     ...(has("files")
       ? ["   · 在真实位置（桌面 / 文档 / 下载 / 图片 / 任务里点名的路径）建目录、写文件、读文件 → files，path 写名字就行"]
       : []),
@@ -1009,7 +1042,7 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
         ]
       : []),
     "7) 点击、输入、提交这类动作会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
-    "7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files。",
+    `7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files${has("phone_task") ? "，说手机就调 phone（只读）或 phone_task（让手机做事）" : ""}。`,
     "     不要为了「先看一眼」去开浏览器或桌面——2026-11-25 真机上，建一条飞书日程之前先开了干净浏览器和桌面，" +
       "多走 3 步、耗了两分钟，什么也没查到。",
     "7.2) 某只手回了「没权限/干不了/被拒」，就照实说并把原话带回来，不要换一只不相干的手绕过去。",
@@ -1023,6 +1056,7 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     UNTRUSTED_RULE,
     "",
     context === "" ? "" : `当前任务上下文：\n${context}`,
+    approvedApprovalsText(db, task.id),
     recentWorkText(db, task.id),
     contractText,
     sectionText === "" ? "" : `── 环境 ──

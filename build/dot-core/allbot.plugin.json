@@ -111,6 +111,28 @@
           }
         }
       },
+      "phone": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "手机只读手：数据来自言出 APK 的 MCP（Streamable HTTP + Bearer token），status/screen/apps/notifications/calls 全部只读",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "手机只读手默认开；没连上言出 APK 或没配 token 时调了就是「干不了」，不影响别的工具"
+          },
+          "mcp_url": {
+            "type": "string",
+            "default": "http://127.0.0.1:8765/mcp",
+            "description": "言出 APK 的 Streamable HTTP MCP 地址；USB 方式默认 http://127.0.0.1:8765/mcp（需 adb forward tcp:8765 tcp:8765），局域网方式改成对应地址"
+          },
+          "token_file": {
+            "type": "string",
+            "default": "~/.allbot/dot/phone-mcp-token",
+            "description": "Bearer token 文件路径（~ 展开为家目录）；每次调用现读并 trim，文件不存在或为空就如实报「干不了」"
+          }
+        }
+      },
       "browser": {
         "type": "object",
         "additionalProperties": false,

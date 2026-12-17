@@ -18,6 +18,7 @@ import { join } from "node:path";
 
 import type { AccessMode } from "./bridge/access.ts";
 import { setDataClasses, type DataClassMode } from "./gate/types.ts";
+import { PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE } from "./phone-mcp.ts";
 
 /** 手机接入方式：loopback=只本机，lan=局域网直连，tunnel=内网穿透，relay=自定义中继。 */
 export interface MobileAccessConfig {
@@ -103,6 +104,8 @@ export interface DotCoreConfig {
     /** 加密源库，只用来比较新旧（空串 = 不比较）。 */
     source_db_path: string;
   };
+  /** 手机只读手：数据来自言出 APK 的 MCP（Streamable HTTP + Bearer token），全部动作只读。 */
+  phone: { enabled: boolean; mcp_url: string; token_file: string };
   browser: {
     /** 验证码/人机验证关键词：snapshot/截图里命中就停手交还人手。 */
     captcha: { keywords: string[] };
@@ -380,6 +383,11 @@ export function defaultConfig(): DotCoreConfig {
       user_db_path: "D:/项目/IM/wxwork_export/live/user.db",
       source_db_path: "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db",
     },
+    phone: {
+      enabled: true,
+      mcp_url: PHONE_DEFAULT_MCP_URL,
+      token_file: PHONE_DEFAULT_TOKEN_FILE,
+    },
     browser: {
       captcha: { keywords: ["验证码", "captcha", "滑块", "人机验证"] },
       logged_mcp_url: "http://localhost:8931/mcp",
@@ -581,6 +589,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "desktop",
     "wechat",
     "wecom",
+    "phone",
     "browser",
     "budget",
     "keepalive",
@@ -690,6 +699,13 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     if (w["source_db_path"] !== undefined) {
       out.wecom.source_db_path = stringAt(`${path}.wecom.source_db_path`, w["source_db_path"]);
     }
+  }
+
+  if (root["phone"] !== undefined) {
+    const p = objectAt(`${path}.phone`, root["phone"], ["enabled", "mcp_url", "token_file"]);
+    if (p["enabled"] !== undefined) out.phone.enabled = boolAt(`${path}.phone.enabled`, p["enabled"]);
+    if (p["mcp_url"] !== undefined) out.phone.mcp_url = nonEmptyStringAt(`${path}.phone.mcp_url`, p["mcp_url"]);
+    if (p["token_file"] !== undefined) out.phone.token_file = nonEmptyStringAt(`${path}.phone.token_file`, p["token_file"]);
   }
 
   if (root["browser"] !== undefined) {
@@ -1233,6 +1249,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     },
     wechat: { ...config.wechat },
     wecom: { ...config.wecom },
+    phone: { ...config.phone },
     browser: {
       captcha: { keywords: [...config.browser.captcha.keywords] },
       logged_mcp_url: config.browser.logged_mcp_url,
@@ -1280,6 +1297,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     desktop: { ...base.desktop, ...override.desktop },
     wechat: { ...base.wechat, ...override.wechat },
     wecom: { ...base.wecom, ...override.wecom },
+    phone: { ...base.phone, ...override.phone },
     browser: {
       ...base.browser,
       ...override.browser,

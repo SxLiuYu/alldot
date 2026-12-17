@@ -75,6 +75,8 @@ import {
   createEmailHand,
   createWechatHand,
   createWecomHand,
+  createPhoneHand,
+  createPhoneTaskHand,
   createTodoRulesHand,
   TODO_RULES_TOOL_NAME,
   TODO_RULES_TOOL_DESCRIPTION,
@@ -114,6 +116,12 @@ import {
   WECOM_TOOL_DESCRIPTION,
   WECOM_TOOL_NAME,
   WECOM_TOOL_PARAMETERS,
+  PHONE_TOOL_DESCRIPTION,
+  PHONE_TOOL_NAME,
+  PHONE_TOOL_PARAMETERS,
+  PHONE_TASK_TOOL_DESCRIPTION,
+  PHONE_TASK_TOOL_NAME,
+  PHONE_TASK_TOOL_PARAMETERS,
   FEISHU_TOOL_DESCRIPTION,
   FEISHU_TOOL_NAME,
   FEISHU_TOOL_PARAMETERS,
@@ -149,6 +157,7 @@ import { extractFromReply } from "./src/memory/reply-extract.ts";
 import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
 import { createFeishuImToolRunner, fetchFeishuImRecentMessages } from "./src/reply/feishu-im.ts";
 import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
+import { createPhoneQueryToolRunner } from "./src/reply/phone-query.ts";
 import { createEmailQueryToolRunner, listEmailMessages, type EmailMessageRow } from "./src/reply/email-query.ts";
 import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "./src/reply/wechat-query.ts";
 import { createPersonalTodoToolRunner, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
@@ -591,6 +600,32 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     });
   }
 
+  // 手机只读手（2026-12-16）：走言出 APK 的 MCP 读状态/屏幕/应用/通知/通话，
+  // 五个动作全只读。token 从配置的文件每次现读，没配或没连上就如实说干不了。
+  // 手机任务手（2026-12-17）：同一份 MCP 连接，把事交给手机上的言出做。
+  // list/status/wait 只读直接做；run/answer/steer/cancel 每次出请示卡（审批策略 always，
+  // 不吃自动同意与同类免卡）；手机上付款/确认类步骤留在手机上（waiting_on_phone）。
+  if (config.phone.enabled) {
+    addHand(PHONE_TOOL_NAME, () => {
+      const hand = createPhoneHand(handDeps);
+      return {
+        name: PHONE_TOOL_NAME,
+        description: PHONE_TOOL_DESCRIPTION,
+        parameters: PHONE_TOOL_PARAMETERS,
+        run: (req, overrides) => hand.run(req, overrides),
+      };
+    });
+    addHand(PHONE_TASK_TOOL_NAME, () => {
+      const hand = createPhoneTaskHand(handDeps);
+      return {
+        name: PHONE_TASK_TOOL_NAME,
+        description: PHONE_TASK_TOOL_DESCRIPTION,
+        parameters: PHONE_TASK_TOOL_PARAMETERS,
+        run: (req, overrides) => hand.run(req, overrides),
+      };
+    });
+  }
+
   // 飞书日历：凭据直接读 allbot.json（跟桥读网关 token 同一个文件，不另存一份）。
   // 没凭据就不挂这只手 —— 挂了也只会每次都回「没凭据」，白占工人工具表一格。
   const feishuCreds = readFeishuCredsFromFile(paths.configPath);
@@ -806,6 +841,11 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     createWecomQueryToolRunner({ paths: resolveWecomPaths(handDeps), enabled: config.wecom.enabled }),
     createEmailQueryToolRunner(),
     createWechatQueryToolRunner({ enabled: config.wechat.enabled, mcpUrl: config.wechat.mcp_url }),
+    createPhoneQueryToolRunner({
+      enabled: config.phone.enabled,
+      mcpUrl: config.phone.mcp_url,
+      tokenFile: config.phone.token_file,
+    }),
     todoRunner,
   ]);
   // 个性化：直答与说人话都用同一个单例（/profile 改的就是它），每次请求/每次改写现取。

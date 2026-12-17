@@ -227,7 +227,7 @@ function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string
  * 与读写无关，也不碰配置/账本的既有只读放行口径（config.json 仍 1 档可读）。
  *
  * 覆盖两类：
- * - .allbot/dot/ 下的令牌与邮箱明文凭据：bridge-token、gateway-token、email.json；
+ * - .allbot/dot/ 下的令牌与邮箱明文凭据：bridge-token、gateway-token、email.json、phone-mcp-token；
  * - .allbot/allbot.json（渠道凭据，feishu appSecret 等在里面，见 hands/feishu.ts）。
  *
  * 必须覆盖它们的备份/临时文件：.bak / .backup / .tmp / .temp /
@@ -237,7 +237,7 @@ function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string
  * `_`/`-` 是 2026-12-04 复审补的：bridge-token_bak、bridge-token-1、allbot.json_bak
  * 这类备份名原本落 1 档 allow，与上面「备份一律拒」的注释不一致。
  */
-const CREDENTIAL_BASE = String.raw`\.allbot\/(?:dot\/(?:bridge-token|gateway-token|email\.json)|allbot\.json)`;
+const CREDENTIAL_BASE = String.raw`\.allbot\/(?:dot\/(?:bridge-token|gateway-token|email\.json|phone-mcp-token)|allbot\.json)`;
 const CREDENTIAL_FILE_RE = new RegExp(`${CREDENTIAL_BASE}(?=$|[\\s/"'._~-]|\\d)`, "i");
 
 /**
@@ -680,7 +680,7 @@ export function judgeTier(input: GateInput): TierVerdict {
   //     必须排在 dot_self 的 readOnly 放行之前，否则只读分支会让密钥被读走。
   //     readOnly 不参与本判断：凭据文件读写一律 6 档。
   if (CREDENTIAL_FILE_RE.test(protectedPaths)) {
-    return v(6, "credential_file", "明文凭据/令牌文件（email.json、bridge-token、gateway-token、allbot.json）及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
+    return v(6, "credential_file", "明文凭据/令牌文件（email.json、bridge-token、gateway-token、phone-mcp-token、allbot.json）及其备份/临时文件不许任何工具读或写，直接拒且记账", "deny", "unknown");
   }
 
   // 1a) dot 自己的用户数据（记忆/账本/截图/推送死信）：只读也不许通过工具读。

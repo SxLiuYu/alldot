@@ -1,0 +1,392 @@
+/**
+ * src/hands/phone.ts —— 手机只读手：把言出 APK 的 MCP 当手机数据源。
+ *
+ * 言出 APK（Mika）在手机上开 Streamable HTTP MCP（USB 方式 127.0.0.1:8765，需
+ * `adb forward tcp:8765 tcp:8765`；局域网方式换地址），鉴权头是
+ * `Authorization: Bearer <token>`。token 只从文件读，每次调用现读并 trim：
+ * 文件不在或是空文件就如实回「干不了」，不抛未捕获异常，也不把 token 写进
+ * 结果、artifact、日志或模型看得见的正文。
+ *
+ * 五个动作全是只读：status 设备状态 / screen 当前屏幕文字（可选 OCR）/
+ * apps 已装应用 / notifications 最近通知 / calls 通话状态。闸门侧统一压到 1 档，
+ * 不进审批；data 留 MCP 原始 JSON，summary 给模型看中文。
+ */
+
+import type { GateInput, TierVerdict } from "../gate/types.ts";
+import type { McpTransport } from "../mcp/client.ts";
+import {
+  asRecord,
+  createPhoneMcpClient,
+  expandHome,
+  fmtMs,
+  intIn,
+  PHONE_DEFAULT_MCP_URL,
+  PHONE_DEFAULT_TOKEN_FILE,
+  textOf,
+} from "../phone-mcp.ts";
+import type {
+  HandActResult,
+  HandDeps,
+  HandOutcome,
+  HandPrepareResult,
+  HandRequest,
+  HandRunOverrides,
+  HandSpec,
+} from "./hand.ts";
+import { runHandShell } from "./hand.ts";
+
+export { expandHome, PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE };
+
+export const PHONE_TOOL_NAME = "phone";
+
+export const PHONE_ACTIONS = ["status", "screen", "apps", "notifications", "calls"] as const;
+export type PhoneAction = (typeof PHONE_ACTIONS)[number];
+
+/** 全部只读：没有写手机的动作，所以这张表与 PHONE_ACTIONS 一致。 */
+export const PHONE_READONLY_ACTIONS: readonly PhoneAction[] = Object.freeze([...PHONE_ACTIONS]);
+
+/** alldot 动作 → 言出 MCP 工具名。 */
+export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.freeze({
+  status: "mika_device_state",
+  screen: "mika_phone_screen",
+  apps: "mika_phone_apps",
+  notifications: "mika_phone_notifications",
+  calls: "mika_call_state",
+});
+
+export const PHONE_ACTION_HELP =
+  "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/助手是否可用）/ " +
+  "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000）/ " +
+  "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
+  "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
+  "calls（通话状态）。全部只读，直接做，不用审批。";
+
+export function normalizePhoneAction(action: unknown): PhoneAction | null {
+  const a = typeof action === "string" ? action.trim().toLowerCase() : "";
+  if (a === "") return null;
+  const alias: Record<string, PhoneAction> = {
+    status: "status",
+    state: "status",
+    device: "status",
+    "状态": "status",
+    "设备": "status",
+    screen: "screen",
+    current: "screen",
+    read_screen: "screen",
+    "屏幕": "screen",
+    "当前屏幕": "screen",
+    apps: "apps",
+    app: "apps",
+    list_apps: "apps",
+    "应用": "apps",
+    "已装应用": "apps",
+    notifications: "notifications",
+    notification: "notifications",
+    notices: "notifications",
+    "通知": "notifications",
+    calls: "calls",
+    call: "calls",
+    "通话": "calls",
+    "电话": "calls",
+  };
+  return alias[a] ?? null;
+}
+
+export function isPhoneReadOnly(action: PhoneAction | string | undefined): boolean {
+  if (action === undefined) return false;
+  return (PHONE_READONLY_ACTIONS as readonly string[]).includes(String(action));
+}
+
+/** bool 参数：只认布尔或 "true"/"false"；其他值回默认值，不静默当成 false。 */
+function boolIn(value: unknown, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "true") return true;
+    if (v === "false") return false;
+  }
+  return fallback;
+}
+
+/** 按言出 MCP 的工具契约裁剪参数，默认值与它对上，多余键一律不递。 */
+export function filterPhoneParams(
+  action: PhoneAction,
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const p = raw ?? {};
+  switch (action) {
+    case "status":
+    case "calls":
+      return {};
+    case "screen":
+      return {
+        ocr: boolIn(p["ocr"], true),
+        elements: boolIn(p["elements"], false),
+        max_chars: intIn(p["max_chars"], 8000, 200, 20_000),
+      };
+    case "apps": {
+      const out: Record<string, unknown> = { limit: intIn(p["limit"], 200, 1, 500) };
+      const query = textOf(p["query"]);
+      // 言出侧 query 上限 100 字符；按码点截，避免把代理对劈开。
+      if (query !== undefined) out["query"] = Array.from(query).slice(0, 100).join("");
+      return out;
+    }
+    case "notifications": {
+      const out: Record<string, unknown> = { limit: intIn(p["limit"], 20, 1, 50) };
+      const since = intIn(p["since_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
+      if (since >= 0) out["since_ms"] = since;
+      return out;
+    }
+    default:
+      return {};
+  }
+}
+
+export class PhoneHandError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "PhoneHandError";
+    this.code = code;
+  }
+}
+
+/** 只读动作最多 1 档 allow；已经判成 deny/human 或命中敏感数据类的保持原样，不偷偷放行。 */
+export function adjustPhoneVerdict(verdict: TierVerdict, action: string | undefined): TierVerdict {
+  if (action === undefined || !isPhoneReadOnly(action)) return verdict;
+  if (verdict.handling === "deny" || verdict.handling === "human") return verdict;
+  if (verdict.dataClass !== undefined) return verdict;
+  return {
+    tier: 1,
+    rule: "phone_readonly",
+    reason: "手机只读查询（言出 APK MCP 的只读工具，不写手机）",
+    handling: "allow",
+    sideEffect: "safe",
+    judgeNeeded: false,
+  };
+}
+
+export interface PhoneHandOptions {
+  /** 覆盖 config.phone.mcp_url。 */
+  mcpUrl?: string;
+  /** 覆盖 config.phone.token_file（~ 展开为 homedir）。 */
+  tokenFile?: string;
+  /** 测试注入：给了就不再读 token 文件。 */
+  token?: string;
+  /** 测试注入：不连真 MCP 服务器。 */
+  transport?: McpTransport;
+  timeoutMs?: number;
+}
+
+export interface PhoneHand {
+  run(req: HandRequest, overrides?: HandRunOverrides): Promise<HandOutcome>;
+  readonly mcpUrl: string;
+  readonly tokenFile: string;
+}
+
+interface PhoneContext {
+  action: PhoneAction;
+  params: Record<string, unknown>;
+  taskId: string;
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return null;
+}
+
+function fmtScalar(value: unknown): string {
+  if (typeof value === "string" && value.trim() !== "") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return "未知";
+}
+
+function renderStatus(obj: Record<string, unknown>): string {
+  const device = asRecord(obj["device"]);
+  const parts = [`手机状态：${fmtScalar(obj["status"])}`];
+  parts.push(`助手${obj["enabled"] === true ? "已启用" : "未启用"}`);
+  parts.push(`凭据${obj["credential_configured"] === true ? "已配置" : "未配置"}`);
+  if (obj["attempt_blocked"] === true) parts.push("有尝试被拦截");
+  if (Object.keys(device).length > 0) {
+    parts.push(`屏幕${device["interactive"] === true ? "亮屏/可交互" : "不可交互"}`);
+    parts.push(device["keyguard_showing"] === true ? "锁屏界面显示" : "无锁屏界面");
+    parts.push(device["device_locked"] === true ? "已锁定" : "未锁定");
+    parts.push(device["secure"] === true ? "安全锁屏" : "无安全锁屏");
+    parts.push(`助手${device["helper_available"] === true ? "可用" : "不可用"}`);
+    parts.push(device["user_unlocked"] === true ? "已解锁" : "未解锁");
+    parts.push(device["ready"] === true ? "可正常读取" : "暂不可读取");
+  }
+  return `${parts.join("；")}。`;
+}
+
+function renderScreen(obj: Record<string, unknown>): string {
+  const app = textOf(obj["app"]) ?? "未知应用";
+  const pkg = textOf(obj["package"]) ?? "未知包名";
+  const text = typeof obj["text"] === "string" ? obj["text"] : "";
+  const notes = [`OCR：${obj["used_ocr"] === true ? "已启用" : "未启用"}`];
+  if (obj["ocr_status"] !== undefined) notes.push(`OCR 状态：${fmtScalar(obj["ocr_status"])}`);
+  notes.push(`防截屏：${obj["protected"] === true ? "是" : "否"}`);
+  if (obj["truncated"] === true) notes.push("内容已截短（调大 max_chars 可多读）");
+  if (obj["elements"] !== undefined) {
+    notes.push(`界面元素：${Array.isArray(obj["elements"]) ? `${obj["elements"].length} 个` : fmtScalar(obj["elements"])}`);
+  }
+  return [`手机当前屏幕：${app}（${pkg}）`, text, `（${notes.join("；")}）`].join("\n");
+}
+
+function renderApps(obj: Record<string, unknown>): string {
+  const apps = Array.isArray(obj["apps"]) ? obj["apps"] : [];
+  const count = intIn(obj["count"], apps.length, 0, Number.MAX_SAFE_INTEGER);
+  const total = intIn(obj["total"], count, 0, Number.MAX_SAFE_INTEGER);
+  const lines = apps.map((item) => {
+    const app = asRecord(item);
+    return `· ${textOf(app["label"]) ?? "未知应用"}（${textOf(app["package"]) ?? "未知包名"}）`;
+  });
+  return [`手机已装应用 ${total} 个（显示 ${apps.length} 个）：`, ...lines].join("\n");
+}
+
+function renderNotifications(obj: Record<string, unknown>): string {
+  const items = Array.isArray(obj["notifications"]) ? obj["notifications"] : [];
+  const count = intIn(obj["count"], items.length, 0, Number.MAX_SAFE_INTEGER);
+  const lines = items.map((item) => {
+    const n = asRecord(item);
+    return `[${fmtMs(n["at_ms"])}] ${textOf(n["package"]) ?? "未知应用"}：${textOf(n["title"]) ?? "无标题"} - ${typeof n["text"] === "string" ? n["text"] : ""}`;
+  });
+  return [`手机最近通知 ${count} 条：`, ...lines].join("\n");
+}
+
+function renderCalls(obj: Record<string, unknown>): string {
+  const parts = [`手机通话状态：${fmtScalar(obj["phase"])}`];
+  const direction = textOf(obj["direction"]);
+  if (direction !== undefined) parts.push(`方向：${direction}`);
+  const number = textOf(obj["number"]);
+  if (number !== undefined) parts.push(`号码：${number}`);
+  const callId = textOf(obj["call_id"]);
+  if (callId !== undefined) parts.push(`通话编号：${callId}`);
+  const detail = textOf(obj["detail"]);
+  if (detail !== undefined) parts.push(`说明：${detail}`);
+  parts.push(`通话功能${obj["enabled"] === true ? "已开启" : "未开启"}`);
+  parts.push(`助手${obj["helper_connected"] === true ? "已连接" : "未连接"}`);
+  if (obj["ai_active"] === true) parts.push("AI 正在通话");
+  parts.push(obj["auto_answer"] === true ? "自动接听已开" : "自动接听未开");
+  if (obj["credentials_configured"] === false) parts.push("AI 通话凭据未配置");
+  const sims = Array.isArray(obj["sims"]) ? obj["sims"] : [];
+  if (sims.length > 0) {
+    const labels = sims.map((item) => {
+      const sim = asRecord(item);
+      const label = textOf(sim["label"]) ?? textOf(sim["id"]) ?? "未知 SIM";
+      return sim["default"] === true ? `${label}（默认）` : label;
+    });
+    parts.push(`SIM：${labels.join("、")}`);
+  } else {
+    const simsDetail = textOf(obj["sims_detail"]);
+    if (simsDetail !== undefined) parts.push(simsDetail);
+  }
+  return `${parts.join("；")}。`;
+}
+
+/** 手机 MCP 返回的 JSON → 给模型/用户看的中文摘要（直答 query_phone 也复用它）。 */
+export function formatPhoneSummary(action: PhoneAction, obj: Record<string, unknown>): string {
+  switch (action) {
+    case "status":
+      return renderStatus(obj);
+    case "screen":
+      return renderScreen(obj);
+    case "apps":
+      return renderApps(obj);
+    case "notifications":
+      return renderNotifications(obj);
+    case "calls":
+      return renderCalls(obj);
+    default:
+      return `手机返回：${JSON.stringify(obj).slice(0, 4000)}`;
+  }
+}
+
+function render(action: PhoneAction, obj: Record<string, unknown>): HandActResult {
+  return { data: obj, summary: formatPhoneSummary(action, obj) };
+}
+
+/** 造一只手机只读手。token 每次调用现读；变化时重建 MCP client。 */
+export function createPhoneHand(deps: HandDeps, opts: PhoneHandOptions = {}): PhoneHand {
+  const phoneMcp = createPhoneMcpClient({
+    mcpUrl: opts.mcpUrl ?? deps.config.phone.mcp_url,
+    tokenFile: opts.tokenFile ?? deps.config.phone.token_file,
+    token: opts.token,
+    transport: opts.transport,
+    timeoutMs: opts.timeoutMs,
+    clientName: "dot-core-phone",
+  });
+  const { mcpUrl, tokenFile } = phoneMcp;
+
+  const spec: HandSpec<PhoneContext> = {
+    toolName: PHONE_TOOL_NAME,
+    gateTool: PHONE_TOOL_NAME,
+    normalize: (req) => normalizePhoneAction(req.action),
+    badActionText: PHONE_ACTION_HELP,
+
+    prepare(d, task, action, req): HandPrepareResult<PhoneContext> {
+      if (d.config.phone.enabled === false) {
+        return { ok: false, code: "disabled", text: "手机只读手已关闭（config.phone.enabled=false）。" };
+      }
+      const typed = action as PhoneAction;
+      const params = filterPhoneParams(typed, asRecord(req.params));
+      if (phoneMcp.readToken() === null) {
+        return {
+          ok: false,
+          code: "failed",
+          text:
+            `手机只读手读不到令牌：请把言出 USB 连接信息里的 token 写到 ${tokenFile}` +
+            "（一行明文，保存后重试）；不要把 token 发给我或贴进聊天、日志。",
+        };
+      }
+      return { ok: true, ctx: { action: typed, params, taskId: task.id } };
+    },
+
+    gateInput(action, _req, ctx): GateInput {
+      return {
+        tool: PHONE_TOOL_NAME,
+        action,
+        args: { action, side_effect: "safe", ...ctx.params },
+      };
+    },
+
+    adjustVerdict(verdict, action) {
+      return adjustPhoneVerdict(verdict, action);
+    },
+
+    subjectParams(action, _req, ctx) {
+      return { action, ...ctx.params };
+    },
+
+    snapshotTarget() {
+      return null;
+    },
+
+    lockResource() {
+      return null;
+    },
+
+    async act(action, _req, ctx): Promise<HandActResult> {
+      const typed = action as PhoneAction;
+      const out = await phoneMcp.call(PHONE_TOOL_MAP[typed], ctx.params);
+      if (!out.ok) throw new PhoneHandError(out.code, phoneMcp.redact(out.detail));
+      return render(typed, out.data);
+    },
+
+    errorCode(err) {
+      return err instanceof PhoneHandError ? err.code : "unexpected";
+    },
+
+    resultArtifact(action, _req, ctx, extra) {
+      return { ok: true, tool: PHONE_TOOL_NAME, action, params: ctx.params, data: extra.data };
+    },
+  };
+
+  return {
+    mcpUrl,
+    tokenFile,
+    run: (req: HandRequest, overrides?: HandRunOverrides) => runHandShell(deps, req, spec, overrides),
+  };
+}

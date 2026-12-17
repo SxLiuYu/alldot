@@ -29,6 +29,11 @@
     "user_db_path": "D:/项目/IM/wxwork_export/live/user.db",
     "source_db_path": "C:/Users/user/Documents/WXWork/10000000000004/Data/message.db"
   },
+  "phone": {
+    "enabled": true,
+    "mcp_url": "http://127.0.0.1:8765/mcp",
+    "token_file": "~/.allbot/dot/phone-mcp-token"
+  },
   "browser": {
     "captcha": {
       "keywords": [

@@ -52,6 +52,11 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   wechat: { read: true, write: true, exec: false },
   feishu: { read: true, write: true, exec: false },
   email: { read: true, write: true, exec: false },
+  // 2026-12-17：手机两只手。phone 只读；phone_task 的 run/answer/steer/cancel 在
+  // Sentinel 这一层算写（真正的每次出卡在闸门与审批策略里）。漏在默认策略里时
+  // Sentinel 会按「未知服务」直接拒——线上派单实测过。
+  phone: { read: true, write: false, exec: false },
+  phone_task: { read: true, write: true, exec: false },
   exec: { read: false, write: false, exec: true },
   terminal: { read: false, write: false, exec: true },
   // 2026-12-15：FreeHand 风格 bash 手。默认与 exec 同口径（只允许 exec 类），
@@ -75,6 +80,14 @@ const READ_ACTIONS = new Set([
 
 const EXEC_TOOLS = new Set(["exec", "terminal", "shell", "command", "bash"]);
 
+/**
+ * 手机两只手的只读动作。screen / apps / notifications / calls / wait 不在通用读词表里，
+ * 不单列会被当成写动作，phone（write=false）的只读查询就被 Sentinel 误拒。
+ */
+const PHONE_READ_ACTIONS = new Set([
+  "status", "screen", "apps", "notifications", "calls", "list", "wait",
+]);
+
 const WRITE_ACTIONS = new Set([
   "write", "edit", "create", "mkdir", "copy", "move", "delete", "remove",
   "rename", "upload", "submit", "send", "post", "put", "patch", "fill",
@@ -87,6 +100,7 @@ function classifyAction(tool: string, action?: string): "read" | "write" | "exec
 
   // 先按 action 分类（action 比工具名更准确）
   if (a === "exec") return "exec";
+  if (t === "phone" || t === "phone_task") return PHONE_READ_ACTIONS.has(a) ? "read" : "write";
   if (READ_ACTIONS.has(a)) return "read";
   if (WRITE_ACTIONS.has(a)) return "write";
 

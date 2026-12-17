@@ -109,6 +109,32 @@ test("keepalive.balance_probe 能被两份校验同时接受（keeper 与 dot-co
   );
 });
 
+test("phone 只读手配置：默认值、解析白名单与非法值", () => {
+  assert.deepEqual(defaultConfig().phone, {
+    enabled: true,
+    mcp_url: "http://127.0.0.1:8765/mcp",
+    token_file: "~/.allbot/dot/phone-mcp-token",
+  });
+  const cfg = parseConfig({
+    phone: { enabled: false, mcp_url: "http://192.168.1.5:8765/mcp", token_file: "C:/tmp/phone-token" },
+  });
+  assert.deepEqual(cfg.phone, {
+    enabled: false,
+    mcp_url: "http://192.168.1.5:8765/mcp",
+    token_file: "C:/tmp/phone-token",
+  });
+  assert.throws(() => parseConfig({ phone: { enabled: "yes" } }), ConfigError);
+  assert.throws(() => parseConfig({ phone: { mcp_url: "" } }), ConfigError);
+  assert.throws(
+    () => parseConfig({ phone: { token_file: 42 } }),
+    (err: unknown) => err instanceof ConfigError && /未知字段|应为字符串/.test((err as Error).message),
+  );
+  assert.throws(
+    () => parseConfig({ phone: { mcpUrl: "x" } }),
+    (err: unknown) => err instanceof ConfigError && /未知字段/.test((err as Error).message),
+  );
+});
+
 test("配置文件不存在时返回缺省值（首次安装的正常情况）", () => {
   withTempDir((dir) => {
     const path = join(dir, "nope.json");

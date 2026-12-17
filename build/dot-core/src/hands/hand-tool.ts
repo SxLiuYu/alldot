@@ -20,6 +20,8 @@ import { BROWSER_ACTIONS } from "./browser.ts";
 
 export const WECHAT_TOOL_NAME = "wechat";
 export const WECOM_TOOL_NAME = "wecom";
+export const PHONE_TOOL_NAME = "phone";
+export const PHONE_TASK_TOOL_NAME = "phone_task";
 export const DESKTOP_TOOL_NAME = "desktop";
 export const LOGGED_BROWSER_TOOL_NAME = "logged_browser";
 export const CLEAN_BROWSER_TOOL_NAME = "clean_browser";
@@ -96,6 +98,33 @@ export const WECOM_TOOL_DESCRIPTION = [
   "全部是读操作，直接做，不用审批。",
 ].join("");
 
+export const PHONE_TOOL_DESCRIPTION = [
+  "读手机上的数据（只读，走言出 APK 的 MCP，不操作手机）：",
+  "status 设备状态（亮屏/锁屏/已解锁/助手是否可用）；",
+  "screen 当前屏幕文字（可带 ocr=true 走 OCR，elements=true 取界面元素，max_chars 200..20000 默认 8000）；",
+  "apps 已装应用（可带 query 过滤，limit 1..500 默认 200）；",
+  "notifications 最近通知（limit 1..50 默认 20，可带 since_ms）；calls 通话状态。",
+  "全部只读，直接做，不用审批。需要把言出 USB 连接信息里的 token 写到 ~/.allbot/dot/phone-mcp-token；",
+  "没连上言出 APK、没配 token 或 MCP 报错时会如实说干不了，不假装读到手机数据，也不会把 token 回给你。",
+].join("");
+
+export const PHONE_TASK_TOOL_DESCRIPTION = [
+  "把事交给手机上的言出（Mika）去做，并跟进它：",
+  "list 列最近任务（可带 limit 1..50 默认 10）；status 看一个任务（要 task_id）；",
+  "wait 等任务变化（要 task_id，timeout_s 1..20 默认 20，最多等 20 秒）；",
+  "run 下发任务（要 goal，一句话说清做什么；可选 conversation 接着之前的对话）；",
+  "answer 回答它在任务里的提问（要 task_id、text）；steer 给运行中的任务补要求（要 task_id、text）；",
+  "cancel 取消任务（要 task_id）。",
+  "list/status/wait 只读，直接做；run/answer/steer/cancel 每次都会先出请示卡等人同意。",
+  "手机上付款、确认、交接本人的步骤永远留在手机上（状态 waiting_on_phone），远程不能批准；如实转述，不要假装同意。",
+  "只读手机数据（屏幕/应用/通知/通话）用 phone 手，不要用这只手。",
+].join("");
+
+export const PHONE_TASK_TOOL_PARAMETERS = parametersFor(
+  ["list", "status", "wait", "run", "answer", "steer", "cancel"],
+  "list/status/wait 只读；run 要 goal（可选 conversation）；answer/steer 要 task_id 和 text；cancel 要 task_id（写动作每次都要人点）",
+);
+
 /** 三只手共用的参数表骨架；动作枚举各自不同。extra 追加各自的可选字段（如浏览器的 why）。 */
 function parametersFor(
   actions: readonly string[],
@@ -168,6 +197,10 @@ export const WECHAT_TOOL_PARAMETERS = parametersFor(
 export const WECOM_TOOL_PARAMETERS = parametersFor(
   ["status", "chats", "read", "history", "search"],
   "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
+);
+export const PHONE_TOOL_PARAMETERS = parametersFor(
+  ["status", "screen", "apps", "notifications", "calls"],
+  "全部只读：status 设备状态；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
   ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"],
