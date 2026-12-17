@@ -62,6 +62,15 @@ alldot（`C:/Users/user/Documents/研究/dot`）：
 - 线上 alldot 重载后的模型 input tokens 与手机任务端到端耗时对比。
 - 移动端两个未跟踪文件的正式提交。
 
-## 6. 状态与下一步
+## 6. 上线与线上复测（2026-12-17 20:25）
 
-当前没有 commit、push、重启服务或安装真机。下一步需用户确认后按 `docs/方案-alldot与言出APK-20261217.md` 第 2.2 节顺序上线。
+- 提交：alldot `a98e178`（main，未 push）、言出 mobile `7642f8e`（main，未 push）。
+- 网关重载：写 `reload-request.json` 后 keeper 于 `12:25:34Z` 重启，PID 2460→41908；`reload-check.mjs` 报「网关加载的是最新代码」；18789 `/api/status` 200、8799 `/health` 200。
+- 线上只读任务 `task_82936588035af93ba407d3ca`（`phone_task list`，done）：2 次模型调用 input 3,427 + 3,614 = 7,041 tokens；改前同型任务 `task_57bfa53c908679b01540b963` 为 10,757 + 10,897 = 21,654 tokens，同调用次数少 **67.5%**；步骤只用 `phone_task`；创建→领到 2.88s，创建→done 9.32s（改前 2.50s / 8.13s，墙钟受模型延迟波动）。
+- 真机装 APK：**阻塞**。`adb devices` 只有 `emulator-5554`；旧无线调试地址 `172.16.85.138:33009` 不可达（ping 不通），无法 `adb install -r` 新包。
+- 待用户操作：把真机打开无线调试并给出 IP:端口（或插 USB 开 ADB），然后安装最新 `app-debug.apk`，用测试意图跑 3 次「打开系统设置页面」并记录步数/耗时/token。
+
+## 7. 状态与下一步
+
+已上线 alldot 提交并重载网关；言出新 APK 已构建、模拟器已装，**真机装包与 3 次复测待连接后执行**。未 push、未合远程 main。
+
