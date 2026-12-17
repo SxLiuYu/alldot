@@ -183,25 +183,38 @@ test("邮箱查询工具：凭据文件不在不挂", () => {
   assert.equal(createEmailQueryToolRunner({ configPath: join(tmpdir(), "no-such-email.json") }), undefined);
 });
 
-test("微信查询工具：配了地址才挂、动作只有五个只读、失败折文本", async () => {
-  const seen: string[] = [];
+test("微信查询工具：配了地址才挂、只走本地历史库 chats/history、失败折文本", async () => {
+  const seen: { tool: string; args: Record<string, unknown> }[] = [];
   const okClient = {
-    callTool: async (tool: string) => {
-      seen.push(tool);
+    callTool: async (tool: string, args: Record<string, unknown>) => {
+      seen.push({ tool, args });
       return { ok: true as const, result: { content: [{ type: "text", text: "项目群：明天十点开会" }] }, sessionId: null };
     },
   } as unknown as McpHttpClient;
   const runner = createWechatQueryToolRunner({ enabled: true, mcpUrl: "http://127.0.0.1:8933/mcp", client: okClient });
   assert.ok(runner);
   const json = toolJson(runner);
-  for (const banned of ["send", "commit", "input", "open"]) {
+  for (const banned of ["send", "commit", "input", "open", "read", "list", "messages"]) {
     assert.ok(!json.includes(banned), `只读约束：工具定义里不许出现 ${banned}`);
   }
-  assert.deepEqual(actionsOf(defOf(runner, WECHAT_QUERY_TOOL_NAME)), ["chats", "list", "messages", "read", "history"]);
+  assert.deepEqual(actionsOf(defOf(runner, WECHAT_QUERY_TOOL_NAME)), ["chats", "history"]);
 
   const ok = await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action: "chats" }));
   assert.ok(ok.includes("项目群"), ok);
-  assert.deepEqual(seen, ["wx_chats"], "发给 wechat-mcp 的是 wx_chats");
+  assert.deepEqual(seen.map((x) => x.tool), ["wx_chats"], "发给 wechat-mcp 的是 wx_chats");
+
+  // 历史默认 40 条且不转语音（voice=0），避免默认 200 条 + 语音转写拖慢直答。
+  await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action: "history", name: "项目群" }));
+  assert.deepEqual(seen[1], { tool: "wx_history", args: { limit: 40, name: "项目群", voice: 0 } });
+  await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action: "history", name: "项目群", limit: 999, voice: 2 }));
+  assert.deepEqual(seen[2], { tool: "wx_history", args: { limit: 200, name: "项目群", voice: 2 } });
+
+  // 界面动作 read/list/messages 现在直接拒，不再走会切桌面的 wx_read_conversation。
+  for (const action of ["read", "list", "messages"]) {
+    const refused = await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action, name: "x" }));
+    assert.ok(refused.startsWith("微信查询失败："), `${action}: ${refused}`);
+    assert.ok(refused.includes("chats/history"), refused);
+  }
 
   const failing = createWechatQueryToolRunner({
     enabled: true,
@@ -217,6 +230,31 @@ test("微信查询工具：配了地址才挂、动作只有五个只读、失�
 
   const send = await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action: "send", to: "x", text: "y" }));
   assert.ok(send.startsWith("微信查询失败："), send);
+});
+
+test("微信查询工具：chats 只回最近 N 个会话摘要，不把全量列表塞给模型", async () => {
+  const chats = Array.from({ length: 20 }, (_, i) => ({
+    name: `会话${i + 1}`,
+    wxid: `wxid_${i + 1}`,
+    count: 100 - i,
+    last_ts: 1_766_000_000 + (20 - i) * 60,
+  }));
+  const client = {
+    callTool: async () => ({
+      ok: true as const,
+      result: { content: [{ type: "text", text: JSON.stringify({ count: chats.length, chats }) }] },
+      sessionId: null,
+    }),
+  } as unknown as McpHttpClient;
+  const runner = createWechatQueryToolRunner({ enabled: true, mcpUrl: "http://127.0.0.1:8933/mcp", client });
+  assert.ok(runner);
+  const out = await runner.run(WECHAT_QUERY_TOOL_NAME, JSON.stringify({ action: "chats", limit: 3 }));
+  const parsed = JSON.parse(out) as { total: number; shown: number; chats: Array<{ name: string }> };
+  assert.equal(parsed.total, 20);
+  assert.equal(parsed.shown, 3);
+  // last_ts 最大的会话 1 排最前（fixture 里 i=0 的 last_ts 最大）
+  assert.deepEqual(parsed.chats.map((c) => c.name), ["会话1", "会话2", "会话3"]);
+  assert.equal(out.includes("wxid_"), false, "不需要把 wxid 全塞给模型");
 });
 
 test("微信查询工具：开关关着或没配地址不挂", () => {

@@ -1,13 +1,14 @@
 /**
  * src/reply/wechat-query.ts —— 给只回答通道挂的「查微信消息」只读工具。
  *
- * 走 wechat-mcp（与 hands/wechat.ts 同一个 HTTP 入口），只开放只读动作：
- *   chats / list / messages / read / history（WECHAT_READONLY_ACTIONS 去掉 status 和 screenshot：
- *   status 实测 150 秒、screenshot 是图，都不适合直答）。
- * open / send / commit 不在工具定义里，叫了也拒——写操作照旧走工人任务 + 审批。
+ * 走 wechat-mcp（与 hands/wechat.ts 同一个 HTTP 入口），只开放本地历史库的只读动作：
+ *   chats / history（都走 wxdb 解密库，不切微信桌面）。
+ * 界面动作 list/messages/read 和 open/send/commit 不在工具定义里，叫了也拒：
+ * 2026-12-17 实测 query_wechat 暴露 read 时，模型反复调 wx_read_conversation
+ * （切虚拟桌面失败）把直答拖到 131 秒超时；历史库路径更快也更稳。
  *
- * 微信读走界面/wxdb，慢（history 冷读 30 秒级），所以直答工具自带超时（默认 40 秒）：
- * 超了折文本，不让模型干等，也不会把整条直答拖死。
+ * chats 只回最近 N 个会话摘要（避免 75KB 全量列表把上下文撑到 9 万 token），
+ * history 默认 40 条、voice=0（不触发语音转写）。
  * 待办取数走同一个文件里的 fetchWechatRecentMessages：内部 28 秒汇总，给收集器 30 秒留余量。
  */
 
@@ -17,8 +18,8 @@ import type { ReplyToolRunner, SourceFetch } from "./index.ts";
 
 export const WECHAT_QUERY_TOOL_NAME = "query_wechat";
 
-/** 只回答通道允许的动作（只读子集，不含 status/screenshot/open/send/commit）。 */
-export const WECHAT_QUERY_ACTIONS = ["chats", "list", "messages", "read", "history"] as const;
+/** 只回答通道允许的动作（本地历史库只读子集，不含界面动作与写动作）。 */
+export const WECHAT_QUERY_ACTIONS = ["chats", "history"] as const;
 
 /** 单次工具调用上限：history 冷读 30 秒级，给 40 秒余量；超时折文本，不拖死直答。 */
 export const WECHAT_QUERY_TIMEOUT_MS = 40_000;
@@ -28,23 +29,29 @@ const WECHAT_TODO_BUDGET_MS = 28_000;
 const WECHAT_TODO_RESERVE_MS = 2_000;
 const WECHAT_TODO_MIN_CAP_MS = 1_000;
 
+const WECHAT_QUERY_CHATS_DEFAULT = 15;
+const WECHAT_QUERY_CHATS_MAX = 50;
+const WECHAT_QUERY_HISTORY_DEFAULT = 40;
+const WECHAT_QUERY_HISTORY_MAX = 200;
+
 const WECHAT_QUERY_TOOL_DEF = {
   type: "function",
   function: {
     name: WECHAT_QUERY_TOOL_NAME,
     description:
-      "查微信的会话和消息（只读，走微信界面读，可能慢十几秒）。" +
-      "动作：chats=历史库里的全部会话（第一步先跑它）、list=当前可见会话、messages=当前会话正文、" +
-      "read=按名字读某会话、history=按名字读历史（可带 since/until/limit/voice）。",
+      "查微信的会话和消息（只读，走本地微信历史库，不切桌面）。" +
+      "动作：chats=列出最近会话（默认按最近消息倒序 15 个，可带 limit 1..50；第一步先跑它）、" +
+      "history=按名字读该会话历史（要 name；可带 since/until/limit/voice，limit 默认 40、voice 默认 0 不转语音）。" +
+      "先 chats 找最近会话，再对要紧的会话调 history。",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: [...WECHAT_QUERY_ACTIONS], description: "chats/list/messages/read/history" },
-        name: { type: "string", description: "会话名（read/history 必填；先跑 chats 拿名字）" },
-        limit: { type: "number", description: "条数上限：read 默认 12、history 默认 200" },
+        action: { type: "string", enum: [...WECHAT_QUERY_ACTIONS], description: "chats/history" },
+        name: { type: "string", description: "会话名（history 必填；先跑 chats 拿名字）" },
+        limit: { type: "number", description: "chats 返回最近会话数（默认 15，最多 50）；history 消息条数（默认 40，最多 200）" },
         since: { type: "string", description: "history 起始时间，如 2026-12-01" },
         until: { type: "string", description: "history 截止时间" },
-        voice: { type: "number", description: "history 里最多转几条语音成文字（0=只要占位，默认 3）" },
+        voice: { type: "number", description: "history 里最多转几条语音成文字（0=只要占位，默认 0）" },
       },
       required: ["action"],
     },
@@ -452,6 +459,47 @@ export async function fetchWechatRecentMessages(opts: WechatFetchOptions): Promi
   }
 }
 
+/** 把 wx_chats 的全量列表压成最近 N 个会话摘要；认不出 JSON 就原样返回。 */
+function compactChatsResult(text: string, limit: number): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return text;
+  const rawChats = (parsed as Record<string, unknown>)["chats"];
+  if (!Array.isArray(rawChats)) return text;
+  const items = rawChats
+    .map((raw) => {
+      const c = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const name = typeof c["name"] === "string" ? c["name"].trim() : "";
+      if (name === "") return null;
+      const last = typeof c["last_ts"] === "number" && Number.isFinite(c["last_ts"]) ? c["last_ts"] : 0;
+      const count = typeof c["count"] === "number" && Number.isFinite(c["count"]) ? c["count"] : 0;
+      return { name, last_ts: last, count };
+    })
+    .filter((x): x is { name: string; last_ts: number; count: number } => x !== null);
+  if (items.length === 0) return text;
+  items.sort((a, b) => b.last_ts - a.last_ts || b.count - a.count);
+  const shown = items.slice(0, limit).map((x) => ({
+    name: x.name,
+    last_time: x.last_ts > 0 ? new Date(x.last_ts * 1000).toISOString() : "",
+    count: x.count,
+  }));
+  return JSON.stringify({
+    total: rawChats.length,
+    shown: shown.length,
+    note: shown.length < rawChats.length ? `只列最近 ${shown.length} 个会话；需要更早的会话可以加大 limit` : undefined,
+    chats: shown,
+  });
+}
+
+function positiveLimit(raw: unknown, fallback: number, max: number): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(max, Math.floor(n))) : fallback;
+}
+
 /** 依赖（开关开 + 配了服务地址）不满足返回 undefined：接线按「谁齐挂谁」聚合。 */
 export function createWechatQueryToolRunner(opts: WechatQueryToolOptions): ReplyToolRunner | undefined {
   if (opts.enabled === false) return undefined;
@@ -474,17 +522,25 @@ export function createWechatQueryToolRunner(opts: WechatQueryToolOptions): Reply
       }
       const normalized = normalizeWechatAction(raw["action"]);
       if (normalized === null || !(WECHAT_QUERY_ACTIONS as readonly string[]).includes(normalized)) {
-        return "微信查询失败：query_wechat 只读，动作只能是 chats/list/messages/read/history；发消息走工人任务。";
+        return "微信查询失败：query_wechat 只读，动作只能是 chats/history；发消息走工人任务。";
       }
       const action = normalized as WechatAction;
       const params = filterWechatParams(action, raw);
+      if (action === "history") {
+        params["limit"] = positiveLimit(raw["limit"], WECHAT_QUERY_HISTORY_DEFAULT, WECHAT_QUERY_HISTORY_MAX);
+        if (raw["voice"] === undefined || raw["voice"] === null) params["voice"] = 0;
+      }
       const bad = validateWechatRequest(action, params);
       if (bad !== null) return `微信查询失败：${bad.text}`;
       try {
         const res = await client.callTool(WECHAT_TOOL_MAP[action], params);
         if (!res.ok) return `微信查询失败：${res.detail}`;
         const text = toolResultText(res.result);
-        return text === "" ? `${action} 完成（微信没回正文）` : text;
+        if (text === "") return `${action} 完成（微信没回正文）`;
+        if (action === "chats") {
+          return compactChatsResult(text, positiveLimit(raw["limit"], WECHAT_QUERY_CHATS_DEFAULT, WECHAT_QUERY_CHATS_MAX));
+        }
+        return text;
       } catch (err) {
         return `微信查询失败：${err instanceof Error ? err.message : String(err)}`;
       }

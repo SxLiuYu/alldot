@@ -167,7 +167,7 @@ export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = O
   { name: "query_schedule", can: "飞书主日历今天/明天的日程" },
   { name: "query_wecom", can: "企业微信的会话和消息（本地解密快照，可能滞后）" },
   { name: "query_email", can: "邮箱的账号、收件列表和正文" },
-  { name: "query_wechat", can: "微信的会话和消息（走界面读，可能慢）" },
+  { name: "query_wechat", can: "微信的会话和消息（本地历史库，只读；先 chats 再 history）" },
   { name: "query_feishu_im", can: "飞书群的列表和群消息" },
   { name: "query_personal_todo", can: "邮箱、微信、企业微信、飞书四个来源里的个人待办（三态口径）" },
   { name: "query_phone", can: "手机上的状态、当前屏幕文字、已装应用、最近通知和通话状态（通过言出 APK，只读）" },
