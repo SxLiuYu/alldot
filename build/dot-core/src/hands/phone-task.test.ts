@@ -28,6 +28,7 @@ import {
   adjustPhoneTaskVerdict,
   createPhoneTaskHand,
   filterPhoneTaskParams,
+  formatPhoneTaskSummary,
   isPhoneTaskReadOnly,
   normalizePhoneTaskAction,
   validatePhoneTaskRequest,
@@ -244,6 +245,27 @@ test("只读三动作端到端：落一步 succeeded、1 档、无审批、参�
     assert.equal(listApprovals(f.deps.db).length, 0, "只读动作不出卡");
   } finally {
     f.cleanup();
+  }
+});
+
+test("run 摘要：任务已到终态就不再催工人调用 status/wait；还在跑才提示跟进（2026-12-17）", () => {
+  const running = formatPhoneTaskSummary("run", {
+    task_id: "mcp-task-9",
+    status: "running",
+    goal: "打开设置",
+    conversation: CONVERSATION,
+  });
+  assert.ok(running.includes("接下来用 phone_task status/wait 跟进"), running);
+
+  for (const status of ["done", "failed", "cancelled"]) {
+    const terminal = formatPhoneTaskSummary("run", {
+      task_id: "mcp-task-9",
+      status,
+      goal: "打开设置",
+      answer: status === "done" ? "设置已经打开" : undefined,
+      conversation: CONVERSATION,
+    });
+    assert.equal(terminal.includes("接下来用 phone_task status/wait 跟进"), false, `${status}: ${terminal}`);
   }
 });
 

@@ -135,6 +135,54 @@ test("allowed_tools：工具表只留声明的工具（wecom/bash 不交给模�
   }
 });
 
+test("手机定向任务：没写 allowed_tools 也只给 phone/phone_task，系统提示词跟着收窄；跨服务任务不收窄（2026-12-17）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db, { intent: "帮我把手机上的设置打开", state: "running" });
+    const calls: Array<Record<string, unknown>> = [];
+    const { complete, seenTools, seenMessages } = scripted([{ text: "已打开设置", toolCalls: [] }]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [
+        fakeHand("phone", calls),
+        fakeHand("phone_task", calls),
+        fakeHand("files", calls),
+        fakeHand("wecom", calls),
+      ],
+      maxSteps: 3,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "打开手机设置" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", result.error ?? "");
+    assert.deepEqual(seenTools[0], ["phone", "phone_task"], "手机定向任务只把两只手机手交给模型");
+    const sys = seenMessages[0]?.find((m) => m.role === "system")?.content ?? "";
+    assert.match(sys, /让手机去做事/);
+    assert.doesNotMatch(sys, /在真实位置（桌面/);
+
+    const crossId = createTask(f.db, { intent: "把手机截图发飞书", state: "running" });
+    const second = scripted([{ text: "好", toolCalls: [] }]);
+    const rt2 = createLocalWorkerRuntime({
+      db: f.db,
+      config: f.config,
+      complete: second.complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeHand("phone_task", calls), fakeHand("feishu", calls), fakeHand("files", calls)],
+      maxSteps: 3,
+    });
+    const { runId: runId2 } = await rt2.run({ sessionKey: `task:${crossId}`, message: "发飞书" });
+    const result2 = await rt2.waitForRun({ runId: runId2, timeoutMs: 5000 });
+    assert.equal(result2.status, "ok", result2.error ?? "");
+    assert.ok(second.seenTools[0]?.includes("phone_task"), "点名飞书时仍保留 phone_task");
+    assert.ok(second.seenTools[0]?.includes("feishu"), "点名飞书时保留飞书手");
+    assert.ok(second.seenTools[0]?.includes("files"), "点名飞书时保留文件手");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("allowed_tools：模型硬调名单外的工具 → 拒掉并回给模型、记 skipped 步骤、不执行手", async () => {
   const f = fixture();
   try {

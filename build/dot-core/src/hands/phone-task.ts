@@ -339,11 +339,13 @@ export function formatPhoneTaskSummary(action: PhoneTaskAction, obj: Record<stri
     case "run": {
       const taskId = firstString(obj["task_id"]) ?? "未知任务号";
       const conversation = textOf(obj["conversation"]);
+      const status = firstString(obj["status"]) ?? "";
+      const terminal = status === "done" || status === "failed" || status === "cancelled";
       return [
         `已交给手机，任务号 ${taskId}`,
         ...renderTask(obj),
         ...(conversation === undefined ? [] : [`继续这个对话用：${conversation}`]),
-        "接下来用 phone_task status/wait 跟进；需要回答时用 answer。",
+        ...(terminal ? [] : ["接下来用 phone_task status/wait 跟进；需要回答时用 answer。"]),
       ].join("\n");
     }
     case "answer": {

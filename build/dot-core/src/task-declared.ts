@@ -8,6 +8,9 @@
  *     false 时工人不调 autoPlan，结算后不压小结、不跑跑偏裁判。
  *
  * 两个字段都是「可选、缺省不改旧行为」，现有任务/触发器不受影响。
+ *
+ * 2026-12-17 提速：手机定向任务没显式声明 allowed_tools 时，自动只给 phone / phone_task
+ * 两只手（工具表与系统提示词一起缩小），避免工人绕去 files / exec / 浏览器。
  */
 
 /** 解析 declared_json；坏 JSON 或缺省一律当空对象。 */
@@ -24,12 +27,42 @@ export function parseTaskDeclared(task: { declared_json?: unknown }): Record<str
   }
 }
 
-/** 任务允许用的工具名；没声明（或空数组）返回 null = 不限制。 */
-export function declaredAllowedTools(task: { declared_json?: unknown }): string[] | null {
-  const raw = parseTaskDeclared(task)["allowed_tools"];
-  if (!Array.isArray(raw)) return null;
-  const names = raw.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim());
-  return names.length > 0 ? names : null;
+/** 手机定向任务自动收窄到的两只手（顺序不影响白名单判定）。 */
+export const PHONE_ONLY_TOOL_NAMES = ["phone", "phone_task"] as const;
+
+const PHONE_INTENT_RE = /手机|phone_task|\bphone\b|言出|\bmika\b/i;
+const PHONE_ACTION_RE =
+  /打开|启动|开启|关闭|返回|点击|点一下|点进|滑|滚|输入|打字|截屏|截图|屏幕|界面|应用|\bapp\b|设置|操作|控制|看看|看一下|看下|查看|状态|通知|任务/i;
+/** 明确要跨去别的服务/电脑干活时不自动收窄（例如手机截图发飞书、手机照片传到电脑）。 */
+const OTHER_SERVICE_RE = /飞书|企微|企业微信|邮件|邮箱|文档|表格|代码|仓库|浏览器|网页|桌面|电脑|日历|日程|待办|笔记|数据库|上传|下载|备份/i;
+
+/** 任务是不是「只在手机上动手」：提手机/言出，有操作意图，且没点名别的服务或电脑。 */
+export function isPhoneFocusedTask(task: { intent?: unknown; restated?: unknown }): boolean {
+  const intent = typeof task.intent === "string" ? task.intent : "";
+  const restated = typeof task.restated === "string" ? task.restated : "";
+  const text = `${intent}\n${restated}`.trim();
+  if (text === "") return false;
+  return PHONE_INTENT_RE.test(text) && PHONE_ACTION_RE.test(text) && !OTHER_SERVICE_RE.test(text);
+}
+
+/**
+ * 任务实际允许用的工具名：显式 allowed_tools 优先（空数组=不限制）；
+ * 没声明时，手机定向任务只给 phone / phone_task；其余返回 null = 不限制。
+ */
+export function declaredAllowedTools(task: {
+  declared_json?: unknown;
+  intent?: unknown;
+  restated?: unknown;
+}): string[] | null {
+  const declared = parseTaskDeclared(task);
+  if (Object.prototype.hasOwnProperty.call(declared, "allowed_tools")) {
+    const raw = declared["allowed_tools"];
+    if (!Array.isArray(raw)) return null;
+    const names = raw.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim());
+    return names.length > 0 ? names : null;
+  }
+  if (isPhoneFocusedTask(task)) return [...PHONE_ONLY_TOOL_NAMES];
+  return null;
 }
 
 /** 任务要不要做附加的模型调用（拆计划、阶段小结、跑偏裁判）。默认 true。 */
