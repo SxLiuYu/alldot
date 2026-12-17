@@ -375,20 +375,40 @@ function render(action: PhoneTaskAction, obj: Record<string, unknown>): HandActR
 function approvalCardOf(action: PhoneTaskAction, params: Record<string, unknown>): HandApprovalCard {
   const goal = textOf(params["goal"]);
   const text = textOf(params["text"]);
-  const taskId = textOf(params["task_id"]);
+  const taskId = textOf(params["task_id"]) ?? "?";
+  const goalText = cut(goal ?? "(没写目标)", 300);
+  const textText = cut(text ?? "", 300);
   const what =
     action === "run"
-      ? `把这件事交给手机上的言出做：${cut(goal ?? "(没写目标)", 300)}`
+      ? `把这件事交给手机上的言出做：${goalText}`
       : action === "answer"
-        ? `替手机任务 ${taskId ?? "?"} 回答：${cut(text ?? "", 300)}`
+        ? `替手机任务 ${taskId} 回答：${textText}`
         : action === "steer"
-          ? `给手机任务 ${taskId ?? "?"} 补一句要求：${cut(text ?? "", 300)}`
-          : `取消手机任务 ${taskId ?? "?"}`;
+          ? `给手机任务 ${taskId} 补一句要求：${textText}`
+          : `取消手机任务 ${taskId}`;
+  // 飞书审批卡只显示 title 和 detail.question（detail.detail 不会上卡）：
+  // 标题带目标和短句，正文带完整动作参数，用户点同意前就能看清要手机做什么。
+  const title =
+    action === "run"
+      ? `手机任务需要你同意：${cut(goal ?? "(没写目标)", 30)}`
+      : action === "answer"
+        ? `手机任务需要你同意：回答任务 ${taskId}`
+        : action === "steer"
+          ? `手机任务需要你同意：补充要求 ${taskId}`
+          : `手机任务需要你同意：取消任务 ${taskId}`;
+  const question =
+    action === "run"
+      ? `允许让手机上的言出执行「${goalText}」吗？`
+      : action === "answer"
+        ? `允许替手机任务 ${taskId} 回答「${textText}」吗？`
+        : action === "steer"
+          ? `允许给手机任务 ${taskId} 补一句要求「${textText}」吗？`
+          : `允许取消手机任务 ${taskId} 吗？`;
   return {
     args: { action, ...params },
-    title: `手机任务需要你同意：${action}`,
+    title,
     detail: {
-      question: "允许让手机上的言出执行吗？",
+      question,
       options: ["同意", "拒绝"],
       detail: what,
       note: "手机上付款、确认、交接本人的步骤会留在手机上等你操作，远程不会替你批准。",

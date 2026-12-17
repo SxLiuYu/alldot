@@ -264,7 +264,10 @@ test("run：先出卡，批准前不碰 MCP；批准后执行；下一次再出�
     assert.equal(listApprovals(f.deps.db).length, 1);
     const cards = listApprovals(f.deps.db);
     assert.ok(String(cards[0]!.title ?? "").includes("手机任务"));
+    assert.ok(String(cards[0]!.title ?? "").includes("打开设置"), "审批卡标题要写清手机要执行的任务");
     assert.ok(String(cards[0]!.detail_json ?? "").includes("打开设置"));
+    const firstCardDetail = JSON.parse(String(cards[0]!.detail_json ?? "{}"));
+    assert.ok(String(firstCardDetail.question ?? "").includes("打开设置"), "审批卡问题要写清手机要执行的任务");
 
     assert.equal(decideApproval(f.deps.db, first.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
     const second = await hand.run({ taskId, action: "run", params: { goal: "打开设置" } });
