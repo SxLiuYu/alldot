@@ -1835,3 +1835,31 @@ test("派发：跨进程 wake 文件能立刻叫醒 idle 派发器（2026-12-17 
     t.cleanup();
   }
 });
+
+test("派发：未启动的同进程副本 wake 会转发给 owner，立刻派任务（2026-12-17 提速）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const fake = fakeRuntime();
+    // 模拟网关加载两份插件：owner 启动，副本没启动，但路由闭包落在副本上。
+    const owner = makeDispatcher(t.db, testConfig({ interval_ms: 60_000 }), fake, { lockKey: t.path });
+    const duplicate = makeDispatcher(t.db, testConfig({ interval_ms: 60_000 }), fake, { lockKey: t.path });
+    try {
+      owner.start();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(fake.calls.length, 0);
+      const taskId = createTask(t.db, { intent: "指向未启动副本的唤醒", source: "test" });
+      succeededStep(t.db, taskId, 0, 1);
+      duplicate.wake();
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline && fake.calls.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(fake.calls.length, 1, "未启动副本的 wake 应转给已启动 owner，不等 60 秒 interval");
+    } finally {
+      owner.stop();
+    }
+  } finally {
+    t.cleanup();
+  }
+});

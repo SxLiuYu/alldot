@@ -465,7 +465,15 @@ export class Dispatcher {
    * tick 正在跑时只记标记，tick 一结束就 0 延迟再扫，不等 interval_ms。
    */
   wake(): void {
-    if (!this.started) return;
+    if (!this.started) {
+      // 网关会把插件加载两份：请求可能落在未启动那份的闭包里（路由的 onWorkQueued）。
+      // 同进程真正在扫账本的实例登记在 globalThis 的 owner 表里，转发给它，别白等 5s 轮询。
+      if (this.lockKey !== null) {
+        const owner = ownerRegistry().owners.get(this.lockKey) as { wake?: () => void } | undefined;
+        if (owner !== undefined && owner !== this && typeof owner.wake === "function") owner.wake();
+      }
+      return;
+    }
     this.wakeGeneration += 1;
     if (this.ticking) {
       this.wakeRequested = true;
