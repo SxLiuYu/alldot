@@ -67,8 +67,8 @@ alldot（`C:/Users/user/Documents/研究/dot`）：
 - 提交：alldot `a98e178`（main，未 push）、言出 mobile `7642f8e`（main，未 push）。
 - 网关重载：写 `reload-request.json` 后 keeper 于 `12:25:34Z` 重启，PID 2460→41908；`reload-check.mjs` 报「网关加载的是最新代码」；18789 `/api/status` 200、8799 `/health` 200。
 - 线上只读任务 `task_82936588035af93ba407d3ca`（`phone_task list`，done）：2 次模型调用 input 3,427 + 3,614 = 7,041 tokens；改前同型任务 `task_57bfa53c908679b01540b963` 为 10,757 + 10,897 = 21,654 tokens，同调用次数少 **67.5%**；步骤只用 `phone_task`；创建→领到 2.88s，创建→done 9.32s（改前 2.50s / 8.13s，墙钟受模型延迟波动）。
-- 真机装 APK：**阻塞**。`adb devices` 只有 `emulator-5554`；旧无线调试地址 `172.16.85.138:33009` 不可达（ping 不通），无法 `adb install -r` 新包。
-- 待用户操作：把真机打开无线调试并给出 IP:端口（或插 USB 开 ADB），然后安装最新 `app-debug.apk`，用测试意图跑 3 次「打开系统设置页面」并记录步数/耗时/token。
+- 真机装 APK：改走公网更新源（不走局域网）。版本号升到 `versionCode=8 / versionName=0.1.7`，新 debug APK 签名与旧 0.1.6 一致（Android Debug，SHA-256 `3e0ac749…affcc`）；已上传 `https://relay.example.com/mika/mika-0.1.7.apk`（113,110,970 字节，sha256 `250396cb…4aa82`）并更新 `update.json`，公网 HEAD 200；本机 relay 查询手机当前仍为 0.1.6（`serverVersion=0.1.6`）。
+- 待用户操作：手机打开言出 → 设置/关于 → 检查更新 → 下载并安装 0.1.7；安装完成后用测试意图跑 3 次「打开系统设置页面」并记录步数/耗时/token。
 
 ## 7. 状态与下一步
 
