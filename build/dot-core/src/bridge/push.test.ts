@@ -2434,3 +2434,83 @@ test("失败推送：较长的正常确认话仍直接推正文，不套失败�
     t.cleanup();
   }
 });
+
+
+// ── 不推送结论（2026-12-18 上线首跑暴露）：恢复的行情/盘前触发器在非时段零步骤回一句
+//    「不推送」，旧代码仍把它当结果推到飞书（2 条噪音）；proactive 来源的这类结论判静默。
+
+test("pickPushEvents：proactive 的「非交易时段，不推送」零步骤结论不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "交易时段 A 股行情监控", state: "done", source: "proactive" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "非交易时段，不推送" } });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(
+      out.filter((e) => e.key === `result:${done}`).length,
+      0,
+      `非交易时段的静默结论不该推：${JSON.stringify(out.map((e) => e.key))}`,
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：proactive 的「窗口已过…就不推送了」解释也不推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "盘前外围行情", state: "done", source: "proactive" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, {
+      task_id: done,
+      type: "worker_conclusion",
+      payload: {
+        text:
+          "现在是周五晚上 21:14，已经过了盘前和早间的时间窗口，所以今天这次盘前外围行情就不推送了。" +
+          "按照设定，这条只在交易日盘前或早间发一次，下个交易日早间再发。",
+      },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.key === `result:${done}`).length, 0, JSON.stringify(out.map((e) => e.key)));
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：proactive 的【不推送】标记不推，但带取不到/失败仍推", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const quiet = createTask(t.db, { intent: "早晚用药提醒", state: "done", source: "proactive" });
+    setTimestamps(t.db, quiet, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: quiet, type: "worker_conclusion", payload: { text: "【不推送】非提醒时段" } });
+    const broken = createTask(t.db, { intent: "交易时段 A 股行情监控", state: "done", source: "proactive" });
+    setTimestamps(t.db, broken, isoAgo(590_000), isoAgo(290_000));
+    appendEvent(t.db, {
+      task_id: broken,
+      type: "worker_conclusion",
+      payload: { text: "【不推送】但行情取不到，接口返回超时" },
+    });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.key === `result:${quiet}`).length, 0);
+    assert.ok(out.find((e) => e.key === `result:${broken}`), `取不到/失败必须推：${JSON.stringify(out.map((e) => e.key))}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：非 proactive 任务说「不推送」仍照常推（不误伤用户问答）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const done = createTask(t.db, { intent: "确认推送设置", state: "done", source: "dispatch-cli" });
+    setTimestamps(t.db, done, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "好的，以后这类不推送。" } });
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.ok(out.find((e) => e.key === `result:${done}`), `用户任务的结果该照常推：${JSON.stringify(out.map((e) => e.key))}`);
+  } finally {
+    t.cleanup();
+  }
+});

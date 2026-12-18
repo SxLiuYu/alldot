@@ -315,6 +315,18 @@ function isNoChangeConclusion(conclusion: string): boolean {
   return noChange && !/取不到|失败/.test(t);
 }
 
+/** 「这轮不推送」结论（2026-12-18 上线首跑暴露）：恢复的行情/盘前触发器在非交易时段
+ *  零步骤回一句「非交易时段，不推送」「已经过了盘前窗口…就不推送了」，却仍被当结果推到
+ *  飞书。推送侧跳过这类结论，只对 proactive 来源生效，不误伤用户的普通问答；带
+ *  「取不到/失败」的仍算异常信号照推。新模板用「【不推送】」开头，老模板短句也认。 */
+function isQuietConclusion(source: string | null | undefined, conclusion: string): boolean {
+  if (source !== "proactive") return false;
+  const t = conclusion.trim().replace(/^[\s*#>\-•·`]+/u, "");
+  if (t === "" || /取不到|失败/.test(t)) return false;
+  if (t.startsWith("【不推送】") || t.startsWith("本轮不推送")) return true;
+  return t.length <= 120 && /不推送|非交易时段|非交易日|非提醒时段/.test(t);
+}
+
 /** 一条要推给用户的事。key 是去重键，形如 approval:apv_x / result:task_x / progress:task_x:<桶号>。 */
 export interface PushEvent {
   key: string;
@@ -625,7 +637,8 @@ export function pickPushEvents(
         if (items.length > 0) resultText = items[items.length - 1]!;
       }
       const noChange = isNoChangeConclusion(resultText);
-      if (done && (noChange || (mute !== null && resultText.trim() === ""))) continue;
+      const quiet = done && isQuietConclusion(t.source, resultText);
+      if (done && (noChange || quiet || (mute !== null && resultText.trim() === ""))) continue;
       // 工具输出围栏不当正文；清理后保留完整结果，单条装不下就分段。
       const body = toPushBody(resultText);
       // 跑偏裁判说跑偏时，done 的结果正文前面加一行复核提示；别的终态、别的结论不动。

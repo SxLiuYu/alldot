@@ -72,7 +72,7 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
       },
       taskTemplate:
         "交易时段 A 股行情监控。先看当前北京时间：只在工作日 09:30-11:30、13:00-15:00 的交易时段做监控，" +
-        "其他时段只回一句「非交易时段，不推送」就直接收工。交易时段里查上证指数、深证成指、创业板指的涨跌和两市涨跌家数，" +
+        "其他时段只回一句「【不推送】非交易时段」就直接收工。交易时段里查上证指数、深证成指、创业板指的涨跌和两市涨跌家数，" +
         "用两三句短句发给用户（指数点位和涨跌幅、涨跌家数、一句最值得注意的变化）。查不到行情就直说原因，不要编数字。",
       cooldownSec: 600,
     },
@@ -87,7 +87,7 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
       },
       taskTemplate:
         "盘前外围行情。用两三句短句汇总隔夜外围市场：美股三大指数（道指、纳指、标普500）涨跌、" +
-        "国际油价和黄金、美元兑人民币汇率。只在盘前或早间给一次；非交易日只回一句「非交易日，不推送」直接收工。" +
+        "国际油价和黄金、美元兑人民币汇率。只在盘前或早间给一次；非交易日只回一句「【不推送】非交易日」直接收工。" +
         "查不到的数据写明没取到，不要编。",
       cooldownSec: 3600,
     },
@@ -117,7 +117,7 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
       },
       taskTemplate:
         "早晚用药提醒。看当前北京时间：早上 05:00-11:00 提醒「早上这一次药该吃了」，晚上 17:00-23:00 提醒「晚上这一次药该吃了」，" +
-        "一句话说清即可。其他时段只回一句「非提醒时段」直接收工，不要打扰用户。",
+        "一句话说清即可。其他时段只回一句「【不推送】非提醒时段」直接收工，不要打扰用户。",
       cooldownSec: 3600,
     },
   ];
