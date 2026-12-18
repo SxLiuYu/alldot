@@ -18,7 +18,7 @@
       "path": "src/host/tools.js",
       "role": "patched",
       "pristine": "24387293ca4d25c1f6ce91be7e717f5cc033fe31becc80e076e8124c43c197c9",
-      "patched": "9cc035395d95eb41201be05252c4836d32d734cb728fcbf9a486d961ea1b2278",
+      "patched": "84446f04be06758273d9a0353bf5a61b08ef1da7828a439c040694a3c71f7ccf",
       "note": "三处 // dot: 标记对（guard 三行、文件尾 dotBotToolRefusal、DELEGATION_REFUSAL 改句）＋一处 // dot:fs-import 标记对（顶部 fs import，丢了 policy.json 名单与 dot-guard.jsonl 日志会静默失效）"
     }
   ],

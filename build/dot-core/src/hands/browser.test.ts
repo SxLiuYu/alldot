@@ -777,7 +777,7 @@ test("navigate 目标不可达：当场拒、不碰 MCP、不记账，并给出�
     assert.equal(out.ok, false, out.text);
     assert.equal(out.code, "bad_action");
     assert.match(out.text, /连不上/);
-    assert.match(out.text, /https:\/\/mail\.company\.com\.cn:32035/, "要给出带端口的网页版地址");
+    assert.match(out.text, /https:\/\/mail\.company\.example\.com:32035/, "要给出带端口的网页版地址");
     assert.match(out.text, /email 手/);
     assert.deepEqual(calls, [], "不可达不许进 MCP 白等超时");
     assert.equal(listSteps(f.deps.db, taskId).length, 0, "拒了不记账：不能算写类失败把任务判死");
