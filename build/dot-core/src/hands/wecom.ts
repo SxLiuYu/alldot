@@ -26,7 +26,7 @@
  *    解密钥匙放 ~/.allbot/dot/wecom-key（不进仓库），刷新小工常驻在 127.0.0.1:18796。
  */
 
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
@@ -92,8 +92,23 @@ export interface WecomPathsInput {
 /** 企业微信里「我」的 user id（monitor.py 的 UID），用来把发送者标成「我」。 */
 export const WECOM_SELF_ID = "10000000000003";
 
+function localWecomSelfIds(): string[] {
+  const out: string[] = [];
+  const env = process.env.ALLDOT_WECOM_SELF_IDS;
+  if (env) out.push(...env.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean));
+  try {
+    const file = join(homedir(), ".allbot", "dot", "wecom-self-ids.txt");
+    if (existsSync(file)) {
+      out.push(...readFileSync(file, "utf8").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean));
+    }
+  } catch {
+    /* 本机覆盖文件读不到就只用默认值 */
+  }
+  return out;
+}
+
 /** 真机上「我」还有账号 vid 这一种 id（message_table.sender_id 用它），两个都算「我」。 */
-export const WECOM_SELF_IDS: readonly string[] = [WECOM_SELF_ID, "10000000000004"];
+export const WECOM_SELF_IDS: readonly string[] = [WECOM_SELF_ID, "10000000000004", ...localWecomSelfIds()];
 
 function isSelf(senderId: string): boolean {
   return WECOM_SELF_IDS.includes(senderId);
@@ -1029,13 +1044,28 @@ export interface WecomHand {
   readonly paths: WecomPaths;
 }
 
+function localWecomSourcePath(): string {
+  try {
+    const file = join(homedir(), ".allbot", "dot", "wecom-source.txt");
+    if (existsSync(file)) return readFileSync(file, "utf8").trim();
+  } catch {
+    /* 本机覆盖文件读不到就忽略 */
+  }
+  return "";
+}
+
 export function resolveWecomPaths(deps: HandDeps, override?: Partial<WecomPathsInput>): WecomPaths {
   const cfg = deps.config.wecom;
+  let sourceDbPath = override?.source_db_path ?? cfg.source_db_path;
+  if (sourceDbPath.includes("10000000000004")) {
+    const local = localWecomSourcePath();
+    if (local) sourceDbPath = local;
+  }
   return {
     dbPath: override?.db_path ?? cfg.db_path,
     sessionDbPath: override?.session_db_path ?? cfg.session_db_path,
     userDbPath: override?.user_db_path ?? cfg.user_db_path,
-    sourceDbPath: override?.source_db_path ?? cfg.source_db_path,
+    sourceDbPath,
   };
 }
 
