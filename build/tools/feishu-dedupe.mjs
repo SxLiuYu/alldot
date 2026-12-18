@@ -252,7 +252,7 @@ export function createFeishuMessageRunner({
     const run = async () => {
       let threw = false;
       try {
-        await processMessage(msg, send, state);
+        await processMessage(msg, send, state, data);
       } catch (err) {
         threw = true;
         log("消息后台处理异常", String(err?.stack ?? err).slice(0, 500));
