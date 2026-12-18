@@ -67,6 +67,7 @@ import {
 } from "../context/tool-search.ts";
 import { executeSkillbook, SKILLBOOK_TOOL_DEFINITION, SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
 import { runPracticeHand, type HandDeps, type HandOutcome } from "../hands/hand.ts";
+import { clipHands, identityInjection } from "../hands/catalog.ts";
 import { TODO_RULES_TOOL_NAME } from "../hands/todo-rules.ts";
 import { checkRootAllowed, workspaceGateRefusal } from "../hands/files.ts";
 import { judgeTier } from "../gate/judge.ts";
@@ -968,10 +969,12 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     sectionText = "";
   }
 
-  const has = (name: string): boolean => toolNames.includes(name);
+  // 与直答共用同一份手目录 + 裁剪函数（工单 04）：只认目录里实际挂上的手。
+  const mountedHandNames = new Set(clipHands("worker", toolNames).mountedHands.map((h) => h.name));
+  const has = (name: string): boolean => mountedHandNames.has(name);
   const hasBrowser = has("clean_browser") || has("logged_browser");
   return [
-    "你是 dot 的工人，只做当前这一个任务。规矩：",
+    `${identityInjection("worker")[0]}规矩：`,
     `0) 现在是 ${nowText}（北京时间）。要算日期时间就按这个算，别为了问日期去开浏览器或桌面。`,
     `1) 只能用给你的工具（${toolNames.join(" / ")}）；没有工具能干的事，就在最后一句话里说清为什么干不了。`,
     "2) 每要调一次工具就只调一个，等结果回来再决定下一步。",
