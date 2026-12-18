@@ -239,6 +239,72 @@ test("本机工人：到步数上限就收手，返回 error 并说清原因（�
   }
 });
 
+test("早停：巡检/晨报类只读任务接近步数上限先收到收口提醒，到上限给出失败原因（工单 08）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, {
+      intent: "晨报巡检：只读企微和邮箱，汇总今天的增量摘要",
+      state: "running",
+    });
+    for (let i = 0; i < 3; i += 1) writeFileSync(join(f.practiceRoot, `src${i}.txt`), `内容 ${i}`, "utf8");
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }] },
+      { text: "", toolCalls: [{ id: "r2", name: "practice", arguments: JSON.stringify({ action: "read", path: "src1.txt" }) }] },
+      { text: "", toolCalls: [{ id: "r3", name: "practice", arguments: JSON.stringify({ action: "read", path: "src2.txt" }) }] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: () => ({ ...ALLOW_JUDGE(), sideEffect: "safe" as const }) },
+      maxSteps: 3,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "巡检" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "error");
+    assert.match(result.error ?? "", /到 3 步还没收工/, "到上限要给出明确失败原因");
+    assert.equal(seen.length, 3, "上限 3 步只调 3 次模型，不无限转");
+    const nudge = String(seen[1]?.lastUser ?? "");
+    assert.match(nudge, /进度提醒/, "第 2 步（60% 处）应注入收口提醒");
+    assert.match(nudge, /结论/, "只读巡检类任务提醒的是直接给结论");
+    assert.doesNotMatch(nudge, /落盘/, "只读巡检不催写文件");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("早停：巡检在步数上限前按提醒收口，给出部分结果并正常结束（工单 08）", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, {
+      intent: "晨报巡检：只读企微和邮箱，汇总今天的增量摘要",
+      state: "running",
+    });
+    for (let i = 0; i < 2; i += 1) writeFileSync(join(f.practiceRoot, `src${i}.txt`), `内容 ${i}`, "utf8");
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "r1", name: "practice", arguments: JSON.stringify({ action: "read", path: "src0.txt" }) }] },
+      { text: "", toolCalls: [{ id: "r2", name: "practice", arguments: JSON.stringify({ action: "read", path: "src1.txt" }) }] },
+      { text: "今天的巡检摘要：无新增重要消息。", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: () => ({ ...ALLOW_JUDGE(), sideEffect: "safe" as const }) },
+      maxSteps: 3,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "巡检" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(seen.length, 3, "提醒后在步数上限内收口，不撞上限");
+    assert.match(String(seen[1]?.lastUser ?? ""), /进度提醒/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("本机工人：会话归不到任务 → 立刻回 error，不假装跑过", async () => {
   const f = fixture();
   try {
