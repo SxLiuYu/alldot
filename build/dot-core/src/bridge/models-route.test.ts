@@ -21,6 +21,7 @@ interface Harness {
   dir: string;
   url: string;
   tiersPath: string;
+  configPath: string;
   cleanup: () => Promise<void>;
 }
 
@@ -58,6 +59,7 @@ async function start(): Promise<Harness> {
     JSON.stringify({ cheap: "deepseek-v4.1-flash", balanced: "deepseek-v4.1-flash", strong: "glm-5.3-flash" }),
     "utf8",
   );
+  const configPath = join(dir, "config.json");
   const handler = createBridgeRouteHandler({
     db,
     token: TOKEN,
@@ -65,6 +67,7 @@ async function start(): Promise<Harness> {
     minFreeMb: 0,
     allbotConfigPath: allbotPath,
     modelTiersPath: tiersPath,
+    configPath,
   });
   const server: Server = createServer((req, res) => {
     void handler(req, res).then((handled) => {
@@ -82,6 +85,7 @@ async function start(): Promise<Harness> {
     dir,
     url: `http://127.0.0.1:${addr.port}${BRIDGE_ROUTE_BASE}`,
     tiersPath,
+    configPath,
     cleanup: async () => {
       await new Promise<void>((resolve) => {
         server.closeAllConnections();
@@ -150,6 +154,63 @@ test("/models POST 写档位并留备份；坏 id 被拒且不落盘；可回滚
     const rb = await call(h, "POST", "/models/rollback");
     assert.equal(rb.status, 200);
     assert.equal((JSON.parse(readFileSync(h.tiersPath, "utf8")) as Record<string, string>).strong, "glm-5.3-flash");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("/models POST：换掉工人模型时同步审批员与余额探针的旧模型引用", async () => {
+  clearTierCache();
+  const h = await start();
+  try {
+    writeFileSync(
+      h.configPath,
+      JSON.stringify({
+        approvals: { model_judge_enabled: true, model_judge_model: "glm-5.3-flash" },
+        keepalive: {
+          balance_probe: {
+            enabled: true,
+            models: { cheap: "glm-5.3-flash", balanced: "glm-5.3-flash", strong: "glm-5.3-flash" },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const r = await call(h, "POST", "/models", { tiers: { strong: "qwen3-coder-plus" } });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(r.json.tiers.strong, "qwen3-coder-plus");
+    assert.ok(Array.isArray(r.json.references_changed));
+    const saved = JSON.parse(readFileSync(h.configPath, "utf8")) as Record<string, any>;
+    assert.equal(saved.approvals.model_judge_model, "qwen3-coder-plus");
+    assert.deepEqual(saved.keepalive.balance_probe.models, {
+      cheap: "qwen3-coder-plus",
+      balanced: "qwen3-coder-plus",
+      strong: "qwen3-coder-plus",
+    });
+    assert.equal(saved.keepalive.balance_probe.enabled, true, "别处字段保持原样");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("/models POST：替换值不在可用清单里 → 显式报错且不改配置", async () => {
+  clearTierCache();
+  const h = await start();
+  try {
+    const cfg = {
+      approvals: { model_judge_model: "glm-5.3-flash" },
+      keepalive: { balance_probe: { models: ["glm-5.3-flash"] } },
+    };
+    writeFileSync(h.configPath, JSON.stringify(cfg), "utf8");
+    const r = await call(h, "POST", "/models", {
+      tiers: { strong: "qwen3-coder-plus" },
+      from: "glm-5.3-flash",
+      to: "closed-model",
+    });
+    assert.equal(r.status, 400);
+    assert.equal(r.json.error, "model_references_stale");
+    assert.match(String(r.json.message), /closed-model/);
+    assert.deepEqual(JSON.parse(readFileSync(h.configPath, "utf8")), cfg, "配置不能被改一半");
   } finally {
     await h.cleanup();
   }

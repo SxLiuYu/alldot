@@ -43,6 +43,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.approvals.model_judge_enabled,
           description: "模型审批：一般的执行、写操作由模型判断是否同意，只有不可逆、影响大的操作才请用户批准。默认关；模型给不出结论时一律请用户批准",
         },
+        model_judge_model: {
+          type: "string",
+          default: D.approvals.model_judge_model,
+          description: "模型审批员用的模型 id（默认 deepseek-v4.1-flash）；换档/关模型时同步改，避免调已关闭的模型吃 404 或反复 429/502",
+        },
       },
     },
     desktop: {

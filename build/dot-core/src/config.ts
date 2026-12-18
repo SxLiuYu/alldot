@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { AccessMode } from "./bridge/access.ts";
+import { DEFAULT_MODEL } from "./dispatch/profile-models.ts";
 import { setDataClasses, type DataClassMode } from "./gate/types.ts";
 import { PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE } from "./phone-mcp.ts";
 
@@ -76,6 +77,11 @@ export interface DotCoreConfig {
      * 先交给模型判断；模型说不可逆、影响大，或者给不出结论，才出请示卡。
      */
     model_judge_enabled: boolean;
+    /**
+     * 模型审批员用的模型 id（默认 DEFAULT_MODEL）。换档/关模型时由模型池同步一起改，
+     * 避免审批员继续调已被网关关闭的模型吃 404 或反复 429/502。
+     */
+    model_judge_model: string;
   };
   desktop: {
     batch_actions: number;
@@ -364,6 +370,7 @@ export function defaultConfig(): DotCoreConfig {
       auto_approve_max_tier: 0,
       orphan_sweep_enabled: false,
       model_judge_enabled: false,
+      model_judge_model: DEFAULT_MODEL,
     },
     desktop: {
       batch_actions: 10,
@@ -620,6 +627,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "auto_approve_max_tier",
       "orphan_sweep_enabled",
       "model_judge_enabled",
+      "model_judge_model",
     ]);
     if (a["inline_wait_ms"] !== undefined) {
       out.approvals.inline_wait_ms = numberAt(
@@ -646,6 +654,12 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (a["model_judge_enabled"] !== undefined) {
       out.approvals.model_judge_enabled = boolAt(`${path}.approvals.model_judge_enabled`, a["model_judge_enabled"]);
+    }
+    if (a["model_judge_model"] !== undefined) {
+      out.approvals.model_judge_model = nonEmptyStringAt(
+        `${path}.approvals.model_judge_model`,
+        a["model_judge_model"],
+      );
     }
   }
 

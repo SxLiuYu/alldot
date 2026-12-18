@@ -7,7 +7,8 @@
     "ttl_hours": 24,
     "auto_approve_max_tier": 0,
     "orphan_sweep_enabled": false,
-    "model_judge_enabled": false
+    "model_judge_enabled": false,
+    "model_judge_model": "deepseek-v4.1-flash"
   },
   "desktop": {
     "batch_actions": 10,
