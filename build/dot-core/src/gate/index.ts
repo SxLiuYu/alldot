@@ -14,6 +14,7 @@ export type {
 
 export { judgeTier } from "./judge.ts";
 export { classifySideEffect } from "./policy.ts";
+export { isLowRiskReadOnlyCommand, isSafeInlinePython } from "./low-risk.ts";
 export {
   DEFAULT_EXEC_WHITELIST,
   DEFAULT_PROTECTED_APPS,
