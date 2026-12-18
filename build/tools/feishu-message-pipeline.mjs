@@ -1,66 +1,123 @@
-// 从 feishu-ws.mjs 拆出的消息处理主体：分流逻辑逐字保留，只把「发回飞书」统一收口。
+// 飞书消息纯适配器：收一条消息 → 调一次大脑统一消息入口 → 原样发回返回的 text 一条。
 //
-// 每条回复都走 state.send（runner 绑定的发送函数，立即/3 秒/10 秒三次，三次失败后释放占位）；
-// 没有 state.send 时才退回注入的 reply(msg, text)。测试用假 onStatus/onDirect/onTask
-// 和假发送，不用 import 会读凭据、挂长连接的 feishu-ws.mjs。
+// 不做分流、不直答、不建任务、不解析设置命令、不读写对话历史；
+// 「状态秒回」「命令」等判断都在大脑的统一消息入口里（POST /dot/bridge/v1/messages）。
+// 每条回复走 state.send（runner 绑定的发送函数，立即/3 秒/10 秒三次，三次失败后释放占位）；
+// 没有 state.send 时才退回注入的 reply(msg, text)。测试注入假统一入口与假发送。
 
-import { dispatchFeishuText, CORRECTION_NOTICE_TEXT, STATEMENT_NOTICE_TEXT } from "./feishu-reply-triage.mjs";
-import { buildFallbackNoticeText } from "./feishu-ws-reply.mjs";
+const ENTRY_FAILED_TEXT = "大脑暂时没接上，稍后再试一次。";
 
-export function createMessageProcessor({ reply, log = () => {}, onStatus, onDirect, onTask, onCorrection, onStatement, onCancel, onCancelAmbiguous, onTaskStatus, onApprovals, onProfile, onCommand, opts = {} } = {}) {
-  return async function processFeishuMessage(msg, send, state) {
+const PLACEHOLDER_BY_TYPE = {
+  image: "[图片]",
+  file: "[文件]",
+  audio: "[语音]",
+  media: "[视频]",
+  video: "[视频]",
+  interactive: "[卡片]",
+  post: "[富文本]",
+};
+
+function parseContent(msg) {
+  try {
+    const value = JSON.parse(msg.content ?? "{}");
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function pickStrings(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (typeof source?.[key] === "string" && source[key].trim() !== "") out[key] = source[key].trim();
+  }
+  return out;
+}
+
+/** 从飞书消息里取文本与附件信息（协议转换，不做业务判断）。 */
+function parseIncomingMessage(msg) {
+  const msgType = typeof msg.message_type === "string" ? msg.message_type : "";
+  const content = parseContent(msg);
+  if (msgType === "text" || msgType === "") {
+    const text = typeof content.text === "string" ? content.text.trim() : "";
+    return { text, attachments: [] };
+  }
+  if (msgType === "image") {
+    const meta = pickStrings(content, ["image_key"]);
+    return {
+      text: PLACEHOLDER_BY_TYPE.image,
+      attachments: [Object.keys(meta).length > 0 ? { type: "image", ...meta } : { type: "image" }],
+    };
+  }
+  if (msgType === "file") {
+    const meta = pickStrings(content, ["file_key", "file_name"]);
+    return {
+      text: meta.file_name !== undefined ? `[文件] ${meta.file_name}` : PLACEHOLDER_BY_TYPE.file,
+      attachments: [Object.keys(meta).length > 0 ? { type: "file", ...meta } : { type: "file" }],
+    };
+  }
+  const placeholder = PLACEHOLDER_BY_TYPE[msgType] ?? `[${msgType || "消息"}]`;
+  const meta = pickStrings(content, ["image_key", "file_key", "file_name"]);
+  return {
+    text: placeholder,
+    attachments: [Object.keys(meta).length > 0 ? { type: msgType, ...meta } : { type: msgType }],
+  };
+}
+
+function resolveUserId(msg, event) {
+  const sender = event?.sender ?? {};
+  const senderId = sender.sender_id ?? sender;
+  for (const value of [senderId.open_id, senderId.user_id, senderId.union_id, sender.open_id]) {
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  const chatId = typeof msg.chat_id === "string" ? msg.chat_id.trim() : "";
+  return chatId !== "" ? chatId : "unknown";
+}
+
+export function createMessageProcessor({ entry, reply, log = () => {} } = {}) {
+  return async function processFeishuMessage(msg, send, state, event) {
     const say = typeof send === "function" ? send : (text) => reply(msg, text);
     const msgType = msg.message_type ?? "";
-    // 文本消息才处理；其他类型（图/文件）先如实回一句。
-    let text = "";
-    try {
-      const content = JSON.parse(msg.content ?? "{}");
-      text = String(content.text ?? "").trim();
-    } catch {
-      text = "";
-    }
+    const { text, attachments } = parseIncomingMessage(msg);
     log("收到消息", `chat=${msg.chat_id} chat_type=${msg.chat_type ?? ""} type=${msgType} text=${text.slice(0, 60)}`);
-    if (text === "") {
-      await say("这条消息我还没学会读（目前只认文字），先原样收下了。");
+
+    if (typeof entry !== "function") {
+      log("统一消息入口未接入");
+      await say(ENTRY_FAILED_TEXT);
       return;
     }
-    const notReady = () => say("这个入口还没接命令");
+
+    let response = null;
     try {
-      // 分流：状态问句秒回账本 / 短查询直答 / 其余建任务（动手词优先于查询词，见 triage 文件）。
-      // D2 纠正语短路：U2 2026-12-15 拍板后默认开（opts.enableCorrectionShortCircuit
-      // 未传时 triage 侧不再拦；要关传 false）。D12 失败说明：桥的失败响应里带
-      // failed_sources/todo_sources，按来源点名说清哪些没查成。
-      await dispatchFeishuText(
+      response = await entry({
+        channel: "feishu",
+        session_id: String(msg.chat_id ?? ""),
+        user_id: resolveUserId(msg, event),
+        message_id: String(msg.message_id ?? ""),
         text,
-        {
-          status: () => onStatus(msg, state),
-          direct: (t) => onDirect(msg, t, state),
-        fallbackNotice: (payload) => {
-          // 桥已经生成了回答，只是发不回去：答案三次都发失败后会记日志并释放占位，别再发一条「没查成」造成一真一假。
-          if (state?.failedTexts?.length > 0) return;
-          return say(buildFallbackNoticeText(payload?.failedSources, payload?.attemptedSources, payload?.todoSources));
-        },
-          task: (t) => onTask(msg, t, state),
-          cancel: (t, cmd) => (typeof onCancel === "function" ? onCancel(msg, t, state, cmd) : notReady()),
-          cancel_ambiguous: (t, cmd) => (typeof onCancelAmbiguous === "function" ? onCancelAmbiguous(msg, t, state, cmd) : notReady()),
-          task_status: (t, cmd) => (typeof onTaskStatus === "function" ? onTaskStatus(msg, t, state, cmd) : notReady()),
-          approvals: (t, cmd) => (typeof onApprovals === "function" ? onApprovals(msg, t, state, cmd) : notReady()),
-          profile: (t, cmd) => (typeof onProfile === "function" ? onProfile(msg, t, state, cmd) : notReady()),
-          command: (kind, t, cmd) =>
-            typeof onCommand === "function" ? onCommand(msg, t, state, kind, cmd) : notReady(),
-          commandNotReady: notReady,
-          log,
-          correction: () => (typeof onCorrection === "function" ? onCorrection(msg, state) : say(CORRECTION_NOTICE_TEXT)),
-          statement: () => (typeof onStatement === "function" ? onStatement(msg, state) : say(STATEMENT_NOTICE_TEXT)),
-        },
-        opts,
-      );
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
     } catch (err) {
-      if (state?.failedTexts?.length > 0) {
-        log("消息处理异常，已有回复发送失败，不追加说明", String(err).slice(0, 200));
-        return;
-      }
-      await say(`出错了：${String((err ?? "").toString()).slice(0, 140)}`);
+      log("统一消息入口调用失败", String(err).slice(0, 200));
+      response = null;
     }
+
+    const body =
+      response?.body !== null && typeof response?.body === "object" && !Array.isArray(response.body)
+        ? response.body
+        : null;
+    const out =
+      response?.status === 200 && body?.ok === true && typeof body.text === "string" && body.text.trim() !== ""
+        ? body.text
+        : "";
+    if (out === "") {
+      if (response !== null) {
+        log("统一消息入口没给出可发送文本", `status=${String(response.status)} error=${String(body?.error ?? "")}`);
+      }
+      await say(ENTRY_FAILED_TEXT);
+      return;
+    }
+    log("统一消息入口返回", `kind=${String(body.kind ?? "")}`);
+    await say(out);
   };
 }

@@ -230,45 +230,43 @@ test("不需要回复的消息：正常处理完照旧记 done", async () => {
   }
 });
 
-test("handler 层：同一条 id 两次只处理一次", async () => {
+test("handler 层：同一条 id 两次只调一次统一消息入口", async () => {
   const t = tempState();
   try {
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
-    let taskCount = 0;
+    let entryCalls = 0;
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async () => false,
-      onTask: async (msg, text, state) => { taskCount += 1; state.taskCreated = true; await state.send("好，办完发你。"); },
+      entry: async () => {
+        entryCalls += 1;
+        return { status: 200, body: { ok: true, kind: "answer", text: "好的。" } };
+      },
     });
     const runner = makeRunner(dedupe, processMessage);
     runner.handle(event("om_once", "oc_test", "明天发周报给老板"));
     runner.handle(event("om_once", "oc_test", "明天发周报给老板"));
     await nextTick();
-    assert.equal(taskCount, 1);
+    assert.equal(entryCalls, 1);
     assert.equal(statusOf(t.filePath, "om_once"), "done");
   } finally {
     t.cleanup();
   }
 });
 
-test("建任务成功但回执三次失败：记 done，任务只建一次", async () => {
+test("统一消息入口只调一次但回执三次发不出去：释放占位待重投（大脑按 message_id 幂等）", async () => {
   const t = tempState();
   try {
     const logs = [];
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
     const sends = [];
-    let taskCount = 0;
+    const entryCalls = [];
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async () => false,
-      onTask: async (msg, text, state) => {
-        taskCount += 1;
-        state.taskCreated = true; // 真实 createTask 只在找到 task id 后设
-        await state.send("好，办完发你。");
+      entry: async (request) => {
+        entryCalls.push(request.message_id);
+        return { status: 200, body: { ok: true, kind: "task", text: "好，我去办，办完在这儿说一声。" } };
       },
     });
     const runner = makeRunner(dedupe, processMessage, {
@@ -278,31 +276,32 @@ test("建任务成功但回执三次失败：记 done，任务只建一次", asy
     });
     runner.handle(event("om_task_ok", "oc_test", "明天发周报给老板"));
     await nextTick();
-    assert.equal(taskCount, 1, "任务只建一次");
-    assert.deepEqual(sends, ["好，办完发你。", "好，办完发你。", "好，办完发你。"]);
-    assert.equal(statusOf(t.filePath, "om_task_ok"), "done", "回执丢了也记 done，重投不重复建任务");
-    assert.ok(logs.some((line) => line.includes("建任务回执三次发送失败")), "要记错误日志");
+    assert.deepEqual(entryCalls, ["om_task_ok"], "入口只调一次");
+    assert.deepEqual(sends, [
+      "好，我去办，办完在这儿说一声。",
+      "好，我去办，办完在这儿说一声。",
+      "好，我去办，办完在这儿说一声。",
+    ]);
+    assert.equal(statusOf(t.filePath, "om_task_ok"), null, "回执丢了释放占位，重投再由大脑幂等挡重");
+    assert.ok(logs.some((line) => line.includes("回复三次发送失败") && line.includes("om_task_ok")));
   } finally {
     t.cleanup();
   }
 });
 
-test("建任务失败且失败说明三次发不出去：释放占位，不记 done", async () => {
+test("统一消息入口失败且提示三次发不出去：释放占位，不记 done", async () => {
   const t = tempState();
   try {
     const logs = [];
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
     const sends = [];
-    let taskCount = 0;
+    let entryCalls = 0;
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async () => false,
-      onTask: async (msg, text, state) => {
-        taskCount += 1;
-        // 没找到 task id：不设 taskCreated，只发失败说明
-        await state.send("没建成：dispatcher 失败");
+      entry: async () => {
+        entryCalls += 1;
+        return { status: 503, body: { ok: false, error: "gateway_unreachable" } };
       },
     });
     const runner = makeRunner(dedupe, processMessage, {
@@ -312,9 +311,9 @@ test("建任务失败且失败说明三次发不出去：释放占位，不记 d
     });
     runner.handle(event("om_task_fail", "oc_test", "明天发周报给老板"));
     await nextTick();
-    assert.equal(taskCount, 1);
+    assert.equal(entryCalls, 1);
     assert.equal(sends.length, 3, "失败说明也最多三次");
-    assert.ok(sends.every((text) => text.includes("没建成")), "发的是失败说明");
+    assert.ok(sends.every((text) => text === sends[0]), "重试的是同一条提示");
     assert.equal(statusOf(t.filePath, "om_task_fail"), null, "释放占位，不记 done");
     assert.ok(logs.some((line) => line.includes("回复三次发送失败") && line.includes("om_task_fail")));
   } finally {
@@ -322,7 +321,7 @@ test("建任务失败且失败说明三次发不出去：释放占位，不记 d
   }
 });
 
-test("直答：桥生成了回答但发不出去 → 不再发「这次查询没成功…」失败说明", async () => {
+test("入口返回回答但发不出去：只重试那一条，不追加失败说明", async () => {
   const t = tempState();
   try {
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
@@ -330,12 +329,7 @@ test("直答：桥生成了回答但发不出去 → 不再发「这次查询没
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async (msg, text, state) => {
-        await state.send("今天晴，26 度"); // 真实 directAnswer：发出失败返回 false
-        return false;
-      },
-      onTask: async () => {},
+      entry: async () => ({ status: 200, body: { ok: true, kind: "answer", text: "今天晴，26 度" } }),
     });
     const runner = makeRunner(dedupe, processMessage, {
       sendOnce: async (msg, text) => { sends.push(text); return false; },
@@ -344,14 +338,14 @@ test("直答：桥生成了回答但发不出去 → 不再发「这次查询没
     runner.handle(event("om_direct", "oc_test", "今天天气怎么样"));
     await nextTick();
     assert.equal(sends.length, 3, "只重试答案这一条");
-    assert.ok(sends.every((text) => text === "今天晴，26 度"), "不许发假话失败说明");
+    assert.ok(sends.every((text) => text === "今天晴，26 度"), "不许发第二条失败说明");
     assert.equal(statusOf(t.filePath, "om_direct"), null, "释放占位");
   } finally {
     t.cleanup();
   }
 });
 
-test("直答：桥没生成回答 → 失败说明照旧发，发不出去就释放占位", async () => {
+test("统一消息入口不可达：只发一条提示，发不出去就释放占位", async () => {
   const t = tempState();
   try {
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
@@ -359,9 +353,7 @@ test("直答：桥没生成回答 → 失败说明照旧发，发不出去就释
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async () => false, // 桥没生成回答，dispatch 走 fallbackNotice
-      onTask: async () => {},
+      entry: async () => { throw new Error("ECONNREFUSED"); },
     });
     const runner = makeRunner(dedupe, processMessage, {
       sendOnce: async (msg, text) => { sends.push(text); return false; },
@@ -369,8 +361,9 @@ test("直答：桥没生成回答 → 失败说明照旧发，发不出去就释
     });
     runner.handle(event("om_no_answer", "oc_test", "今天天气怎么样"));
     await nextTick();
-    assert.equal(sends.length, 3, "失败说明也重试三次");
-    assert.ok(sends.every((text) => text.includes("这次查询没成功")), "失败说明照旧发");
+    assert.equal(sends.length, 3, "提示也重试三次");
+    assert.ok(sends.every((text) => text === sends[0]), "始终是同一条提示");
+    assert.equal(sends[0].includes("ECONNREFUSED"), false, "不把内部错误发给用户");
     assert.equal(statusOf(t.filePath, "om_no_answer"), null);
   } finally {
     t.cleanup();
@@ -420,24 +413,26 @@ test("原子写：rename 三次失败后退回直接写，不崩", () => {
 });
 
 
-test("陈述句短路：handler 没挂时走 state.send 回「收到了。」，不建任务（2026-12-15「模型我改了」）", async () => {
+test("陈述句等普通消息也交给统一消息入口：只回入口返回的一条 text", async () => {
   const t = tempState();
   try {
     const dedupe = new FeishuDedupeStore({ filePath: t.filePath });
     const sends = [];
-    let taskCount = 0;
+    const entryCalls = [];
     const processMessage = createMessageProcessor({
       log: () => {},
       reply: async () => { throw new Error("不该绕过 state.send"); },
-      onStatus: async () => {},
-      onDirect: async () => false,
-      onTask: async () => { taskCount += 1; },
+      entry: async (request) => {
+        entryCalls.push(request);
+        return { status: 200, body: { ok: true, kind: "answer", text: "收到了。" } };
+      },
     });
     const runner = makeRunner(dedupe, processMessage, { sendOnce: async (_msg, text) => { sends.push(text); return true; } });
     runner.handle(event("om_statement", "oc_test", "模型我改了"));
     await nextTick();
     assert.deepEqual(sends, ["收到了。"]);
-    assert.equal(taskCount, 0, "陈述句不建任务");
+    assert.equal(entryCalls.length, 1);
+    assert.equal(entryCalls[0].text, "模型我改了");
   } finally {
     t.cleanup();
   }
