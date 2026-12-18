@@ -155,18 +155,14 @@ import type { FeishuHandLike } from "./src/agenda/feishu-calendar.ts";
 import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
-import { createReplyService, mergeReplyToolRunners } from "./src/reply/index.ts";
+import { createReplyService } from "./src/reply/index.ts";
 import { getPersonalizeStore, personaSegments } from "./src/personalize/index.ts";
 import { buildMemoryContext, getMemoryStore } from "./src/memory/index.ts";
 import { extractFromReply } from "./src/memory/reply-extract.ts";
-import { createScheduleToolRunner } from "./src/reply/feishu-schedule.ts";
-import { createFeishuImToolRunner, fetchFeishuImRecentMessages } from "./src/reply/feishu-im.ts";
-import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
-import { createPhoneQueryToolRunner } from "./src/reply/phone-query.ts";
-import { createEmailQueryToolRunner, listEmailMessages, type EmailMessageRow } from "./src/reply/email-query.ts";
-import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "./src/reply/wechat-query.ts";
-import { createPersonalTodoToolRunner, formatTodoRulesSummary, readTodoRulesFile, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
+import { listEmailMessages, type EmailMessageRow } from "./src/reply/email-query.ts";
+import { formatTodoRulesSummary, readTodoRulesFile, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
 import { readRecentMessages, wecomStaleness } from "./src/hands/wecom.ts";
+import { createReplyHandsToolRunner } from "./src/hands/catalog.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
 import { createLiveAutoApproveMaxTier } from "./src/runtime/live-config.ts";
@@ -805,10 +801,9 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     maxTokens: 2000,
     timeoutMs: config.reply.deadline_ms,
   });
-  // 个人待办（D12）：四个来源的取数器在这里接线（窗口 7 天、每源条数上限是范围限制不是 token 闸）。
-  // 用户口径规则跟 config.json 同级：读不到/格式不对时收集器按没有规则处理，不影响查询。
-  const todoSinceDate = (): string => new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
-  const todoSinceSec = (): number => Math.floor(Date.now() / 1000) - 7 * 86400;
+  // 直答只读手（工单 04）：从 hands/catalog.ts 的同一份手目录装配，与工人同源。
+  // 飞书日历/群消息、企微、邮箱、微信、手机、个人待办、账本查询都按各自的依赖自动挂或不挂；
+  // 写手（files/exec/desktop/浏览器/写动作）不进直答工具表，写操作仍走工人任务 + 审批。
   const wecomTodoPaths = resolveWecomPaths(handDeps);
   const wecomTodoDbPresent = (): boolean => {
     try {
@@ -817,56 +812,13 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       return false;
     }
   };
-  const todoRunner = createPersonalTodoToolRunner({
+  const replyToolRunner = createReplyHandsToolRunner({
     db,
-    // 生产路径：~/.allbot/dot/todo-rules.json（config.json 同级；测试改 configPath 时也跟着换目录）。
-    // 与 todo_rules 手共用同一个变量（上面 todoRulesPath），一边改了另一边不会还在读旧路径。
-    rulesPath: todoRulesPath,
-    email: () => listEmailMessages({ since: todoSinceDate(), limit: 50 }),
-    wechat: () =>
-      fetchWechatRecentMessages({
-        enabled: config.wechat.enabled,
-        mcpUrl: config.wechat.mcp_url,
-        since: todoSinceDate(),
-        maxChats: 5,
-        perChat: 40,
-      }),
-    wecom: async () => {
-      if (config.wecom.enabled === false) {
-        return { ok: false as const, status: "not_configured" as const, detail: "企微开关关着" };
-      }
-      if (!wecomTodoDbPresent()) {
-        return { ok: false as const, status: "not_configured" as const, detail: "企微解密库不在" };
-      }
-      // D12：滞后不是失败，但要说出来——解密快照比源库旧时带一句说明，回答里会注明数据不是最新的。
-      const lagDetail = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
-      return {
-        ok: true as const,
-        items: readRecentMessages(wecomTodoPaths, { since: todoSinceSec(), limit: 40, conversations: 10 }),
-        ...(lagDetail === undefined ? {} : { detail: lagDetail }),
-      };
-    },
-    feishu: () =>
-      fetchFeishuImRecentMessages({
-        creds: feishuCreds,
-        since: todoSinceDate(),
-        maxChats: 10,
-        perChat: 50,
-      }),
+    config,
+    handDeps,
+    todoRulesPath,
+    feishuCreds,
   });
-  const replyToolRunner = mergeReplyToolRunners([
-    feishuCreds === null ? undefined : createScheduleToolRunner({ creds: feishuCreds }),
-    createFeishuImToolRunner({ creds: feishuCreds }),
-    createWecomQueryToolRunner({ paths: resolveWecomPaths(handDeps), enabled: config.wecom.enabled }),
-    createEmailQueryToolRunner(),
-    createWechatQueryToolRunner({ enabled: config.wechat.enabled, mcpUrl: config.wechat.mcp_url }),
-    createPhoneQueryToolRunner({
-      enabled: config.phone.enabled,
-      mcpUrl: config.phone.mcp_url,
-      tokenFile: config.phone.token_file,
-    }),
-    todoRunner,
-  ]);
   // 个性化：直答与说人话都用同一个单例（/profile 改的就是它），每次请求/每次改写现取。
   const personaProvider = () => personaSegments(getPersonalizeStore().get());
   // 记忆注入（D9）：每请求现取、节流读盘（reloadIfStale）；只注入 profile/user 两段，省 token。

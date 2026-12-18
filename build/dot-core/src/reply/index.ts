@@ -28,6 +28,13 @@ import {
   type ModelTurn,
   type WorkerMessage,
 } from "../dispatch/local-worker.ts";
+import {
+  HAND_CATALOG,
+  clipHands,
+  identityInjection,
+  listReplyTools,
+  type HandCatalogEntry,
+} from "../hands/catalog.ts";
 import type { PersonaSegments } from "../personalize/index.ts";
 
 /** 工具轮之后模型调用的单次上限（2026-12-15 从 55s 抬到 75s：查完邮箱再组织答案常超过 55s），也是文案里的默认秒数。 */
@@ -163,29 +170,20 @@ export function replyErrorMessage(
  * 工具定义在 reply/feishu-schedule.ts、wecom-query.ts、email-query.ts、wechat-query.ts、feishu-im.ts；
  * 第六项 query_personal_todo 由 D12 追加（前五项的名字与 can 描述一字不动）。
  */
-export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = Object.freeze([
-  { name: "query_schedule", can: "飞书主日历今天/明天的日程" },
-  { name: "query_wecom", can: "企业微信的会话和消息（本地解密快照，可能滞后）" },
-  { name: "query_email", can: "邮箱的账号、收件列表和正文" },
-  { name: "query_wechat", can: "微信的会话和消息（本地历史库，只读；先 chats 再 history）" },
-  { name: "query_feishu_im", can: "飞书群的列表和群消息" },
-  { name: "query_personal_todo", can: "邮箱、微信、企业微信、飞书四个来源里的个人待办（三态口径）" },
-  { name: "query_phone", can: "手机上的状态、当前屏幕文字、已装应用、最近通知和通话状态（通过言出 APK，只读）" },
-]);
+export const REPLY_QUERY_TOOLS: ReadonlyArray<{ name: string; can: string }> = Object.freeze(
+  // 手目录是唯一来源（工单 04）：直答的只读工具清单/顺序/描述从这里派生，不另抄一份。
+  // 注意对外形状固定为 {name, can}（既有测试按对象逐字比对），label/actions 留在目录里。
+  listReplyTools().map((t) => ({ name: t.name, can: t.can })),
+);
 
 /**
  * 工具名 → 中文来源名（失败点名用）。N10：未知名字回落原名，不丢来源；
  * 待办来源名固定四个（邮箱/微信/企业微信/飞书），由 todo-source.ts 自己的中文名表出。
+ * 同一份手目录派生（工单 04）。
  */
-export const TOOL_SOURCE_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  query_schedule: "日程",
-  query_wecom: "企业微信",
-  query_email: "邮箱",
-  query_wechat: "微信",
-  query_feishu_im: "飞书",
-  query_personal_todo: "待办",
-  query_phone: "手机",
-});
+export const TOOL_SOURCE_LABELS: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(listReplyTools().map((t) => [t.name, t.label])),
+);
 
 export function toolSourceLabel(name: string): string {
   return TOOL_SOURCE_LABELS[name] ?? name;
@@ -212,9 +210,12 @@ export function isToolFailureText(text: string): boolean {
 export function buildReplySystemPrompt(
   mountedToolNames: readonly string[],
   persona?: PersonaSegments | null,
+  catalog: readonly HandCatalogEntry[] = HAND_CATALOG,
 ): string {
-  const mounted = REPLY_QUERY_TOOLS.filter((t) => mountedToolNames.includes(t.name));
-  const missing = REPLY_QUERY_TOOLS.filter((t) => !mountedToolNames.includes(t.name));
+  // 与工人共用同一份手目录 + 裁剪函数（工单 04）：直答只看到只读工具，写手永远不进。
+  const clipped = clipHands("reply", mountedToolNames, catalog);
+  const mounted = clipped.mountedReplyTools;
+  const missing = clipped.missingReplyTools;
   const rule4 =
     mounted.length === 0
       ? "4) 你现在没有任何查询工具：问数据就如实说查不了，不要编。"
@@ -224,24 +225,16 @@ export function buildReplySystemPrompt(
   const missingLine =
     `没挂的工具（按实际缺失：${missing.length === 0 ? "无" : missing.map((t) => t.name).join("、")}）` +
     "如实说查不了，不说成权限或故障，也不教用户去查后台配置。";
-  // 身份行：有 persona 时把名字合进本通道自己的身份句（不照抄 personalize 的「你是 X（Y）。」，
-  // 否则提示词里会出现两句「你是」）。persona 缺省时这一行与改造前逐字一致。
-  const identityLine =
-    persona === undefined || persona === null
-      ? "你是 Dot，在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。"
-      : `你是 ${persona.name}（${persona.avatar}），在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。`;
-  // persona 的其余各行拼在规矩 1–6 之前；末尾固定一句「规矩优先」，风格要求不能改掉规矩。
-  const personaLines =
-    persona === undefined || persona === null
-      ? []
-      : [...persona.rest, "下面这些规矩优先于上面的风格要求，冲突时按规矩来。"];
+  // 身份行（与工人共用 identityInjection，工单 04）：有 persona 时把名字合进本通道自己的身份句，
+  // 不照抄 personalize 的「你是 X（Y）。」（否则提示词里会出现两句「你是」）。
+  // persona 缺省时这一行与改造前逐字一致。
+  const identityLines = identityInjection("reply", persona ?? null);
   // 规则 6 分两套文案（D12）：挂了待办工具就只认它给的三态结论；没挂就照旧如实说没接来源。
   const rule6 = mountedToolNames.includes("query_personal_todo")
     ? "6) 个人待办只认 query_personal_todo 给的结论。用户问待办时必须调它，并照它给的口径和措辞转述，不要自己推断『本来没有』或『全部完成』，不要把日程、聊天记录、邮件正文或 alldot 自己的执行任务当待办。工具说某些来源没查成，就点名说哪些没查成。回复里不要出现判定依据、出处编号、哈希或工具名。"
     : "6) 日程、聊天记录、邮件和 alldot 自己的执行任务都不是用户个人待办。当前没有接入可靠的个人待办来源；用户问待办时，不能根据日历为空、没查到消息或内部任务状态推断『本来没有』或『全部完成』。直接说『我目前没接你的个人待办来源，没法确认今天是没有、都完成了，还是还有剩余』；查到的日程可以另外说明，但不能把它当待办。";
   return [
-    identityLine,
-    ...personaLines,
+    ...identityLines,
     "别人问起身份：用一两句说清自己是谁就够了，不要报功能清单。",
     "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；闲聊就一两句，别列功能清单，别人没要清单时不要主动罗列一串能帮他做什么；回复里不出现 alldot、任务号、工具名、步骤号、token 这类内部词。",
     "规矩：",

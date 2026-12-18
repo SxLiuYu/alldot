@@ -21,7 +21,6 @@ import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
 import { findUnexecutedApproved } from "../dispatch/orphan-approvals.ts";
 import {
-import {
   classifyFailureKind,
   formatFailureReason,
   looksLikeShortConfirmation,
