@@ -17,6 +17,7 @@
  *   POST /dot/bridge/v1/tasks/<id>/replan（人改主意：写一次 user_changed_mind 重排）
  *   POST /dot/bridge/v1/notify（转交给桥，再转 8797 send_to_bot）
  *   POST /dot/bridge/v1/reply（只回答：brain_reply 的大脑一侧，不建任务）
+ *   POST /dot/bridge/v1/messages（统一消息入口：幂等 → 设置/状态命令 → 直答 → 建任务）
  *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
  *   GET  /dot/bridge/v1/cost/summary?days=N（只读成本账本汇总，N 默认 7、最大 90）
  *   GET  /dot/bridge/v1/health
@@ -34,6 +35,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -46,6 +48,7 @@ import { diskAdmission, readKeepState } from "./keep.ts";
 import { redactDiagnostics } from "./diagnostics.ts";
 import { BridgeNotifyClient } from "./notify.ts";
 import { lastConclusion } from "./push.ts";
+import { createUnifiedMessageEntry, type InternalInvoke } from "./messages.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
 import { setDataClasses, type DataClassMode } from "../gate/types.ts";
@@ -194,6 +197,8 @@ export interface BridgeRouteDeps {
   reply?: ReplyFn;
   /** 2026-12-17 提速：任务创建/重排后立刻叫醒派发器（不等 5s 轮询）。 */
   onWorkQueued?: () => void;
+  /** 统一消息入口的幂等状态文件；默认 <dot>/state/messages-state.json。 */
+  messagesStatePath?: string;
   now?: () => Date;
 }
 
@@ -284,6 +289,48 @@ function optionalString(value: unknown): string | undefined {
   return t === "" ? undefined : t;
 }
 
+/**
+ * 统一消息入口在进程内调用同 handler 里已有的路由 handler：
+ * 造一只最小 req/res 捕获 sendJson 的 status 与 JSON。不发网络、不重复校验桥 token。
+ */
+async function invokeInnerHandler(
+  run: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+  opts: { method?: string; body?: unknown; url?: string } = {},
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const payload = opts.body === undefined ? "{}" : JSON.stringify(opts.body);
+  const req = Readable.from([Buffer.from(payload, "utf8")]) as unknown as IncomingMessage;
+  (req as { method?: string }).method = opts.method ?? "POST";
+  (req as { url?: string }).url = opts.url ?? "/";
+  let status = 200;
+  const chunks: Buffer[] = [];
+  const res = {
+    headersSent: false,
+    writeHead(code: number) {
+      status = code;
+      return this;
+    },
+    end(chunk?: unknown) {
+      if (typeof chunk === "string") chunks.push(Buffer.from(chunk, "utf8"));
+      else if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+      return this;
+    },
+  } as unknown as ServerResponse;
+  await run(req, res);
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  let body: Record<string, unknown> = {};
+  if (text !== "") {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 非 JSON 响应按空对象
+    }
+  }
+  return { status, body };
+}
+
 function resolveTokenState(deps: BridgeRouteDeps): TokenState {
   if (deps.token !== undefined) {
     return { token: deps.token, path: deps.tokenPath ?? "(inline)", error: null };
@@ -319,6 +366,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   // 可选模型清单在 allbot.json（只读）；三档映射在 dot 自己的 models.json（可写）。
   const allbotConfigPath = deps.allbotConfigPath ?? resolveDotPaths().configPath;
   const modelTiersPath = deps.modelTiersPath ?? join(resolveDotPaths().dotDir, "models.json");
+  const messagesStatePath = deps.messagesStatePath ?? join(resolveDotPaths().dotDir, "state", "messages-state.json");
   const say = deps.say;
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
   // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。
@@ -2207,6 +2255,88 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     });
   }
 
+  /**
+   * 统一消息入口（POST /messages）在进程内复用已有路由 handler（触发器/权限/设置/
+   * 数据开关/人设/记忆/成本/建任务/取消），不绕网络、不重校验桥 token。
+   */
+  const invokeInternal: InternalInvoke = async ({ method, path, body }) => {
+    const url = new URL(path, "http://127.0.0.1");
+    const inner = url.pathname;
+    if (inner === "/tasks" && method === "POST") {
+      return invokeInnerHandler((req, res) => handleCreateTask(req, res, dbOf()), { method, body });
+    }
+    if (inner === "/triggers") {
+      return invokeInnerHandler((req, res) => handleTriggers(req, res), { method, body });
+    }
+    const triggerState = /^\/triggers\/([^/]+)\/state$/.exec(inner);
+    if (triggerState !== null) {
+      const key = decodeURIComponent(triggerState[1] ?? "");
+      return invokeInnerHandler((req, res) => handleTriggerState(req, res, key), { method, body });
+    }
+    const triggerItem = /^\/triggers\/([^/]+)$/.exec(inner);
+    if (triggerItem !== null) {
+      const key = decodeURIComponent(triggerItem[1] ?? "");
+      return invokeInnerHandler((req, res) => handleTriggerDelete(req, res, key), { method, body });
+    }
+    if (inner === "/permissions") {
+      return invokeInnerHandler((req, res) => handlePermissions(req, res), { method, body });
+    }
+    if (inner === "/permissions/sentinel") {
+      return invokeInnerHandler((req, res) => handleSentinelSet(req, res), { method, body });
+    }
+    if (inner === "/settings") {
+      return invokeInnerHandler((req, res) => handleSettings(req, res), { method, body });
+    }
+    if (inner === "/data-classes") {
+      return invokeInnerHandler((req, res) => handleDataClasses(req, res), { method, body });
+    }
+    if (inner === "/profile") {
+      return invokeInnerHandler((req, res) => handleProfile(req, res), { method, body });
+    }
+    if (inner === "/memory") {
+      if (method === "GET") {
+        const q = new URLSearchParams();
+        const kinds = url.searchParams.get("kinds");
+        const limit = url.searchParams.get("limit");
+        if (kinds !== null && kinds !== "") q.set("kinds", kinds);
+        if (limit !== null && limit !== "") q.set("limit", limit);
+        const memoryUrl = new URL(`http://127.0.0.1/memory?${q.toString()}`);
+        return invokeInnerHandler((_req, res) => {
+          handleMemoryGet(res, memoryUrl);
+        }, { method: "GET" });
+      }
+      return invokeInnerHandler((req, res) => handleMemoryAdd(req, res, dbOf()), { method, body });
+    }
+    const memoryItem = /^\/memory\/([^/]+)$/.exec(inner);
+    if (memoryItem !== null) {
+      const id = decodeURIComponent(memoryItem[1] ?? "");
+      return invokeInnerHandler((req, res) => {
+        handleMemoryDelete(req, res, id);
+      }, { method: method === "DELETE" ? "DELETE" : "POST", body });
+    }
+    if (inner === "/cost/summary") {
+      return invokeInnerHandler((_req, res) => handleCostSummary(res, url, dbOf()), { method: "GET" });
+    }
+    const cancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(inner);
+    if (cancelMatch !== null) {
+      const id = decodeURIComponent(cancelMatch[1] ?? "");
+      return invokeInnerHandler((req, res) => handleCancel(req, res, dbOf(), id), { method: "POST", body });
+    }
+    return {
+      status: 404,
+      body: { ok: false, error: "internal_route_unknown", message: `没有内部路由：${method} ${inner}` },
+    };
+  };
+
+  const messagesEntry = createUnifiedMessageEntry({
+    db: dbOf,
+    ...(deps.reply === undefined ? {} : { reply: deps.reply }),
+    invoke: invokeInternal,
+    statePath: messagesStatePath,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+    log: (line) => console.warn(`[统一消息入口] ${line}`),
+  });
+
   return async (req, res) => {
     const url = parseRequestUrl(req);
     const path = url.pathname;
@@ -2278,6 +2408,18 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           return true;
         }
         await handleReply(req, res, deps);
+        return true;
+      }
+      // 大脑统一消息入口：入口（飞书/言出等）只说一次，拿回一条可发送的 text。
+      if (rest === "/messages") {
+        if (method !== "POST") {
+          res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        const body = bodyRecord(await readJsonBody(req));
+        const out = await messagesEntry.handle(body);
+        sendJson(res, out.status, out.body);
         return true;
       }
       if (rest === "/settings") {
