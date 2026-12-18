@@ -1,0 +1,269 @@
+/**
+ * src/bridge/message-router.ts —— 统一消息入口的判断与分流（命令 → 状态 → 动作/查询 → 直答/建任务）。
+ *
+ * 直答失败只回一条失败说明；动作类请求由大脑在这里直接建任务（直答失败/未接入也照样建）；
+ * 纯对话与数据查询走直答；直答模型回【要办】仍建任务。入站附件（image_key/file_key）
+ * 进直答上下文和任务的 source_ref，供飞书手读取/下载/发送。
+ */
+
+import {
+  REPLY_MAX_INTENT_CHARS,
+  REPLY_MAX_MAX_CHARS,
+  REPLY_TASK_HANDOFF_PREFIX,
+  replyErrorMessage,
+} from "../reply/index.ts";
+import { parseFeishuCommand, parseProfileCommand } from "./message-commands.ts";
+import { handleFeishuCommand, handleProfileCommand } from "./message-command-handlers.ts";
+import {
+  ACTION_RE,
+  CORRECTION_NOTICE_TEXT,
+  CORRECTION_RE,
+  PERSONAL_TODO_RE,
+  QUERY_RE,
+  STATEMENT_NOTICE_TEXT,
+  STATUS_RE,
+  isDataSourceStatusQuestion,
+  isDirectThinkingRequest,
+  looksLikeStatement,
+} from "./message-intent.ts";
+import {
+  attachmentNotice,
+  buildFallbackNoticeText,
+  cleanOutgoingText,
+  receiptText,
+  stripMarkdownForFeishu,
+} from "./message-format.ts";
+import { statusText } from "./message-tasks.ts";
+import type {
+  InternalInvoke,
+  UnifiedAttachment,
+  UnifiedMessageResult,
+} from "./message-entry-types.ts";
+import type { ConversationContextStore } from "./message-entry-types.ts";
+import type { LedgerDb } from "../ledger/index.ts";
+import type { ReplyFn, ReplyOutcome } from "../reply/index.ts";
+import { optionalString } from "./message-entry-helpers.ts";
+
+export interface MessageRouterDeps {
+  db: () => LedgerDb;
+  reply?: ReplyFn;
+  conversation?: ConversationContextStore;
+  invoke: InternalInvoke;
+  now?: () => Date;
+  log?: (line: string) => void;
+}
+
+export function normalizeAttachments(raw: unknown): UnifiedAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UnifiedAttachment[] = [];
+  for (const item of raw.slice(0, 20)) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const att: UnifiedAttachment = {};
+    const type = optionalString(rec["type"]);
+    if (type !== undefined) att.type = type;
+    const imageKey = optionalString(rec["image_key"]);
+    if (imageKey !== undefined) att.image_key = imageKey;
+    const fileKey = optionalString(rec["file_key"]);
+    if (fileKey !== undefined) att.file_key = fileKey;
+    const fileName = optionalString(rec["file_name"]);
+    if (fileName !== undefined) att.file_name = fileName;
+    if (att.type === undefined && att.image_key === undefined && att.file_key === undefined) continue;
+    out.push(att);
+  }
+  return out;
+}
+
+export interface ProcessMessageInput {
+  text: string;
+  channel: string;
+  messageId: string;
+  userId?: string;
+  sessionId?: string;
+  attachments?: UnifiedAttachment[];
+}
+
+export function createMessageRouter(deps: MessageRouterDeps): {
+  processMessage: (input: ProcessMessageInput) => Promise<UnifiedMessageResult>;
+} {
+  const now = deps.now ?? (() => new Date());
+  const log = deps.log ?? (() => {});
+  const commandDeps = { db: deps.db, invoke: deps.invoke, log };
+
+  const answer = (text: string): UnifiedMessageResult => ({
+    status: 200,
+    body: { ok: true, kind: "answer", text: cleanOutgoingText(text) },
+  });
+  const command = (text: string): UnifiedMessageResult => ({
+    status: 200,
+    body: { ok: true, kind: "command", text: cleanOutgoingText(text) },
+  });
+
+  async function createTaskFromText(
+    text: string,
+    meta: { channel: string; userId?: string; sessionId?: string; attachments: UnifiedAttachment[] },
+  ): Promise<UnifiedMessageResult> {
+    const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
+    // source_ref 带用户/会话键：任务侧据此读同一份共享近期对话（src/conversation）；
+    // 附件把飞书 image_key/file_key 带给任务侧，工人可用飞书手读取/下载/发送。
+    const sourceRef: Record<string, unknown> = { via: "dot-bridge", channel: meta.channel };
+    if (meta.userId !== undefined) sourceRef.user_id = meta.userId;
+    if (meta.sessionId !== undefined) sourceRef.session_id = meta.sessionId;
+    if (meta.attachments.length > 0) sourceRef.attachments = meta.attachments;
+    const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
+    if (created.status === 201 && created.body.ok === true) {
+      const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          kind: "task",
+          text: cleanOutgoingText(receiptText(intent)),
+          ...(taskId === undefined ? {} : { task_id: taskId }),
+        },
+      };
+    }
+    const reason = typeof created.body.message === "string" ? created.body.message : `HTTP ${created.status}`;
+    log(`建任务失败 status=${created.status} error=${String(created.body.error ?? "")}`);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        kind: "answer",
+        text: cleanOutgoingText(`没建成：${reason.slice(0, 140)}`),
+      },
+    };
+  }
+
+  async function processMessage(input: ProcessMessageInput): Promise<UnifiedMessageResult> {
+    const { text, channel, messageId } = input;
+    const attachments = input.attachments ?? [];
+    // 共享近期对话：按用户聚合（有 user_id 用 user_id，否则 session_id，再否则 channel）。
+    // 旧飞书历史按 chatId 迁入，若 user_id 下还没有历史则回落到 session_id 读同一段（并续写在它上面）。
+    const keys: string[] = [];
+    for (const candidate of [input.userId, input.sessionId]) {
+      if (candidate !== undefined && candidate !== "" && !keys.includes(candidate)) keys.push(candidate);
+    }
+    const primaryKey = keys[0] ?? channel;
+    let readKey = primaryKey;
+    let recentConversation = "";
+    if (deps.conversation !== undefined) {
+      for (const key of keys.length > 0 ? keys : [primaryKey]) {
+        try {
+          const ctx = deps.conversation.context(key);
+          if (ctx !== "") {
+            readKey = key;
+            recentConversation = ctx;
+            break;
+          }
+        } catch (err) {
+          log(`读共享近期对话失败（不影响直答）：${String(err).slice(0, 120)}`);
+        }
+      }
+    }
+
+    // 1) 设置/任务/个性化类命令（不建任务）
+    const feishuCmd = parseFeishuCommand(text);
+    if (feishuCmd !== null) {
+      return command(await handleFeishuCommand(commandDeps, feishuCmd));
+    }
+    const profileCmd = parseProfileCommand(text);
+    if (profileCmd !== null) {
+      return command(await handleProfileCommand(commandDeps, profileCmd, channel));
+    }
+
+    // 2) 状态类秒回（读账本，不调模型、不建任务）
+    if (STATUS_RE.test(text) && !PERSONAL_TODO_RE.test(text) && !isDataSourceStatusQuestion(text)) {
+      try {
+        return answer(statusText(deps.db()));
+      } catch (err) {
+        log(`查状态失败：${String(err).slice(0, 120)}`);
+        return answer(`查状态失败了：${String(err instanceof Error ? err.message : String(err)).slice(0, 100)}`);
+      }
+    }
+
+    // 3) 纠正语 / 纯告知短路（旧入口的防误建任务护栏）
+    if (CORRECTION_RE.test(text) && !ACTION_RE.test(text) && !QUERY_RE.test(text)) {
+      return answer(CORRECTION_NOTICE_TEXT);
+    }
+    if (!ACTION_RE.test(text) && !QUERY_RE.test(text) && looksLikeStatement(text)) {
+      return answer(STATEMENT_NOTICE_TEXT);
+    }
+
+    // 4) 动作类请求：旧入口按动手词直接建任务（「帮我发邮件给老板」这类不先浪费一次直答）。
+    //    「帮我整理一下思路」是聊天/梳理，仍走直答。
+    if (ACTION_RE.test(text) && !isDirectThinkingRequest(text)) {
+      return createTaskFromText(text, {
+        channel,
+        ...(input.userId === undefined ? {} : { userId: input.userId }),
+        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+        attachments,
+      });
+    }
+
+    // 5) 直答（可调只读手）；失败只给一条失败说明，不建任务
+    if (deps.reply === undefined) {
+      return answer(replyErrorMessage("reply_not_wired"));
+    }
+    const current = now();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const nowLine = `现在是 ${current.getFullYear()}-${pad(current.getMonth() + 1)}-${pad(current.getDate())} ${pad(current.getHours())}:${pad(current.getMinutes())}（本地时间）。`;
+    const via = /^[a-z0-9_-]{1,32}$/.test(channel) ? channel : "messages";
+    const attachmentNote = attachmentNotice(attachments);
+    let outcome: ReplyOutcome;
+    try {
+      outcome = await deps.reply({
+        intent: text.slice(0, REPLY_MAX_INTENT_CHARS),
+        maxChars: REPLY_MAX_MAX_CHARS,
+        via,
+        messageId,
+        context: [nowLine, recentConversation, attachmentNote].filter((s) => s !== "").join("\n\n"),
+      });
+    } catch (err) {
+      log(`直答异常：${String(err).slice(0, 160)}`);
+      if (ACTION_RE.test(text)) {
+        return createTaskFromText(text, {
+          channel,
+          ...(input.userId === undefined ? {} : { userId: input.userId }),
+          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+          attachments,
+        });
+      }
+      return answer(buildFallbackNoticeText({}));
+    }
+    if (!outcome.ok) {
+      log(`直答未成功 error=${outcome.error} status=${outcome.status}`);
+      if (ACTION_RE.test(text)) {
+        return createTaskFromText(text, {
+          channel,
+          ...(input.userId === undefined ? {} : { userId: input.userId }),
+          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+          attachments,
+        });
+      }
+      return answer(buildFallbackNoticeText(outcome));
+    }
+    const replyText = outcome.reply.trim();
+    // 6) 直答模型识别出要动手办的事（【要办】）才建任务
+    if (replyText.startsWith(REPLY_TASK_HANDOFF_PREFIX)) {
+      return createTaskFromText(text, {
+        channel,
+        ...(input.userId === undefined ? {} : { userId: input.userId }),
+        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+        attachments,
+      });
+    }
+    const answerText = stripMarkdownForFeishu(replyText);
+    // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
+    if (deps.conversation !== undefined) {
+      try {
+        deps.conversation.append(readKey, text, answerText);
+      } catch (err) {
+        log(`写共享近期对话失败（不影响回复）：${String(err).slice(0, 120)}`);
+      }
+    }
+    return answer(answerText);
+  }
+
+  return { processMessage };
+}

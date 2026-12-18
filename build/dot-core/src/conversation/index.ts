@@ -13,9 +13,11 @@
  * - 直答（统一消息入口）与任务（按任务 source_ref 里的用户/会话键）都读同一份。
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+
+import { writeJsonAtomic } from "../fs/atomic-write.ts";
 
 export const CONVERSATION_DEFAULT_TURNS = 12;
 export const CONVERSATION_DEFAULT_MAX_CHARS = 4000;
@@ -223,43 +225,6 @@ function parseFileData(
   return { users, migrations: parseMigrations(rec.migrations) };
 }
 
-function writeJsonAtomic(filePath: string, value: unknown, log?: (line: string) => void): boolean {
-  const body = JSON.stringify(value);
-  const tmp = `${filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
-  const cleanup = (): void => {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      // 临时文件清不掉不影响
-    }
-  };
-  try {
-    mkdirSync(dirname(filePath), { recursive: true });
-  } catch (err) {
-    log?.(`共享近期对话：建目录失败（${String(err).slice(0, 120)}）`);
-    return false;
-  }
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      writeFileSync(tmp, body, "utf8");
-      renameSync(tmp, filePath);
-      return true;
-    } catch (err) {
-      cleanup();
-      if (attempt < 2) continue;
-      log?.(`共享近期对话：改名失败，退回直接写（${String(err).slice(0, 120)}）`);
-      try {
-        writeFileSync(filePath, body, "utf8");
-        return true;
-      } catch (err2) {
-        log?.(`共享近期对话：直接写也失败（${String(err2).slice(0, 120)}）`);
-        return false;
-      }
-    }
-  }
-  return false;
-}
-
 /**
  * 创建共享近期对话存储：构造时读盘恢复（坏数据当空），append 后落盘。
  */
@@ -300,7 +265,7 @@ export function createConversationStore(opts: ConversationStoreOptions = {}): Co
       users: kept,
     };
     if (Object.keys(migrations).length > 0) payload.migrations = migrations;
-    writeJsonAtomic(path, payload, log);
+    writeJsonAtomic(path, payload, { log, logPrefix: "共享近期对话：" });
   };
 
   return {

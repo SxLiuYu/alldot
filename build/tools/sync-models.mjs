@@ -11,10 +11,11 @@
 //   node build/tools/sync-models.mjs --from kimi-k3.1-pro --apply
 //   可选：--models <models.json> --config <config.json> --allbot <allbot.json> --json
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
+import { writeJsonAtomic } from "../dot-core/src/fs/atomic-write.ts";
 import {
   DEFAULT_MODEL,
   availableModelsFromConfig,
@@ -87,16 +88,9 @@ function readConfigDoc(path) {
 }
 
 function writeJsonWithBackup(path, doc) {
-  mkdirSync(dirname(path), { recursive: true });
-  let backupPath = null;
-  if (existsSync(path)) {
-    backupPath = `${path}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-    copyFileSync(path, backupPath);
-  }
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-  renameSync(tmp, path);
-  return backupPath;
+  const result = writeJsonAtomic(path, doc, { indent: 2, trailingNewline: true, backup: true });
+  if (!result.ok) throw new Error(result.error ?? "write_failed");
+  return result.backupPath ?? null;
 }
 
 function setConfigRefs(doc, refs, oldApprover, oldProbe) {

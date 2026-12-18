@@ -1,14 +1,14 @@
 /**
  * src/gate/low-risk.ts —— 只读、低风险命令的放行策略（2026-12-18 审批卡治理）。
  *
- * 闸门把 `python -c ...` 一律判 4 档（任意代码执行）是安全底线，不能放宽 judgeTier；
- * 但像 `python -c "import datetime; print(datetime.datetime.now())"` 这种纯计算/打印、
- * 不碰文件不联网不执行子进程的命令，每次弹审批卡只是噪音。这里在**手壳的审批策略层**
- * 做严格白名单：只有「单个 python/python3/py -c 内联代码、无 shell 元字符、只 import
- * 安全模块、不含写入/文件/网络/执行/反射字样」才放行，判不出的一律返回 false（继续问人）。
+ * 闸门把 `python -c ...`、非白名单程序（如 date）一律判 4 档是安全底线，不能放宽 judgeTier；
+ * 但像 `python -c "import datetime; print(datetime.datetime.now())"`、`echo hi`、`date`、`pwd`
+ * 这种纯计算/打印、不碰文件不联网不执行子进程的命令，每次弹审批卡只是噪音。这里在**手壳的
+ * 审批策略层**做严格白名单：只认下面这几类无副作用形态，判不出的一律返回 false（继续问人）。
  *
+ * 绝不放过：写入/重定向/管道/命令替换/多命令/换行、删文件、网络请求、执行外部脚本。
  * 浏览器提交类、handle_dialog、写动作、危险命令都不走这条：它们由闸门先判成
- * deny/human/ask 其它规则，策略层只对 `ask_executable_syntax` 的只读内联代码生效。
+ * deny/human/ask 其它规则，策略层只对 4 档 ask 生效。
  */
 
 import { normalizeProgramName } from "./policy.ts";
@@ -35,7 +35,15 @@ const SAFE_PY_MODULES = new Set([
 
 const PYTHON_PROGRAMS = new Set(["python", "python3", "py"]);
 
-/** 引号外存在 shell 元字符（管道/重定向/命令替换/多命令/换行）就不算低风险单命令。 */
+/** 只读、无副作用、参数不收路径也不会写东西的简单命令。 */
+const SAFE_COMMANDS = new Set(["echo", "printf", "date", "pwd", "whoami", "uname"]);
+
+const MAX_COMMAND_CHARS = 4000;
+
+/**
+ * 引号外存在 shell 元字符，或双引号里存在会展开的 $ / 反引号（命令替换），就不算低风险单命令。
+ * 单引号里的内容 shell 不展开，放行；引号没闭合判不清按不安全处理。
+ */
 function hasUnquotedShellMeta(command: string): boolean {
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < command.length; i += 1) {
@@ -45,14 +53,31 @@ function hasUnquotedShellMeta(command: string): boolean {
         i += 1; // 双引号里的转义字符跳过
         continue;
       }
-      if (c === quote) quote = null;
+      if (c === quote) {
+        quote = null;
+        continue;
+      }
+      // 双引号里 $(...) / `${...}` / 反引号仍会被 shell 展开执行。
+      if (quote === '"' && (c === "$" || c === "`")) return true;
       continue;
     }
     if (c === '"' || c === "'") {
       quote = c;
       continue;
     }
-    if (c === "`" || c === "$" || c === "|" || c === "&" || c === ";" || c === "<" || c === ">" || c === "\n" || c === "\r") {
+    if (
+      c === "`" ||
+      c === "$" ||
+      c === "|" ||
+      c === "&" ||
+      c === ";" ||
+      c === "<" ||
+      c === ">" ||
+      c === "(" ||
+      c === ")" ||
+      c === "\n" ||
+      c === "\r"
+    ) {
       return true;
     }
   }
@@ -136,7 +161,7 @@ const DANGEROUS_CODE_RE = new RegExp(
 /** 代码是否属于严格只读白名单（纯计算/打印/读时间）。false 一律交回审批。 */
 export function isSafeInlinePython(code: string): boolean {
   const src = code.trim();
-  if (src === "" || src.length > 4000) return false;
+  if (src === "" || src.length > MAX_COMMAND_CHARS) return false;
   if (/\b(?:lambda|class|global|nonlocal|del|async|await|yield|raise|with)\b/.test(src)) return false;
   const roots = importRoots(src);
   if (roots === null) return false;
@@ -148,10 +173,7 @@ export function isSafeInlinePython(code: string): boolean {
 }
 
 /** 整条命令是否是严格只读低风险的 `python -c <纯计算代码>`。 */
-export function isLowRiskReadOnlyCommand(command: string): boolean {
-  const cmd = String(command ?? "").trim();
-  if (cmd === "" || hasUnquotedShellMeta(cmd)) return false;
-  const argv = splitQuoted(cmd);
+function isSafeInlinePythonCommand(argv: readonly string[]): boolean {
   if (argv.length < 3) return false;
   const program = normalizeProgramName(argv[0] ?? "");
   if (!PYTHON_PROGRAMS.has(program)) return false;
@@ -163,4 +185,55 @@ export function isLowRiskReadOnlyCommand(command: string): boolean {
   // 不允许在代码后再带脚本/参数：形状必须完整认得出。
   if (i + 2 < argv.length) return false;
   return isSafeInlinePython(code);
+}
+
+/** date 只放行显示时间：无参 / 格式串（+...）/ 只读旗标；改系统时间（-s、位置参数）一律拒。 */
+function dateArgsSafe(args: readonly string[]): boolean {
+  if (args.length === 0) return true;
+  let needsValue = false;
+  for (const raw of args) {
+    const arg = String(raw ?? "");
+    if (needsValue) {
+      needsValue = false;
+      if (arg === "") return false;
+      continue;
+    }
+    if (arg.startsWith("+")) continue;
+    if (arg === "-s" || arg.startsWith("-s") || arg.startsWith("--set")) return false;
+    if (arg === "-f" || arg.startsWith("--file")) return false;
+    if (arg === "-d" || arg === "--date") {
+      needsValue = true;
+      continue;
+    }
+    if (arg.startsWith("--date=") || /^-d.+/.test(arg)) continue;
+    if (/^-(?:u|R|I.*)$/.test(arg) || /^--(?:utc|rfc-email|rfc-2822|iso-8601)(?:=.*)?$/.test(arg)) continue;
+    return false;
+  }
+  return !needsValue;
+}
+
+function isSafeSimpleCommand(program: string, args: readonly string[]): boolean {
+  if (!SAFE_COMMANDS.has(program)) return false;
+  if (program === "echo" || program === "printf") return true;
+  if (program === "date") return dateArgsSafe(args);
+  if (program === "pwd") {
+    return args.every((a) => ["-L", "-P", "--logical", "--physical"].includes(String(a)));
+  }
+  if (program === "whoami") return args.length === 0;
+  if (program === "uname") {
+    return args.every((a) => /^-[a-zA-Z]+$/.test(String(a)) || /^--[a-z-]+$/.test(String(a)));
+  }
+  return false;
+}
+
+/** 整条命令是否是严格只读低风险的纯计算/打印命令。 */
+export function isLowRiskReadOnlyCommand(command: string): boolean {
+  const cmd = String(command ?? "").trim();
+  if (cmd === "" || cmd.length > MAX_COMMAND_CHARS) return false;
+  if (hasUnquotedShellMeta(cmd)) return false;
+  const argv = splitQuoted(cmd);
+  if (argv.length === 0) return false;
+  const program = normalizeProgramName(argv[0] ?? "");
+  if (PYTHON_PROGRAMS.has(program)) return isSafeInlinePythonCommand(argv);
+  return isSafeSimpleCommand(program, argv.slice(1));
 }

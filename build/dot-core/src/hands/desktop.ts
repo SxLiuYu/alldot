@@ -473,6 +473,12 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
       };
     },
 
+    // 同任务同动作键 pending 去重也要按接管轮次区分：接管后的新点击是新的一问。
+    pendingActionKey(action, _req, ctx) {
+      const epoch = ctx.taskId === null ? 0 : (takeoverEpochs.get(ctx.taskId) ?? 0);
+      return epoch > 0 ? `${action}@takeover_${epoch}` : action;
+    },
+
     snapshotTarget() {
       // 桌面没有可 restore 的文件目标：屏幕状态无法还原。
       // 第 2 档的桌面动作本轮不存在（只读=1、键鼠=4），真需要取证时走 Snapshot 动作本身。

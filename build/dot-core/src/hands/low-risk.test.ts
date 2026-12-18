@@ -101,3 +101,30 @@ test("写/危险/不可逆命令仍出审批卡：写文件、执行子进程、
     assert.equal(approvals[0]?.status, "pending");
   }
 });
+
+test("只读低风险 echo/date/pwd 自动放行，真执行、不出审批卡", async () => {
+  for (const cmd of ["echo hi", "date", "pwd"]) {
+    const { out, approvals, acted } = await runOnce(cmd);
+    assert.equal(out.ok, true, `${cmd}：${out.text}`);
+    assert.equal(out.code, "ok", `${cmd}：${out.code}`);
+    assert.equal(out.rule, "low_risk_readonly", `${cmd}：${out.rule}`);
+    assert.equal(acted, 1, `${cmd}：放行后要真执行`);
+    assert.equal(approvals.length, 0, `${cmd}：不该弹审批卡`);
+  }
+});
+
+test("只读低风险：写入/改时间/命令替换/网络/外部脚本仍出审批卡", async () => {
+  const cases = [
+    "echo hi > out.txt",
+    "date -s 2026-01-01",
+    "echo $(id)",
+    "curl https://example.com",
+    "bash script.sh",
+  ];
+  for (const cmd of cases) {
+    const { out, approvals, acted } = await runOnce(cmd);
+    assert.equal(out.code, "awaiting_approval", `${cmd}：${out.text}`);
+    assert.equal(acted, 0, `${cmd}：批准前不能执行`);
+    assert.equal(approvals.length, 1, `${cmd}：要出一张审批卡`);
+  }
+});

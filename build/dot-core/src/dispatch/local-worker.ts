@@ -3372,6 +3372,38 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         }
       } catch { /* 对话模块不可用不影响任务执行 */ }
 
+      // 入站附件（飞书图片/文件）：source_ref.attachments 带 image_key/file_key/文件名，
+      // 让工人能用 feishu 手 download_image/download_file 取回，再 send_image/send_file 发回。
+      let attachmentContext = "";
+      try {
+        const ref = task.source_ref === null || task.source_ref === undefined ? null : (JSON.parse(String(task.source_ref)) as unknown);
+        const atts =
+          ref !== null && typeof ref === "object" && !Array.isArray(ref)
+            ? (ref as Record<string, unknown>)["attachments"]
+            : undefined;
+        if (Array.isArray(atts) && atts.length > 0) {
+          const lines: string[] = [];
+          for (const raw of atts.slice(0, 20)) {
+            if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+            const a = raw as Record<string, unknown>;
+            const bits: string[] = [];
+            if (typeof a["image_key"] === "string" && a["image_key"].trim() !== "") bits.push(`image_key=${a["image_key"].trim()}`);
+            if (typeof a["file_key"] === "string" && a["file_key"].trim() !== "") bits.push(`file_key=${a["file_key"].trim()}`);
+            if (typeof a["file_name"] === "string" && a["file_name"].trim() !== "") bits.push(`file_name=${a["file_name"].trim()}`);
+            if (bits.length === 0) continue;
+            const type = typeof a["type"] === "string" && a["type"].trim() !== "" ? a["type"].trim() : "附件";
+            lines.push(`· ${type}（${bits.join("，")}）`);
+          }
+          if (lines.length > 0) {
+            attachmentContext =
+              BACKGROUND_DATA_RULE +
+              "\n\n用户消息带了飞书入站附件（可用 feishu 手 download_image/download_file 下载后再处理或发回）：\n" +
+              lines.join("\n");
+            log("info", `任务 ${task.id} 注入入站附件信息（${lines.length} 个）`);
+          }
+        }
+      } catch { /* 附件信息解析失败不影响任务执行 */ }
+
       // 断点续跑：有可恢复的检查点时注入恢复提示词
       let resumePrompt = "";
       try {
@@ -3399,7 +3431,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
       // 恢复提示词含历史工具结果/产物原文（外部数据），按数据边界包裹后再进系统提示词
       // （2026-12-10 组 3·补审 blocking 2；内部已包的正文会被中和标签，语义不变）。
       const fullExtra =
-        (params.extraSystemPrompt ?? "") + memoryContext + conversationContext + personalizeContext +
+        (params.extraSystemPrompt ?? "") + memoryContext + conversationContext + attachmentContext + personalizeContext +
         (resumePrompt === "" ? "" : wrapUntrusted("断点续跑回补", resumePrompt));
       const entry: LocalRun = { promise: Promise.resolve({ status: "error", error: "runLoop 尚未启动" }), aborted: false };
       entry.promise = runLoop(task, fullExtra, { isSub: false, isAborted: () => entry.aborted }).then(async (result) => {
