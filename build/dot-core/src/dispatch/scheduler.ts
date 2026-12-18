@@ -57,6 +57,7 @@ import {
 } from "../ledger/index.ts";
 import { IncrementalLedgerVerifier } from "../ledger/incremental-verify.ts";
 import { resumeAfterDecision } from "./resume.ts";
+import { reconcileApprovalLifecycle } from "./approval-lifecycle.ts";
 import { readWakeStamp } from "./wake.ts";
 import { budgetDay, isRetryDue, reservedOfSource, retryStateOf } from "../agenda/budget.ts";
 import { AGENT_EXTRACTION_RETRY_MARKER, AGENT_PROPOSAL_RETRY_MARKER } from "../agenda/coordinator.ts";
@@ -317,6 +318,19 @@ export class Dispatcher {
       // 已批准但没重排的、超时后停在 paused、还没补救过的。顺序有意：孤儿先关再收口。
       this.sweepOrphanedExecuting();
       this.sweepExpiredApprovals();
+      // 审批卡生命周期（2026-12-18）：过期（上一步已收口）、任务已结束的 pending、
+      // 批过没执行、同任务同类重复卡统一回收；一轮只落一条合并事件供推送用。
+      try {
+        const lifecycle = reconcileApprovalLifecycle(this.db, new Date());
+        if (lifecycle.ids.length > 0) {
+          this.log(
+            "info",
+            `审批卡回收：过期 ${lifecycle.expired}、任务结束 ${lifecycle.taskEnded}、批过没执行 ${lifecycle.approvedUnexecuted}、重复 ${lifecycle.duplicates}`,
+          );
+        }
+      } catch (err) {
+        this.log("warn", `审批卡回收失败（下一轮再试）：${errorMessageOf(err)}`);
+      }
       this.sweepResolvedApprovals();
       // D10：「猜你想要」的建议卡批了以后由这里建任务（intent 单的收口归这里，不归孤儿扫描）。
       this.sweepApprovedIntents();

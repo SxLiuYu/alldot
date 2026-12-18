@@ -559,6 +559,26 @@ export function createApproval(
       .get(input.subject_key) as unknown as ApprovalRow | undefined;
     if (open !== undefined) return { approval: open, reused: true };
 
+    // 同任务同动作键只保留一张 pending 卡：即使 subject_key 不同（参数有差异），
+    // 只要 ask_once_key 相同就复用已有 pending，不产出第二张等待人点的卡。
+    if (
+      input.ask_once_key !== undefined &&
+      input.ask_once_key !== "" &&
+      input.task_id !== undefined &&
+      input.task_id !== null &&
+      input.task_id !== ""
+    ) {
+      const pending = db
+        .prepare(
+          `SELECT * FROM approvals
+           WHERE task_id = ? AND kind = 'tool_call' AND status = 'pending'
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(input.task_id) as unknown as ApprovalRow[];
+      const sameKey = pending.find((row) => askOnceKeyOf(row) === input.ask_once_key);
+      if (sameKey !== undefined) return { approval: sameKey, reused: true };
+    }
+
     const id = input.id ?? randomId("apv");
     db.prepare(
       `INSERT INTO approvals (

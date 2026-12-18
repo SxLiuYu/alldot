@@ -23,6 +23,7 @@ import {
   type GateApprovalRequest,
 } from "../gate/approval.ts";
 import { resumeAfterDecision } from "../dispatch/resume.ts";
+import { reconcileApprovalLifecycle } from "../dispatch/approval-lifecycle.ts";
 
 export const DEFAULT_INLINE_WAIT_MS = 90_000;
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -213,6 +214,12 @@ export class ApprovalService {
     const expired = ledgerSweepExpired(this.db, now);
     for (const row of pending) {
       if (getApproval(this.db, row.id)?.status === "expired") this.resume(this.db, row.id);
+    }
+    // 任务已结束/批过没执行/同类重复的卡一并回收（大脑统一生命周期）。
+    try {
+      reconcileApprovalLifecycle(this.db, now);
+    } catch {
+      // 生命周期回收失败不拖累到期扫描；下一轮再来。
     }
     return expired;
   }

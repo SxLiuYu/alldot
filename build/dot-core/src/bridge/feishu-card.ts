@@ -225,6 +225,7 @@ export async function answerApprovalViaBridge(input: {
   const message = typeof rec["message"] === "string" ? rec["message"] : `HTTP ${res.status}`;
   if (error === "deploy_failed") return { outcome: "deploy_failed", title, detail: `补丁上机失败：${message}` };
   if (error === "already_decided") return { outcome: "already", title, detail: `${message}。不重复记账。` };
+  if (error === "expired") return { outcome: "expired", title, detail: message };
   if (error === "not_found") return { outcome: "not_found", title, detail: message };
   if (error === "approval_forward_disabled" || error === "gateway_error") {
     return { outcome: "error", title, detail: message };

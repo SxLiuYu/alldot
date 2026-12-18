@@ -20,6 +20,11 @@ import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
 import { findUnexecutedApproved } from "../dispatch/orphan-approvals.ts";
+import {
+  APPROVAL_LIFECYCLE_EVENT,
+  approvalLifecycleNotice,
+  parseReclaimedPayload,
+} from "../dispatch/approval-lifecycle.ts";
 
 /** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
 const BRIEF = 60;
@@ -409,6 +414,12 @@ export interface PickPushOptions {
   /** D4：每轮孤儿卡最多推几张（默认 3）。检测端还有 7 天窗口挡历史存量，这里再防
    *  短时间集中出现的一批卡把对话刷屏；溢出的张数附在最后一条里，不逐条推。 */
   orphanMaxPerSweep?: number;
+  /**
+   * 审批卡生命周期合并提示（2026-12-18）：读取大脑回收事件
+   * `approval_lifecycle_reclaimed`，每轮回收合并成一条提示（不再每张卡一条）。
+   * 打开时旧的孤儿逐张提醒分支自动让位，避免重复提示。
+   */
+  approvalLifecycleEnabled?: boolean;
   /** 挑事件时的日志出口（被截断的子结果、扫描失败都记一行，不静默丢）。 */
   log?: (line: string) => void;
 }
@@ -698,7 +709,19 @@ export function pickPushEvents(
     // D4：批过没执行的卡（只读检测 + 告知，不自动重放）。逐张一条，key 用审批 id。
     // 每轮上限（默认 3）：检测端 7 天窗口挡掉了历史存量，这里再防新卡扎堆刷屏；
     // 溢出的张数附在最后一条文本末尾，不逐条推。
-    if (opts?.orphanSweepEnabled === true) {
+    if (opts?.approvalLifecycleEnabled === true) {
+      // 2026-12-18：回收已由大脑 reconcileApprovalLifecycle 做掉，这里只把每次回收
+      // 合并成一条提示（key 按事件 seq 唯一），不再逐张卡推、也不刷「另有 N 张」。
+      for (const row of queryEvents(db, { type: APPROVAL_LIFECYCLE_EVENT, limit: 200 })) {
+        const payload = parseReclaimedPayload(row.payload_json);
+        if (payload === null) continue;
+        out.push({
+          key: `approval_cleanup:${row.seq}`,
+          kind: "orphan_approval",
+          text: approvalLifecycleNotice(payload),
+        });
+      }
+    } else if (opts?.orphanSweepEnabled === true) {
       const orphans = findUnexecutedApproved(db, { now });
       const maxPerSweep = Math.max(1, opts?.orphanMaxPerSweep ?? 3);
       const shown = orphans.slice(0, maxPerSweep);

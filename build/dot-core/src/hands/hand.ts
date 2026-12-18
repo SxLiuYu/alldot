@@ -56,6 +56,7 @@ import type { GateInput, Handling, TierVerdict } from "../gate/types.ts";
 import { looksLikeOutboundOrSystem, HINT_LIMIT, INTENT_LIMIT, SCRIPT_EXCERPT_LIMIT } from "../gate/model-judge.ts";
 import type { ApprovalJudge, MaterialExcerpt, ModelJudgeVerdict, ScriptExcerpt } from "../gate/model-judge.ts";
 import { isExecToolName } from "../gate/judge.ts";
+import { isLowRiskReadOnlyCommand } from "../gate/low-risk.ts";
 import { declaredAllowedTools, declaredWorkspaceOfTask } from "../task-declared.ts";
 import { snapshotDir } from "../rollback/fs-snapshot.ts";
 import type { DotCoreConfig } from "../config.ts";
@@ -702,7 +703,9 @@ function acquireApproval<C>(
     detail: card.detail,
     ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
     subjectKey,
-    askOnceKey: onceKey,
+    // 同类键只对声明了 approvalPolicy 且不是「每次都问」的手生效：别的手维持
+    // B.9 一次性消耗（email 换正文/换账号、feishu 换参数、todo-rules 恒出卡都钉在测试里）。
+    ...(policy !== null && policyMode !== "always" ? { askOnceKey: onceKey } : {}),
   });
 
   const row = getApproval(deps.db, created.approval.id) ?? created.approval;
@@ -1153,6 +1156,42 @@ export async function runHandShell<C>(
   let verdict = judge(gateInput);
   if (spec.adjustVerdict !== undefined) {
     verdict = spec.adjustVerdict(verdict, action, req, ctx);
+  }
+  // ── 3.1) 只读低风险命令策略放行（2026-12-18 审批卡治理）────────────────────
+  // python -c 纯计算/打印这类命令闸门按「执行性语法」判 4 档，这里在审批策略层
+  // 按严格白名单直接放行（不弹卡）；写/危险/不可逆/敏感数据/always 策略仍问人。
+  const commandText = ((): string => {
+    if (typeof gateInput.command === "string" && gateInput.command.trim() !== "") return gateInput.command;
+    const args = gateInput.args;
+    if (args !== null && typeof args === "object" && !Array.isArray(args)) {
+      const rec = args as Record<string, unknown>;
+      const v = rec["command"] ?? rec["cmd"];
+      if (typeof v === "string") return v;
+    }
+    return "";
+  })();
+  const forcedAlwaysPolicy =
+    req.forceManualApproval === true ||
+    spec.forceManualApproval?.(action, req, ctx) === true ||
+    verdict.dataClass !== undefined ||
+    (spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto") === "always";
+  if (
+    verdict.tier === 4 &&
+    verdict.handling === "ask" &&
+    verdict.rule === "ask_executable_syntax" &&
+    !forcedAlwaysPolicy &&
+    isLowRiskReadOnlyCommand(commandText)
+  ) {
+    log("info", `${spec.toolName}/${action} 只读低风险命令按策略自动放行：${commandText.slice(0, 120)}`);
+    verdict = {
+      ...verdict,
+      tier: 1,
+      rule: "low_risk_readonly",
+      reason: "只读低风险命令（纯计算/打印，不写文件不联网），按策略自动放行",
+      handling: "allow",
+      sideEffect: "safe",
+      judgeNeeded: false,
+    };
   }
   // ── 3.2) 模型审批 ─────────────────────────────────────────────────────────
   // 规则判不清、要问人、会被直接拒的，以及跑代码但拍不了快照的 exec/bash，

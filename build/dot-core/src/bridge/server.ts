@@ -1901,6 +1901,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
                 childResultWhenParentDone: dotCfg.notify.child_result_when_parent_done,
                 childResultMaxPerParent: dotCfg.notify.child_result_max_per_parent,
                 orphanSweepEnabled: dotCfg.approvals.orphan_sweep_enabled,
+                // 2026-12-18：失效审批卡统一由大脑回收，这里只推合并后的单条提示。
+                approvalLifecycleEnabled: true,
               },
               ...(linkBase === "" ? {} : { link: { base: linkBase, secret: currentToken().token } }),
             });
