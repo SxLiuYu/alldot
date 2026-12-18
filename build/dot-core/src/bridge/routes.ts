@@ -36,9 +36,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   copyFileSync,
   existsSync,
-  mkdirSync,
   readFileSync,
-  renameSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -77,6 +75,7 @@ import {
 } from "../dispatch/model-sync.ts";
 import { MemoryStore } from "../memory/index.ts";
 import { getSharedConversationStore } from "../conversation/index.ts";
+import { writeJsonAtomic } from "../fs/atomic-write.ts";
 import { DEFAULT_SENTINEL_POLICY } from "../sentinel/index.ts";
 import {
   DEFAULT_PROFILE,
@@ -1021,21 +1020,14 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   }
 
   function writeDotConfigDoc(doc: Record<string, unknown>): { ok: boolean; backupPath?: string; error?: string } {
-    try {
-      mkdirSync(dirname(settingsConfigPath), { recursive: true });
-      let backupPath: string | undefined;
-      if (existsSync(settingsConfigPath)) {
-        const stamp = now().toISOString().replace(/[:.]/g, "-");
-        backupPath = `${settingsConfigPath}.bak-${stamp}`;
-        copyFileSync(settingsConfigPath, backupPath);
-      }
-      const tmp = `${settingsConfigPath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-      renameSync(tmp, settingsConfigPath);
-      return { ok: true, ...(backupPath === undefined ? {} : { backupPath }) };
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
-    }
+    const result = writeJsonAtomic(settingsConfigPath, doc, {
+      indent: 2,
+      trailingNewline: true,
+      backup: true,
+      now: now(),
+    });
+    if (!result.ok) return { ok: false, error: result.error ?? "config_write_failed" };
+    return { ok: true, ...(result.backupPath === undefined ? {} : { backupPath: result.backupPath }) };
   }
 
   /** 把同步后的审批员/探针引用写回 config.json 文档副本（保留其它字段与形状）。 */

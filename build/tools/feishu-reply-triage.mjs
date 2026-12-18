@@ -17,46 +17,41 @@
 // 命令先于一切旧分流：认出来的 kind 只走对应 handler，没接线也不退回建任务。
 import { parseFeishuCommand } from "./feishu-task-commands.mjs";
 import { parseProfileCommand } from "./feishu-profile-commands.mjs";
-
-/** 先拦「问 alldot 自己状态」的消息：直接读账本秒回，不建任务、不花模型 token。 */
-export const STATUS_RE = /(还没|未完成|没做完|进度|状态|做了什么|干了什么|在干嘛|在做什么)/;
-
-/** 动手词：命中一律走建任务。2026-12-15：把泛词「帮我」移出词表——「帮我看看邮箱」这类只读请求被它误判成任务；真正的动作靠后面的动词（删/发/订/写/安排）或直答模型回【要办】兜底。裸动词（订/发/取消/准备/交/催）2026-12-11 返工补上：覆盖「明天发周报给老板」这种日期在前、动词在后的语序；代价是「发现/发生」会被误伤成活，方向是多建任务，可接受。「安排」只收动词用法（前一个字不是 什/么/的/有/些/点/看/哪）：「明天有什么安排」是查询，不许误伤成活。「调整/排」第三轮顺手补：「下午把日程调整下」「明天日程排一下」上一轮漏判成直答；排带 (?<!安) 护栏，不然「有什么安排」里的排会把查询打成活。词表列举不完中文动词，漏判靠直答模型的【要办】协议兜底（isTaskHandoff）。 */
-export const ACTION_RE =
-  /(建个|建一|建任务|建个任务|发给|发个|发一|发我|发邮件|发消息|发文件|写个|写一|写份|写下|写入|整理|删掉|删了|删除|改个|改一|改成|改下|更新|调整|装个|装一|安装|跑个|跑一|打印|下载|上传|生成|提交|部署|查资料|做个|做一|安排个|安排一|安排下|定个|定一|订个|订一|约个|约一|提醒|加个|加一|订|发|取消|准备|交|催|(?<![什么的有些点看哪])安排|(?<!安)排)/;
-
-/** 查询词：命中走直答（不分长短，模型自己判断）。日期词（今天/明天/后天）2026-12-11 返工拿掉：带日期的动手指令太多（「安排明天的会」），一收就把活答丢；天气/几点/几号靠上下文和模型常识答，日程靠 query_schedule 工具。问安排走问句形态（什么/吗/呢/？）或名词形态（的/有/哪 + 安排）。数据源词（企微/微信/邮件/邮箱/群消息）归这一侧：直答通道挂着 query_wecom/query_email/query_wechat/query_feishu_im，「企微有什么新消息」「查下邮箱」直答自己查，不回落建任务（第四轮拍板：两套人马别混）。 */
-export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有没有|什么|吗|呢|？|\?|(?:的|有|哪)安排|企微|微信|邮件|邮箱|群消息|待办)/;
-
-/** 个人待办不能走 replyStatus：那条读的是 alldot 自己的执行任务，答不了用户个人待办。 */
-export const PERSONAL_TODO_RE = /(待办|todo)/i;
-
-/**
- * 数据源词（2026-12-15 09:00 真机：「企业微信解密还没做完吗」被 STATUS_RE 的「还没」截成查账本状态，
- * 答成「现在没有没做完的事」）。问企微/微信/邮箱/群消息的消息，只要没提「任务/alldot」这类指向自己的词，
- * 就不走 replyStatus，照常进动作/查询分流——直答通道自己挂着各数据源的只读查询工具。
- */
-export const DATA_SOURCE_RE = /(企业微信|企微|微信|邮件|邮箱|群消息)/;
-export const SELF_TASK_RE = /(任务|alldot)/i;
-export function isDataSourceStatusQuestion(text) {
-  return DATA_SOURCE_RE.test(text) && !SELF_TASK_RE.test(text);
-}
-
-/**
- * 纠正语短路（D2，U2 2026-12-15 用户拍板「都做」后默认开）：
- * 长说法（句子里含纠正短语）整句命中；短应答（不用/算了/先这样/知道了/好的/ok）
- * 只在整条消息就这几个字时才算——2026-12-14 22:16 真机：用户回「不用」两个字
- * 被兜底建了任务、模型还 404，第二天又推「没做成：不用」。开关本身保留
- * （opts.enableCorrectionShortCircuit），默认开的出处见 feishu-ws.mjs。
- */
-export const CORRECTION_RE =
-  /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管|^\s*(?:不用|不用了|算了|先这样|别管了|知道了|好的|ok)\s*$)/i;
-
-/** 纠正语短路命中时的回执。 */
-export const CORRECTION_NOTICE_TEXT = "好，这句我不动。";
-
-/** 陈述句只回「收到」的上限：超过这个长度多半带着要办的事，仍建任务。 */
-export const STATEMENT_MAX_CHARS = 30;
+// 词表/判定与大脑统一消息入口同源（build/dot-core/src/bridge/message-intent.ts），
+// 这里只 re-export；旧调用方与测试不变。
+import {
+  ACTION_RE,
+  CORRECTION_NOTICE_TEXT,
+  CORRECTION_RE,
+  DATA_SOURCE_RE,
+  PERSONAL_TODO_RE,
+  QUERY_RE,
+  SELF_TASK_RE,
+  STATEMENT_IMPERATIVE_RE,
+  STATEMENT_MAX_CHARS,
+  STATEMENT_NOTICE_TEXT,
+  STATUS_RE,
+  TASK_HANDOFF_PREFIX,
+  isDataSourceStatusQuestion,
+  isDirectThinkingRequest,
+  looksLikeStatement,
+} from "../dot-core/src/bridge/message-intent.ts";
+export {
+  ACTION_RE,
+  CORRECTION_NOTICE_TEXT,
+  CORRECTION_RE,
+  DATA_SOURCE_RE,
+  PERSONAL_TODO_RE,
+  QUERY_RE,
+  SELF_TASK_RE,
+  STATEMENT_IMPERATIVE_RE,
+  STATEMENT_MAX_CHARS,
+  STATEMENT_NOTICE_TEXT,
+  STATUS_RE,
+  TASK_HANDOFF_PREFIX,
+  isDataSourceStatusQuestion,
+  looksLikeStatement,
+};
 
 /**
  * 下午那批权限/触发器/记忆白话命令（2026-12-15）：「保留但不部署」。
@@ -81,22 +76,10 @@ export const SETTINGS_COMMAND_KINDS = new Set([
 ]);
 
 /**
- * 陈述句短路（2026-12-15 08:12 真机）：用户说「模型我改了」，没有动作词也没有查询词，
- * 被兜底建了任务——工人跑去练习目录翻了 21 步、8.8 万 token，回「没找到模型配置」。
- * 用户只是在告知，不是在派活。判定取保守：短句、不是问句、没有动作词、没有查询词。
- * 带路径/编号/「把」「帮我」这类祈使信号的仍建任务，宁可多建不可把活答丢。
+ * 「要办」协议标记：
+ * 直答模型识别出这句话不是查询、是要动手办的事（改东西/发消息/建日程/整理文件等）时，
+ * 回复以【要办】开头（与大脑 message-intent.ts 同源）。
  */
-export const STATEMENT_IMPERATIVE_RE =
-  /把|给我|帮我|替我|为我|麻烦|请你|请把|要你|让你|之后|然后|顺便|记得|别忘|需要你|你得|你要|#|@|[A-Za-z]:[\\/]|\/\S+\/|\d{4,}/;
-export const STATEMENT_NOTICE_TEXT = "收到了。";
-
-/**
- * 「要办」协议标记（REPLY_SYSTEM_PROMPT 第 5 条）：直答模型识别出这句话不是查询、
- * 是要动手办的事（改东西/发消息/建日程/整理文件等）时，回复以【要办】开头。
- * 词表列举不完中文动词，漏判（「下午把日程调整下」被判直答）靠这个语义兜底：漏判 → 模型识别 → 打回建任务。
- */
-export const TASK_HANDOFF_PREFIX = "【要办】";
-
 /** 直答模型回的文本以【要办】开头 → 是要办的事，调用方走建任务（intent 用用户原话），不把说明文转给用户。 */
 export function isTaskHandoff(reply) {
   return String(reply ?? "").trim().startsWith(TASK_HANDOFF_PREFIX);
@@ -126,31 +109,13 @@ export function classifyFeishuText(text, opts = {}) {
   }
   if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t) && !isDataSourceStatusQuestion(t)) return "status";
   // 「帮我整理一下思路」是聊天/梳理，不是派活；文件、日程类的整理仍走任务。
-  if (/整理(?:一下)?(?:思路|想法|头绪|语言|措辞)/.test(t)) return "direct";
+  if (isDirectThinkingRequest(t)) return "direct";
   if (ACTION_RE.test(t)) return "task";
   if (QUERY_RE.test(t)) return "direct";
   if (opts.enableCorrectionShortCircuit !== false && looksLikeStatement(t)) return "statement";
   // 普通非命令消息默认走直答（AC1）：由同一个直答模型判断是聊、是答还是办事；
   // 模型识别出要动手办的事会回【要办】开头，由 isTaskHandoff 打回建任务，活不丢。
   return "direct";
-}
-
-/**
- * 告知句式：以「了」收尾的状态变化（模型我改了 / 网已经修好了 / 我到公司了 / 文件搞定了）。
- * 不枚举动词：动词枚举总有漏（「到了」对不上「我到公司了」），而「了」收尾是中文告知句的通式。
- */
-const STATEMENT_RE = /了$/;
-/** 告知句里仍然像派活的：「改了你重跑」有后续要求，不算纯告知。 */
-const STATEMENT_FOLLOWUP_RE = /(之后|然后|顺便|你|帮我|给我)/;
-
-/** 陈述句（纯告知）：短、不是问句、是告知句式、不带指派/路径/编号信号。 */
-export function looksLikeStatement(text) {
-  if (text.length > STATEMENT_MAX_CHARS) return false;
-  if (/[?？]\s*$/.test(text)) return false;
-  if (!STATEMENT_RE.test(text)) return false;
-  if (STATEMENT_IMPERATIVE_RE.test(text)) return false;
-  if (STATEMENT_FOLLOWUP_RE.test(text)) return false;
-  return true;
 }
 
 /**

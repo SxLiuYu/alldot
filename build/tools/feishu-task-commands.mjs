@@ -7,46 +7,8 @@ import { dirname } from "node:path";
 // 这里只 re-export，旧调用方与测试不变。
 export { normalizeCommandText, parseFeishuCommand } from "../dot-core/src/bridge/message-commands.ts";
 
-function briefIntent(value, max = 20) {
-  const s = String(value ?? "").replace(/\s+/g, " ").trim();
-  return s.length <= max ? s : `${s.slice(0, max)}…`;
-}
-
-/**
- * 按短号查任务。子任务也算：推送里带的是子任务短号，必须能查到并取消。
- * 撞号不猜，列出来（子任务带标记）。
- */
-export function findTaskByShort(db, short) {
-  const rows = db
-    .prepare("SELECT id, state, intent, parent_id FROM tasks WHERE id LIKE ?")
-    .all(`task_${String(short ?? "").toLowerCase()}%`) || [];
-  const mark = (r) => {
-    const child = r.parent_id !== null && r.parent_id !== undefined && String(r.parent_id) !== "";
-    return `#${String(r.id).slice(5, 13)} ${String(r.state)}${child ? "（子任务）" : ""} ${briefIntent(r.intent)}`;
-  };
-  if (rows.length === 0) return { ok: false, message: `没找到 #${short}` };
-  if (rows.length > 1) {
-    return { ok: false, message: `#${short} 撞号，有这些：\n${rows.map((r) => `· ${mark(r)}`).join("\n")}` };
-  }
-  const row = rows[0];
-  return {
-    ok: true,
-    taskId: String(row.id),
-    row,
-    isChild: row.parent_id !== null && row.parent_id !== undefined && String(row.parent_id) !== "",
-  };
-}
-
-/** 给「不带号的取消」列候选：短号 + 状态 + 意图前 20 字。 */
-export function listCancelCandidates(rows) {
-  const list = (Array.isArray(rows) ? rows : [])
-    .filter((r) => r && r.parent_id === null || r && r.parent_id === undefined || r && r.parent_id === "")
-    .filter((r) => ["queued", "running", "awaiting_approval", "paused"].includes(String(r.state)))
-    .slice(0, 10)
-    .map((r) => `· #${String(r.id).slice(5, 13)} ${String(r.state)} ${briefIntent(r.intent)}`)
-    .join("\n");
-  return list === "" ? "现在没有能叫停的任务。" : `要停哪一个？回「取消 #短号」：\n${list}`;
-}
+// 短号查任务/取消候选已与大脑统一消息入口同源（build/dot-core/src/bridge/message-tasks.ts）；
+export { findTaskByShort, listCancelCandidates } from "../dot-core/src/bridge/message-tasks.ts";
 
 const QUOTED_PATH_RE = /["“]([^"”]+)["”]/g;
 const BARE_PATH_RE = /[A-Za-z]:[\\/][^\s"'“”，。；;、）)]+/;

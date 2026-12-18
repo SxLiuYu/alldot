@@ -369,12 +369,18 @@ test("换结束时间或日历算另一张单：批过的 create 不能复用", 
     decideApproval(f.deps.db, String(first.approvalId), { decision: "approved", decidedBy: "cli", note: "自检" });
     setTaskState(f.deps.db, taskId, "running", { blocked_on: null, reason: "自检：放回执行" });
 
+    let previous = String(first.approvalId);
     for (const params of [
       { ...base, end: "2026-11-26 17:00" },
       { ...base, calendar_id: "cal_other" },
     ]) {
       const out = await hand.run({ taskId, action: "create", params });
       assert.equal(out.code, "awaiting_approval", "参数换了不能复用旧批单");
+      assert.notEqual(out.approvalId, previous, "换参数不能复用上一张已批单，要另开新单");
+      // 先批掉上一张，下一轮才是对「换参数另出卡」的检验（同任务同动作键 pending 只留一张）。
+      decideApproval(f.deps.db, String(out.approvalId), { decision: "approved", decidedBy: "cli", note: "自检" });
+      setTaskState(f.deps.db, taskId, "running", { blocked_on: null, reason: "自检：放回执行" });
+      previous = String(out.approvalId);
     }
     assert.equal(listApprovals(f.deps.db).length, 3, "两次变更各开一张新单");
     assert.deepEqual(calls, [], "等批准时不碰飞书");
@@ -857,5 +863,134 @@ test("发文件：上传 /im/v1/files（带 file_name）再发消息，msg_type=
   } finally {
     rmSync(dir, { recursive: true, force: true });
     tmp.cleanup();
+  }
+});
+
+test("同任务同动作键 pending 只出一张：重复 create 不同参数复用同一张待批卡", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "建两条日程" });
+    const { impl } = fakeFetch(() => OK_TOKEN);
+    const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+    const first = await hand.run({
+      taskId,
+      action: "create",
+      params: { summary: "开会 A", start: "2026-11-26 15:00", end: "2026-11-26 16:00" },
+    });
+    assert.equal(first.code, "awaiting_approval");
+    const second = await hand.run({
+      taskId,
+      action: "create",
+      params: { summary: "开会 B", start: "2026-11-27 15:00", end: "2026-11-27 16:00" },
+    });
+    assert.equal(second.code, "awaiting_approval");
+    assert.equal(second.approvalId, first.approvalId, "同任务同动作键的 pending 卡要复用");
+    const pending = listApprovals(f.deps.db, { task_id: taskId, status: "pending" });
+    assert.equal(pending.length, 1, "同一任务同一动作键只留一张 pending 卡");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("入站图片/文件下载：按 message_id + image_key/file_key 取回并存进工作区", async () => {
+  const tmp = makeTempDb();
+  migrate(tmp.db);
+  const ws = mkdtempSync(join(tmpdir(), "feishu-download-ws-"));
+  try {
+    const config = defaultConfig();
+    config.approvals.auto_approve_max_tier = 4;
+    const deps: HandDeps = { db: tmp.db, config };
+    const taskId = createTask(tmp.db, { intent: "看用户发来的图片和文件" });
+    tmp.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: ws }), taskId);
+    const calls: string[] = [];
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+    const impl = (async (input: unknown, init?: { method?: string }) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? "GET"} ${url.replace("https://open.feishu.cn", "")}`);
+      if (url.includes("tenant_access_token")) {
+        return { ok: true, json: async () => OK_TOKEN } as unknown as Response;
+      }
+      if (url.includes("/im/v1/messages/om_in_1/resources/img_key_in")) {
+        return {
+          ok: true,
+          headers: { get: () => "application/octet-stream" },
+          arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        } as unknown as Response;
+      }
+      if (url.includes("/im/v1/messages/om_in_2/resources/file_key_in")) {
+        return {
+          ok: true,
+          headers: { get: () => "application/octet-stream" },
+          arrayBuffer: async () => Buffer.from("hello file").buffer,
+        } as unknown as Response;
+      }
+      return { ok: true, json: async () => ({ code: 0, data: {} }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const hand = createFeishuHand(deps, { creds: CREDS, fetchImpl: impl });
+
+    const img = await hand.run({
+      taskId,
+      action: "download_image",
+      params: { message_id: "om_in_1", image_key: "img_key_in", file_name: "用户发的图.png" },
+    });
+    assert.equal(img.ok, true, `${img.code}：${img.text}`);
+    assert.match(img.text, /下载到/);
+    const imgData = img.data as Record<string, unknown> | null;
+    assert.ok(typeof imgData?.path === "string");
+    const imgPath = String(imgData?.path ?? "");
+    assert.ok(imgPath.startsWith(ws), "图片必须落在任务工作区里");
+    assert.deepEqual(
+      Buffer.from((await import("node:fs")).readFileSync(imgPath)),
+      bytes,
+      "下载回来的字节要原样落盘",
+    );
+    assert.ok(calls.some((c) => c.includes("GET /open-apis/im/v1/messages/om_in_1/resources/img_key_in?type=image")));
+
+    const file = await hand.run({
+      taskId,
+      action: "download_file",
+      params: { message_id: "om_in_2", file_key: "file_key_in", file_name: "周报.pdf" },
+    });
+    assert.equal(file.ok, true, `${file.code}：${file.text}`);
+    const fileData = file.data as Record<string, unknown> | null;
+    const filePath = String(fileData?.path ?? "");
+    assert.ok(filePath.startsWith(ws), "文件必须落在任务工作区里");
+    assert.match(filePath, /周报\.pdf$/);
+    assert.ok(calls.some((c) => c.includes("GET /open-apis/im/v1/messages/om_in_2/resources/file_key_in?type=file")));
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+    tmp.cleanup();
+  }
+});
+
+test("入站附件下载：缺 message_id/key 在动手前拒；不能写出工作区", async () => {
+  const f = makeFixture();
+  try {
+    const ws = mkdtempSync(join(tmpdir(), "feishu-download-ws-"));
+    try {
+      const taskId = createTask(f.deps.db, { intent: "下载附件" });
+      f.deps.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: ws }), taskId);
+      const { impl } = fakeFetch(() => OK_TOKEN);
+      const hand = createFeishuHand(f.deps, { creds: CREDS, fetchImpl: impl });
+      const missing = await hand.run({ taskId, action: "download_image", params: {} });
+      assert.equal(missing.ok, false);
+      assert.match(missing.text, /message_id|image_key|file_key|key/);
+      const escape = await hand.run({
+        taskId,
+        action: "download_image",
+        params: { message_id: "om_x", image_key: "img_x", path: "../outside.png" },
+      });
+      assert.equal(escape.ok, false);
+      assert.match(escape.text, /工作区|路径/);
+      assert.equal(normalizeFeishuAction("download_image"), "download_image");
+      assert.equal(normalizeFeishuAction("下载图片"), "download_image");
+      assert.equal(normalizeFeishuAction("download_file"), "download_file");
+      assert.equal(isFeishuReadOnly("download_image"), false);
+      assert.equal(isFeishuReadOnly("download_file"), false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  } finally {
+    f.cleanup();
   }
 });

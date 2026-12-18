@@ -15,16 +15,29 @@
  * 凭据只在内存里换 token 并缓存 100 分钟（飞书给 2 小时），过期自动重取。
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
+import { declaredWorkspaceOfTask } from "../task-declared.ts";
 import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
 
 export const FEISHU_TOOL_NAME = "feishu";
 
-export const FEISHU_ACTIONS = ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"] as const;
+export const FEISHU_ACTIONS = [
+  "calendars",
+  "events",
+  "chats",
+  "messages",
+  "create",
+  "cancel",
+  "send_image",
+  "send_file",
+  "download_image",
+  "download_file",
+] as const;
 export type FeishuAction = (typeof FEISHU_ACTIONS)[number];
 
 /** 只读动作：不往飞书写任何东西。 */
@@ -42,10 +55,12 @@ export const FEISHU_ACTION_HELP =
   "create（建一条日程：要 summary 和 start/end，可选 calendar_id、description）/ " +
   "cancel（取消一条日程：要 event_id，可选 calendar_id）/ " +
   "send_image（把本地图片发到用户的飞书：要 path；支持 png/jpg/jpeg/webp/gif/bmp，≤10MB）/ " +
-  "send_file（把本地文件发到用户的飞书：要 path，可选 file_name；≤30MB）。" +
+  "send_file（把本地文件发到用户的飞书：要 path，可选 file_name；≤30MB）/ " +
+  "download_image（下载用户入站图片到任务工作区：要 message_id 和 image_key，可选 path/file_name）/ " +
+  "download_file（下载用户入站文件到任务工作区：要 message_id 和 file_key，可选 path/file_name）。" +
   "注意：动作名字叫 cancel 不叫 delete —— 闸门对 delete/remove 这类词一律第 6 档直接拒" +
   "（那条规则是防本机 rm/卸载的），飞书自己的接口也叫「取消日程」。取消同样要人点同意；" +
-  "send_image/send_file 也是往飞书发东西，同样会先出请示卡。";
+  "send_image/send_file/download_image/download_file 也会先出请示卡。";
 
 export interface FeishuCreds {
   appId: string;
@@ -126,6 +141,12 @@ export function normalizeFeishuAction(action: unknown): FeishuAction | null {
     file: "send_file",
     发文件: "send_file",
     文件: "send_file",
+    download_image: "download_image",
+    get_image: "download_image",
+    下载图片: "download_image",
+    download_file: "download_file",
+    get_file: "download_file",
+    下载文件: "download_file",
   };
   return alias[a] ?? null;
 }
@@ -215,6 +236,10 @@ export interface FeishuParams {
   /** send_image / send_file：本地文件路径与可选文件名。 */
   path?: string;
   file_name?: string;
+  /** download_image / download_file：入站消息与资源 key。 */
+  message_id?: string;
+  image_key?: string;
+  file_key?: string;
 }
 
 /** 参数白名单裁剪 + 默认时间窗（列日程默认看未来 7 天）。 */
@@ -248,6 +273,24 @@ export function filterFeishuParams(
     if (pageToken !== undefined) out.page_token = pageToken;
     const limit = parsePageSize(p["limit"]);
     if (limit !== null) out.limit = limit;
+    return out;
+  }
+  if (action === "download_image" || action === "download_file") {
+    const out: FeishuParams = {};
+    const messageId = textOf(p["message_id"]) ?? textOf(p["messageId"]);
+    if (messageId !== undefined) out.message_id = messageId;
+    const genericKey = textOf(p["key"]);
+    if (action === "download_image") {
+      const imageKey = textOf(p["image_key"]) ?? genericKey;
+      if (imageKey !== undefined) out.image_key = imageKey;
+    } else {
+      const fileKey = textOf(p["file_key"]) ?? genericKey;
+      if (fileKey !== undefined) out.file_key = fileKey;
+    }
+    const path = textOf(p["path"]);
+    if (path !== undefined) out.path = path;
+    const fileName = textOf(p["file_name"]) ?? textOf(p["name"]);
+    if (fileName !== undefined) out.file_name = fileName;
     return out;
   }
   if (action === "send_image" || action === "send_file") {
@@ -311,6 +354,23 @@ export function validateFeishuRequest(
       : null;
   }
   if (action === "chats") return null;
+  if (action === "download_image" || action === "download_file") {
+    const key = action === "download_image" ? params.image_key : params.file_key;
+    const keyName = action === "download_image" ? "image_key" : "file_key";
+    if (params.message_id === undefined) {
+      return {
+        code: "missing_message_id",
+        text: `${action} 要 message_id（用户入站消息的 message_id）${keyName ? ` 和 ${keyName}` : ""}。`,
+      };
+    }
+    if (key === undefined) {
+      return {
+        code: "missing_key",
+        text: `${action} 要 ${keyName}（用户入站${action === "download_image" ? "图片" : "文件"}的 ${keyName}，见消息附件）。`,
+      };
+    }
+    return null;
+  }
   if (action === "send_image" || action === "send_file") {
     if (params.path === undefined) {
       return {
@@ -346,6 +406,38 @@ interface FeishuContext {
   action: FeishuAction;
   params: FeishuParams;
   taskId: string;
+  /** 任务声明的工作区；没声明时下载落到临时收件箱。 */
+  workspace: string | null;
+}
+
+/** 下载目标根：任务工作区；没声明就放临时收件箱（不能写任意路径）。 */
+function downloadRootOf(ctx: FeishuContext): string {
+  return ctx.workspace ?? join(tmpdir(), "dot-feishu-inbox", ctx.taskId);
+}
+
+function safeFileName(value: string, fallback: string): string {
+  const cleaned = value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/^\.+/, "").trim();
+  return cleaned === "" ? fallback : cleaned.slice(0, 120);
+}
+
+/** 下载落盘路径：必须在任务工作区/临时收件箱内，`..`、绝对路径越界一律拒。 */
+export function resolveFeishuDownloadPath(
+  workspace: string | null,
+  taskId: string,
+  params: FeishuParams,
+  action: "download_image" | "download_file",
+): { ok: true; abs: string } | { ok: false; text: string } {
+  const root = resolve(workspace ?? join(tmpdir(), "dot-feishu-inbox", taskId));
+  const isImage = action === "download_image";
+  const key = String((isImage ? params.image_key : params.file_key) ?? "attachment");
+  const defaultName = safeFileName(params.file_name ?? "", `${key.replace(/[^A-Za-z0-9._-]/g, "_")}${isImage ? ".png" : ".bin"}`);
+  const rel = params.path ?? defaultName;
+  const abs = isAbsolute(rel) ? resolve(rel) : resolve(root, rel);
+  const inside = relative(root, abs);
+  if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
+    return { ok: false, text: `下载路径要在任务工作区里：${params.path ?? rel}。` };
+  }
+  return { ok: true, abs };
 }
 
 export interface FeishuHandOptions {
@@ -543,6 +635,75 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           has_more: hasMore,
           page_token: nextPageToken,
           window: { start, end },
+        },
+      };
+    }
+
+    if (ctx.action === "download_image" || ctx.action === "download_file") {
+      const isImage = ctx.action === "download_image";
+      const messageId = String(ctx.params.message_id ?? "");
+      const key = String((isImage ? ctx.params.image_key : ctx.params.file_key) ?? "");
+      const target = resolveFeishuDownloadPath(ctx.workspace, ctx.taskId, ctx.params, ctx.action);
+      if (!target.ok) throw new FeishuApiError("path_outside_workspace", target.text);
+      const tok = await ensureToken();
+      const apiPath = `/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${isImage ? "image" : "file"}`;
+      let res: Response;
+      try {
+        res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${apiPath}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${tok}` },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        throw new FeishuApiError("network", `下载飞书${isImage ? "图片" : "文件"}失败：${(err as Error).message}`);
+      }
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const j = (await res.json()) as { code?: number; msg?: string };
+          if (typeof j?.code === "number") detail = `${j.code}：${j.msg ?? ""}`;
+        } catch {
+          // 错误体不是 JSON 就保留 HTTP 状态
+        }
+        throw new FeishuApiError("download_failed", `下载飞书${isImage ? "图片" : "文件"}失败：${detail}`);
+      }
+      const contentType = res.headers?.get?.("content-type") ?? "";
+      if (contentType.includes("application/json")) {
+        let detail = "飞书没返回附件内容";
+        try {
+          const j = (await res.json()) as { code?: number; msg?: string };
+          if (typeof j?.code === "number" && j.code !== 0) detail = `${j.code}：${j.msg ?? ""}`;
+        } catch {
+          // 忽略解析失败，按空内容处理
+        }
+        throw new FeishuApiError("download_failed", `下载飞书${isImage ? "图片" : "文件"}失败：${detail}`);
+      }
+      let buf: Buffer;
+      try {
+        buf = Buffer.from(await res.arrayBuffer());
+      } catch (err) {
+        throw new FeishuApiError("download_failed", `读取飞书${isImage ? "图片" : "文件"}内容失败：${(err as Error).message}`);
+      }
+      if (buf.length === 0) throw new FeishuApiError("download_empty", "飞书返回的附件是空的");
+      if (buf.length > 100 * 1024 * 1024) throw new FeishuApiError("file_too_large", "飞书附件超过 100 MB，不下载");
+      try {
+        mkdirSync(dirname(target.abs), { recursive: true });
+        writeFileSync(target.abs, buf);
+      } catch (err) {
+        throw new FeishuApiError("write_failed", `附件存不进工作区：${(err as Error).message}`);
+      }
+      const fileName = basename(target.abs);
+      const kb = Math.max(1, Math.round(buf.length / 1024));
+      const keyField = isImage ? "image_key" : "file_key";
+      return {
+        summary: `已把飞书${isImage ? "图片" : "文件"}下载到：${target.abs}（${kb} KB）`,
+        data: {
+          message_id: messageId,
+          [keyField]: key,
+          path: target.abs,
+          file_name: fileName,
+          size: buf.length,
+          msg_type: isImage ? "image" : "file",
         },
       };
     }
@@ -765,7 +926,12 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
           text: "没配置接收飞书的会话（config.json 的 notify.feishu_app_chat_id 为空），发不了给你；先把和机器人单聊的 chat_id 填进 notify.feishu_app_chat_id。",
         };
       }
-      return { ok: true, ctx: { action: typed, params, taskId: task.id } };
+      const workspace = declaredWorkspaceOfTask(task);
+      if (typed === "download_image" || typed === "download_file") {
+        const target = resolveFeishuDownloadPath(workspace, task.id, params, typed);
+        if (!target.ok) return { ok: false, code: "bad_action", text: target.text };
+      }
+      return { ok: true, ctx: { action: typed, params, taskId: task.id, workspace } };
     },
 
     gateInput(action, _req, ctx): GateInput {
@@ -866,7 +1032,11 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
               ? `发图片给你需要批准：${baseNameOf(p.path)}`
               : action === "send_file"
                 ? `发文件给你需要批准：${baseNameOf(p.path)}`
-                : `飞书日历需要批准：${action}`;
+                : action === "download_image"
+                  ? `下载入站图片需要批准：${p.image_key ?? "?"}`
+                  : action === "download_file"
+                    ? `下载入站文件需要批准：${p.file_key ?? "?"}`
+                    : `飞书日历需要批准：${action}`;
       const autoQuestion =
         action === "create"
           ? `允许把「${p.summary ?? "(无标题)"}」加到你的日历吗？（${when(p.start)} → ${when(p.end)}）`
@@ -874,7 +1044,9 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
             ? `允许取消日程 ${p.event_id ?? "?"} 吗？`
             : action === "send_image" || action === "send_file"
               ? `允许把 ${baseNameOf(p.path)} 发到你的飞书吗？`
-              : `允许这一步吗：feishu/${action}`;
+              : action === "download_image" || action === "download_file"
+                ? `允许把飞书里的${action === "download_image" ? "图片" : "文件"}下载到任务工作区吗？`
+                : `允许这一步吗：feishu/${action}`;
       const autoDetail =
         action === "create"
           ? `${task.intent}\n动作：feishu/create\n标题：${p.summary ?? "(无标题)"}\n` +
@@ -883,7 +1055,10 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
             ? `${task.intent}\n动作：feishu/cancel\n日程：${p.event_id ?? "?"}`
             : action === "send_image" || action === "send_file"
               ? `${task.intent}\n动作：feishu/${action}\n文件：${p.path ?? "?"}\n目标：你的飞书会话`
-              : `${task.intent}\n动作：feishu/${action}`;
+              : action === "download_image" || action === "download_file"
+                ? `${task.intent}\n动作：feishu/${action}\n消息：${p.message_id ?? "?"}\n` +
+                  `${action === "download_image" ? "image_key" : "file_key"}：${action === "download_image" ? p.image_key ?? "?" : p.file_key ?? "?"}`
+                : `${task.intent}\n动作：feishu/${action}`;
       return {
         args: { action, params: ctx.params },
         title: supplied?.title ?? autoTitle,

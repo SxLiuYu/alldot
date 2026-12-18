@@ -400,3 +400,139 @@ test("统一消息入口：旧飞书历史自动迁入并接到直答上下文�
   }
 });
 
+
+test("统一消息入口：动作类请求建任务，不先走直答", async () => {
+  const h = await startHarness(okReply("动作类不该走直答"));
+  try {
+    const res = await sendMessage(h, { message_id: "om_action_1", text: "帮我发邮件给老板" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "task");
+    assert.match(res.json.text, /好，我去办：/);
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 1, "动作类要建任务");
+    assert.equal(tasks[0]?.intent, "帮我发邮件给老板");
+    assert.equal(h.replyCalls.length, 0, "动作类不先浪费一次直答");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：查询类请求走直答，不建任务", async () => {
+  const h = await startHarness(okReply("邮箱里有 2 封重要邮件。"));
+  try {
+    const res = await sendMessage(h, { message_id: "om_query_1", text: "邮箱里有什么重要邮件" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.kind, "answer");
+    assert.equal(res.json.text, "邮箱里有 2 封重要邮件。");
+    assert.equal(h.replyCalls.length, 1, "查询类走直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "查询类不建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：动作类在直答失败或未接入时仍建任务，不只回没查成", async () => {
+  const failed = await startHarness(failedReply());
+  try {
+    const res = await sendMessage(failed, { message_id: "om_action_fail_1", text: "帮我发邮件给老板" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "task", "直答失败也仍由大脑决定建任务");
+    assert.match(res.json.text, /好，我去办：/);
+    assert.equal(res.json.text.includes("没查成"), false, "不能只回没查成");
+    assert.equal(listTasks(failed.db, { limit: 10 }).length, 1, "动作类仍建任务");
+  } finally {
+    await failed.cleanup();
+  }
+});
+
+test("统一消息入口：直答未接入时动作类仍建任务，查询类回没查成", async () => {
+  const h = await startHarness(okReply("不该用"));
+  try {
+    // 直接构造无 reply 的处理器，走 HTTP 路由入口。
+    const noReplyDeps = {
+      db: h.db,
+      token: TOKEN,
+      keepPath: join(h.dir, "keep.json"),
+      minFreeMb: 0,
+      configPath: join(h.dir, "config.json"),
+      triggersPath: join(h.dir, "triggers.json"),
+      sentinelPath: join(h.dir, "sentinel.json"),
+      memoryPath: join(h.dir, "memory.jsonl"),
+      profilePath: join(h.dir, "profile.json"),
+      messagesStatePath: join(h.dir, "state", "messages2.json"),
+      conversationPath: join(h.dir, "state", "conversation2.json"),
+    };
+    const handler = createBridgeRouteHandler(noReplyDeps as BridgeRouteDeps);
+    const server: Server = createServer((req, res) => {
+      void handler(req, res).then((handled) => {
+        if (!handled && !res.headersSent) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "not_mine" }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr !== null && typeof addr === "object");
+    const url = `http://127.0.0.1:${addr.port}`;
+    try {
+      const post = async (body: Record<string, unknown>) => {
+        const res = await fetch(`${url}${BRIDGE_ROUTE_BASE}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+          body: JSON.stringify({ channel: "feishu", session_id: "sess_1", user_id: "user_1", ...body }),
+        });
+        return { status: res.status, json: (await res.json()) as Record<string, any> };
+      };
+      const action = await post({ message_id: "om_noreply_action", text: "帮我发邮件给老板" });
+      assert.equal(action.json.kind, "task", "直答未接入时动作类仍建任务");
+      assert.match(action.json.text, /好，我去办：/);
+      const query = await post({ message_id: "om_noreply_query", text: "邮箱里有什么重要邮件" });
+      assert.equal(query.json.kind, "answer");
+      assert.match(query.json.text, /没查成|查询|直答|回答不了/);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：入站附件 image_key/file_key 进入直答上下文与任务 source_ref", async () => {
+  const h = await startHarness(okReply("看到了这张图。"));
+  try {
+    const answer = await sendMessage(h, {
+      message_id: "om_att_1",
+      text: "[图片]",
+      attachments: [{ type: "image", image_key: "img_key_1" }],
+    });
+    assert.equal(answer.json.kind, "answer");
+    const ctx = h.replyCalls[0]?.context ?? "";
+    assert.match(ctx, /img_key_1/, "直答上下文要拿到 image_key");
+  } finally {
+    await h.cleanup();
+  }
+
+  const taskHarness = await startHarness(okReply("【要办】我去看看文件"));
+  try {
+    const res = await sendMessage(taskHarness, {
+      message_id: "om_att_2",
+      text: "[文件] 周报.pdf",
+      attachments: [{ type: "file", file_key: "file_key_1", file_name: "周报.pdf" }],
+    });
+    assert.equal(res.json.kind, "task");
+    const tasks = listTasks(taskHarness.db, { limit: 10 });
+    assert.equal(tasks.length, 1);
+    const sourceRef = JSON.parse(tasks[0]?.source_ref ?? "null") as Record<string, unknown>;
+    assert.deepEqual(sourceRef.attachments, [
+      { type: "file", file_key: "file_key_1", file_name: "周报.pdf" },
+    ]);
+  } finally {
+    await taskHarness.cleanup();
+  }
+});

@@ -183,78 +183,19 @@ export function restoreHistory(value, opts = {}) {
   return store;
 }
 
-// ── D12：直答失败时给用户的一句（哪些来源没查成） ─────────────────────────────
-//
-// 桥的失败响应里会带 failed_sources / attempted_sources / todo_sources（D12）；
-// 飞书通道原来只有一句固定文案，现在按来源点名说清「哪些没查成」，
-// 但仍不改「查询失败不自动建任务」这条（dispatchFeishuText 的失败分支只发说明）。
+// ── D12 失败说明与 Markdown 清洗：单一来源在大脑 bridge/message-format.ts ────────
+// 这里保留旧的位置参数签名给旧调用方；文案逻辑只维护大脑那一份。
+import {
+  buildFallbackNoticeText as buildFallbackNoticeFromBrain,
+  stripMarkdownForFeishu,
+} from "../dot-core/src/bridge/message-format.ts";
 
-const FALLBACK_NOTICE_BASE = "这次查询没成功，所以没有可靠结果；我没有另外建任务。你稍后再问一次。";
+export { stripMarkdownForFeishu };
 
-const TODO_STATUS_TEXT = {
-  ok: "查过了",
-  not_configured: "没接上",
-  failed: "查询失败",
-  timeout: "超时",
-  unparsed: "查到了但认不出条目",
-  partial: "只读到一部分",
-};
-
-function namesOf(list) {
-  if (!Array.isArray(list)) return [];
-  return list.filter((s) => typeof s === "string" && s.trim() !== "").map((s) => s.trim());
-}
-
-/**
- * 失败说明（三种分支 + 待办来源点名）：
- * - 只有基础说明（桥没给出任何来源）；
- * - 没查成的工具点名（failedSources；有 attemptedSources 时补一句「这次试过」）；
- * - 个人待办各来源的状态点名（todoSources 里非 ok 的）。
- */
 export function buildFallbackNoticeText(failedSources, attemptedSources, todoSources) {
-  const lines = [FALLBACK_NOTICE_BASE];
-  const failed = namesOf(failedSources);
-  const tried = namesOf(attemptedSources);
-  if (failed.length > 0) {
-    lines.push(`没查成的是：${failed.join("、")}${tried.length > 0 ? `（这次试过：${tried.join("、")}）` : ""}。`);
-  }
-  const todo = Array.isArray(todoSources)
-    ? todoSources.filter((s) => s !== null && typeof s === "object" && typeof s.source === "string")
-    : [];
-  const todoBad = todo.filter((s) => s.status !== "ok" && s.status !== "partial");
-  if (todoBad.length > 0) {
-    const parts = todoBad.map((s) => {
-      const status = TODO_STATUS_TEXT[s.status] ?? String(s.status ?? "");
-      const detail = typeof s.detail === "string" && s.detail !== "" ? `：${s.detail}` : "";
-      return `${s.source}（${status}${detail}）`;
-    });
-    lines.push(`个人待办来源里没查成：${parts.join("、")}。`);
-  }
-  const todoPartial = todo.filter((s) => s.status === "partial");
-  if (todoPartial.length > 0) {
-    const parts = todoPartial.map((s) => {
-      const status = TODO_STATUS_TEXT[s.status] ?? String(s.status ?? "");
-      const detail = typeof s.detail === "string" && s.detail !== "" ? `：${s.detail}` : "";
-      return `${s.source}（${status}${detail}）`;
-    });
-    lines.push(`个人待办来源里只读到一部分：${parts.join("、")}。`);
-  }
-  return lines.join("\n");
-}
-
-
-/**
- * 直答正文发飞书前清掉 Markdown 符号（2026-12-15 08:12 真机：回给用户的是
- * `**滞后约 67 分钟**` 和一串反引号，手机上就是一堆星号）。飞书文本消息不渲染
- * Markdown，推送那条线（push.ts 的 toPushBody）早就这么做了，直答这条线漏了。
- * 只去符号不改字：**粗体**、__粗体__、`代码`、行首 # 标题、行首 - / * 列表符换成「· 」。
- */
-export function stripMarkdownForFeishu(text) {
-  return String(text ?? "")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/__([^_\n]+)__/g, "$1")
-    .replace(/`([^`\n]+)`/g, "$1")
-    .replace(/^#{1,6}[ \t]+/gm, "")
-    .replace(/^([ \t]*)[-*+][ \t]+/gm, "$1· ")
-    .trim();
+  return buildFallbackNoticeFromBrain({
+    failed_sources: failedSources,
+    attempted_sources: attemptedSources,
+    todo_sources: todoSources,
+  });
 }

@@ -421,6 +421,11 @@ export interface HandSpec<C = unknown> {
    */
   approvalPolicy?(action: string, req: HandRequest, ctx: C): ApprovalPolicy;
   /**
+   * 同任务同动作键 pending 去重时用的动作键，缺省 = 动作名。
+   * 需要把「轮次」算进动作身份的手（例如桌面人接管后要重新问）覆盖它。
+   */
+  pendingActionKey?(action: string, req: HandRequest, ctx: C): string;
+  /**
    * 这一步是不是只会把内容交给用户本人，没有可选的第三方收件人。是的话不送模型审批
    * （用户口径 2026-12-16：普通操作不用用户批；发给用户本人的交付不算对外发送），
    * 按上线前的做法处理：第 4 档在自动同意上限以内就自动同意。
@@ -662,7 +667,9 @@ function acquireApproval<C>(
     verdict.dataClass !== undefined;
   const policyMode = forcedAlways ? "always" : policy?.mode ?? "auto";
   // 同类键带工具名：logged_browser 与 clean_browser 的 evaluate 不互相豁免。
-  const onceKey = `${spec.toolName}#${policy?.onceKey ?? action}`;
+  // 没声明 approvalPolicy 的手用 pendingActionKey（缺省动作名）只做 pending 去重。
+  const actionKey = spec.pendingActionKey?.(action, req, ctx) ?? action;
+  const onceKey = `${spec.toolName}#${policy?.onceKey ?? actionKey}`;
   if (policy !== null && policyMode !== "always") {
     const seen = findAskOnceApproval(deps.db, task.id, onceKey);
     if (seen !== null && seen.status === "pending") {
@@ -703,9 +710,10 @@ function acquireApproval<C>(
     detail: card.detail,
     ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
     subjectKey,
-    // 同类键只对声明了 approvalPolicy 且不是「每次都问」的手生效：别的手维持
-    // B.9 一次性消耗（email 换正文/换账号、feishu 换参数、todo-rules 恒出卡都钉在测试里）。
-    ...(policy !== null && policyMode !== "always" ? { askOnceKey: onceKey } : {}),
+    // 同任务同动作键的 pending 卡只出一张（所有非 always 的手都带 ask_once_key）：
+    // 声明了 approvalPolicy 的手还用它做「人工批过免卡」；没声明的手（email/feishu…）
+    // 只会被建单入口用来复用 pending，已批单不复用（B.9 防绕过口径不变）。
+    ...(policyMode !== "always" ? { askOnceKey: onceKey } : {}),
   });
 
   const row = getApproval(deps.db, created.approval.id) ?? created.approval;
@@ -1178,7 +1186,6 @@ export async function runHandShell<C>(
   if (
     verdict.tier === 4 &&
     verdict.handling === "ask" &&
-    verdict.rule === "ask_executable_syntax" &&
     !forcedAlwaysPolicy &&
     isLowRiskReadOnlyCommand(commandText)
   ) {
@@ -1187,7 +1194,7 @@ export async function runHandShell<C>(
       ...verdict,
       tier: 1,
       rule: "low_risk_readonly",
-      reason: "只读低风险命令（纯计算/打印，不写文件不联网），按策略自动放行",
+      reason: "只读低风险命令（纯计算/打印/读时间，不写文件不联网不执行外部脚本），按策略自动放行",
       handling: "allow",
       sideEffect: "safe",
       judgeNeeded: false,

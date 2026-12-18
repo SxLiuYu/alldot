@@ -34,3 +34,39 @@ test("写/危险/不可逆/联网/shell 元字符/其它程序一律不放行", 
   assert.equal(isSafeInlinePython("import datetime\nprint(datetime.date.today())"), true);
   assert.equal(isSafeInlinePython("import datetime\nopen('x')"), false);
 });
+
+test("只读低风险：echo/date/pwd 等无副作用的只读命令放行", () => {
+  for (const cmd of [
+    "echo hi",
+    'echo "今天 12:00"',
+    "date",
+    'date "+%Y-%m-%d %H:%M"',
+    "pwd",
+    "whoami",
+    "uname -s",
+  ]) {
+    assert.equal(isLowRiskReadOnlyCommand(cmd), true, `应放行：${cmd}`);
+  }
+});
+
+test("只读低风险：写/删除/网络/外部脚本/命令替换一律不放行", () => {
+  for (const cmd of [
+    "echo hi > out.txt",
+    "echo hi >> out.txt",
+    "date -s 2026-01-01",
+    "date 12/18/2026",
+    "echo $(rm -rf /)",
+    "echo `id`",
+    "echo hi && rm -rf /",
+    "echo hi; date",
+    "echo hi | sh",
+    "curl https://example.com",
+    "rm -rf /tmp/x",
+    "bash script.sh",
+    "sh -c 'echo hi'",
+    "python script.py",
+    "node -e 'console.log(1)'",
+  ]) {
+    assert.equal(isLowRiskReadOnlyCommand(cmd), false, `不能放行：${cmd}`);
+  }
+});

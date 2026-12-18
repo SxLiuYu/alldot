@@ -991,3 +991,28 @@ test("不重试名单补齐：imap_fetch_all_failed / imap_folder_failed / imap_
     assert.equal(calls, 1, `${code} 明确失败不重试`);
   }
 });
+
+test("同任务同动作键 pending 只出一张：重复 send 不同正文复用同一张待批卡", async () => {
+  const f = makeFixture(async () => ({ ok: true }));
+  try {
+    const taskId = createTask(f.deps.db, { intent: "连发两封邮件" });
+    const hand = createEmailHand(f.deps, { runHelper: async () => ({ ok: true }) });
+    const first = await hand.run({
+      taskId,
+      action: "send",
+      params: { to: "boss@x.com", subject: "S", body: "第一版正文" },
+    });
+    assert.equal(first.code, "awaiting_approval");
+    const second = await hand.run({
+      taskId,
+      action: "send",
+      params: { to: "boss@x.com", subject: "S", body: "第二版正文" },
+    });
+    assert.equal(second.code, "awaiting_approval");
+    assert.equal(second.approvalId, first.approvalId, "同任务同动作键的 pending 卡要复用");
+    const pending = listApprovals(f.deps.db, { task_id: taskId, status: "pending" });
+    assert.equal(pending.length, 1, "同一任务同一动作键只留一张 pending 卡");
+  } finally {
+    f.cleanup();
+  }
+});
