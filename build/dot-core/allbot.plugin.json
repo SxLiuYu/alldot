@@ -37,6 +37,10 @@
           "model_judge_enabled": {
             "type": "boolean",
             "default": false
+          },
+          "model_judge_model": {
+            "type": "string",
+            "default": "deepseek-v4.1-flash"
           }
         }
       },

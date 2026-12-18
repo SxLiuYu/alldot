@@ -33,8 +33,15 @@
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -53,12 +60,21 @@ import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
 import { setDataClasses, type DataClassMode } from "../gate/types.ts";
 import {
+  DEFAULT_MODEL,
   readAvailableModels,
   readTierMap,
   rollbackTierMap,
+  TIER_NAMES,
   validateTierInput,
   writeTierMap,
 } from "../dispatch/profile-models.ts";
+import {
+  extractConfigModelRefs,
+  staleModelReferences,
+  syncModelReferences,
+  type ModelRefs,
+  type ProbeModels,
+} from "../dispatch/model-sync.ts";
 import { MemoryStore } from "../memory/index.ts";
 import { DEFAULT_SENTINEL_POLICY } from "../sentinel/index.ts";
 import {
@@ -875,7 +891,70 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       sendJson(res, 400, { ok: false, error: "bad_tier", message: check.errors.join("；"), errors: check.errors });
       return;
     }
-    const written = writeTierMap(check.tiers, { path: modelTiersPath });
+    // 换档/关闭模型时同步别处对旧模型的引用：审批员、余额探针、以及同一份三档。
+    // 显式 from/to 优先；否则旧档位被换掉的模型（已不在新三档里）跟随新档位；
+    // 其余还引用清单外模型的引用自动回退到可用模型，没有可用回退就显式报错、不落盘。
+    const configDoc = readDotConfigDoc();
+    const configRefs = extractConfigModelRefs(configDoc);
+    const initialApprover = configRefs.approver ?? DEFAULT_MODEL;
+    let refs: ModelRefs = {
+      tiers: { ...check.tiers },
+      approver: initialApprover,
+      probe: configRefs.probe,
+    };
+    const changedRefs: string[] = [];
+    const syncErrors: string[] = [];
+    const explicitFrom = optionalString(body["from"]) ?? optionalString(body["retire"]);
+    const explicitTo = optionalString(body["to"]) ?? optionalString(body["replaceWith"]);
+    const mappings: Array<{ from: string; to: string | undefined }> = [];
+    if (explicitFrom !== undefined) mappings.push({ from: explicitFrom, to: explicitTo });
+    for (const tier of TIER_NAMES) {
+      const oldModel = current[tier];
+      const newModel = check.tiers[tier];
+      if (oldModel === undefined || newModel === undefined || oldModel === newModel) continue;
+      if ((Object.values(check.tiers) as string[]).includes(oldModel)) continue;
+      if (mappings.some((m) => m.from === oldModel)) continue;
+      mappings.push({ from: oldModel, to: newModel });
+    }
+    const preferredFallback = check.tiers.strong ?? check.tiers.balanced ?? DEFAULT_MODEL;
+    const runSync = (from: string, to: string | undefined, validateRemaining: boolean): boolean => {
+      const result = syncModelReferences(refs, {
+        from,
+        ...(to === undefined ? {} : { to }),
+        availableIds,
+        preferredFallback,
+        validateRemaining,
+      });
+      if (!result.ok) {
+        syncErrors.push(...result.errors);
+        return false;
+      }
+      refs = result.refs;
+      changedRefs.push(...result.changed);
+      return true;
+    };
+    for (const m of mappings) {
+      if (!runSync(m.from, m.to, false)) break;
+    }
+    if (syncErrors.length === 0) {
+      const staleList = staleModelReferences(refs, availableIds);
+      for (let i = 0; i < staleList.length; i += 1) {
+        const stale = staleList[i]!;
+        if (!runSync(stale.model, undefined, i === staleList.length - 1)) break;
+      }
+    }
+    if (syncErrors.length > 0) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "model_references_stale",
+        message: `模型引用同步失败：${syncErrors.join("；")}`,
+        errors: syncErrors,
+      });
+      return;
+    }
+    const nextConfigDoc = applyRefsToConfigDoc(configDoc, refs, initialApprover, configRefs.probe);
+    const configChanged = JSON.stringify(nextConfigDoc) !== JSON.stringify(configDoc);
+    const written = writeTierMap(refs.tiers, { path: modelTiersPath });
     if (!written.ok) {
       sendJson(res, 500, {
         ok: false,
@@ -884,18 +963,105 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       });
       return;
     }
+    if (configChanged) {
+      const cfgWritten = writeDotConfigDoc(nextConfigDoc);
+      if (!cfgWritten.ok) {
+        sendJson(res, 500, {
+          ok: false,
+          error: "config_write_failed",
+          message: `写不进 ${settingsConfigPath}：${cfgWritten.error ?? "未知错误"}`,
+        });
+        return;
+      }
+    }
     appendEvent(dbOf(), {
       type: "models_changed",
       task_id: null,
-      payload: { tiers: check.tiers, via: "bridge" },
+      payload: {
+        tiers: refs.tiers,
+        via: "bridge",
+        ...(changedRefs.length === 0 ? {} : { synced_references: changedRefs }),
+      },
     });
     sendJson(res, 200, {
       ok: true,
-      tiers: check.tiers,
+      tiers: refs.tiers,
       backup_path: written.backupPath ?? null,
       config_path: modelTiersPath,
-      message: "三档已保存，20 秒内生效。",
+      ...(changedRefs.length === 0 ? {} : { references_changed: changedRefs }),
+      ...(configChanged ? { dot_config_path: settingsConfigPath } : {}),
+      message:
+        changedRefs.length === 0
+          ? "三档已保存，20 秒内生效。"
+          : `三档已保存，并同步替换了 ${changedRefs.length} 处旧模型引用（${changedRefs.join("、")}），20 秒内生效。`,
     });
+  }
+
+  /** 读 dot 自己的 config.json 原文（保留未知字段，写回时只改模型引用）。 */
+  function readDotConfigDoc(): Record<string, unknown> {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsConfigPath, "utf8")) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 文件不在或坏 JSON：当成空文档（不因为模型同步去修别处）
+    }
+    return {};
+  }
+
+  function writeDotConfigDoc(doc: Record<string, unknown>): { ok: boolean; backupPath?: string; error?: string } {
+    try {
+      mkdirSync(dirname(settingsConfigPath), { recursive: true });
+      let backupPath: string | undefined;
+      if (existsSync(settingsConfigPath)) {
+        const stamp = now().toISOString().replace(/[:.]/g, "-");
+        backupPath = `${settingsConfigPath}.bak-${stamp}`;
+        copyFileSync(settingsConfigPath, backupPath);
+      }
+      const tmp = `${settingsConfigPath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+      renameSync(tmp, settingsConfigPath);
+      return { ok: true, ...(backupPath === undefined ? {} : { backupPath }) };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  /** 把同步后的审批员/探针引用写回 config.json 文档副本（保留其它字段与形状）。 */
+  function applyRefsToConfigDoc(
+    doc: Record<string, unknown>,
+    refs: ModelRefs,
+    oldApprover: string,
+    oldProbe: ProbeModels,
+  ): Record<string, unknown> {
+    const next = JSON.parse(JSON.stringify(doc)) as Record<string, unknown>;
+    const newApprover = refs.approver ?? oldApprover;
+    if (newApprover !== oldApprover) {
+      const approvals =
+        next["approvals"] !== null && typeof next["approvals"] === "object" && !Array.isArray(next["approvals"])
+          ? { ...(next["approvals"] as Record<string, unknown>) }
+          : {};
+      approvals["model_judge_model"] = newApprover;
+      next["approvals"] = approvals;
+    }
+    const newProbe = refs.probe ?? null;
+    if (oldProbe !== null && newProbe !== null && JSON.stringify(newProbe) !== JSON.stringify(oldProbe)) {
+      const keepalive =
+        next["keepalive"] !== null && typeof next["keepalive"] === "object" && !Array.isArray(next["keepalive"])
+          ? { ...(next["keepalive"] as Record<string, unknown>) }
+          : {};
+      const probe =
+        keepalive["balance_probe"] !== null &&
+        typeof keepalive["balance_probe"] === "object" &&
+        !Array.isArray(keepalive["balance_probe"])
+          ? { ...(keepalive["balance_probe"] as Record<string, unknown>) }
+          : {};
+      probe["models"] = newProbe;
+      keepalive["balance_probe"] = probe;
+      next["keepalive"] = keepalive;
+    }
+    return next;
   }
 
   async function handleModelsRollback(req: IncomingMessage, res: ServerResponse): Promise<void> {

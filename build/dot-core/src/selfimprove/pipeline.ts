@@ -23,6 +23,7 @@ import { applyProposal, checkTarget, PENDING_DIR } from "./apply.ts";
 import { deployPendingPatch } from "./deploy.ts";
 import { buildPatchPrompt, extractPatch } from "./patchgen.ts";
 import { reviewPatch, type PatchReview } from "./review.ts";
+import { activePause, recordPatchFailure, type PatchFailureKind } from "./throttle.ts";
 import type { CheckOutcome, Proposal, ProposalComplete, SelfImproveConfigSlice } from "./types.ts";
 
 export interface PipelineOptions {
@@ -36,6 +37,8 @@ export interface PipelineOptions {
   runChecks?: (ctx: { root: string; patchPath: string; target: string }) => CheckOutcome;
   /** reload-request 写哪儿（第二段用）；不给就只记事件。 */
   reloadRequestPath?: string;
+  /** 覆盖「现在」（失败计数/暂停判定用），测试用。 */
+  now?: () => Date;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -65,10 +68,28 @@ export async function generatePatchForProposal(
   proposal: Proposal,
 ): Promise<GenerateResult> {
   const log = opts.logger ?? (() => {});
-  const skip = (reason: string): GenerateResult => {
+  const at = opts.now?.() ?? new Date();
+  const pause = activePause(opts.db, at);
+  if (pause !== null) {
+    const reason = `自我优化已暂停（${pause.reason}；暂停到 ${pause.until}），不再生成补丁`;
+    appendEvent(opts.db, {
+      type: "self_patch_skipped",
+      ts: at.toISOString(),
+      payload: { proposal_id: proposal.id, target: proposal.target, reason, failure_kind: "paused" },
+    });
+    return { ok: false, reason, patchPath: null, approvalId: null };
+  }
+  const skip = (reason: string, failureKind?: PatchFailureKind): GenerateResult => {
     appendEvent(opts.db, {
       type: "self_patch_skipped",
       payload: { proposal_id: proposal.id, target: proposal.target, reason },
+    });
+    recordPatchFailure(opts.db, {
+      proposal_id: proposal.id,
+      target: proposal.target,
+      reason,
+      ...(failureKind === undefined ? {} : { failure_kind: failureKind }),
+      at,
     });
     return { ok: false, reason, patchPath: null, approvalId: null };
   };
@@ -100,6 +121,12 @@ export async function generatePatchForProposal(
   });
   if (!applied.ok) {
     log("warn", `提案 ${proposal.id} 的补丁没过：${applied.reason}`);
+    recordPatchFailure(opts.db, {
+      proposal_id: proposal.id,
+      target: proposal.target,
+      reason: applied.reason,
+      at,
+    });
     return { ok: false, reason: applied.reason, patchPath: null, approvalId: null };
   }
 
@@ -130,6 +157,13 @@ export async function generatePatchForProposal(
       },
     });
     log("warn", `提案 ${proposal.id} 独立审查不通过：${summary}（pending 补丁已删，不出卡）`);
+    recordPatchFailure(opts.db, {
+      proposal_id: proposal.id,
+      target: checked.target,
+      reason: `独立审查不通过：${summary}`,
+      failure_kind: "other",
+      at,
+    });
     return { ok: false, reason: `独立审查不通过：${summary}`, patchPath: null, approvalId: null };
   }
 

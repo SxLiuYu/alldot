@@ -451,7 +451,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 影响大的操作才请用户批准。开关关着（默认）时 handDeps 不带 judgeApproval，行为与原来完全一致。
   // 同一任务里同样的调用只问模型一次；键含完整参数和脚本内容（避免长命令截断串判、改了脚本还复用旧判定）；
   // 模型没给出结论的不缓存；回答不合格时重问一次（retries: 1），仍没结论照旧请用户批准（2026-12-16 方案 P2）。
-  const poolJudge = createPoolModelComplete(config, undefined, undefined, {
+  const poolJudge = createPoolModelComplete(config, config.approvals.model_judge_model, undefined, {
     // 审批回答是一个短 JSON（实测约 60 token）；上限给 300，模型啰嗦时早点截住（2026-12-16 性能）。
     maxTokens: 300,
     timeoutMs: MODEL_JUDGE_TIMEOUT_MS,

@@ -27,6 +27,7 @@ import type {
   SelfImproveConfigSlice,
 } from "./types.ts";
 import { checkTarget, PENDING_DIR, type TargetCheck } from "./apply.ts";
+import { activePause, maybeEmitResumed } from "./throttle.ts";
 
 export type {
   ApplyOptions,
@@ -235,6 +236,16 @@ export async function proposeImprovementsWithReason(opts: ProposeOptions): Promi
   if (max === 0) return skip(db, "self_improve.max_proposals_per_day = 0，今天不提案");
 
   const at = opts.now ?? new Date();
+  // 连续「没给出可用的 diff / 检查没过」到阈值后暂停提案，不再白调模型（2026-12-18）。
+  maybeEmitResumed(db, at);
+  const pause = activePause(db, at);
+  if (pause !== null) {
+    return skip(db, `自我优化已暂停（${pause.reason}；暂停到 ${pause.until}）`, {
+      stage: "throttle",
+      paused_until: pause.until,
+      consecutive_failures: pause.consecutive,
+    });
+  }
   const used = proposalsToday(db, at);
   const remaining = max - used;
   if (remaining <= 0) {
