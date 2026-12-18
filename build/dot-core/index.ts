@@ -140,6 +140,7 @@ import { checkPoolSystemAtStartup } from "./src/dispatch/pool-system-check.ts";
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
+import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { buildWorkDigest } from "./src/proactive/collect.ts";
 import {
@@ -206,6 +207,8 @@ export interface DotCoreOptions {
   config?: DotCoreConfig;
   /** 测试用：替掉邮箱探针，不启动 Python、不连接邮箱。 */
   proactiveEmailRunner?: ReturnType<typeof createEmailRunner>;
+  /** 测试用：覆盖主动心跳自检的通知发送（默认走桥 /notify 的 text 直发）。 */
+  proactiveNotifier?: (text: string) => Promise<void>;
 }
 
 export interface DotCoreHandle {
@@ -1548,6 +1551,30 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             defaultWorkspace: config.dispatch.default_workspace,
             log,
           });
+        },
+        // 工单 08：心跳自检——触发器超期、网关停摆超过阈值时，走桥 /notify 的 text 直发
+        // 主动通知用户一次（去重/节流在 src/proactive/heartbeat.ts，正常时不打扰）。
+        onHeartbeatCheck: async () => {
+          const triggersPath = join(paths.dotDir, "triggers.json");
+          const notifyProactive = opts.proactiveNotifier ?? (async (text: string): Promise<void> => {
+            const token = readBridgeToken(paths.tokenPath);
+            if (token.token === null) throw new Error(`桥 token 读不到（${token.error ?? "未知"}）`);
+            const client = new BridgeNotifyClient({ token: token.token });
+            const sent = await client.notifyText(text);
+            if (!sent.ok) throw new Error(sent.detail);
+          });
+          const checked = await runProactiveHeartbeatCheck({
+            triggersPath,
+            gatewayHeartbeatPath: heartbeatPathIn(paths.dotDir),
+            statePath: join(paths.dotDir, "state", "proactive-heartbeat.json"),
+            notify: notifyProactive,
+            log: (line) => log("info", line),
+          });
+          if (checked.shouldNotify && checked.sent) {
+            log("info", "主动自检：已发出一次提醒");
+          } else if (checked.shouldNotify && !checked.sent) {
+            log("warn", `主动自检：提醒没发出去（${checked.error ?? "未知"}）`);
+          }
         },
         log: (line) => log("info", line),
         webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,

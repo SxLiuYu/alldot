@@ -273,6 +273,15 @@ export class BridgeNotifyClient {
   }
 
   async notify(approvalId: string): Promise<NotifyResult> {
+    return this.postNotify({ approval_id: approvalId });
+  }
+
+  /** 工单 08：发一条纯文本主动通知（桥 /notify 的 {text} 直发分支）。 */
+  async notifyText(text: string): Promise<NotifyResult> {
+    return this.postNotify({ text });
+  }
+
+  private async postNotify(payload: Record<string, unknown>): Promise<NotifyResult> {
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.baseUrl}/notify`, {
@@ -283,7 +292,7 @@ export class BridgeNotifyClient {
           Authorization: `Bearer ${this.token}`,
           "x-dot-bridge-token": this.token,
         },
-        body: JSON.stringify({ approval_id: approvalId }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (err) {

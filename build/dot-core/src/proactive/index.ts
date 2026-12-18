@@ -144,6 +144,11 @@ export interface ProactiveMonitorOptions {
   onSuggestTick?: () => Promise<void>;
   /** 主动监控的日志出口（目前只给 onSuggestTick 的超时/失败用）。 */
   log?: (line: string) => void;
+  /**
+   * 工单 08：每轮主动巡检后跑一次心跳自检（触发器超期/网关停摆主动通知一次）。
+   * 失败只记日志，不影响触发器与本轮巡检。
+   */
+  onHeartbeatCheck?: () => Promise<void>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -203,6 +208,7 @@ export class ProactiveMonitor {
   private readonly webIgnoreSelectors: string[];
   private readonly onSourceEvent?: (event: SourceEventInput) => Promise<void>;
   private readonly onSuggestTick?: () => Promise<void>;
+  private readonly onHeartbeatCheck?: () => Promise<void>;
   private readonly log: (line: string) => void;
   /** 一轮巡检没跑完时不重入，避免共享邮件列表和重复派发。 */
   private ticking = false;
@@ -221,6 +227,7 @@ export class ProactiveMonitor {
     this.webIgnoreSelectors = opts.webIgnoreSelectors ?? [];
     this.onSourceEvent = opts.onSourceEvent;
     this.onSuggestTick = opts.onSuggestTick;
+    this.onHeartbeatCheck = opts.onHeartbeatCheck;
     this.log = opts.log ?? (() => {});
     this.load();
   }
@@ -303,10 +310,23 @@ export class ProactiveMonitor {
       // 把人工修改顶掉（真机 12:49 触发时把巡检模板改回了旧版）。
       this.load();
       await this.tickEnabledTriggers();
+      // 工单 08：心跳自检（触发器超期 / 网关停摆主动通知一次）。失败不影响巡检。
+      await this.runHeartbeatCheck();
       // D10：触发器检查之后再跑「猜你想要」。失败/超时只记日志，不影响同一轮触发器。
       await this.runSuggestTick();
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /** 心跳自检一轮：失败只记日志，不得影响触发器结果。 */
+  private async runHeartbeatCheck(): Promise<void> {
+    const fn = this.onHeartbeatCheck;
+    if (fn === undefined) return;
+    try {
+      await fn();
+    } catch (err) {
+      this.log(`心跳自检失败（不影响触发器）：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
