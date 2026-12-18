@@ -17,6 +17,8 @@
  */
 import net from "node:net";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const DEFAULTS = {
   3065: "http://127.0.0.1:3065/v1/models",
@@ -27,7 +29,8 @@ const DEFAULTS = {
   // 没有 127.0.0.1:8931），但别的环境可能两个都有。两个都试，任一通即绿。
   8931: ["127.0.0.1:8931", "[::1]:8931"],
 };
-const DOT_CORE_HEARTBEAT = process.env.DOT_CORE_HEARTBEAT || "C:/Users/user/.allbot/dot/state/dot-core-heartbeat.json";
+const DOT_STATE_DIR = join(homedir(), ".allbot", "dot", "state");
+const DOT_CORE_HEARTBEAT = process.env.DOT_CORE_HEARTBEAT || join(DOT_STATE_DIR, "dot-core-heartbeat.json");
 
 export function parseArgs(argv) {
   const o = { json: false, timeoutMs: 5000 };
@@ -73,7 +76,7 @@ function dotCoreStatus(gatewayGreen, statusText, timeoutMs) {
   let hb = null;
   // dot-core 实际写的是 dot-core.heartbeat；早期方案文字里写的是 dot-core-heartbeat.json。
   // 两个名字都认，先查后者再查前者，免得到处对不上。
-  const hbCandidates = [DOT_CORE_HEARTBEAT, "C:/Users/user/.allbot/dot/state/dot-core.heartbeat"];
+  const hbCandidates = [DOT_CORE_HEARTBEAT, join(DOT_STATE_DIR, "dot-core.heartbeat")];
   for (const p of hbCandidates) {
     try {
       if (!existsSync(p)) continue;

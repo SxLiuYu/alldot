@@ -17,7 +17,8 @@
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { isTaskHandoff } from "./feishu-reply-triage.mjs";
 import { stripMarkdownForFeishu } from "./feishu-ws-reply.mjs";
@@ -509,7 +510,7 @@ async function resendApprovals(msg, text, state) {
 async function createTask(msg, text, state) {
   const say = state?.send ?? ((t) => replyText(msg, t));
   const { spawn } = await import("node:child_process");
-  const repo = "C:/Users/user/Documents/研究/dot";
+  const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
   const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
   const allowed = privateAllowed(msg);
   const resolved = allowed
@@ -522,7 +523,7 @@ async function createTask(msg, text, state) {
       })
     : { found: false };
   if (resolved.found && resolved.ok !== true) { await say(resolved.message); return; }
-  const workspace = resolved.found ? resolved.workspace : "C:/Users/user/Documents/练习";
+  const workspace = resolved.found ? resolved.workspace : join(homedir(), "Documents", "练习");
   const profile = allowed ? parseProfileFromText(text) : "balanced";
   const r = await runDispatch({
     execPath: process.execPath,

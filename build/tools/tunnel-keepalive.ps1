@@ -9,7 +9,8 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
 $sshKey = Join-Path $env:USERPROFILE '.ssh\alldot_relay'
-$remote = 'root@203.0.113.10'
+$remote = ''
+$remoteFile = Join-Path $env:USERPROFILE '.allbot\dot\tunnel-remote.txt'
 $sshExe = 'C:\Windows\System32\OpenSSH\ssh.exe'
 $log = Join-Path $env:USERPROFILE '.allbot\dot\state\tunnel-keepalive.log'
 
@@ -20,6 +21,16 @@ function Write-Log($msg) {
     # 日志只留最近 200 行
     $all = Get-Content $log -Encoding UTF8
     if ($all.Count -gt 200) { $all[-200..-1] | Set-Content $log -Encoding UTF8 }
+}
+
+# 0) 远端地址从环境变量或本机文件读（不进仓库）；密钥文件不在就跳过
+if (-not $remote) { $remote = $env:ALLDOT_TUNNEL_REMOTE }
+if (-not $remote -and (Test-Path $remoteFile)) {
+    $remote = (Get-Content -Raw -Encoding UTF8 $remoteFile).Trim()
+}
+if (-not $remote -or -not (Test-Path $sshKey)) {
+    Write-Log "隧道配置缺失（$remoteFile 或 $sshKey），跳过"
+    exit 1
 }
 
 # 1) 在 123 上探两条隧道的落点端口是否都在监听

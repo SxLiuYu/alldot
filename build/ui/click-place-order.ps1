@@ -2,9 +2,11 @@
 # 用法：powershell -ExecutionPolicy Bypass -File click-place-order.ps1 -Intent "..." -Workspace "C:/..."
 param(
   [string]$Intent = '在练习文件夹里建一个叫 界面验收 的文件夹',
-  [string]$Workspace = 'C:/Users/user/Documents/练习',
-  [string]$Shot = 'C:\Users\user\Documents\研究\dot\build\ui\shot-place.png'
+  [string]$Workspace = '',
+  [string]$Shot = ''
 )
+if (-not $Workspace) { $Workspace = Join-Path $env:USERPROFILE 'Documents\练习' }
+if (-not $Shot) { $Shot = Join-Path $PSScriptRoot 'shot-place.png' }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

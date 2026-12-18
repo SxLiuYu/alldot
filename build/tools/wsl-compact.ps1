@@ -9,7 +9,7 @@
 # Keep this file ASCII-only: powershell.exe reads BOM-less .ps1 as ANSI (GBK here),
 # and a mangled comment can break parsing (seen 2026-12-09 09:07, script died silently).
 $ErrorActionPreference = 'Continue'
-$log = 'C:\Users\user\.allbot\dot\state\wsl-compact.log'
+$log = Join-Path $env:USERPROFILE '.allbot\dot\state\wsl-compact.log'
 $vhdx = 'C:\WSL\Ubuntu-24.04\ext4.vhdx'
 $distro = 'Ubuntu-24.04'
 
