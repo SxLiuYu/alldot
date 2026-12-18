@@ -11,11 +11,14 @@
 
 import {
   createApproval,
+  getTask,
   sha256Hex,
   type ApprovalRow,
   type CreateApprovalInput,
   type LedgerDb,
 } from "../ledger/index.ts";
+import { lastConclusion } from "../bridge/push.ts";
+import { declaredWorkspaceOfTask } from "../task-declared.ts";
 
 export type InspectionConfirmKind = "要动" | "要确认";
 export type InspectionConfirmAction = "inspect_act" | "inspect_confirm";
@@ -142,4 +145,46 @@ export function createInspectionConfirmCards(
     else created += 1;
   }
   return { items, approvals, created, reused };
+}
+
+export interface InspectionConfirmWireDeps {
+  db: LedgerDb;
+  logger?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+/**
+ * 结算后接线（生产调用点在 index.ts 的 afterSettle 钩子）：只在任务 done 且
+ * 结论正文含「要动 / 要确认」标记时落确认卡；重复结算靠 subject_key 复用已有卡。
+ * 永不抛：接线失败只记 warn 日志，不影响任务结算结果。
+ */
+export function wireInspectionConfirmAfterSettle(
+  deps: InspectionConfirmWireDeps,
+  input: { taskId: string; outcome: string },
+): CreateInspectionConfirmResult | null {
+  if (input.outcome !== "done") return null;
+  try {
+    const conclusion = lastConclusion(deps.db, input.taskId);
+    if (conclusion.trim() === "") return null;
+    if (extractInspectionConfirmItems(conclusion).length === 0) return null;
+    const task = getTask(deps.db, input.taskId);
+    const workspace = task === null ? null : declaredWorkspaceOfTask(task);
+    const result = createInspectionConfirmCards(deps.db, {
+      sourceTaskId: input.taskId,
+      resultText: conclusion,
+      ...(workspace === null ? {} : { workspace }),
+      now: new Date(),
+    });
+    if (result.created > 0) {
+      deps.logger?.(
+        "info",
+        `任务 ${input.taskId} 巡检确认卡：新建 ${result.created} 张（复用 ${result.reused}）`,
+      );
+    } else if (result.reused > 0) {
+      deps.logger?.("info", `任务 ${input.taskId} 巡检确认卡：复用已有 ${result.reused} 张`);
+    }
+    return result;
+  } catch (err) {
+    deps.logger?.("warn", `任务 ${input.taskId} 巡检确认卡没落成：${(err as Error).message}`);
+    return null;
+  }
 }

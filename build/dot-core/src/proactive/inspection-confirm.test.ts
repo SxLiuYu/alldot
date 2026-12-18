@@ -7,13 +7,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { listApprovals, migrate } from "../ledger/index.ts";
-import { makeTempDb } from "../ledger/test-helpers.ts";
+import { appendEvent, getTask, listApprovals, migrate } from "../ledger/index.ts";
+import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { pickPushEvents } from "../bridge/push.ts";
 import {
   createInspectionConfirmCards,
   extractInspectionConfirmItems,
   inspectionConfirmDrafts,
+  wireInspectionConfirmAfterSettle,
 } from "./inspection-confirm.ts";
 
 const TEXT = [
@@ -114,6 +115,110 @@ test("落成审批卡：可点的 pending 确认卡，重复处理幂等复用�
       assert.ok(event.card !== undefined, "要有可点的卡片");
       assert.match(event.text, /巡检要(动|确认)/);
     }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结算接线：任务 done 且结论含「要动 / 要确认」时落成审批确认卡", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { state: "done" });
+    t.db
+      .prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
+      .run(JSON.stringify({ workspace: "D:\\work" }), taskId);
+    appendEvent(t.db, { task_id: taskId, type: "worker_conclusion", payload: { text: TEXT } });
+
+    const result = wireInspectionConfirmAfterSettle({ db: t.db }, { taskId, outcome: "done" });
+    assert.ok(result !== null, "有标记就该建卡");
+    assert.equal(result.created, 3);
+    assert.equal(result.reused, 0);
+
+    const pending = listApprovals(t.db).filter((a) => a.status === "pending");
+    assert.equal(pending.length, 3, "账本里应出现 3 张审批确认卡");
+    for (const a of pending) {
+      assert.equal(a.kind, "intent");
+      const detail = JSON.parse(a.detail_json) as Record<string, unknown>;
+      assert.equal(detail["source_task_id"], taskId);
+      assert.equal(detail["workspace"], "D:\\work");
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结算接线：同一来源同一事项重复结算不重复建卡", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { state: "done" });
+    appendEvent(t.db, { task_id: taskId, type: "worker_conclusion", payload: { text: TEXT } });
+
+    const first = wireInspectionConfirmAfterSettle({ db: t.db }, { taskId, outcome: "done" });
+    assert.ok(first !== null);
+    assert.equal(first.created, 3);
+    const firstIds = first.approvals.map((a) => a.id).sort();
+
+    const again = wireInspectionConfirmAfterSettle({ db: t.db }, { taskId, outcome: "done" });
+    assert.ok(again !== null);
+    assert.equal(again.created, 0);
+    assert.equal(again.reused, 3);
+    assert.deepEqual(again.approvals.map((a) => a.id).sort(), firstIds);
+
+    const pending = listApprovals(t.db).filter((a) => a.status === "pending");
+    assert.equal(pending.length, 3, "重复结算不重复建卡");
+    assert.deepEqual(pending.map((a) => a.id).sort(), firstIds);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结算接线：普通结论文本与非 done 任务不建卡", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+
+    const plain = createTask(t.db, { state: "done" });
+    appendEvent(t.db, {
+      task_id: plain,
+      type: "worker_conclusion",
+      payload: { text: "巡检完成：全部正常，没有需要处理的事项。" },
+    });
+    assert.equal(wireInspectionConfirmAfterSettle({ db: t.db }, { taskId: plain, outcome: "done" }), null);
+
+    const noConclusion = createTask(t.db, { state: "done" });
+    assert.equal(wireInspectionConfirmAfterSettle({ db: t.db }, { taskId: noConclusion, outcome: "done" }), null);
+
+    const failed = createTask(t.db, { state: "failed" });
+    appendEvent(t.db, { task_id: failed, type: "worker_conclusion", payload: { text: TEXT } });
+    assert.equal(wireInspectionConfirmAfterSettle({ db: t.db }, { taskId: failed, outcome: "failed" }), null);
+
+    assert.equal(listApprovals(t.db).length, 0, "无标记/无结论/非 done 都不该出现确认卡");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("结算接线：落卡异常只记日志，不抛不影响任务结算", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { state: "done" });
+    appendEvent(t.db, { task_id: taskId, type: "worker_conclusion", payload: { text: TEXT } });
+    t.db.exec("DROP TABLE approvals");
+
+    const logs: string[] = [];
+    const result = wireInspectionConfirmAfterSettle(
+      { db: t.db, logger: (level, message) => logs.push(`${level}:${message}`) },
+      { taskId, outcome: "done" },
+    );
+    assert.equal(result, null, "接线异常返回 null，不抛");
+    assert.ok(
+      logs.some((l) => l.startsWith("warn:") && l.includes("巡检确认卡")),
+      `异常要记 warn 日志：${logs.join(" | ")}`,
+    );
+    assert.equal(getTask(t.db, taskId)?.state, "done", "任务结算状态不受影响");
   } finally {
     t.cleanup();
   }
