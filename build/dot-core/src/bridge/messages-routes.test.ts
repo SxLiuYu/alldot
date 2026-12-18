@@ -20,6 +20,7 @@ import {
   type LedgerDb,
 } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
+import { conversationContextForTask } from "../conversation/index.ts";
 import type { ReplyFn, ReplyInput } from "../reply/index.ts";
 
 const TOKEN = "messages-route-test-token-0123456789";
@@ -32,6 +33,7 @@ interface Harness {
   configPath: string;
   triggersPath: string;
   memoryPath: string;
+  conversationPath: string;
   cleanup: () => Promise<void>;
 }
 
@@ -145,6 +147,7 @@ async function startHarness(
     configPath,
     triggersPath,
     memoryPath,
+    conversationPath,
     cleanup: async () => {
       await new Promise<void>((resolve) => {
         server.closeAllConnections();
@@ -385,6 +388,13 @@ test("统一消息入口：旧飞书历史自动迁入并接到直答上下文�
     const sourceRef = JSON.parse(tasks[0]?.source_ref ?? "null") as Record<string, unknown>;
     assert.equal(sourceRef.user_id, "user_1", "建任务带用户键，任务侧可读同一份近期对话");
     assert.equal(sourceRef.session_id, "sess_1");
+    // 旧历史在 chatId/session_id 键下：任务侧按 user_id → session_id 回落，能续上迁入的历史。
+    const taskContext = conversationContextForTask(tasks[0]?.source_ref ?? null, {
+      path: h.conversationPath,
+      env: { ...process.env, DOT_CONVERSATION_FILE: h.conversationPath },
+    });
+    assert.ok(taskContext.includes("问：旧问题"), "任务侧回落读得到迁入的旧历史");
+    assert.ok(taskContext.includes("答：旧回答"));
   } finally {
     await h.cleanup();
   }

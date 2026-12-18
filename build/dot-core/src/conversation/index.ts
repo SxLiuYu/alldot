@@ -430,37 +430,52 @@ export function resetSharedConversationStore(): void {
   sharedStorePath = null;
 }
 
-/**
- * 从任务 source_ref（统一消息入口建任务时带 user_id/session_id）取对话用户键。
- * 不是对象 / 没有键时返回 null（不读盘）。
- */
-export function conversationUserKeyFromSourceRef(sourceRef: string | null | undefined): string | null {
-  if (typeof sourceRef !== "string" || sourceRef.trim() === "") return null;
+/** 从任务 source_ref（统一消息入口建任务时带 user_id/session_id）取全部对话键，按优先级去重。 */
+export function conversationKeysFromSourceRef(sourceRef: string | null | undefined): string[] {
+  if (typeof sourceRef !== "string" || sourceRef.trim() === "") return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(sourceRef) as unknown;
   } catch {
-    return null;
+    return [];
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [];
   const rec = parsed as Record<string, unknown>;
+  const keys: string[] = [];
   for (const field of ["user_id", "userId", "session_id", "sessionId"]) {
     const value = rec[field];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
+    if (typeof value === "string" && value.trim() !== "") {
+      const key = value.trim();
+      if (!keys.includes(key)) keys.push(key);
+    }
   }
-  return null;
+  return keys;
 }
 
-/** 任务侧读共享近期对话（按 source_ref 里的用户/会话键）；没有键或读不到返回空串。 */
+/** 从任务 source_ref 取首选对话用户键；不是对象 / 没有键时返回 null（不读盘）。 */
+export function conversationUserKeyFromSourceRef(sourceRef: string | null | undefined): string | null {
+  return conversationKeysFromSourceRef(sourceRef)[0] ?? null;
+}
+
+/**
+ * 任务侧读共享近期对话：按 source_ref 里的 user_id → session_id 依次找，取第一个有内容的键。
+ * 旧飞书历史按 chatId 迁入、直答续写也在 session_id 上；只认 user_id 会读不到。
+ * 没有键或读不到返回空串。
+ */
 export function conversationContextForTask(
   sourceRef: string | null | undefined,
   opts: ConversationStoreOptions = {},
 ): string {
-  const key = conversationUserKeyFromSourceRef(sourceRef);
-  if (key === null) return "";
+  const keys = conversationKeysFromSourceRef(sourceRef);
+  if (keys.length === 0) return "";
   try {
-    return getSharedConversationStore(opts).context(key);
+    const store = getSharedConversationStore(opts);
+    for (const key of keys) {
+      const ctx = store.context(key);
+      if (ctx !== "") return ctx;
+    }
   } catch {
-    return "";
+    // 共享近期对话读不了不影响任务执行
   }
+  return "";
 }

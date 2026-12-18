@@ -263,3 +263,26 @@ test("共享近期对话：默认路径与覆盖，任务从 source_ref 读到�
   assert.equal(conversationContextForTask("不是 JSON", { path: filePath, env }), "");
   assert.equal(conversationContextForTask(null, { path: filePath, env }), "");
 });
+
+test("共享近期对话：旧历史按 chatId 迁入，任务带 user_id+session_id 也能续上", (t) => {
+  const dir = tempDir(t);
+  const filePath = join(dir, "state", "conversation.json");
+  const legacyPath = join(dir, "state", "feishu-chat-history.json");
+  mkdirSync(join(dir, "state"), { recursive: true });
+  writeFileSync(
+    legacyPath,
+    JSON.stringify({ version: 1, chats: [{ chatId: "oc_chat_1", turns: [{ user: "旧问题", reply: "旧回答" }] }] }),
+    "utf8",
+  );
+  resetSharedConversationStore();
+  const env = { ...process.env, DOT_CONVERSATION_FILE: filePath };
+  const store = createConversationStore({ path: filePath, env });
+  assert.equal(store.migrateFromFeishuHistory(legacyPath).migrated, true);
+
+  // 飞书适配器发的是 user_id=open_id、session_id=chat_id；user_id 下没有内容时回落到 session_id。
+  const ref = JSON.stringify({ via: "dot-bridge", channel: "feishu", user_id: "ou_user_1", session_id: "oc_chat_1" });
+  const ctx = conversationContextForTask(ref, { path: filePath, env });
+  assert.ok(ctx.includes("问：旧问题"), "user_id 下没历史时回落到 session_id 的迁入历史");
+  assert.ok(ctx.includes("答：旧回答"));
+  resetSharedConversationStore();
+});
