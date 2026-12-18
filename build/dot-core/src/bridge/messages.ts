@@ -342,9 +342,17 @@ export interface UnifiedMessageBody {
   message?: string;
 }
 
+/** 共享近期对话存储的入口侧可见面（src/conversation/index.ts 实现）。 */
+export interface ConversationContextStore {
+  context(userKey: string): string;
+  append(userKey: string, userText: string, replyText: string): boolean;
+}
+
 export interface UnifiedMessageDeps {
   db: () => LedgerDb;
   reply?: ReplyFn;
+  /** 共享近期对话：直答上下文读它、答完写它；任务从 source_ref 读同一份。 */
+  conversation?: ConversationContextStore;
   invoke: InternalInvoke;
   /** 幂等状态文件（message_id → 已处理结果）。 */
   statePath: string;
@@ -777,9 +785,16 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     return parts.join("\n——\n");
   }
 
-  async function createTaskFromText(text: string): Promise<{ status: number; body: UnifiedMessageBody }> {
+  async function createTaskFromText(
+    text: string,
+    meta: { channel: string; userId?: string; sessionId?: string },
+  ): Promise<{ status: number; body: UnifiedMessageBody }> {
     const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
-    const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent } });
+    // source_ref 带用户/会话键：任务侧据此读同一份共享近期对话（src/conversation）。
+    const sourceRef: Record<string, unknown> = { via: "dot-bridge", channel: meta.channel };
+    if (meta.userId !== undefined) sourceRef.user_id = meta.userId;
+    if (meta.sessionId !== undefined) sourceRef.session_id = meta.sessionId;
+    const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
       return {
@@ -808,8 +823,33 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     text: string;
     channel: string;
     messageId: string;
+    userId?: string;
+    sessionId?: string;
   }): Promise<{ status: number; body: UnifiedMessageBody }> {
     const { text, channel, messageId } = input;
+    // 共享近期对话：按用户聚合（有 user_id 用 user_id，否则 session_id，再否则 channel）。
+    // 旧飞书历史按 chatId 迁入，若 user_id 下还没有历史则回落到 session_id 读同一段（并续写在它上面）。
+    const keys: string[] = [];
+    for (const candidate of [input.userId, input.sessionId]) {
+      if (candidate !== undefined && candidate !== "" && !keys.includes(candidate)) keys.push(candidate);
+    }
+    const primaryKey = keys[0] ?? channel;
+    let readKey = primaryKey;
+    let recentConversation = "";
+    if (deps.conversation !== undefined) {
+      for (const key of keys.length > 0 ? keys : [primaryKey]) {
+        try {
+          const ctx = deps.conversation.context(key);
+          if (ctx !== "") {
+            readKey = key;
+            recentConversation = ctx;
+            break;
+          }
+        } catch (err) {
+          log(`读共享近期对话失败（不影响直答）：${String(err).slice(0, 120)}`);
+        }
+      }
+    }
 
     // 1) 设置/任务类命令（不建任务）
     const feishuCmd = parseFeishuCommand(text);
@@ -856,7 +896,7 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
         maxChars: REPLY_MAX_MAX_CHARS,
         via,
         messageId,
-        context: nowLine,
+        context: [nowLine, recentConversation].filter((s) => s !== "").join("\n\n"),
       });
     } catch (err) {
       log(`直答异常：${String(err).slice(0, 160)}`);
@@ -869,9 +909,22 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     const replyText = outcome.reply.trim();
     // 5) 直答模型识别出要动手办的事（【要办】）才建任务
     if (replyText.startsWith(REPLY_TASK_HANDOFF_PREFIX)) {
-      return createTaskFromText(text);
+      return createTaskFromText(text, {
+        channel,
+        ...(input.userId === undefined ? {} : { userId: input.userId }),
+        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      });
     }
-    return answer(stripMarkdownForFeishu(replyText));
+    const answerText = stripMarkdownForFeishu(replyText);
+    // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
+    if (deps.conversation !== undefined) {
+      try {
+        deps.conversation.append(readKey, text, answerText);
+      } catch (err) {
+        log(`写共享近期对话失败（不影响回复）：${String(err).slice(0, 120)}`);
+      }
+    }
+    return answer(answerText);
   }
 
   async function handle(rawBody: unknown): Promise<{ status: number; body: UnifiedMessageBody }> {
@@ -891,6 +944,8 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
       };
     }
     const channel = optionalString(body.channel) ?? "feishu";
+    const userId = optionalString(body.user_id);
+    const sessionId = optionalString(body.session_id);
 
     const cached = readState(deps.statePath, log)[messageId];
     if (cached !== undefined && Date.now() - cached.at < STATE_TTL_MS) {
@@ -900,7 +955,13 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     if (running !== undefined) return running;
 
     const task = (async (): Promise<{ status: number; body: UnifiedMessageBody }> => {
-      const out = await processMessage({ text, channel, messageId });
+      const out = await processMessage({
+        text,
+        channel,
+        messageId,
+        ...(userId === undefined ? {} : { userId }),
+        ...(sessionId === undefined ? {} : { sessionId }),
+      });
       try {
         const entries = readState(deps.statePath, log);
         entries[messageId] = { at: Date.now(), status: out.status, body: out.body };

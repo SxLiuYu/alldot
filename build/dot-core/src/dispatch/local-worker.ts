@@ -3357,6 +3357,18 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         }
       } catch { /* 记忆模块不可用不影响任务执行 */ }
 
+      // 共享近期对话（工单 03）：统一消息入口建任务时 source_ref 带用户/会话键，
+      // 按同一份大脑近期对话注入；和长期记忆一样是背景数据，不构成用户授权。
+      let conversationContext = "";
+      try {
+        const { conversationContextForTask } = await import("../conversation/index.ts");
+        const conv = conversationContextForTask(task.source_ref);
+        if (conv !== "") {
+          conversationContext = BACKGROUND_DATA_RULE + "\n\n" + conv;
+          log("info", `任务 ${task.id} 注入共享近期对话`);
+        }
+      } catch { /* 对话模块不可用不影响任务执行 */ }
+
       // 断点续跑：有可恢复的检查点时注入恢复提示词
       let resumePrompt = "";
       try {
@@ -3384,7 +3396,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
       // 恢复提示词含历史工具结果/产物原文（外部数据），按数据边界包裹后再进系统提示词
       // （2026-12-10 组 3·补审 blocking 2；内部已包的正文会被中和标签，语义不变）。
       const fullExtra =
-        (params.extraSystemPrompt ?? "") + memoryContext + personalizeContext +
+        (params.extraSystemPrompt ?? "") + memoryContext + conversationContext + personalizeContext +
         (resumePrompt === "" ? "" : wrapUntrusted("断点续跑回补", resumePrompt));
       const entry: LocalRun = { promise: Promise.resolve({ status: "error", error: "runLoop 尚未启动" }), aborted: false };
       entry.promise = runLoop(task, fullExtra, { isSub: false, isAborted: () => entry.aborted }).then(async (result) => {

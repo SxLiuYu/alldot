@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -62,7 +62,10 @@ function failedReply(fields: { failedSources?: string[]; attemptedSources?: stri
   });
 }
 
-async function startHarness(reply: Reply = okReply("好的。")): Promise<Harness> {
+async function startHarness(
+  reply: Reply = okReply("好的。"),
+  opts: { feishuHistory?: unknown } = {},
+): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-messages-routes-"));
   const db = openLedger(join(dir, "dot.db"));
   migrate(db);
@@ -74,6 +77,11 @@ async function startHarness(reply: Reply = okReply("好的。")): Promise<Harnes
   const profilePath = join(dir, "profile.json");
   const keepPath = join(dir, "keep.json");
   const messagesStatePath = join(dir, "state", "messages.json");
+  const conversationPath = join(dir, "state", "conversation.json");
+  if (opts.feishuHistory !== undefined) {
+    mkdirSync(join(dir, "state"), { recursive: true });
+    writeFileSync(join(dir, "state", "feishu-chat-history.json"), JSON.stringify(opts.feishuHistory), "utf8");
+  }
 
   writeFileSync(configPath, JSON.stringify({ approvals: { auto_approve_max_tier: 0 } }), "utf8");
   writeFileSync(
@@ -113,6 +121,7 @@ async function startHarness(reply: Reply = okReply("好的。")): Promise<Harnes
     memoryPath,
     profilePath,
     messagesStatePath,
+    conversationPath,
     reply: trackedReply,
   };
   const handler = createBridgeRouteHandler(deps as BridgeRouteDeps);
@@ -299,3 +308,85 @@ test("统一消息入口：直答失败只返回一条文本，不建任务", as
     await h.cleanup();
   }
 });
+
+test("统一消息入口：直答上下文带共享近期对话，跨轮续得上且按用户隔离", async () => {
+  const answers = ["第一答", "第二答", "别人的答"];
+  let index = 0;
+  const varyingReply: Reply = async () => {
+    const reply = answers[index] ?? "兜底答";
+    index += 1;
+    return {
+      ok: true,
+      reply,
+      model: "test-model",
+      usage: { input_tokens: 10, output_tokens: 5 },
+      spend_id: "spend_test",
+      event_seq: 1,
+      elapsed_ms: 1,
+      truncated: false,
+    };
+  };
+  const h = await startHarness(varyingReply);
+  try {
+    const first = await sendMessage(h, { message_id: "om_conv_1", text: "第一句" });
+    assert.equal(first.json.text, "第一答");
+    assert.equal(h.replyCalls[0]?.context?.includes("最近几轮对话"), false, "第一轮没有历史");
+
+    const second = await sendMessage(h, { message_id: "om_conv_2", text: "第二句" });
+    assert.equal(second.json.text, "第二答");
+    const ctx = h.replyCalls[1]?.context ?? "";
+    assert.ok(ctx.includes("问：第一句"), "直答上下文要看得到上一轮用户原话");
+    assert.ok(ctx.includes("答：第一答"), "直答上下文要看得到上一轮回答");
+
+    // 另一个用户不带这个用户的近期对话。
+    const other = await sendMessage(h, {
+      message_id: "om_conv_3",
+      user_id: "user_2",
+      session_id: "sess_2",
+      text: "别人问",
+    });
+    assert.equal(other.json.text, "别人的答");
+    const otherCtx = h.replyCalls[2]?.context ?? "";
+    assert.equal(otherCtx.includes("第一句"), false, "不同用户不串历史");
+
+    // 共享对话落在大脑状态文件里，按用户聚合。
+    const saved = JSON.parse(readFileSync(join(h.dir, "state", "conversation.json"), "utf8")) as {
+      users?: Array<{ userId: string; turns: Array<{ user: string; reply: string }> }>;
+    };
+    const users = saved.users ?? [];
+    const u1 = users.find((u) => u.userId === "user_1");
+    assert.ok(u1 !== undefined, "user_1 的对话要落盘");
+    assert.equal(u1.turns.length, 2);
+    assert.equal(u1.turns[0]?.user, "第一句");
+    assert.ok(users.some((u) => u.userId === "user_2"));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：旧飞书历史自动迁入并接到直答上下文；建任务带用户/会话来源", async () => {
+  const h = await startHarness(okReply("【要办】我去办"), {
+    feishuHistory: {
+      version: 1,
+      chats: [{ chatId: "sess_1", turns: [{ user: "旧问题", reply: "旧回答" }] }],
+    },
+  });
+  try {
+    // 旧历史按 chatId（即 session_id）迁入；直答能用同一 session 读到。
+    const legacyPath = join(h.dir, "state", "feishu-chat-history.json");
+    assert.ok(existsSync(legacyPath), "旧历史文件仍在（迁入不是删除）");
+    const taskRes = await sendMessage(h, { message_id: "om_mig_1", text: "帮我把桌面归档？" });
+    assert.equal(taskRes.json.kind, "task");
+    assert.ok(h.replyCalls[0]?.context?.includes("问：旧问题"), "直答上下文读到迁入的旧历史");
+    assert.ok(h.replyCalls[0]?.context?.includes("答：旧回答"));
+
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 1);
+    const sourceRef = JSON.parse(tasks[0]?.source_ref ?? "null") as Record<string, unknown>;
+    assert.equal(sourceRef.user_id, "user_1", "建任务带用户键，任务侧可读同一份近期对话");
+    assert.equal(sourceRef.session_id, "sess_1");
+  } finally {
+    await h.cleanup();
+  }
+});
+
