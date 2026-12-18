@@ -72,3 +72,193 @@ test("buildWorkDigest：邮件日期读不出时保留（宁可多给摘要，�
   assert.equal(r.hasNew, true);
   assert.ok(r.digest.includes("日期格式不明"));
 });
+
+// ── 工单 05：todo-rules 三类规则、非工作邮件降噪、来源失败阈值 ──────────────
+
+import {
+  buildWorkMonitorIntent,
+  SOURCE_FAILURE_REMIND_THRESHOLD,
+  updateSourceHealth,
+} from "./collect.ts";
+import { formatTodoRulesSummary } from "../reply/todo-source.ts";
+
+function wecomAt(id: string, conversationName: string, text: string, offsetSec: number) {
+  return {
+    messageId: id,
+    conversationName,
+    sender: "同事",
+    isSelf: false,
+    sendTime: Math.floor((SINCE + offsetSec * 1000) / 1000),
+    text,
+  };
+}
+
+test("buildWorkDigest：ignoreConversations 在采集阶段按来源+名称忽略会话（摘要与快照都不含）", () => {
+  const r = buildWorkDigest({
+    sinceMs: SINCE,
+    emails: [],
+    wecom: [
+      wecomAt("m1", "5.245 推送群", "麻烦你明天把材料发我", 60),
+      wecomAt("m2", "项目群", "麻烦你今天把周报发我", 120),
+    ],
+    rules: { ignoreConversations: [{ source: "wecom", nameContains: "5.245" }] },
+  });
+  assert.equal(r.hasNew, true);
+  assert.equal(r.counts.wecom, 1);
+  assert.equal(r.filtered.wecom, 1);
+  assert.ok(r.digest.includes("项目群"));
+  assert.ok(!r.digest.includes("5.245"));
+  const snap = JSON.parse(r.snapshot) as { wecom: Array<{ messageId: string }> };
+  assert.deepEqual(snap.wecom.map((x) => x.messageId), ["m2"]);
+});
+
+test("buildWorkDigest：只有被忽略会话的新增 → 视为无新增（不建任务）", () => {
+  const r = buildWorkDigest({
+    sinceMs: SINCE,
+    emails: [],
+    wecom: [wecomAt("m1", "5.245 推送群", "党支部通知", 60)],
+    rules: {
+      ignoreConversations: [{ source: "wecom", nameContains: "5.245" }],
+      alwaysRemindTopics: [{ keywords: ["党支部"] }],
+    },
+  });
+  assert.equal(r.hasNew, false);
+  assert.equal(r.digest, "");
+  assert.deepEqual(r.counts, { emails: 0, wecom: 0 });
+});
+
+test("buildWorkDigest：explicitOnlyTopics 没明确要求不提醒，明确派活才保留；alwaysRemindTopics 优先并标注", () => {
+  const r = buildWorkDigest({
+    sinceMs: SINCE,
+    emails: [],
+    wecom: [
+      wecomAt("m1", "项目群", "舆情监测周报", 60),
+      wecomAt("m2", "项目群", "麻烦你明天把舆情监测周报发我", 120),
+      wecomAt("m3", "党支部群", "党支部舆情监测工作通知", 180),
+    ],
+    rules: {
+      explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+      alwaysRemindTopics: [{ keywords: ["党支部"] }],
+    },
+  });
+  assert.equal(r.hasNew, true);
+  assert.equal(r.counts.wecom, 2);
+  assert.equal(r.filtered.wecom, 1);
+  assert.ok(!r.digest.includes("舆情监测周报\n"), "没明确派活的那条不进摘要");
+  assert.equal(r.digest.split("舆情监测周报").length - 1, 1, "只剩明确派活那条");
+  assert.ok(r.digest.includes("麻烦你明天"));
+  assert.ok(r.digest.includes("党支部舆情监测工作通知"));
+  assert.ok(r.digest.includes("【总是提醒】"));
+});
+
+test("buildWorkDigest：过滤 GitHub CI 通知与营销订阅邮件，普通工作邮件和普通 GitHub 通知保留", () => {
+  const emails = [
+    { uid: "ci1", subject: "[me/repo] Run failed: CI - main (abc123)", from: ["GitHub <notifications@github.com>"], date: "2026-12-16T02:00:00Z" },
+    { uid: "ci2", subject: "workflow run failed", from: ["actions@github.com"], date: "2026-12-16T02:01:00Z" },
+    { uid: "ad1", subject: "限时优惠：新品折扣券已到账", from: ["优品商城 <promo@shop.example>"], date: "2026-12-16T02:02:00Z" },
+    { uid: "ad2", subject: "Weekly newsletter", from: ["营销中心 <newsletter@vendor.example>"], date: "2026-12-16T02:03:00Z" },
+    { uid: "gh1", subject: "[me/repo] Issue #12: 登录报错", from: ["GitHub <notifications@github.com>"], date: "2026-12-16T02:04:00Z" },
+    { uid: "work1", subject: "请确认下周计划", from: ["boss@company.com"], date: "2026-12-16T02:05:00Z" },
+  ];
+  const r = buildWorkDigest({ sinceMs: SINCE, emails, wecom: [] });
+  assert.equal(r.hasNew, true);
+  assert.equal(r.counts.emails, 2);
+  assert.equal(r.filtered.emails, 4);
+  assert.ok(r.digest.includes("请确认下周计划"));
+  assert.ok(r.digest.includes("Issue #12"));
+  assert.ok(!r.digest.includes("Run failed"));
+  assert.ok(!r.digest.includes("workflow run failed"));
+  assert.ok(!r.digest.includes("限时优惠"));
+  assert.ok(!r.digest.includes("Weekly newsletter"));
+  const snap = JSON.parse(r.snapshot) as { emails: Array<{ uid: string }> };
+  assert.deepEqual(snap.emails.map((x) => x.uid).sort(), ["gh1", "work1"]);
+});
+
+test("buildWorkDigest：只有营销/CI 邮件新增 → 视为无新增", () => {
+  const r = buildWorkDigest({
+    sinceMs: SINCE,
+    emails: [
+      { uid: "ci1", subject: "[me/repo] Run failed: CI", from: ["notifications@github.com"], date: "2026-12-16T02:00:00Z" },
+      { uid: "ad1", subject: "双十二促销", from: ["promo@shop.example"], date: "2026-12-16T02:01:00Z" },
+    ],
+    wecom: [],
+  });
+  assert.equal(r.hasNew, false);
+  assert.equal(r.filtered.emails, 2);
+});
+
+test("updateSourceHealth：失败未达阈值不提醒，连续达到阈值只提醒一次，成功归零", () => {
+  assert.equal(SOURCE_FAILURE_REMIND_THRESHOLD, 3);
+  let s = updateSourceHealth(undefined, { email: false });
+  assert.deepEqual(s.reminders, []);
+  assert.equal(s.health.failures.email, 1);
+  s = updateSourceHealth(s.health, { email: false });
+  assert.deepEqual(s.reminders, []);
+  assert.equal(s.health.failures.email, 2);
+  s = updateSourceHealth(s.health, { email: false });
+  assert.deepEqual(s.reminders, ["email"]);
+  assert.equal(s.health.failures.email, 3);
+  assert.equal(s.health.reminded.email, true);
+  s = updateSourceHealth(s.health, { email: false });
+  assert.deepEqual(s.reminders, [], "同一次连续失败不再重复提醒");
+  s = updateSourceHealth(s.health, { email: true });
+  assert.deepEqual(s.reminders, []);
+  assert.equal(s.health.failures.email, 0);
+  assert.equal(s.health.reminded.email, false);
+  s = updateSourceHealth(s.health, { wecom: false });
+  s = updateSourceHealth(s.health, { wecom: false });
+  s = updateSourceHealth(s.health, { wecom: false });
+  assert.deepEqual(s.reminders, ["wecom"]);
+});
+
+test("updateSourceHealth：本轮没查的来源保持原状态", () => {
+  const prev = { failures: { wecom: 2 }, reminded: { wecom: true } };
+  const r = updateSourceHealth(prev, { email: false });
+  assert.equal(r.health.failures.wecom, 2);
+  assert.equal(r.health.reminded.wecom, true);
+  assert.equal(r.health.failures.email, 1);
+  assert.deepEqual(r.reminders, []);
+});
+
+test("formatTodoRulesSummary：三类规则都写进摘要，空规则返回空串", () => {
+  const summary = formatTodoRulesSummary({
+    ignoreConversations: [{ source: "wecom", nameContains: "5.245" }],
+    explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+    alwaysRemindTopics: [{ keywords: ["党支部"] }],
+  });
+  assert.ok(summary.includes("5.245"));
+  assert.ok(summary.includes("企业微信"));
+  assert.ok(summary.includes("舆情监测"));
+  assert.ok(summary.includes("党支部"));
+  assert.ok(summary.includes("忽略"));
+  assert.equal(formatTodoRulesSummary({}), "");
+  assert.equal(formatTodoRulesSummary(undefined), "");
+});
+
+test("buildWorkMonitorIntent：工作巡检 intent 带规则摘要、采集摘要与来源失败提醒", () => {
+  const rulesSummary = formatTodoRulesSummary({
+    ignoreConversations: [{ source: "wecom", nameContains: "5.245" }],
+    alwaysRemindTopics: [{ keywords: ["党支部"] }],
+  });
+  const intent = buildWorkMonitorIntent({
+    taskTemplate: "企微+邮箱工作巡检",
+    rulesSummary,
+    digest: "[企业微信 12-16 02:00] 项目群／乙：麻烦你明天把周报发我",
+    snapshotPath: "C:/tmp/snap.json",
+  });
+  assert.ok(intent.startsWith("企微+邮箱工作巡检"));
+  assert.ok(intent.includes("5.245"));
+  assert.ok(intent.includes("党支部"));
+  assert.ok(intent.includes("本次预采集摘要"));
+  assert.ok(intent.includes("麻烦你明天把周报发我"));
+  assert.ok(intent.includes("C:/tmp/snap.json"));
+
+  const remind = buildWorkMonitorIntent({
+    taskTemplate: "企微+邮箱工作巡检",
+    rulesSummary: "",
+    failureNotices: ["企业微信连续 3 次读取失败"],
+  });
+  assert.ok(remind.includes("来源失败提醒"));
+  assert.ok(remind.includes("企业微信连续 3 次读取失败"));
+  assert.ok(!remind.includes("本次预采集摘要"));
+});

@@ -55,7 +55,7 @@ export interface TodoRules {
   alwaysRemindTopics?: readonly TodoTopicRule[];
 }
 
-interface NormalizedTodoRules {
+export interface NormalizedTodoRules {
   ignoreConversations: TodoIgnoreConversationRule[];
   explicitOnlyTopics: TodoTopicRule[];
   alwaysRemindTopics: TodoTopicRule[];
@@ -246,22 +246,29 @@ export function normalizeTodoRules(value: unknown): NormalizedTodoRules {
   return out;
 }
 
+export interface TodoRulesReadOptions {
+  rulesPath?: string;
+  readRulesFile?: (path: string) => string;
+  ruleWarning?: (message: string) => void;
+}
+
 /**
- * 文件不存在、为空、JSON 坏掉、太大都回空规则；收集器照常跑。
- * 读不出/解析不出时打一条警告，警告只带路径，不带文件内容。
+ * 读 todo-rules.json 并归一化（待办读取器与工作巡检采集器共用同一份解析）。
+ * 文件不存在、为空、JSON 坏掉、太大都回空规则；读不出/解析不出时打一条警告，
+ * 警告只带路径，不带文件内容。
  */
-function resolveTodoRules(deps: PersonalTodoDeps): NormalizedTodoRules {
-  const path = deps.rulesPath;
+export function readTodoRulesFile(opts: TodoRulesReadOptions = {}): NormalizedTodoRules {
+  const path = opts.rulesPath;
+  const warn = opts.ruleWarning ?? console.warn;
   try {
-    if (deps.rules !== undefined) return normalizeTodoRules(deps.rules);
     if (path === undefined || path === "") return emptyRules();
     let text: string;
-    if (deps.readRulesFile !== undefined) {
-      text = deps.readRulesFile(path);
+    if (opts.readRulesFile !== undefined) {
+      text = opts.readRulesFile(path);
     } else {
       try {
         if (statSync(path).size > TODO_RULES_MAX_BYTES) {
-          (deps.ruleWarning ?? console.warn)(`待办规则文件超过 1 MB，未读取，按没有规则处理（${path}）`);
+          warn(`待办规则文件超过 1 MB，未读取，按没有规则处理（${path}）`);
           return emptyRules();
         }
       } catch {
@@ -275,15 +282,60 @@ function resolveTodoRules(deps: PersonalTodoDeps): NormalizedTodoRules {
     const parsed: unknown = JSON.parse(cleaned);
     return normalizeTodoRules(parsed);
   } catch {
-    (deps.ruleWarning ?? console.warn)(`待办规则文件读不出或格式不对，按没有规则处理（${path ?? ""}）`);
+    warn(`待办规则文件读不出或格式不对，按没有规则处理（${path ?? ""}）`);
     return emptyRules();
   }
 }
 
-function matchesTopic(text: string, keywords: readonly string[]): boolean {
+function resolveTodoRules(deps: PersonalTodoDeps): NormalizedTodoRules {
+  if (deps.rules !== undefined) return normalizeTodoRules(deps.rules);
+  return readTodoRulesFile({
+    rulesPath: deps.rulesPath,
+    readRulesFile: deps.readRulesFile,
+    ruleWarning: deps.ruleWarning,
+  });
+}
+
+/** 文本是否命中一组主题关键词（包含匹配，关键词已归一化小写）。 */
+export function todoTopicMatches(text: string, keywords: readonly string[]): boolean {
   if (keywords.length === 0) return false;
   const lower = text.toLowerCase();
   return keywords.some((keyword) => lower.includes(keyword));
+}
+
+/** 文本有没有明确派活信号（T2+T3+T4 全过）。 */
+export function hasExplicitTodoRequest(text: string): boolean {
+  return requestSignals(text) !== null;
+}
+
+function matchesTopic(text: string, keywords: readonly string[]): boolean {
+  return todoTopicMatches(text, keywords);
+}
+
+/** 工作巡检 intent 用的规则摘要；没有任何规则时返回空串（不往 intent 里塞空段落）。 */
+export function formatTodoRulesSummary(rules: unknown): string {
+  const n = normalizeTodoRules(rules);
+  const lines: string[] = [];
+  if (n.ignoreConversations.length > 0) {
+    const items = n.ignoreConversations.map(
+      (r) => `${TODO_SOURCE_LABELS[r.source] ?? r.source} 名称含「${r.nameContains}」`,
+    );
+    lines.push(`- 忽略会话：${items.join("；")}`);
+  }
+  const keywordsOf = (list: readonly TodoTopicRule[]): string =>
+    [...new Set(list.flatMap((r) => r.keywords))].join("、");
+  if (n.explicitOnlyTopics.length > 0) {
+    lines.push(`- 只有明确要求才提醒：${keywordsOf(n.explicitOnlyTopics)}`);
+  }
+  if (n.alwaysRemindTopics.length > 0) {
+    lines.push(`- 总是提醒（优先）：${keywordsOf(n.alwaysRemindTopics)}`);
+  }
+  if (lines.length === 0) return "";
+  return [
+    "【待办规则摘要】",
+    ...lines,
+    "（被忽略会话里的消息不要捡、不要提；只有明确要求才提醒的主题没人明确派活就别提；总是提醒的主题必须提到。）",
+  ].join("\n");
 }
 
 function isIgnoredConversation(row: TodoRawRow, rules: NormalizedTodoRules): boolean {

@@ -898,3 +898,58 @@ test("僵尸工人行：加载时全清，钩子里只清半小时没心跳的�
     h.cleanup();
   }
 });
+
+test("工作巡检采集器：无新增（来源没配/没新增）不建任务不推送，写下来源健康状态", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    wecom: { enabled: false },
+    proactive: { enabled: true, poll_interval_ms: 600000 },
+  });
+  writeFileSync(
+    join(h.dotDir, "todo-rules.json"),
+    JSON.stringify({
+      ignoreConversations: [{ source: "wecom", nameContains: "5.245" }],
+      explicitOnlyTopics: [{ keywords: ["舆情监测"] }],
+      alwaysRemindTopics: [{ keywords: ["党支部"] }],
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    join(h.dotDir, "triggers.json"),
+    JSON.stringify([
+      {
+        id: "trg_test_patrol",
+        name: "企微+邮箱工作巡检",
+        type: "schedule",
+        enabled: true,
+        condition: { everyMinutes: 10, collector: "work_monitor", workspace: practiceRoot },
+        taskTemplate: "企微+邮箱工作巡检：看有没有新活",
+        cooldownSec: 0,
+        created_at: new Date().toISOString(),
+      },
+    ]),
+    "utf8",
+  );
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir,
+      dotDir: h.dotDir,
+      heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async () => ({ ok: true, messages: [] }),
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const rows = listTasks(handle.db).filter((t) => t.source === "proactive");
+    assert.equal(rows.length, 0, "采集阶段没有新增就不建巡检任务、不推送");
+    const stateFile = join(h.dotDir, "state", "collector-trg_test_patrol.json");
+    assert.ok(existsSync(stateFile), "采集状态文件（游标+来源健康）要写出");
+    const state = JSON.parse(readFileSync(stateFile, "utf8")) as { sourceHealth?: { failures?: Record<string, number> } };
+    assert.deepEqual(state.sourceHealth?.failures ?? {}, {});
+  } finally {
+    h.cleanup();
+  }
+});
