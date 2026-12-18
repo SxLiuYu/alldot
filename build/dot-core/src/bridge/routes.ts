@@ -76,6 +76,7 @@ import {
   type ProbeModels,
 } from "../dispatch/model-sync.ts";
 import { MemoryStore } from "../memory/index.ts";
+import { getSharedConversationStore } from "../conversation/index.ts";
 import { DEFAULT_SENTINEL_POLICY } from "../sentinel/index.ts";
 import {
   DEFAULT_PROFILE,
@@ -215,6 +216,8 @@ export interface BridgeRouteDeps {
   onWorkQueued?: () => void;
   /** 统一消息入口的幂等状态文件；默认 <dot>/state/messages-state.json。 */
   messagesStatePath?: string;
+  /** 共享近期对话文件；默认 <dot>/state/conversation.json（测试传临时路径）。 */
+  conversationPath?: string;
   now?: () => Date;
 }
 
@@ -383,6 +386,13 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const allbotConfigPath = deps.allbotConfigPath ?? resolveDotPaths().configPath;
   const modelTiersPath = deps.modelTiersPath ?? join(resolveDotPaths().dotDir, "models.json");
   const messagesStatePath = deps.messagesStatePath ?? join(resolveDotPaths().dotDir, "state", "messages-state.json");
+  // 共享近期对话（工单 03）：按用户聚合；启动时把旧飞书单聊历史一次性幂等迁入。
+  const conversationPath = deps.conversationPath ?? join(resolveDotPaths().dotDir, "state", "conversation.json");
+  const conversation = getSharedConversationStore({
+    path: conversationPath,
+    log: (line) => console.warn(`[共享近期对话] ${line}`),
+  });
+  conversation.migrateFromFeishuHistory(join(dirname(conversationPath), "feishu-chat-history.json"));
   const say = deps.say;
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
   // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。
@@ -2497,6 +2507,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const messagesEntry = createUnifiedMessageEntry({
     db: dbOf,
     ...(deps.reply === undefined ? {} : { reply: deps.reply }),
+    conversation,
     invoke: invokeInternal,
     statePath: messagesStatePath,
     ...(deps.now === undefined ? {} : { now: deps.now }),
