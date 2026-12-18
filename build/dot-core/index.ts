@@ -141,7 +141,7 @@ import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatc
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor } from "./src/proactive/index.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
-import { buildWorkDigest } from "./src/proactive/collect.ts";
+import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
 import {
   ingestAgendaSource,
   type IngestResult,
@@ -164,7 +164,7 @@ import { createWecomQueryToolRunner } from "./src/reply/wecom-query.ts";
 import { createPhoneQueryToolRunner } from "./src/reply/phone-query.ts";
 import { createEmailQueryToolRunner, listEmailMessages, type EmailMessageRow } from "./src/reply/email-query.ts";
 import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "./src/reply/wechat-query.ts";
-import { createPersonalTodoToolRunner, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
+import { createPersonalTodoToolRunner, formatTodoRulesSummary, readTodoRulesFile, todoCaveatText, wecomLagDetail } from "./src/reply/todo-source.ts";
 import { readRecentMessages, wecomStaleness } from "./src/hands/wecom.ts";
 import { collectMetrics } from "./src/selfeval/index.ts";
 import { skillIndexPath } from "./src/skills/index.ts";
@@ -1375,9 +1375,9 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           // 2026-12-16：周期巡检的前置确定性采集。先按游标取企微/邮箱增量（≤7KB 摘要），
           // 没有新增直接返回：不建任务、不调模型、不推送；有新增把摘要附进 intent，
           // 完整快照另存 state/proactive/，模型只负责据此写总结，不再自己翻原始消息。
-          let collectorSuffix = "";
+          let collectorIntent: string | null = null;
           let collectorMeta: { emails: number; wecom: number; snapshotPath: string | null } | null = null;
-          let pendingCursor: { path: string; dir: string; sinceIso: string } | null = null;
+          let pendingCursor: { path: string; dir: string; sinceIso: string | null; sourceHealth: unknown } | null = null;
           if (trigger.condition.collector === "work_monitor") {
             const nowD = new Date();
             const everyMinRaw = Number(trigger.condition.everyMinutes);
@@ -1385,36 +1385,57 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             const stateDir = join(paths.dotDir, "state");
             const cursorPath = join(stateDir, `collector-${trigger.id}.json`);
             let sinceMs = nowD.getTime() - everyMin * 60_000;
+            let prevSinceIso: string | null = null;
+            let prevHealthRaw: unknown = undefined;
             try {
-              const raw = JSON.parse(readFileSync(cursorPath, "utf8")) as { sinceIso?: unknown };
+              const raw = JSON.parse(readFileSync(cursorPath, "utf8")) as { sinceIso?: unknown; sourceHealth?: unknown };
               const t = typeof raw.sinceIso === "string" ? Date.parse(raw.sinceIso) : NaN;
-              if (Number.isFinite(t) && t > 0) sinceMs = t;
+              if (Number.isFinite(t) && t > 0) {
+                sinceMs = t;
+                prevSinceIso = raw.sinceIso as string;
+              }
+              prevHealthRaw = raw.sourceHealth;
             } catch { /* 没有游标就按一个周期回看 */ }
             // 回看最多 7 天，避免坏游标或长期没跑时一次拉爆。
             sinceMs = Math.max(sinceMs, nowD.getTime() - 7 * 86_400_000);
+
+            // 待办口径：与待办读取器共用 todoRulesPath 与解析；坏文件/缺文件按没有规则处理。
+            const rules = readTodoRulesFile({ rulesPath: todoRulesPath, ruleWarning: (m) => log("warn", m) });
+            const rulesSummary = formatTodoRulesSummary(rules);
+
             const notes: string[] = [];
             let emailOk = false;
             let emails: EmailMessageRow[] = [];
             let wecomOk = false;
             let wecomItems: ReturnType<typeof readRecentMessages> = [];
+            let emailAttempted = false;
+            let wecomAttempted = false;
             let emailNotConfigured = false;
             let wecomNotConfigured = false;
-            if (config.wecom.enabled !== false && wecomTodoDbPresent()) {
-              try {
-                wecomItems = readRecentMessages(wecomTodoPaths, {
-                  since: Math.floor(sinceMs / 1000),
-                  limit: 80,
-                  conversations: 10,
-                });
-                wecomOk = true;
-                const lag = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
-                if (lag !== undefined) notes.push(lag);
-              } catch (err) {
-                notes.push(`企业微信读取失败：${err instanceof Error ? err.message : String(err)}`);
+            let emailFailureDetail = "";
+            let wecomFailureDetail = "";
+            if (config.wecom.enabled !== false) {
+              if (wecomTodoDbPresent()) {
+                wecomAttempted = true;
+                try {
+                  wecomItems = readRecentMessages(wecomTodoPaths, {
+                    since: Math.floor(sinceMs / 1000),
+                    limit: 80,
+                    conversations: 10,
+                  });
+                  wecomOk = true;
+                  const lag = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
+                  if (lag !== undefined) notes.push(lag);
+                } catch (err) {
+                  wecomFailureDetail = `企业微信读取失败：${err instanceof Error ? err.message : String(err)}`;
+                }
+              } else {
+                // 企微开着但解密库不在（常见于解密库过期）：算来源失败，不假装没配。
+                wecomAttempted = true;
+                wecomFailureDetail = "企业微信解密库不在或已过期";
               }
             } else {
               wecomNotConfigured = true;
-              notes.push("企业微信没开或解密库不在");
             }
             const emailRes = await listEmailMessages({
               since: new Date(sinceMs).toISOString().slice(0, 10),
@@ -1422,32 +1443,43 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             });
             if (emailRes.ok === true) {
               emailOk = true;
+              emailAttempted = true;
               emails = emailRes.items;
+            } else if (emailRes.status === "not_configured") {
+              emailNotConfigured = true;
             } else {
-              if (emailRes.status === "not_configured") emailNotConfigured = true;
-              notes.push(`邮箱没查成：${emailRes.detail ?? emailRes.status}`);
+              emailAttempted = true;
+              emailFailureDetail = `邮箱没查成：${emailRes.detail ?? emailRes.status}`;
             }
+            const allSettled = (emailOk || emailNotConfigured) && (wecomOk || wecomNotConfigured);
+
+            // 来源连续失败阈值：未达阈值不推；连续达到阈值才提醒一次（成功后归零）。
+            const roundStatus: Partial<Record<PatrolSource, boolean>> = {};
+            if (emailAttempted) roundStatus.email = emailOk;
+            if (wecomAttempted) roundStatus.wecom = wecomOk;
+            const healthUpdate = updateSourceHealth(parseSourceHealth(prevHealthRaw), roundStatus);
+            const health = healthUpdate.health;
+            const failureNotices = healthUpdate.reminders.map((source) => {
+              const count = health.failures[source] ?? 3;
+              const label = source === "email" ? "邮箱" : "企业微信";
+              const detail = source === "email" ? emailFailureDetail : wecomFailureDetail;
+              return `${label}已连续 ${count} 次没查成${detail === "" ? "" : `（${detail}）`}`;
+            });
+
+            let digest: string | undefined;
+            let snapshotPath: string | null = null;
+            let builtNew = false;
             if (emailOk || wecomOk) {
-              const allSettled = (emailOk || emailNotConfigured) && (wecomOk || wecomNotConfigured);
               const built = buildWorkDigest({
                 sinceMs,
                 nowMs: nowD.getTime(),
                 emails,
                 wecom: wecomItems,
                 notes,
+                rules,
               });
-              if (!built.hasNew && allSettled) {
-                try {
-                  mkdirSync(stateDir, { recursive: true });
-                  writeFileSync(cursorPath, JSON.stringify({ sinceIso: nowD.toISOString() }), "utf8");
-                } catch (err) {
-                  log("warn", `写采集游标失败（不影响本轮跳过）：${err instanceof Error ? err.message : String(err)}`);
-                }
-                log("info", `主动监控触发器 ${trigger.name} 预采集没有新增（邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}），不建任务`);
-                return;
-              }
               if (built.hasNew) {
-                let snapshotPath: string | null = null;
+                builtNew = true;
                 try {
                   const snapDir = join(stateDir, "proactive");
                   mkdirSync(snapDir, { recursive: true });
@@ -1456,20 +1488,56 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
                 } catch (err) {
                   log("warn", `写采集快照失败（摘要仍会传给任务）：${err instanceof Error ? err.message : String(err)}`);
                 }
-                collectorSuffix =
-                  `\n\n【本次预采集摘要】\n${built.digest}` +
-                  (snapshotPath === null ? "" : `\n（完整数据在 ${snapshotPath}）`) +
-                  "\n（这是程序按游标取的增量摘要：直接据此总结，不要重新翻旧聊天或邮件。）";
+                digest = built.digest;
                 collectorMeta = { emails: built.counts.emails, wecom: built.counts.wecom, snapshotPath };
-                // 有来源失败时不推进游标，宁可下轮重复摘要也不漏掉失败来源的增量。
-                if (allSettled) pendingCursor = { path: cursorPath, dir: stateDir, sinceIso: nowD.toISOString() };
-                log("info", `主动监控触发器 ${trigger.name} 预采集新增：邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}，摘要 ${built.digest.length} 字${allSettled ? "" : "（有来源没查成，游标不推进）"}`);
+                log(
+                  "info",
+                  `主动监控触发器 ${trigger.name} 预采集新增：邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}（过滤 ${built.filtered.emails + built.filtered.wecom} 条），摘要 ${built.digest.length} 字${allSettled ? "" : "（有来源没查成，游标不推进）"}`,
+                );
               } else {
-                log("warn", `主动监控触发器 ${trigger.name} 预采集没有新增但有来源没查成，不推进游标，回落普通任务`);
+                log(
+                  "info",
+                  `主动监控触发器 ${trigger.name} 预采集没有新增（邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}，过滤 ${built.filtered.emails + built.filtered.wecom} 条）`,
+                );
               }
             } else {
-              log("warn", `主动监控触发器 ${trigger.name} 预采集两个来源都不可用，回落普通任务`);
+              log("warn", `主动监控触发器 ${trigger.name} 预采集两个来源都不可用`);
             }
+            if (failureNotices.length > 0) {
+              log("warn", `主动监控触发器 ${trigger.name} 来源连续失败提醒：${failureNotices.join("；")}`);
+            }
+
+            // 游标只在「所有来源都查成或明确没配」且确实有来源查过时推进；只推进到本轮开始。
+            const nextSinceIso =
+              allSettled && (emailOk || wecomOk || builtNew) ? nowD.toISOString() : prevSinceIso;
+            const saveHealthState = (sinceIso: string | null): void => {
+              try {
+                mkdirSync(stateDir, { recursive: true });
+                writeFileSync(
+                  cursorPath,
+                  JSON.stringify({
+                    ...(sinceIso === null ? {} : { sinceIso }),
+                    sourceHealth: health,
+                  }),
+                  "utf8",
+                );
+              } catch (err) {
+                log("warn", `写采集游标/来源健康状态失败（下轮可能重复摘要）：${err instanceof Error ? err.message : String(err)}`);
+              }
+            };
+
+            // 无新增且没有达到阈值的来源失败提醒 → 不建任务、不推送；规则/非工作过滤后没新增也走这里。
+            if (!builtNew && failureNotices.length === 0) {
+              saveHealthState(nextSinceIso);
+              return;
+            }
+            collectorIntent = buildWorkMonitorIntent({
+              taskTemplate: trigger.taskTemplate,
+              rulesSummary,
+              ...(digest === undefined ? {} : { digest, snapshotPath }),
+              ...(failureNotices.length === 0 ? {} : { failureNotices }),
+            });
+            pendingCursor = { path: cursorPath, dir: stateDir, sinceIso: nextSinceIso, sourceHealth: health };
           }
           // 主动任务必须自带工作区：default_workspace 的兜底只对 explore 子任务生效
           // （local-worker.ts 的 agentType === "explore"），普通任务不带就报
@@ -1484,7 +1552,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           // 用户 2026-12-16 口径：主动任务不设 token 预算上限（「设置预算任务完不成了，影响体验」）。
           // 触发器和旧配置里的 budgetTokens 不再转成任务预算，避免任务跑到一半被预算停掉。
           const row = createTask(db, {
-            intent: trigger.taskTemplate + collectorSuffix,
+            intent: collectorIntent ?? trigger.taskTemplate,
             budget_tokens: null,
             declared: {
               proactive: true,
@@ -1509,7 +1577,14 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
           if (pendingCursor !== null) {
             try {
               mkdirSync(pendingCursor.dir, { recursive: true });
-              writeFileSync(pendingCursor.path, JSON.stringify({ sinceIso: pendingCursor.sinceIso }), "utf8");
+              writeFileSync(
+                pendingCursor.path,
+                JSON.stringify({
+                  ...(pendingCursor.sinceIso === null ? {} : { sinceIso: pendingCursor.sinceIso }),
+                  sourceHealth: pendingCursor.sourceHealth,
+                }),
+                "utf8",
+              );
             } catch (err) {
               log("warn", `写采集游标失败（下轮可能重复摘要）：${err instanceof Error ? err.message : String(err)}`);
             }
