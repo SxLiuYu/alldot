@@ -1,0 +1,301 @@
+/**
+ * src/bridge/messages-routes.test.ts —— 大脑统一消息入口 `POST /dot/bridge/v1/messages` 的验收。
+ *
+ * 走桥路由 handler 的 HTTP seam（进程内起 127.0.0.1:0，不连外网），
+ * 临时账本 + 临时配置文件/触发器/记忆/个性化/状态文件，注入假 reply。
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  createTask,
+  listTasks,
+  migrate,
+  openLedger,
+  type LedgerDb,
+} from "../ledger/index.ts";
+import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
+import type { ReplyFn, ReplyInput } from "../reply/index.ts";
+
+const TOKEN = "messages-route-test-token-0123456789";
+
+interface Harness {
+  db: LedgerDb;
+  dir: string;
+  url: string;
+  replyCalls: ReplyInput[];
+  configPath: string;
+  triggersPath: string;
+  memoryPath: string;
+  cleanup: () => Promise<void>;
+}
+
+type Reply = ReplyFn;
+
+function okReply(text: string): Reply {
+  return async () => ({
+    ok: true,
+    reply: text,
+    model: "test-model",
+    usage: { input_tokens: 10, output_tokens: 5 },
+    spend_id: "spend_test",
+    event_seq: 1,
+    elapsed_ms: 1,
+    truncated: false,
+  });
+}
+
+function failedReply(fields: { failedSources?: string[]; attemptedSources?: string[] } = {}): Reply {
+  return async () => ({
+    ok: false,
+    error: "model_failed",
+    message: "回答不了：模型池回了 HTTP 502。",
+    status: 502,
+    elapsed_ms: 1,
+    ...(fields.failedSources === undefined ? {} : { failed_sources: fields.failedSources }),
+    ...(fields.attemptedSources === undefined ? {} : { attempted_sources: fields.attemptedSources }),
+  });
+}
+
+async function startHarness(reply: Reply = okReply("好的。")): Promise<Harness> {
+  const dir = mkdtempSync(join(tmpdir(), "dot-messages-routes-"));
+  const db = openLedger(join(dir, "dot.db"));
+  migrate(db);
+
+  const configPath = join(dir, "config.json");
+  const triggersPath = join(dir, "triggers.json");
+  const sentinelPath = join(dir, "sentinel.json");
+  const memoryPath = join(dir, "memory.jsonl");
+  const profilePath = join(dir, "profile.json");
+  const keepPath = join(dir, "keep.json");
+  const messagesStatePath = join(dir, "state", "messages.json");
+
+  writeFileSync(configPath, JSON.stringify({ approvals: { auto_approve_max_tier: 0 } }), "utf8");
+  writeFileSync(
+    triggersPath,
+    JSON.stringify(
+      [
+        {
+          id: "trg_test_1",
+          name: "每日体检",
+          type: "schedule",
+          enabled: true,
+          condition: { everyMinutes: 60 },
+          taskTemplate: "检查一遍系统",
+          cooldownSec: 3600,
+        },
+      ],
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const replyCalls: ReplyInput[] = [];
+  const trackedReply: ReplyFn = async (input) => {
+    replyCalls.push(input);
+    return reply(input);
+  };
+
+  const deps: BridgeRouteDeps & { messagesStatePath: string } = {
+    db,
+    token: TOKEN,
+    keepPath,
+    minFreeMb: 0,
+    configPath,
+    triggersPath,
+    sentinelPath,
+    memoryPath,
+    profilePath,
+    messagesStatePath,
+    reply: trackedReply,
+  };
+  const handler = createBridgeRouteHandler(deps as BridgeRouteDeps);
+  const server: Server = createServer((req, res) => {
+    void handler(req, res).then((handled) => {
+      if (!handled && !res.headersSent) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "not_mine" }));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr !== null && typeof addr === "object");
+
+  return {
+    db,
+    dir,
+    url: `http://127.0.0.1:${addr.port}`,
+    replyCalls,
+    configPath,
+    triggersPath,
+    memoryPath,
+    cleanup: async () => {
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
+      try {
+        db.close();
+      } catch {
+        // 已关就算了。
+      }
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function sendMessage(
+  h: Harness,
+  body: Record<string, unknown>,
+): Promise<{ status: number; json: Record<string, any> }> {
+  const res = await fetch(`${h.url}${BRIDGE_ROUTE_BASE}/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${TOKEN}`,
+    },
+    body: JSON.stringify({
+      channel: "feishu",
+      session_id: "sess_1",
+      user_id: "user_1",
+      ...body,
+    }),
+  });
+  const text = await res.text();
+  return { status: res.status, json: text === "" ? {} : (JSON.parse(text) as Record<string, any>) };
+}
+
+test("统一消息入口：同一 message_id 两次调用只处理一次，返回同一结果", async () => {
+  const h = await startHarness(okReply("明天晴。"));
+  try {
+    const first = await sendMessage(h, { message_id: "om_same_1", text: "明天天气怎么样" });
+    assert.equal(first.status, 200);
+    assert.equal(first.json.ok, true);
+    assert.equal(first.json.kind, "answer");
+    assert.equal(first.json.text, "明天晴。");
+    assert.equal(h.replyCalls.length, 1);
+
+    const second = await sendMessage(h, { message_id: "om_same_1", text: "明天天气怎么样" });
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json, first.json, "重复投递返回同一结果");
+    assert.equal(h.replyCalls.length, 1, "同一 message_id 不重复调用直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：设置/状态命令不建任务，解析与文案迁入大脑", async () => {
+  const h = await startHarness();
+  try {
+    const triggers = await sendMessage(h, { message_id: "om_cmd_1", text: "触发器" });
+    assert.equal(triggers.status, 200);
+    assert.equal(triggers.json.kind, "command");
+    assert.match(triggers.json.text, /每日体检/);
+    assert.match(triggers.json.text, /每 1 小时/);
+
+    const paused = await sendMessage(h, { message_id: "om_cmd_2", text: "暂停触发器 每日体检" });
+    assert.equal(paused.json.kind, "command");
+    assert.match(paused.json.text, /每日体检 已暂停/);
+    const triggersFile = JSON.parse(readFileSync(h.triggersPath, "utf8")) as Array<{ enabled: boolean }>;
+    assert.equal(triggersFile[0]?.enabled, false);
+
+    const autoApprove = await sendMessage(h, { message_id: "om_cmd_3", text: "自动同意调到 2" });
+    assert.equal(autoApprove.json.kind, "command");
+    assert.match(autoApprove.json.text, /自动同意开到 2 档/);
+    const config = JSON.parse(readFileSync(h.configPath, "utf8")) as { approvals?: { auto_approve_max_tier?: number } };
+    assert.equal(config.approvals?.auto_approve_max_tier, 2);
+
+    const remember = await sendMessage(h, { message_id: "om_cmd_4", text: "记住我喜欢喝咖啡" });
+    assert.equal(remember.json.kind, "command");
+    assert.match(remember.json.text, /好，记住了：我喜欢喝咖啡。/);
+    assert.match(readFileSync(h.memoryPath, "utf8"), /我喜欢喝咖啡/);
+
+    const callMe = await sendMessage(h, { message_id: "om_cmd_5", text: "以后叫我小明" });
+    assert.equal(callMe.json.kind, "command");
+    assert.match(callMe.json.text, /以后叫你小明/);
+    assert.match(readFileSync(h.memoryPath, "utf8"), /用户希望被称为「小明」/);
+
+    const cost = await sendMessage(h, { message_id: "om_cmd_6", text: "成本" });
+    assert.equal(cost.json.kind, "command");
+    assert.match(cost.json.text, /最近 7 天共花/);
+
+    const dataClasses = await sendMessage(h, { message_id: "om_cmd_7", text: "数据开关" });
+    assert.equal(dataClasses.json.kind, "command");
+    assert.match(dataClasses.json.text, /敏感数据开关/);
+
+    assert.equal(h.replyCalls.length, 0, "设置命令不进直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "设置命令不建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：状态类秒回读账本，不建任务、不调直答", async () => {
+  const h = await startHarness();
+  try {
+    const task = createTask(h.db, {
+      intent: "把桌面截图按月份归档",
+      declared: {},
+      source: "dsbot",
+      state: "running",
+    });
+    const res = await sendMessage(h, { message_id: "om_status_1", text: "现在有哪些还没做完" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "answer");
+    assert.match(res.json.text, /正在办 1 件/);
+    assert.match(res.json.text, /把桌面截图按月份归档/);
+    assert.ok(!res.json.text.includes(task.id), "text 不能出现 32 位内部任务 id");
+    assert.ok(!/task_[0-9a-f]{32}/.test(res.json.text));
+    assert.equal(h.replyCalls.length, 0, "状态秒回不走直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 1, "状态秒回不建新任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：直答回【要办】才建任务，回执无内部 id、无重复标点", async () => {
+  const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
+  try {
+    const res = await sendMessage(h, { message_id: "om_task_1", text: "帮我把桌面截图按月份归档？" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "task");
+    assert.ok(typeof res.json.task_id === "string" && res.json.task_id.startsWith("task_"));
+    assert.ok(!res.json.text.includes(res.json.task_id), "回执不含 32 位内部任务 id");
+    assert.ok(!/task_[0-9a-f]{32}/.test(res.json.text));
+    assert.match(res.json.text, /好，我去办：/);
+    assert.ok(!/[？?。！!，,；;：:]{2,}/.test(res.json.text), `回执不能有重复标点：${res.json.text}`);
+    assert.equal(res.json.text.split("\n").length, 1, "只返回一条文本");
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0]?.intent, "帮我把桌面截图按月份归档？");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：直答失败只返回一条文本，不建任务", async () => {
+  const h = await startHarness(failedReply({ failedSources: ["邮箱"], attemptedSources: ["邮箱"] }));
+  try {
+    const res = await sendMessage(h, { message_id: "om_fail_1", text: "邮箱里有什么重要邮件" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "answer");
+    assert.match(res.json.text, /这次查询没成功，所以没有可靠结果；我没有另外建任务/);
+    assert.match(res.json.text, /没查成的是：邮箱/);
+    assert.ok(!res.json.text.includes("好，我去办"), "不能出现第二条回执");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "直答失败不建任务");
+    assert.equal(h.replyCalls.length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
