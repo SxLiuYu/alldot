@@ -1855,7 +1855,7 @@ test("失败推送：state_reason 和工人结论同时存在时只推 state_rea
     const hit = out.find((e) => e.key === `result:${bad}`);
     assert.ok(hit);
     assert.match(untagResult(hit.text, bad), /^没做成：打扫目录/);
-    assert.match(hit.text, /原因：没权限访问 D:\/locked/);
+    assert.match(hit.text, /原因：没权限访问 <路径>/);
     assert.equal(hit.text.includes("没打扫成"), false, `工人自辩不该顶掉真实原因：${hit.text}`);
   } finally {
     t.cleanup();
@@ -1971,7 +1971,7 @@ test("失败推送：state_reason 带任务原文时，原文在整条文案里�
   }
 });
 
-test("失败推送：state_reason 为空时「原因：」后面是工人结论", () => {
+test("失败推送：state_reason 为空时不拿工人结论当原因，只给结构化未知原因", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1983,14 +1983,18 @@ test("失败推送：state_reason 为空时「原因：」后面是工人结论"
     appendEvent(t.db, { task_id: blank, type: "worker_conclusion", payload: { text: "空白也走兜底" } });
 
     const out = pickPushEvents(t.path, FIXED_NOW);
-    assert.match(out.find((e) => e.key === `result:${empty}`)?.text ?? "", /原因：工人兜底结论$/);
-    assert.match(out.find((e) => e.key === `result:${blank}`)?.text ?? "", /原因：空白也走兜底$/);
+    for (const id of [empty, blank]) {
+      const hit = out.find((e) => e.key === `result:${id}`);
+      assert.ok(hit);
+      assert.match(hit.text, /原因：原因不明$/);
+      assert.equal(hit.text.includes("工人兜底结论") || hit.text.includes("空白也走兜底"), false, hit.text);
+    }
   } finally {
     t.cleanup();
   }
 });
 
-test("子任务失败推送：state_reason 优先、剥任务原文、空值退回工人结论", () => {
+test("子任务失败推送：state_reason 优先、剥任务原文、空值只给未知原因不拿工人结论兜底", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -2027,7 +2031,8 @@ test("子任务失败推送：state_reason 优先、剥任务原文、空值退�
 
     const hit3 = out.find((e) => e.text.includes("没做成：子任务丙"));
     assert.ok(hit3);
-    assert.match(hit3.text, /原因：子任务兜底结论$/);
+    assert.match(hit3.text, /原因：原因不明$/);
+    assert.equal(hit3.text.includes("子任务兜底结论"), false, `子任务工人结论不能当原因：${hit3.text}`);
 
     const hit4 = out.find((e) => e.text.includes("子任务做完了"));
     assert.ok(hit4);
@@ -2278,6 +2283,153 @@ test("结果推送：复核提示的理由截到约 120 字，不把整段理由
     assert.ok(hit);
     assert.ok(hit.text.includes("偏".repeat(120)), "前 120 字保留");
     assert.equal(hit.text.includes("偏".repeat(121)), false, "超过 120 字的部分不带上来");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 2026-12-18：失败原因结构化与脱敏 ───────────────────────────────────────
+
+test("失败推送：模型池 404 JSON、工作区路径、环境变量名、内部 id 不出现在失败消息里", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const stateReason =
+      '模型调用失败：模型池回了 404：{"error":{"code":"model_not_found","message":"模型已在网关中关闭"}}' +
+      "；工作区 C:\\Users\\1\\AppData\\Local\\Temp\\dot-case\\run" +
+      "；环境变量 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE；任务 task_e3e051ed66d7227bee47cd6e";
+    const bad = createTask(t.db, { intent: "同步日历", state: "failed", state_reason: stateReason });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: bad, type: "worker_conclusion", payload: { text: "收到。" } });
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.match(untagResult(hit.text, bad), /^没做成：同步日历/);
+    assert.match(hit.text, /原因：模型不可用：模型池回了 404/);
+    for (const leak of [
+      "{\"error\"",
+      "model_not_found",
+      "C:\\Users",
+      "AppData",
+      "dot-case",
+      "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
+      "task_e3e051ed66d7227bee47cd6e",
+      "原因：收到",
+    ]) {
+      assert.equal(hit.text.includes(leak), false, `失败消息泄露 ${leak}：${hit.text}`);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：429 归模型网关限流，工具被拒 / 步数用尽 / 被中断各有结构化原因", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const rate = createTask(t.db, {
+      intent: "拉行情",
+      state: "failed",
+      state_reason: '模型调用失败：模型池回了 429：{"error":{"code":"rate_limit_exceeded"}}',
+    });
+    setTimestamps(t.db, rate, isoAgo(600_000), isoAgo(300_000));
+    const denied = createTask(t.db, {
+      intent: "写报告",
+      state: "failed",
+      state_reason: "这一步做不了（denied）：工具被拒",
+    });
+    setTimestamps(t.db, denied, isoAgo(600_000), isoAgo(290_000));
+    const steps = createTask(t.db, { intent: "整理清单", state: "failed", state_reason: "到 40 步还没收工" });
+    setTimestamps(t.db, steps, isoAgo(600_000), isoAgo(280_000));
+    const stopped = createTask(t.db, {
+      intent: "巡检",
+      state: "failed",
+      state_reason: "工人（task_e3e051ed66d7227bee47cd6e）已被调度器取消",
+    });
+    setTimestamps(t.db, stopped, isoAgo(600_000), isoAgo(270_000));
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const textOf = (id: string): string => untagResult(out.find((e) => e.key === `result:${id}`)?.text, id);
+    assert.match(textOf(rate), /原因：模型网关限流：模型池回了 429/);
+    assert.equal(textOf(rate).includes("rate_limit_exceeded"), false, textOf(rate));
+    assert.match(textOf(denied), /原因：工具被拒：/);
+    assert.match(textOf(steps), /原因：步数用尽：到 40 步还没收工/);
+    assert.match(textOf(stopped), /原因：被中断：/);
+    assert.equal(textOf(stopped).includes("task_e3e051ed66d7227bee47cd6e"), false, textOf(stopped));
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：「原因：收到。」「原因：好，那就不动。」不再出现；短确认话不戴「没做成」帽子", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const ping = createTask(t.db, {
+      intent: "ping（直接回一句收到即可）",
+      state: "failed",
+      state_reason: "收到。",
+    });
+    setTimestamps(t.db, ping, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: ping, type: "worker_conclusion", payload: { text: "收到。" } });
+
+    const notMine = createTask(t.db, {
+      intent: "不是我的活。",
+      state: "failed",
+      state_reason: "好，那就不动。",
+    });
+    setTimestamps(t.db, notMine, isoAgo(600_000), isoAgo(290_000));
+    appendEvent(t.db, { task_id: notMine, type: "worker_conclusion", payload: { text: "好，那就不动。" } });
+
+    const noted = createTask(t.db, {
+      intent: "记住这个口径",
+      state: "failed",
+      state_reason: "好的，记下了",
+    });
+    setTimestamps(t.db, noted, isoAgo(600_000), isoAgo(280_000));
+    appendEvent(t.db, { task_id: noted, type: "worker_conclusion", payload: { text: "好的，记下了" } });
+
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(untagResult(out.find((e) => e.key === `result:${ping}`)?.text, ping), "收到。");
+    assert.equal(untagResult(out.find((e) => e.key === `result:${notMine}`)?.text, notMine), "好，那就不动。");
+    assert.equal(untagResult(out.find((e) => e.key === `result:${noted}`)?.text, noted), "好的，记下了");
+    for (const e of out) {
+      assert.equal(e.text.includes("没做成"), false, `正常确认话不该戴失败帽子：${e.text}`);
+      assert.equal(e.text.includes("原因：收到"), false, `不能把确认话当原因：${e.text}`);
+      assert.equal(e.text.includes("原因：好，那就不动"), false, `不能把确认话当原因：${e.text}`);
+    }
+
+    // state_reason 自己是确认话且没有正常结论时，原因也只写未知，不把确认话抄成原因。
+    const bare = createTask(t.db, { intent: "ping（直接回一句收到即可）", state: "failed", state_reason: "收到。" });
+    setTimestamps(t.db, bare, isoAgo(600_000), isoAgo(270_000));
+    const bareOut = pickPushEvents(t.path, FIXED_NOW);
+    const bareText = untagResult(bareOut.find((e) => e.key === `result:${bare}`)?.text, bare);
+    assert.match(bareText, /^没做成：ping/);
+    assert.match(bareText, /原因：原因不明$/);
+    assert.equal(bareText.includes("原因：收到"), false, bareText);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("失败推送：较长的正常确认话仍直接推正文，不套失败帽子（扩现有口径）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const conclusion = "好的，记下了，后续按这个口径处理：\n- 5.245 推送群先忽略\n- 舆情监测不主动提醒";
+    const bad = createTask(t.db, {
+      intent: "记一下提醒口径",
+      state: "failed",
+      state_reason: "一步都没做（no_steps）",
+    });
+    setTimestamps(t.db, bad, isoAgo(600_000), isoAgo(300_000));
+    appendEvent(t.db, { task_id: bad, type: "worker_conclusion", payload: { text: conclusion } });
+
+    const hit = pickPushEvents(t.path, FIXED_NOW).find((e) => e.key === `result:${bad}`);
+    assert.ok(hit);
+    assert.equal(untagResult(hit.text, bad), conclusion);
+    assert.equal(hit.text.includes("没做成"), false, hit.text);
+    assert.equal(hit.text.includes("原因："), false, hit.text);
   } finally {
     t.cleanup();
   }

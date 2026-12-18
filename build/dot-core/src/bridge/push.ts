@@ -20,6 +20,12 @@ import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
 import { findUnexecutedApproved } from "../dispatch/orphan-approvals.ts";
+import {
+  classifyFailureKind,
+  formatFailureReason,
+  looksLikeShortConfirmation,
+  redactFailureText,
+} from "./failure-reason.ts";
 
 /** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
 const BRIEF = 60;
@@ -127,39 +133,24 @@ function isSubstantialConclusion(text: string): boolean {
 }
 
 /**
- * 失败原因口径：state_reason 优先，工人结论兜底。
- * settle.ts 有两处会把任务原文放在最前面（no_steps 与「一步都没成功」，都是
- * clipText(intent, 80) + "："），而标题里已经有 brief(intent)。这里把开头那段原文
- * 连同紧跟的冒号和空白剥掉，免得同一条推送把任务原文说两遍。
- * 后面没有冒号就不是那两处写出来的形状，整句原样用，不硬剥。
- * 其余 state_reason 只做压空白和按 CONCLUSION 截断，不改字。
+ * 失败原因口径：只取结构化失败分类 + 一句事实（见 failure-reason.ts），
+ * 不再拿工人结论自由文本兜底。返回空串时调用方省掉「原因：」行。
  */
-function failureReason(intent: string, stateReason: string | null | undefined, conclusion: string): string {
-  if (stateReason !== null && stateReason !== undefined && stateReason.trim() !== "") {
-    const reason = stateReason.trim();
-    const trimmedIntent = intent.trim();
-    const prefixes: string[] = [];
-    if (trimmedIntent !== "") {
-      prefixes.push(trimmedIntent);
-      // settle 截到 80 字并加省略号；压过空白的形态也认（标题用的是压空白后的版本）。
-      if (trimmedIntent.length > 80) prefixes.push(`${trimmedIntent.slice(0, 80)}…`);
-      const flat = trimmedIntent.replace(/\s+/g, " ");
-      if (flat !== trimmedIntent) {
-        prefixes.push(flat);
-        if (flat.length > 80) prefixes.push(`${flat.slice(0, 80)}…`);
-      }
-    }
-    prefixes.sort((a, b) => b.length - a.length);
-    for (const prefix of prefixes) {
-      if (!reason.startsWith(prefix)) continue;
-      const rest = reason.slice(prefix.length);
-      const colon = /^\s*[:：]\s*/u.exec(rest);
-      if (colon !== null) return brief(rest.slice(colon[0].length), CONCLUSION);
-      break; // 没有冒号：不是「原文：原因」的形状，整句原样用
-    }
-    return brief(reason, CONCLUSION);
-  }
-  return conclusion;
+function failureReason(intent: string, stateReason: string | null | undefined): string {
+  const reason = formatFailureReason(stateReason, intent);
+  return reason === "" ? "" : brief(reason, CONCLUSION);
+}
+
+/** 这条 state_reason 是不是一个真实的失败事实（而不是空/无步骤/确认语）：
+ *  只有不是真实失败时，failed 的工人正常结论才直接当正文推、不戴「没做成」帽子。 */
+function hasRealFailureReason(stateReason: string | null | undefined): boolean {
+  const raw = (stateReason ?? "").trim();
+  if (raw === "") return false;
+  const kind = classifyFailureKind(raw);
+  if (kind === "no_steps") return false;
+  if (kind !== "unknown") return true;
+  const formatted = formatFailureReason(raw);
+  return formatted !== "" && formatted !== "原因不明";
 }
 
 /** 结论选段（2026-12-09 真机改，task_44f5b0f1）：一个任务可以有多条 worker_conclusion
@@ -468,7 +459,7 @@ function childResultEvents(t: TaskRow, parentId: string, conclusion: string): Pu
     return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
   }
   const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
-  const tail = failureReason(t.intent, t.state_reason, body);
+  const tail = failureReason(t.intent, t.state_reason);
   return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`);
 }
 
@@ -552,7 +543,9 @@ export function pickPushEvents(
         const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
         if (parentId === "") {
           const short = shortTaskId(t.id);
-          const reason = t.state_reason === null || t.state_reason.trim() === "" ? "没写原因" : brief(t.state_reason, CONCLUSION);
+          const reason = t.state_reason === null || t.state_reason.trim() === ""
+            ? "没写原因"
+            : brief(redactFailureText(t.state_reason), CONCLUSION);
           out.push({
             key: `paused:${t.id}:${t.updated_at}`,
             kind: "paused",
@@ -642,12 +635,13 @@ export function pickPushEvents(
       // 直接推正文，不套失败框架。空轮标记（【无新增】）和兜底短句没信息量，仍走
       // 「没做成」口径把真实 state_reason 带出来；像失败自辩的也走原因口径。
       if (!done && body !== "" && !isNoChangeConclusion(body) && !looksLikeFailureApology(body) &&
-          isSubstantialConclusion(body)) {
+          (isSubstantialConclusion(body) || looksLikeShortConfirmation(body)) &&
+          !hasRealFailureReason(t.state_reason)) {
         out.push(...resultEvents(t.id, body));
         continue;
       }
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
-      const tail = failureReason(t.intent, t.state_reason, body);
+      const tail = failureReason(t.intent, t.state_reason);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
       out.push(...resultEvents(t.id, withReview(text)));
     }
