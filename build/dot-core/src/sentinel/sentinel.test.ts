@@ -218,3 +218,23 @@ test("sentinel：手机两只手在默认策略里（漏了会被当未知服务
     f.cleanup();
   }
 });
+
+test("sentinel：localmcp 在默认策略里，agents/result/list/status 读，其余写，禁 exec", () => {
+  const f = fixture();
+  try {
+    assert.deepEqual(DEFAULT_SENTINEL_POLICY.localmcp, { read: true, write: true, exec: false });
+    for (const action of ["agents", "result", "list", "status"]) {
+      const v = f.sentinel.check("localmcp", action);
+      assert.equal(v.allowed, true, action);
+      assert.equal(v.category, "read", action);
+    }
+    for (const action of ["dispatch", "cancel", "other"]) {
+      const v = f.sentinel.check("localmcp", action);
+      assert.equal(v.allowed, true, action);
+      assert.equal(v.category, "write", action);
+    }
+    assert.equal(f.sentinel.check("localmcp", "exec").allowed, false);
+  } finally {
+    f.cleanup();
+  }
+});

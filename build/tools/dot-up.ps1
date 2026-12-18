@@ -8,6 +8,7 @@
 # 七个服务（顺序即启动顺序，互不依赖，但网关最慢，先起它）：
 #   18789  网关（allbot gateway，dot-core 插件、桥路由 /dot/bridge/v1 都在里面）
 #    8799  dot-bridge（独立入口，ds-bot / exe 走这条）
+#    8787  本机总线（LocalMCP，多引擎调度：大脑把编码任务派给本机 ZCode 用）
 #    8000  电脑手（Windows-MCP）
 #    8931  已登录浏览器（Playwright MCP，带登录态）
 #    8932  干净浏览器（Playwright MCP，--isolated）
@@ -97,6 +98,8 @@ $services = @(
        cmd = (Get-StartCmd 'gateway_cmd' $gatewayCmdDefault); waitSec = 330 },
     @{ port = 8799;  name = 'dot-bridge（ds-bot / exe 走这条）'; kind = 'tcp'; log = 'dot-bridge-8799.log'
        cmd = ('node "' + $bridgeEntry + '"'); waitSec = 60 },
+    @{ port = 8787;  name = '本机总线（LocalMCP，多引擎调度）'; kind = 'tcp'; log = 'localmcp.log'
+       cmd = (Get-StartCmd 'localmcp_cmd' 'cd /d "D:/work/local-mcp" && node bin\cli.js start --resume --daemon'); waitSec = 60 },
     @{ port = 8000;  name = '电脑手（Windows-MCP）'; kind = 'tcp'; log = 'windows-mcp.log'
        cmd = (Get-StartCmd 'windows_mcp_cmd' ''); waitSec = 60 },
     @{ port = 8931;  name = '已登录浏览器（logged_browser）'; kind = 'tcp'; log = 'pw-8931.log'

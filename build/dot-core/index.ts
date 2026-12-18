@@ -77,6 +77,7 @@ import {
   createWecomHand,
   createPhoneHand,
   createPhoneTaskHand,
+  createLocalMcpHand,
   createTodoRulesHand,
   TODO_RULES_TOOL_NAME,
   TODO_RULES_TOOL_DESCRIPTION,
@@ -122,6 +123,9 @@ import {
   PHONE_TASK_TOOL_DESCRIPTION,
   PHONE_TASK_TOOL_NAME,
   PHONE_TASK_TOOL_PARAMETERS,
+  LOCALMCP_TOOL_DESCRIPTION,
+  LOCALMCP_TOOL_NAME,
+  LOCALMCP_TOOL_PARAMETERS,
   FEISHU_TOOL_DESCRIPTION,
   FEISHU_TOOL_NAME,
   FEISHU_TOOL_PARAMETERS,
@@ -625,6 +629,18 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       };
     });
   }
+
+  // 本机 LocalMCP（2026-12-18）：把编码任务派给本机 ZCode 等本地 AI 引擎并取回结果。
+  // 不依赖配置开关，始终挂上；服务没起或读不到密钥时 prepare 如实失败，不假装派出去。
+  addHand(LOCALMCP_TOOL_NAME, () => {
+    const hand = createLocalMcpHand(handDeps);
+    return {
+      name: LOCALMCP_TOOL_NAME,
+      description: LOCALMCP_TOOL_DESCRIPTION,
+      parameters: LOCALMCP_TOOL_PARAMETERS,
+      run: (req, overrides) => hand.run(req, overrides),
+    };
+  });
 
   // 飞书日历：凭据直接读 allbot.json（跟桥读网关 token 同一个文件，不另存一份）。
   // 没凭据就不挂这只手 —— 挂了也只会每次都回「没凭据」，白占工人工具表一格。

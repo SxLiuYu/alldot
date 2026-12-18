@@ -70,6 +70,13 @@ const SUBMIT_WORD_RE =
  */
 const PHONE_INTENT_RE = /手机|phone_task|\bphone\b|言出|\bmika\b/i;
 
+/**
+ * 本机 LocalMCP 手（localmcp）同样只挂在本机工人身上，无头工人的工具表里没有它。
+ * 2026-12-18：意图/声明里点到 localmcp 或本机 ZCode / 本机引擎时按 4 档判，
+ * 路由留给本机工人（它再用 localmcp 手经 LocalMCP 把活派给 ZCode）。
+ */
+const LOCALMCP_INTENT_RE = /localmcp|本机\s*zcode|本地\s*zcode|\bzcode\b|本机引擎|本地引擎/i;
+
 function declaredText(task: TaskRow): string {
   const raw = (task.declared_json ?? "").trim();
   if (raw === "" || raw === "null") return "";
@@ -92,6 +99,18 @@ export function taskTierOf(task: TaskRow, judge: (input: GateInput) => TierVerdi
       tier: 4,
       rule: "phone_hand_local_only",
       reason: "手机两只手（phone / phone_task）只挂在本机工人身上",
+      handling: "ask",
+      sideEffect: "unknown",
+      judgeNeeded: false,
+    };
+  }
+  // localmcp 手只在本机工人手里（见 LOCALMCP_INTENT_RE 注释）：同样一律按 4 档判，
+  // 让路由回落本机工人，再由本机工人用 localmcp 手把活派给本机 ZCode。
+  if (LOCALMCP_INTENT_RE.test(text)) {
+    return {
+      tier: 4,
+      rule: "localmcp_hand_local_only",
+      reason: "本机 LocalMCP 手（localmcp）只挂在本机工人身上",
       handling: "ask",
       sideEffect: "unknown",
       judgeNeeded: false,

@@ -57,6 +57,9 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   // Sentinel 会按「未知服务」直接拒——线上派单实测过。
   phone: { read: true, write: false, exec: false },
   phone_task: { read: true, write: true, exec: false },
+  // 2026-12-18：本机 LocalMCP（把编码任务派给本机 ZCode 等引擎）。
+  // agents/result 只读；dispatch/cancel 在 Sentinel 这层算写（真正的审批在闸门里）。
+  localmcp: { read: true, write: true, exec: false },
   exec: { read: false, write: false, exec: true },
   terminal: { read: false, write: false, exec: true },
   // 2026-12-15：FreeHand 风格 bash 手。默认与 exec 同口径（只允许 exec 类），
@@ -88,6 +91,9 @@ const PHONE_READ_ACTIONS = new Set([
   "status", "screen", "apps", "notifications", "calls", "list", "wait",
 ]);
 
+/** 本机 LocalMCP 的只读动作（agents/result 不在通用读词表里，不单列会被误判成写）。 */
+const LOCALMCP_READ_ACTIONS = new Set(["agents", "result", "list", "status"]);
+
 const WRITE_ACTIONS = new Set([
   "write", "edit", "create", "mkdir", "copy", "move", "delete", "remove",
   "rename", "upload", "submit", "send", "post", "put", "patch", "fill",
@@ -101,6 +107,7 @@ function classifyAction(tool: string, action?: string): "read" | "write" | "exec
   // 先按 action 分类（action 比工具名更准确）
   if (a === "exec") return "exec";
   if (t === "phone" || t === "phone_task") return PHONE_READ_ACTIONS.has(a) ? "read" : "write";
+  if (t === "localmcp") return LOCALMCP_READ_ACTIONS.has(a) ? "read" : "write";
   if (READ_ACTIONS.has(a)) return "read";
   if (WRITE_ACTIONS.has(a)) return "write";
 

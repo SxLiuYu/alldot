@@ -138,7 +138,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余六只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["bash", "clean_browser", "desktop", "dot_recall", "email", "exec", "files", "logged_browser", "phone", "phone_task", "practice", "todo_rules", "wechat", "wecom"],
+      ["bash", "clean_browser", "desktop", "dot_recall", "email", "exec", "files", "localmcp", "logged_browser", "phone", "phone_task", "practice", "todo_rules", "wechat", "wecom"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);
@@ -147,13 +147,13 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     };
     assert.equal(optionalOf("practice"), false, "practice 要默认可见（以前就是 optional:false）");
     assert.equal(optionalOf("dot_recall"), false, "dot_recall 也要默认可见，否则模型看不到它");
-    for (const name of ["files", "exec", "bash", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "todo_rules", "phone", "phone_task"]) {
+    for (const name of ["files", "exec", "bash", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "todo_rules", "phone", "phone_task", "localmcp"]) {
       assert.equal(optionalOf(name), true, `${name} 只给本机工人用，保持 optional`);
     }
     const practiceTool = h.tools.find((t) => t.name === "practice");
     assert.ok(practiceTool, "练习手必须在");
     assert.ok((practiceTool?.parameters as { properties?: Record<string, unknown> }).properties?.["action"] !== undefined);
-    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "phone", "phone_task"]) {
+    for (const name of ["files", "exec", "desktop", "logged_browser", "clean_browser", "wechat", "wecom", "email", "phone", "phone_task", "localmcp"]) {
       const tool = h.tools.find((t) => t.name === name);
       assert.ok(tool, `${name} 要注册成工具`);
       assert.ok((tool?.parameters as { properties?: Record<string, unknown> }).properties?.["action"] !== undefined);

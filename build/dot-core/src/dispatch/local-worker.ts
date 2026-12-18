@@ -1015,6 +1015,11 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
           "     出卡后本轮就结束，不要重复调用；批准后系统会重排任务，届时直接重发同一次调用，不要换成 list 查一遍。",
         ]
       : []),
+    ...(has("localmcp")
+      ? [
+          "   · 让本机 ZCode（写代码/改项目/跑命令）干活 → localmcp：agents 看可用引擎和会话，dispatch 派活（必填 prompt，可带 cwd/title/session），result 查进度和结果，cancel 取消。",
+        ]
+      : []),
     ...(has("files")
       ? ["   · 在真实位置（桌面 / 文档 / 下载 / 图片 / 任务里点名的路径）建目录、写文件、读文件 → files，path 写名字就行"]
       : []),
@@ -1042,7 +1047,7 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
         ]
       : []),
     "7) 点击、输入、提交这类动作会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
-    `7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files${has("phone_task") ? "，说手机就调 phone（只读）或 phone_task（让手机做事）" : ""}。`,
+    `7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files${has("phone_task") ? "，说手机就调 phone（只读）或 phone_task（让手机做事）" : ""}${has("localmcp") ? "，要本机引擎（ZCode）写代码/改项目/跑命令就调 localmcp" : ""}。`,
     "     不要为了「先看一眼」去开浏览器或桌面——2026-11-25 真机上，建一条飞书日程之前先开了干净浏览器和桌面，" +
       "多走 3 步、耗了两分钟，什么也没查到。",
     "7.2) 某只手回了「没权限/干不了/被拒」，就照实说并把原话带回来，不要换一只不相干的手绕过去。",

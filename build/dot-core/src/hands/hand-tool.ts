@@ -22,6 +22,7 @@ export const WECHAT_TOOL_NAME = "wechat";
 export const WECOM_TOOL_NAME = "wecom";
 export const PHONE_TOOL_NAME = "phone";
 export const PHONE_TASK_TOOL_NAME = "phone_task";
+export const LOCALMCP_TOOL_NAME = "localmcp";
 export const DESKTOP_TOOL_NAME = "desktop";
 export const LOGGED_BROWSER_TOOL_NAME = "logged_browser";
 export const CLEAN_BROWSER_TOOL_NAME = "clean_browser";
@@ -123,6 +124,20 @@ export const PHONE_TASK_TOOL_DESCRIPTION = [
 export const PHONE_TASK_TOOL_PARAMETERS = parametersFor(
   ["list", "status", "wait", "run", "answer", "steer", "cancel"],
   "list/status/wait 只读；run 要 goal（可选 conversation）；answer/steer 要 task_id 和 text；cancel 要 task_id（写动作每次都要人点）",
+);
+
+export const LOCALMCP_TOOL_DESCRIPTION = [
+  "把编码任务派给本机 LocalMCP 上的本地 AI 引擎（如 ZCode）并取回结果：",
+  "agents 看本机有哪些可用引擎和最近会话（可带 engine、query、limit 1..30 默认 10）；",
+  "dispatch 派活（要 prompt，说清要做什么；可选 cwd、title、session——已有会话 id 续跑、wait_seconds 0..20、engine 默认 zcode）；",
+  "result 查任务进度和结果（要 task_id，可带 max_chars 200..32000 默认 4000）；",
+  "cancel 取消任务（要 task_id，可带 message）。",
+  "agents/result 只读，直接做；dispatch/cancel 是写操作，按现有审批规则处理（模型审批员同意就做，不可逆或说不清才出请示卡）。",
+].join("");
+
+export const LOCALMCP_TOOL_PARAMETERS = parametersFor(
+  ["agents", "result", "dispatch", "cancel"],
+  "agents/result 只读；dispatch 要 prompt（可选 cwd/title/session/wait_seconds/engine）；result/cancel 要 task_id；写动作按审批规则处理",
 );
 
 /** 三只手共用的参数表骨架；动作枚举各自不同。extra 追加各自的可选字段（如浏览器的 why）。 */
