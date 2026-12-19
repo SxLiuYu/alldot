@@ -2,7 +2,7 @@
  * src/hands/phone-task.test.ts —— 手机任务手的验收（言出 MCP 用假 transport）。
  *
  * 钉住：
- * 1. 动作别名、参数裁剪与限幅（goal 4000 / answer 2000 / steer 4000 / wait 1..45 / list 1..50）；
+ * 1. 动作别名、参数裁剪与限幅（goal 4000 / answer 2000 / steer 4000 / wait 1..8 / list 1..50）；
  * 2. 三个只读动作：1 档 allow、无审批、MCP 工具名与参数正确、摘要带状态、artifact 不含 token；
  * 3. 四个写动作：先出卡、批准前不碰 MCP；批准后执行；下一次再出卡（不吃自动同意与同类免卡）；
  * 4. 拒绝后不执行，再调仍然出卡；
@@ -165,8 +165,8 @@ test("参数裁剪：按手机侧上限截断与限幅，多余键不递", () =>
     goal: "打开设置",
     conversation: CONVERSATION,
   });
-  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 99 }), { task_id: "t1", timeout_s: 45 });
-  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1" }), { task_id: "t1", timeout_s: 45 });
+  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 99 }), { task_id: "t1", timeout_s: 8 });
+  assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1" }), { task_id: "t1", timeout_s: 8 });
   assert.deepEqual(filterPhoneTaskParams("wait", { task_id: "t1", timeout_s: 0 }), { task_id: "t1", timeout_s: 1 });
   assert.deepEqual(filterPhoneTaskParams("list", { limit: 999 }), { limit: 50 });
   assert.deepEqual(filterPhoneTaskParams("list", {}), { limit: 10 });
@@ -243,6 +243,164 @@ test("只读三动作端到端：落一步 succeeded、1 档、无审批、参�
     assert.ok(calls.every((c) => c.authorization === `Bearer ${TOKEN}`));
     assert.equal(listSteps(f.deps.db, taskId).filter((s) => s.status === "succeeded").length, 3);
     assert.equal(listApprovals(f.deps.db).length, 0, "只读动作不出卡");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("wait 短阈值：默认只等 8 秒；没变化时摘要说清还在执行、稍后再查（2026-12-19）", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "等手机任务变化" });
+    const { transport, calls } = makePhoneTransport(() =>
+      jsonResult({ task_id: "mcp-task-2", status: "running", progress: "正在打开设置", changed: false }),
+    );
+    const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+    const out = await hand.run({ taskId, action: "wait", params: { task_id: "mcp-task-2" } });
+    assert.equal(out.ok, true, out.text);
+    assert.deepEqual(calls[0]!.args, { task_id: "mcp-task-2", timeout_s: 8 });
+    assert.ok(out.text.includes("这段时间没变化"), out.text);
+    assert.ok(out.text.includes("还在手机执行"), out.text);
+    assert.ok(out.text.includes("稍后再用 phone_task status 查"), out.text);
+    assert.ok(out.text.includes("最多等 8 秒"), out.text);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("wait 没变化时按状态给下一步：已结束不再说还在执行，等回答提示用 answer", async () => {
+  const cases = [
+    {
+      payload: { task_id: "mcp-task-3", status: "done", answer: "设置已经打开", changed: false },
+      needles: ["任务已经结束", "设置已经打开"],
+    },
+    {
+      payload: { task_id: "mcp-task-4", status: "waiting_for_answer", question: "选哪个？", changed: false },
+      needles: ["它在等你回答", "phone_task answer"],
+    },
+  ] as const;
+  for (const c of cases) {
+    const f = makeFixture();
+    try {
+      const taskId = createTask(f.deps.db, { intent: "等手机任务变化" });
+      const { transport } = makePhoneTransport(() => jsonResult(c.payload));
+      const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+      const out = await hand.run({ taskId, action: "wait", params: { task_id: String(c.payload.task_id) } });
+      assert.equal(out.ok, true, out.text);
+      for (const needle of c.needles) assert.ok(out.text.includes(needle), `摘要缺「${needle}」：${out.text}`);
+      assert.equal(out.text.includes("还在手机执行"), false, out.text);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
+test("wait 请求超时：不取消手机任务，提示稍后用 status 查，步骤记 failed", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "等手机任务变化" });
+    const calls: Call[] = [];
+    const transport: McpTransport = {
+      async post(body: string, headers: Record<string, string>): Promise<McpHttpResponse> {
+        const message = JSON.parse(body) as Record<string, unknown>;
+        const method = String(message["method"] ?? "");
+        if (method === "initialize") return rpc(message["id"], { protocolVersion: "2025-06-18" });
+        if (method === "notifications/initialized") return { status: 202, headers: {}, body: "" };
+        const params = message["params"] as { name: string; arguments?: Record<string, unknown> };
+        calls.push({
+          name: params.name,
+          args: params.arguments ?? {},
+          authorization: headers["authorization"] ?? "",
+        });
+        const err = new Error("This operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+    };
+    const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+    const out = await hand.run({ taskId, action: "wait", params: { task_id: "mcp-task-2" } });
+    assert.equal(out.ok, false);
+    assert.equal(out.errorCode, "timeout");
+    assert.ok(out.text.includes("手机上的任务不会因此取消"), out.text);
+    assert.ok(out.text.includes("phone_task status"), out.text);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.name, "mika_wait_task");
+    assert.ok(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("run 写动作超时：只发一次不自动重发，提示手机可能已收到、先 list/status 确认", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "让手机打开设置" });
+    let calls = 0;
+    let fail = false;
+    const { transport } = makePhoneTransport((name) => {
+      if (name === "mika_run_task") calls += 1;
+      if (fail) {
+        const err = new Error("This operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      return jsonResult(PAYLOADS[name] ?? { ok: true });
+    });
+    const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+    const pending = await hand.run({ taskId, action: "run", params: { goal: "打开设置" } });
+    assert.equal(pending.code, "awaiting_approval");
+    assert.equal(decideApproval(f.deps.db, pending.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
+    fail = true;
+    const out = await hand.run({ taskId, action: "run", params: { goal: "打开设置" } });
+    assert.equal(out.ok, false);
+    assert.equal(out.errorCode, "timeout");
+    assert.equal(calls, 1, "超时后不自动重发");
+    assert.ok(out.text.includes("手机可能已经收到"), out.text);
+    assert.ok(out.text.includes("不要直接重发"), out.text);
+    assert.ok(out.text.includes("phone_task list"), out.text);
+    assert.equal(listSteps(f.deps.db, taskId).filter((s) => s.tool === "phone_task" && s.status === "failed").length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("run 手机侧明确报错（离线）：保留错误码、不重发，不提示可能已收到", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "让手机打开设置" });
+    const { transport, calls } = makePhoneTransport((name) =>
+      name === "mika_run_task" ? { __errorText: "device_offline: 手机不在线" } : jsonResult(PAYLOADS[name] ?? { ok: true }),
+    );
+    const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+    const pending = await hand.run({ taskId, action: "run", params: { goal: "打开设置" } });
+    assert.equal(pending.code, "awaiting_approval");
+    assert.equal(decideApproval(f.deps.db, pending.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
+    const out = await hand.run({ taskId, action: "run", params: { goal: "打开设置" } });
+    assert.equal(out.ok, false);
+    assert.equal(out.errorCode, "device_offline");
+    assert.equal(calls.filter((c) => c.name === "mika_run_task").length, 1);
+    assert.ok(out.text.includes("手机不在线"), out.text);
+    assert.equal(out.text.includes("不要直接重发"), false, out.text);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("手机 MCP 连不上（传输层抛错）：list 失败但把手不崩，步骤记 failed", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看手机任务" });
+    const transport: McpTransport = {
+      async post(): Promise<McpHttpResponse> {
+        throw new Error("fetch failed");
+      },
+    };
+    const hand = createPhoneTaskHand(f.deps, { tokenFile: f.tokenFile, transport });
+    const out = await hand.run({ taskId, action: "list" });
+    assert.equal(out.ok, false);
+    assert.equal(out.errorCode, "transport_error");
+    assert.ok(out.text.includes("fetch failed"), out.text);
+    assert.ok(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"));
   } finally {
     f.cleanup();
   }

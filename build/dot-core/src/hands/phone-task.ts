@@ -7,7 +7,7 @@
  * allbot-src/mobile/.../mcp/McpTaskTools.kt 与 RemoteTaskService.kt：
  *   run → mika_run_task（goal ≤4000，conversation 形如 mcp-<uuid>）
  *   status → mika_task_status（task_id）
- *   wait → mika_wait_task（task_id，timeout_s 1..50；这里限 1..45；只有 wait 用 60 秒客户端超时，relay 65 秒）
+ *   wait → mika_wait_task（task_id，timeout_s 1..50；这里限 1..8，避免同步等太久卡住语音/飞书请求）
  *   answer → mika_answer（task_id，text ≤2000）
  *   steer → mika_steer_task（task_id，text ≤4000）
  *   cancel → mika_cancel_task（task_id）
@@ -75,15 +75,19 @@ export const PHONE_TASK_ANSWER_MAX = 2_000;
 export const PHONE_TASK_STEER_MAX = 4_000;
 export const PHONE_TASK_LIST_DEFAULT = 10;
 export const PHONE_TASK_LIST_MAX = 50;
-/** 手机侧 wait 上限 50 秒；这里放到 45 秒，MCP 客户端 60 秒超时留足余量（2026-12-17 提速）。 */
-export const PHONE_TASK_WAIT_DEFAULT_S = 45;
-export const PHONE_TASK_WAIT_MAX_S = 45;
-/** 只有 phone_task wait 调用用这条超时（wait 最多 45 秒，60 秒比它长又短于 relay 的 65 秒）。 */
-export const PHONE_TASK_MCP_TIMEOUT_MS = 60_000;
+/**
+ * 手机侧 wait 上限 50 秒；这里只同步等 8 秒：2026-12-19 账本实测 wait 长尾最大 45.4s，
+ * 会把语音/飞书请求和派发 tick 卡住。改成短等：没变化就返回当前状态，让工人先回话、稍后再查；
+ * 手机上的任务本身不受影响（wait 只读，不会取消任务）。
+ */
+export const PHONE_TASK_WAIT_DEFAULT_S = 8;
+export const PHONE_TASK_WAIT_MAX_S = 8;
+/** 只有 phone_task wait 调用用这条超时：手机侧最多等 8 秒，客户端留 20 秒余量给公网中继；超时只放弃这次查询，不取消手机任务。 */
+export const PHONE_TASK_MCP_TIMEOUT_MS = 20_000;
 
 export const PHONE_TASK_ACTION_HELP =
   "手机任务只认这些动作：list（最近任务，可带 limit 1..50 默认 10）/ " +
-  "status（一个任务的状态，要 task_id）/ wait（等它变化，要 task_id，可带 timeout_s 1..45 默认 45）/ " +
+  "status（一个任务的状态，要 task_id）/ wait（等它变化，要 task_id，可带 timeout_s 1..8 默认 8，最多等 8 秒；没变化就先回话，稍后再查）/ " +
   "run（把事交给手机上的言出做，要 goal，可选 conversation）/ " +
   "answer（回答任务里的提问，要 task_id、text）/ steer（给运行中的任务补要求，要 task_id、text）/ " +
   "cancel（取消任务，要 task_id）。list/status/wait 直接做；run/answer/steer/cancel 每次都要人点同意。";
@@ -210,6 +214,11 @@ export class PhoneTaskHandError extends Error {
   }
 }
 
+/** 网络/网关层失败：手机端可能已经收到请求，结果未知（不能当作没发生）。 */
+function isUncertainOutcome(code: string): boolean {
+  return code === "timeout" || code === "transport_error" || code === "bad_response" || /^http_5\d\d$/.test(code);
+}
+
 /** 只读动作最多 1 档 allow；写动作抬到 4 档 ask。deny/human 保持原判，不偷偷放行。 */
 export function adjustPhoneTaskVerdict(verdict: TierVerdict, action: string | undefined): TierVerdict {
   if (action === undefined) return verdict;
@@ -328,11 +337,24 @@ export function formatPhoneTaskSummary(action: PhoneTaskAction, obj: Record<stri
     case "status":
     case "wait": {
       const taskId = firstString(obj["task_id"]) ?? "未知任务号";
+      const status = firstString(obj["status"]) ?? "unknown";
+      const terminal = status === "done" || status === "failed" || status === "cancelled";
       const changed = action === "wait" ? (obj["changed"] === true ? "（有变化）" : "（这段时间没变化）") : "";
       const conversation = textOf(obj["conversation"]);
+      const followUp =
+        action === "wait" && obj["changed"] !== true
+          ? terminal
+            ? ["任务已经结束，结果见上。"]
+            : status === "waiting_for_answer"
+              ? ["它在等你回答：用 phone_task answer 回它，回答后结果才会出来。"]
+              : status === "waiting_on_phone"
+                ? ["处理好后稍后再查。"]
+                : ["还在手机执行，结果还没出来；先回话，稍后再用 phone_task status 查（wait 一次最多等 8 秒，不要连着等）。"]
+          : [];
       return [
         `手机任务 ${taskId}${changed}`,
         ...renderTask(obj),
+        ...followUp,
         ...(conversation === undefined ? [] : [`继续这个对话用：${conversation}`]),
       ].join("\n");
     }
@@ -502,7 +524,26 @@ export function createPhoneTaskHand(deps: HandDeps, opts: PhoneTaskHandOptions =
       const typed = action as PhoneTaskAction;
       const client = typed === "wait" ? waitMcp : phoneMcp;
       const out = await client.call(PHONE_TASK_TOOL_MAP[typed], ctx.params);
-      if (!out.ok) throw new PhoneTaskHandError(out.code, phoneMcp.redact(out.detail));
+      if (!out.ok) {
+        const detail = phoneMcp.redact(out.detail);
+        // 超时/断网时不知道手机有没有收到：写动作不能自动重发（会重复下发），
+        // 先把「可能已经发出」说清楚，让模型先查 list/status 再决定。
+        if (isUncertainOutcome(out.code)) {
+          if (isPhoneTaskWrite(typed)) {
+            throw new PhoneTaskHandError(
+              out.code,
+              `${detail}；这次是写动作，手机可能已经收到并还在执行，不要直接重发：先用 phone_task list 或 status 确认有没有收到，没收到再重试。`,
+            );
+          }
+          if (typed === "wait") {
+            throw new PhoneTaskHandError(
+              out.code,
+              `${detail}；只是这次等结果超时，手机上的任务不会因此取消，稍后用 phone_task status 查。`,
+            );
+          }
+        }
+        throw new PhoneTaskHandError(out.code, detail);
+      }
       return render(typed, out.data);
     },
 

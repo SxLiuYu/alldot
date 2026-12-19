@@ -112,7 +112,7 @@ export const PHONE_TOOL_DESCRIPTION = [
 export const PHONE_TASK_TOOL_DESCRIPTION = [
   "把事交给手机上的言出（Mika）去做，并跟进它：",
   "list 列最近任务（可带 limit 1..50 默认 10）；status 看一个任务（要 task_id）；",
-  "wait 等任务变化（要 task_id，timeout_s 1..45 默认 45，最多等 45 秒）；",
+  "wait 等任务变化（要 task_id，timeout_s 1..8 默认 8，最多等 8 秒；没变化就先回话，稍后再查）；",
   "run 下发任务（要 goal，一句话说清做什么；可选 conversation 接着之前的对话）；",
   "answer 回答它在任务里的提问（要 task_id、text）；steer 给运行中的任务补要求（要 task_id、text）；",
   "cancel 取消任务（要 task_id）。",
