@@ -536,3 +536,64 @@ test("统一消息入口：入站附件 image_key/file_key 进入直答上下文
     await taskHarness.cleanup();
   }
 });
+
+test("统一消息入口（肢体数据闸门）：设备状态不被秒回成任务进度，只读查询不建任务，真动作仍建任务", async () => {
+  const h = await startHarness(okReply("本机一切正常。"));
+  try {
+    // 「本机电脑状态」含「状态」但说的是设备，不能走 statusText 任务进度秒回。
+    const computerStatus = await sendMessage(h, { message_id: "om_limb_1", text: "本机电脑状态" });
+    assert.equal(computerStatus.json.kind, "answer");
+    assert.equal(computerStatus.json.text, "本机一切正常。");
+    assert.equal(h.replyCalls.length, 1, "设备状态要交给直答和只读工具");
+
+    // 多肢体同问一句：也不被「状态」秒回、也不被动作词建任务。
+    const allLimbs = await sendMessage(h, {
+      message_id: "om_limb_2",
+      text: "查一下：本机电脑状态、家里电脑的蓝牙和局域网设备、手机状态、ESP32 小智连上没有。",
+    });
+    assert.equal(allLimbs.json.kind, "answer");
+    assert.equal(h.replyCalls.length, 2, "多肢体查询走直答");
+
+    // 「把…蓝牙列表发我」带「发」「发我」，但这是拿数据的只读查询，不建任务。
+    const btList = await sendMessage(h, { message_id: "om_limb_3", text: "把家里电脑蓝牙列表发我" });
+    assert.equal(btList.json.kind, "answer");
+    assert.equal(h.replyCalls.length, 3, "发我设备列表走直答");
+
+    // 「查一下手机最近通知发了什么」里的「发」不是发消息动作。
+    const notifications = await sendMessage(h, { message_id: "om_limb_4", text: "查一下手机最近通知发了什么" });
+    assert.equal(notifications.json.kind, "answer");
+    assert.equal(h.replyCalls.length, 4, "手机通知查询走直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "只读查询都不建任务");
+
+    // 原有写动作不能被放跑：发消息/发邮件仍走建任务。
+    const sendWechat = await sendMessage(h, { message_id: "om_limb_5", text: "给张三发微信说晚上好" });
+    assert.equal(sendWechat.json.kind, "task", "给张三发微信说晚上好仍建任务");
+    const sendMail = await sendMessage(h, { message_id: "om_limb_6", text: "帮我发邮件给老板" });
+    assert.equal(sendMail.json.kind, "task", "发邮件仍建任务");
+    // 设备写操作（没有查询口吻）也仍建任务：删电脑文件不是只读查询。
+    const deleteFile = await sendMessage(h, { message_id: "om_limb_7", text: "帮我删掉电脑上的文件" });
+    assert.equal(deleteFile.json.kind, "task", "设备写操作仍建任务");
+
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 3, "三条写动作各建一个任务");
+    assert.deepEqual(
+      tasks.map((t) => t.intent).sort(),
+      ["帮我删掉电脑上的文件", "帮我发邮件给老板", "给张三发微信说晚上好"].sort(),
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口（肢体数据闸门）：任务进度秒回不受影响", async () => {
+  const h = await startHarness(okReply("不该走直答"));
+  try {
+    const res = await sendMessage(h, { message_id: "om_limb_status", text: "现在任务进度怎么样" });
+    assert.equal(res.json.kind, "answer");
+    assert.match(res.json.text, /正在办|最近|没在办|还没有/);
+    assert.equal(h.replyCalls.length, 0, "任务进度仍秒回");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});

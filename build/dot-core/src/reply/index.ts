@@ -68,6 +68,8 @@ export const REPLY_MAX_INTENT_CHARS = 2000;
  * 上限本身仍挡「模型反复要工具」把超时预算吃穿（首调最多 55s，工具轮之后每次 complete 最多 REPLY_TIMEOUT_MS=75s）。
  */
 export const REPLY_MAX_TOOL_ROUNDS = 3;
+/** 单条工具回喂文本上限：电脑/蓝牙/局域网这类列表再长也不能把上下文撑爆（截断后仍保留失败点名判断）。 */
+export const REPLY_MAX_TOOL_RESULT_CHARS = 3000;
 
 export interface ReplyInput {
   intent: string;
@@ -235,18 +237,27 @@ export function buildReplySystemPrompt(
     : "6) 日程、聊天记录、邮件和 alldot 自己的执行任务都不是用户个人待办。当前没有接入可靠的个人待办来源；用户问待办时，不能根据日历为空、没查到消息或内部任务状态推断『本来没有』或『全部完成』。直接说『我目前没接你的个人待办来源，没法确认今天是没有、都完成了，还是还有剩余』；查到的日程可以另外说明，但不能把它当待办。";
   return [
     ...identityLines,
-    "别人问起身份：用一两句说清自己是谁就够了，不要报功能清单。",
-    "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；闲聊就一两句，别列功能清单，别人没要清单时不要主动罗列一串能帮他做什么；回复里不出现 alldot、任务号、工具名、步骤号、token 这类内部词。",
+    "别人问起身份：用一两句说清自己是谁就够了，不要报功能清单；被问是不是 alldot 大脑时直接承认是同一个大脑、同一本账，不说「我只是 Dot」「看不到 alldot 大脑」「不是我在管」「我只是聊天助手」这类推责的话。",
+    "口吻：先说结论，再补一句要紧的；像熟人发微信，自然、不客套、不写公文腔，也别用客服式问句结尾；闲聊就一两句，别列功能清单，别人没要清单时不要主动罗列一串能帮他做什么；回复里不出现任务号、工具名、步骤号、token 这类内部词，平时不主动讲内部架构。",
     "规矩：",
-    "1) 不要建任务：不派活、不写任务、只用给你的只读查询工具，绝不写任何东西，只回答。",
+    "1) 你自己不当场动手，也不自己建任务：不派活、不写任务、绝不写任何东西，只用给你的只读查询工具；需要动手的事按第 5 条交回同一个大脑去办。",
     "2) 不知道就说不知道，不要编。",
     "3) 用人话短答，一两句能说清就别长篇。",
     rule4,
-    "5) 这句话不是查询、是需要动手办的事（改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，回复以【要办】开头，后接一句话说明要办什么，等系统建任务去办。",
+    "5) 这句话不是查询、是需要动手办的事（操作电脑：开关蓝牙/装软件/改设置/重启服务；执行命令、改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，整条回复必须最开头就是【要办】，紧跟一句话说明要办什么；不要先解释「我这边看不到」「只能查数据」「得由系统另外建任务」。这都是同一个大脑、同一本账去办，不要说成第三方系统。",
     "5.1) 用户先表达情绪（累、焦虑、烦）再问数据：先用半句接住情绪，再查再答；纯情绪不查数据。",
     missingLine,
     rule6,
   ].join("\n");
+}
+
+/** 语音通道（ESP32 的 xiaozhi 与桌面 OpenSky 共用同一套说人话口吻）。 */
+export const VOICE_VIA = new Set(["xiaozhi", "opensky"]);
+export const VOICE_REPLY_HINT =
+  "现在是语音对话，用户听到的是朗读你的回复：按说人话口吻，先给结论，用口语短句；不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题；三四句能说清就三四句，尽量不超过一百五十个字。";
+
+export function withVoiceReplyHint(systemPrompt: string, via: string): string {
+  return VOICE_VIA.has(via) ? `${systemPrompt}\n${VOICE_REPLY_HINT}` : systemPrompt;
 }
 
 /** 全部工具挂上时的提示词（测试与没注入 toolRunner 时共用这份文字）。 */
@@ -257,7 +268,7 @@ export const REPLY_SYSTEM_PROMPT = buildReplySystemPrompt(REPLY_QUERY_TOOLS.map(
  * 只要带数据/办事线索就返回 false，仍然把工具交给模型判断，避免把查询误当闲聊。
  */
 export const REPLY_DATA_HINT_RE =
-  /(日程|日历|会议|安排|待办|todo|要做|没做|完成|邮件|邮箱|微信|企微|企业微信|飞书|消息|群|记录|查|看看|列|汇总|总结|报告|几点|什么时候|有没有|哪些|发我|帮我|提醒|通知|文件|工资|报销|审批)/i;
+  /(日程|日历|会议|安排|待办|todo|要做|没做|完成|邮件|邮箱|微信|企微|企业微信|飞书|消息|群|记录|查|看看|列|汇总|总结|报告|几点|什么时候|有没有|哪些|发我|帮我|提醒|通知|文件|工资|报销|审批|电脑|本机|蓝牙|局域网|网络|进程|磁盘|目录|设备|手机|小智|esp32|pc2|电量|状态|端口|服务|系统)/i;
 export const REPLY_SMALLTALK_RE =
   /(累(?!计|积)|焦虑|(?<!麻)烦|难受|开心|高兴|难过|郁闷|压力|崩溃|困(?!难|境)|无聊|辛苦|好忙|工作好多|心情|感觉|睡不着|不想上班|想哭|生气|委屈|孤独|迷茫|撑不住|你好|在吗|早上好|早安|晚安|谢谢|你是谁|你叫什么|聊聊|陪我|笑话)/;
 
@@ -649,6 +660,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       log("warn", `直答提示词构造失败（降级为默认提示词）：${err instanceof Error ? err.message : String(err)}`);
       systemPrompt = buildReplySystemPrompt(mountedNames, null);
     }
+    systemPrompt = withVoiceReplyHint(systemPrompt, input.via);
     // 注入与 context 共用同一个上文预算：注入优先，context 超长截断。
     const contextBudget = Math.max(0, REPLY_MAX_CONTEXT_CHARS - memory.length);
     const context =
@@ -791,7 +803,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           if (call.name !== "query_personal_todo" && !isToolFailureText(result)) {
             ordinaryResults.set(call.name, result);
           }
-          messages.push({ role: "tool", tool_call_id: call.id, content: result });
+          // 全局工具结果截断：单条回喂最多 3000 字，避免长列表/长正文把上下文和下一轮开销撑爆。
+          const toolContent =
+            result.length > REPLY_MAX_TOOL_RESULT_CHARS
+              ? `${result.slice(0, REPLY_MAX_TOOL_RESULT_CHARS)}…（工具结果过长，已截断）`
+              : result;
+          messages.push({ role: "tool", tool_call_id: call.id, content: toolContent });
         }
         const nextBudget = budgetFor(minCallMs);
         if (nextBudget === null) {

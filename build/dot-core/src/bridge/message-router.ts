@@ -24,6 +24,7 @@ import {
   STATUS_RE,
   isDataSourceStatusQuestion,
   isDirectThinkingRequest,
+  isReadOnlyDataQuestion,
   looksLikeStatement,
 } from "./message-intent.ts";
 import {
@@ -98,6 +99,10 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     status: 200,
     body: { ok: true, kind: "command", text: cleanOutgoingText(text) },
   });
+
+  /** 动作词要建任务的判断：整理思路（聊天）和设备只读查询（如「把电脑蓝牙列表发我」）不建任务。 */
+  const wantsActionTask = (text: string): boolean =>
+    ACTION_RE.test(text) && !isDirectThinkingRequest(text) && !isReadOnlyDataQuestion(text);
 
   async function createTaskFromText(
     text: string,
@@ -191,8 +196,9 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     }
 
     // 4) 动作类请求：旧入口按动手词直接建任务（「帮我发邮件给老板」这类不先浪费一次直答）。
-    //    「帮我整理一下思路」是聊天/梳理，仍走直答。
-    if (ACTION_RE.test(text) && !isDirectThinkingRequest(text)) {
+    //    「帮我整理一下思路」是聊天/梳理，仍走直答；设备只读查询（查电脑/蓝牙/局域网/手机/小智）
+    //    即使带「发我」「发」也走直答只读工具，不建任务。
+    if (wantsActionTask(text)) {
       return createTaskFromText(text, {
         channel,
         ...(input.userId === undefined ? {} : { userId: input.userId }),
@@ -221,7 +227,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       });
     } catch (err) {
       log(`直答异常：${String(err).slice(0, 160)}`);
-      if (ACTION_RE.test(text)) {
+      if (wantsActionTask(text)) {
         return createTaskFromText(text, {
           channel,
           ...(input.userId === undefined ? {} : { userId: input.userId }),
@@ -233,7 +239,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     }
     if (!outcome.ok) {
       log(`直答未成功 error=${outcome.error} status=${outcome.status}`);
-      if (ACTION_RE.test(text)) {
+      if (wantsActionTask(text)) {
         return createTaskFromText(text, {
           channel,
           ...(input.userId === undefined ? {} : { userId: input.userId }),
@@ -254,15 +260,20 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       });
     }
     const answerText = stripMarkdownForFeishu(replyText);
+    // 语音通道（ESP32 / OpenSky）不把表情符号读出来。
+    const voiceChannel = channel === "xiaozhi" || channel === "opensky";
+    const spokenText = voiceChannel
+      ? answerText.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\u{20E3}]/gu, "").replace(/\s+/g, " ").trim()
+      : answerText;
     // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
     if (deps.conversation !== undefined) {
       try {
-        deps.conversation.append(readKey, text, answerText);
+        deps.conversation.append(readKey, text, spokenText);
       } catch (err) {
         log(`写共享近期对话失败（不影响回复）：${String(err).slice(0, 120)}`);
       }
     }
-    return answer(answerText);
+    return answer(spokenText);
   }
 
   return { processMessage };

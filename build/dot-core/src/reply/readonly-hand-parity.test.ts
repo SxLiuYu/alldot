@@ -81,6 +81,8 @@ test("直答挂共享目录的只读手：企微查询拿到数据，写手/写�
     assert.ok(runner, "共享目录应建出直答只读 runner");
     const names = runner.tools.map((t) => (t as { function?: { name?: string } }).function?.name ?? "");
     assert.ok(names.includes("query_wecom"), `直答应挂 query_wecom：${names.join(",")}`);
+    assert.ok(names.includes("query_computer"), `直答应挂 query_computer：${names.join(",")}`);
+    assert.ok(names.includes("query_esp32"), `直答应挂 query_esp32：${names.join(",")}`);
     for (const writeHand of [
       "files",
       "exec",

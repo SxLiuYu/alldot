@@ -12,6 +12,12 @@ export const ACTION_RE =
 export const QUERY_RE = /(日程|日历|几号|星期|礼拜|天气|几点|有没有|什么|吗|呢|？|\?|(?:的|有|哪)安排|企微|微信|邮件|邮箱|群消息|待办)/;
 export const PERSONAL_TODO_RE = /(待办|todo)/i;
 export const DATA_SOURCE_RE = /(企业微信|企微|微信|邮件|邮箱|群消息)/;
+/** 设备/肢体词（电脑、手机、小智、蓝牙、局域网…）：问这些状态是查数据，不是查 alldot 任务进度。 */
+export const DEVICE_LIMB_RE =
+  /(电脑|本机|pc2|手机|小智|esp32|蓝牙|局域网|设备|服务|系统|进程|磁盘|目录|网卡|端口|电量|内存|网络)/i;
+/** 只读查询口吻（查/看/列/发我/状态/开着吗/连上没有…）：配合 DEVICE_LIMB_RE 把「把蓝牙列表发我」判成数据查询，不建任务。 */
+export const READ_ONLY_DATA_RE =
+  /(查一下|查一查|查查|查下|看看|看一下|看下|列一下|列出|有什么|有哪些|有啥|状态|连上没有|连上没|连没连|开着没|开着吗|关着没|在线|离线|在哪|几个|多少|发我|发给我|告诉我|剩多少|什么设备|什么进程|什么区别)/;
 export const SELF_TASK_RE = /(任务|alldot)/i;
 export const CORRECTION_RE =
   /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管|^\s*(?:不用|不用了|算了|先这样|别管了|知道了|好的|ok)\s*$)/i;
@@ -24,7 +30,16 @@ export const STATEMENT_FOLLOWUP_RE = /(之后|然后|顺便|你|帮我|给我)/;
 export const TASK_HANDOFF_PREFIX = "【要办】";
 
 export function isDataSourceStatusQuestion(text: string): boolean {
-  return DATA_SOURCE_RE.test(text) && !SELF_TASK_RE.test(text);
+  return (DATA_SOURCE_RE.test(text) || DEVICE_LIMB_RE.test(text)) && !SELF_TASK_RE.test(text);
+}
+
+/**
+ * 只读数据查询（设备/肢体语境）：命中时不按 ACTION_RE 建任务，交给直答和只读查询工具。
+ * 只有「设备词 + 查询口吻」同时出现才成立；「关掉电脑蓝牙」「帮我把手机通知清了」这类
+ * 写操作没有查询口吻，仍走建任务/审批。
+ */
+export function isReadOnlyDataQuestion(text: string): boolean {
+  return DEVICE_LIMB_RE.test(text) && READ_ONLY_DATA_RE.test(text);
 }
 
 export function looksLikeStatement(text: string): boolean {

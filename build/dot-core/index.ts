@@ -795,15 +795,17 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 只读查询工具按「谁的依赖齐谁挂」聚合（tools 拼接、run 按名字分发）：
   //   飞书日历 / 飞书群消息（allbot.json 的 channels.feishu）、企微（解密库可用）、
   //   邮箱（~/.allbot/dot/email.json 存在）、微信（config.wechat.enabled 且配了 mcp_url）、
-  //   个人待办（D12：邮箱/微信/企微/飞书四来源，无参数，三态口径）。
+  //   个人待办（D12：邮箱/微信/企微/飞书四来源，无参数，三态口径）、
+  //   电脑（本机 + PC2 只读探针；只读状态/蓝牙/局域网/进程/白名单目录）、
+  //   ESP32 小智语音肢体（只读状态文件）。
   // 哪个依赖不满足就不挂哪个，不许全有或全无；没挂的由提示词按实际缺失如实说查不了。
-  // 六家都只读：写动作（发消息/发邮件）照旧走工人任务 + 审批，不在这条通道里。
+  // 看数据的工具都只读：写动作（发消息/发邮件/开关蓝牙/执行命令）照旧走工人任务 + 审批，不在这条通道里。
   const poolReply = createPoolModelComplete(config, undefined, undefined, {
     maxTokens: 2000,
     timeoutMs: config.reply.deadline_ms,
   });
   // 直答只读手（工单 04）：从 hands/catalog.ts 的同一份手目录装配，与工人同源。
-  // 飞书日历/群消息、企微、邮箱、微信、手机、个人待办、账本查询都按各自的依赖自动挂或不挂；
+  // 飞书日历/群消息、企微、邮箱、微信、手机、个人待办、账本、电脑、ESP32 都按各自的依赖自动挂或不挂；
   // 写手（files/exec/desktop/浏览器/写动作）不进直答工具表，写操作仍走工人任务 + 审批。
   const wecomTodoPaths = resolveWecomPaths(handDeps);
   const wecomTodoDbPresent = (): boolean => {
@@ -819,6 +821,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     handDeps,
     todoRulesPath,
     feishuCreds,
+    dotDir: paths.dotDir,
   });
   // 个性化：直答与说人话都用同一个单例（/profile 改的就是它），每次请求/每次改写现取。
   const personaProvider = () => personaSegments(getPersonalizeStore().get());

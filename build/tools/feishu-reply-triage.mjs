@@ -34,6 +34,7 @@ import {
   TASK_HANDOFF_PREFIX,
   isDataSourceStatusQuestion,
   isDirectThinkingRequest,
+  isReadOnlyDataQuestion,
   looksLikeStatement,
 } from "../dot-core/src/bridge/message-intent.ts";
 export {
@@ -50,6 +51,7 @@ export {
   STATUS_RE,
   TASK_HANDOFF_PREFIX,
   isDataSourceStatusQuestion,
+  isReadOnlyDataQuestion,
   looksLikeStatement,
 };
 
@@ -110,7 +112,8 @@ export function classifyFeishuText(text, opts = {}) {
   if (STATUS_RE.test(t) && !PERSONAL_TODO_RE.test(t) && !isDataSourceStatusQuestion(t)) return "status";
   // 「帮我整理一下思路」是聊天/梳理，不是派活；文件、日程类的整理仍走任务。
   if (isDirectThinkingRequest(t)) return "direct";
-  if (ACTION_RE.test(t)) return "task";
+  // 设备只读查询（查电脑/蓝牙/局域网/手机/小智，即使带「发我」）走直答只读工具，不建任务。
+  if (ACTION_RE.test(t)) return isReadOnlyDataQuestion(t) ? "direct" : "task";
   if (QUERY_RE.test(t)) return "direct";
   if (opts.enableCorrectionShortCircuit !== false && looksLikeStatement(t)) return "statement";
   // 普通非命令消息默认走直答（AC1）：由同一个直答模型判断是聊、是答还是办事；

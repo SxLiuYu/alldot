@@ -226,11 +226,13 @@ test("超 max_chars → truncated=true 且不超上限；提示词含两句规�
   assert.equal(out.reply, REPLY_TRUNCATE_ONLY);
 
   const system = cap.calls[0]?.messages.find((m) => m.role === "system")?.content ?? "";
-  assert.ok(system.includes("不要建任务"));
+  assert.ok(system.includes("也不自己建任务"));
   assert.ok(system.includes("不知道就说不知道"));
-  assert.ok(system.includes("只用给你的只读查询工具，绝不写任何东西"));
-  assert.ok(REPLY_SYSTEM_PROMPT.includes("不要建任务"));
-  assert.ok(REPLY_SYSTEM_PROMPT.includes("只用给你的只读查询工具，绝不写任何东西"));
+  assert.ok(system.includes("只用给你的只读查询工具"));
+  assert.ok(system.includes("绝不写任何东西"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("也不自己建任务"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("只用给你的只读查询工具"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("绝不写任何东西"));
 
   const events = db.prepare("SELECT payload_json FROM events WHERE type = 'reply_answered'").all() as Array<{
     payload_json: string;
@@ -622,10 +624,12 @@ test("CODE-04：persona/memory provider 抛错或返回坏形状 → 直答仍�
 // 2026-12-11 第三轮返工：词表漏判的活（「下午把日程调整下」被判直答）靠模型语义兜底——
 // 提示词第 5 条要求模型识别出「要办的事」回【要办】开头；本通道只透传，feishu-ws 靠前缀打回建任务。
 test("【要办】协议：提示词含这条规矩；模型回【要办】开头文本原样透传", async () => {
-  assert.ok(REPLY_SYSTEM_PROMPT.includes("【要办】开头"), "提示词要写清【要办】开头");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("最开头就是【要办】"), "提示词要写清【要办】必须最开头");
   assert.ok(REPLY_SYSTEM_PROMPT.includes("要动手办的事"));
   assert.ok(REPLY_SYSTEM_PROMPT.includes("不要硬答也不要道歉"));
-  assert.ok(REPLY_SYSTEM_PROMPT.includes("等系统建任务去办"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("同一个大脑、同一本账去办"), "要说明是同一个大脑去办，不是第三方系统");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("最开头就是【要办】"), "要明确整条回复最开头就是【要办】");
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("等系统建任务去办"), "不能再把执行侧推给第三方系统");
 
   const db = makeDb();
   const cap = fakeComplete(async () => ({
@@ -1618,7 +1622,7 @@ const SAMPLE_PERSONA = personaSegments({
 test("D8：persona 段拼在规矩之前，身份句带名字，末尾有「规矩优先」", () => {
   const system = buildReplySystemPrompt([], SAMPLE_PERSONA);
   const lines = system.split("\n");
-  assert.equal(lines[0], "你是 小明（🦊），在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。");
+  assert.equal(lines[0], "你是 小明（🦊），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
   const ruleIndex = lines.indexOf("规矩：");
   const priorityIndex = lines.indexOf("下面这些规矩优先于上面的风格要求，冲突时按规矩来。");
   assert.ok(ruleIndex > 0, "要有「规矩：」");
@@ -1637,7 +1641,7 @@ test("D8：规矩 1–6 与没 persona 时逐字一致（风格不改规矩）",
   assert.equal(rulesOf(plain).length, 6, "六条规矩都在");
   assert.deepEqual(rulesOf(withPersona), rulesOf(plain), "加了 persona 也不改规矩字");
   assert.ok(withPersona.includes("没挂的工具（按实际缺失："));
-  assert.ok(withPersona.includes("【要办】开头"));
+  assert.ok(withPersona.includes("最开头就是【要办】"));
 });
 
 test("D8：persona 缺省（不传 / null）时输出与改造前逐字一致", () => {
@@ -1650,14 +1654,26 @@ test("D8：persona 缺省（不传 / null）时输出与改造前逐字一致", 
   );
   const plain = buildReplySystemPrompt(names);
   assert.ok(!plain.includes("下面这些规矩优先"));
-  assert.equal(plain.split("\n")[0], "你是 Dot，在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。");
+  assert.equal(plain.split("\n")[0], "你是 alldot，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
   assert.ok(plain.includes("口吻：先说结论"));
 });
 
 test("D8：默认 profile 的提示词只有一句「你是」", () => {
   const system = buildReplySystemPrompt([], personaSegments(DEFAULT_PROFILE));
   assert.equal(system.split("你是").length - 1, 1, "不能出现两句「你是」");
-  assert.ok(system.includes("你是 Dot（🤖），在飞书里陪用户聊天的助理"));
+  assert.ok(system.includes("你是 Dot（🤖），也就是 alldot；飞书、语音、手机只是入口"));
+});
+
+test("2026-12-19 身份/禁词回归：承认 alldot，禁推责话术，动手事最开头【要办】", () => {
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("在飞书里陪用户聊天"), "身份句不能再绑死飞书聊天助理");
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("回复里不出现 alldot"), "alldot 不能留在禁词里");
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("平时不主动讲内部架构"));
+  for (const banned of ["我只是 Dot", "看不到 alldot 大脑", "不是我在管", "我只是聊天助手"]) {
+    assert.ok(REPLY_SYSTEM_PROMPT.includes(banned), `提示词要点名禁止推责话术：${banned}`);
+  }
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("不要先解释「我这边看不到」"));
+  assert.ok(REPLY_SYSTEM_PROMPT.includes("得由系统另外建任务"));
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("等系统建任务去办"));
 });
 
 // ────────────────────────────────────────────────────────────────────────────

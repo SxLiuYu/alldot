@@ -103,7 +103,13 @@ test("对话回归附加：数据开关/触发器删除/成本天数解析", () 
 test("对话回归：身份句不别扭、不出现「用户的全能助理」、只有一句「你是」", () => {
   const seg = personaSegments({ ...DEFAULT_PROFILE, name: "小刘", avatar: "🦊" });
   const prompt = buildReplySystemPrompt(["query_schedule"], seg);
-  assert.ok(prompt.startsWith("你是 小刘（🦊），在飞书里陪用户聊天的助理"));
+  assert.ok(
+    prompt.startsWith(
+      "你是 小刘（🦊），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。",
+    ),
+    `身份句要承认 alldot 且不绑死飞书聊天助理：${prompt.split("\n")[0]}`,
+  );
+  assert.ok(!prompt.includes("在飞书里陪用户聊天"), "不能再只绑飞书聊天助理");
   assert.ok(!prompt.includes("用户的全能助理"));
   assert.equal(prompt.split("你是").length - 1, 1, "身份句只能有一句「你是」");
   assert.ok(prompt.includes("别用客服式问句结尾"));

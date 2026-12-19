@@ -26,6 +26,16 @@ import { createEmailQueryToolRunner, listEmailMessages } from "../reply/email-qu
 import { createWechatQueryToolRunner, fetchWechatRecentMessages } from "../reply/wechat-query.ts";
 import { createPhoneQueryToolRunner } from "../reply/phone-query.ts";
 import { createLedgerQueryToolRunner } from "../reply/ledger-query.ts";
+import {
+  COMPUTER_QUERY_TOOL_NAME,
+  COMPUTER_READONLY_ACTIONS,
+  createComputerQueryToolRunner,
+} from "../reply/computer-query.ts";
+import {
+  ESP32_QUERY_TOOL_NAME,
+  ESP32_READONLY_ACTIONS,
+  createEsp32QueryToolRunner,
+} from "../reply/esp32-query.ts";
 import type { FeishuCreds } from "./feishu.ts";
 import { FEISHU_READONLY_ACTIONS } from "./feishu.ts";
 import { EMAIL_READONLY_ACTIONS } from "./email.ts";
@@ -79,6 +89,8 @@ export interface ReplyHandMountEnv {
   todoRulesPath: string;
   /** 飞书凭据；null = 没配，飞书两路直答工具不挂。 */
   feishuCreds: FeishuCreds | null;
+  /** ~/.allbot/dot 目录（ESP32 语音肢体状态文件在 <dotDir>/state/xiaozhi.json）。 */
+  dotDir?: string;
 }
 
 /** 手目录条目。 */
@@ -266,6 +278,36 @@ export const HAND_CATALOG: readonly HandCatalogEntry[] = Object.freeze([
     ],
     createReplyRunners: (env) => [createLedgerQueryToolRunner({ db: env.db })],
   },
+  {
+    name: "computer",
+    readOnlyActions: COMPUTER_READONLY_ACTIONS,
+    replyTools: [
+      {
+        name: COMPUTER_QUERY_TOOL_NAME,
+        can: "本机电脑和家里 PC2 的状态、蓝牙设备、局域网邻居、进程和白名单目录（只读）",
+        label: "电脑",
+        actions: COMPUTER_READONLY_ACTIONS,
+        order: 9,
+      },
+    ],
+    createReplyRunners: () => [createComputerQueryToolRunner()],
+  },
+  {
+    name: "esp32",
+    readOnlyActions: ESP32_READONLY_ACTIONS,
+    replyTools: [
+      {
+        name: ESP32_QUERY_TOOL_NAME,
+        can: "ESP32 小智语音肢体的在线状态、最近连接/断开和最近一轮耗时（只读状态文件）",
+        label: "小智",
+        actions: ESP32_READONLY_ACTIONS,
+        order: 10,
+      },
+    ],
+    createReplyRunners: (env) => [
+      createEsp32QueryToolRunner(env.dotDir === undefined ? {} : { dotDir: env.dotDir }),
+    ],
+  },
   // ── 下面的手可以读，但都有写动作或不在直答能力清单里：replyTools 为空 ──
   {
     name: PRACTICE_TOOL_NAME,
@@ -395,10 +437,11 @@ export function replyToolAllowed(
 /** 提示词里的身份句注入（直答与工人共用；persona 的名字/头像合进各自角色句）。 */
 export function identityInjection(scope: HandScope, persona?: PersonaSegments | null): string[] {
   if (scope === "reply") {
+    // 2026-12-19：飞书/语音/手机共用这一句身份，承认是 alldot，别只绑飞书或自降成聊天助手。
     const line =
       persona === undefined || persona === null
-        ? "你是 Dot，在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。"
-        : `你是 ${persona.name}（${persona.avatar}），在飞书里陪用户聊天的助理，直接回答这一句，像熟人说话。`;
+        ? "你是 alldot，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。"
+        : `你是 ${persona.name}（${persona.avatar}），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。`;
     return persona === undefined || persona === null
       ? [line]
       : [...[line], ...persona.rest, "下面这些规矩优先于上面的风格要求，冲突时按规矩来。"];
