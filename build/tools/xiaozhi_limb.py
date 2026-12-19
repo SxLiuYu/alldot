@@ -17,8 +17,9 @@
   DOT_BRIDGE_TOKEN_FILE   桥 token 文件（默认 ~/.allbot/dot/bridge-token）
   DOT_FFMPEG              ffmpeg 可执行文件（默认 PATH 里的 ffmpeg）
   XIAOZHI_IDLE_GOODBYE_S  回复后静默多久发 goodbye 让设备回唤醒态（默认 0 = 不断开，保持长连接，下次唤醒立即进入聆听）
-  XIAOZHI_TTS_VOICE       音色（默认 zh-CN-XiaoxiaoNeural；可用 ALLDOT_TTS_VOICE 覆盖）
-  XIAOZHI_TTS_RATE        语速（默认 +35%；设空串为默认语速）
+  XIAOZHI_TTS_VOICE       音色（优先级：XIAOZHI_TTS_VOICE > ALLDOT_TTS_VOICE > config.json voice.voice > zh-CN-XiaoxiaoNeural）
+  XIAOZHI_TTS_RATE        语速（优先级：XIAOZHI_TTS_RATE > config.json voice.rate > +35%；显式设空串为 edge 默认语速）
+  DOT_CONFIG_FILE         dot 配置路径（默认 ~/.allbot/dot/config.json；读 voice.voice/voice.rate）
   DOT_SENSE_VOICE_DIR     本地 SenseVoice 模型目录（默认 ~/.allbot/dot/models/sense-voice）
   XIAOZHI_ASR_THREADS     SenseVoice 推理线程数（默认 4）
   XIAOZHI_TTS_MAX_CHUNK_CHARS  单段最长字数（默认 60，短回复整句一次合成，长回复按句拆段并发预取）
@@ -91,8 +92,68 @@ NOISE_DROP_FRAMES = 100
 SILENCE_RMS_DEFAULT = 150
 SIG_RATIO = 2.5
 IDLE_GOODBYE_S = float(os.environ.get("XIAOZHI_IDLE_GOODBYE_S", "0"))
-TTS_VOICE = os.environ.get("XIAOZHI_TTS_VOICE") or os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
-TTS_RATE = os.environ.get("XIAOZHI_TTS_RATE", "+35%")
+DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+DEFAULT_TTS_RATE = "+35%"
+_VOICE_RE = re.compile(r"^[0-9A-Za-z_.\-]+$")
+_RATE_RE = re.compile(r"^[+-]\d+%$")
+
+
+def resolve_dot_config_file(env=None) -> Path:
+    """config.json 路径：DOT_CONFIG_FILE 优先，默认 ~/.allbot/dot/config.json。"""
+    source = os.environ if env is None else env
+    raw = str(source.get("DOT_CONFIG_FILE") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    home = Path(str(source.get("HOME") or HOME))
+    return home / ".allbot" / "dot" / "config.json"
+
+
+def _read_voice_config(config_file: Path) -> tuple[str | None, str | None]:
+    """从 config.json 读 voice.voice / voice.rate；缺失/非法为 None，rate 空串保留 ""（edge 默认）。"""
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    section = data.get("voice")
+    if not isinstance(section, dict):
+        return None, None
+    voice: str | None = None
+    raw_voice = section.get("voice")
+    if isinstance(raw_voice, str):
+        cand = raw_voice.strip()
+        if cand and _VOICE_RE.match(cand):
+            voice = cand
+    rate: str | None = None
+    raw_rate = section.get("rate")
+    if isinstance(raw_rate, str):
+        cand_rate = raw_rate.strip()
+        if cand_rate == "":
+            rate = ""
+        elif _RATE_RE.match(cand_rate):
+            rate = cand_rate
+    return voice, rate
+
+
+def resolve_tts_voice_rate(env=None, config_file: Path | None = None) -> tuple[str, str]:
+    """音色/语速：环境变量显式设置 > config.json voice 段 > 默认（晓晓 / +35%）。"""
+    source = os.environ if env is None else env
+    path = config_file if config_file is not None else resolve_dot_config_file(source)
+    cfg_voice, cfg_rate = _read_voice_config(path)
+    env_voice = str(source.get("XIAOZHI_TTS_VOICE") or "").strip() or str(source.get("ALLDOT_TTS_VOICE") or "").strip()
+    voice = env_voice or cfg_voice or DEFAULT_TTS_VOICE
+    if "XIAOZHI_TTS_RATE" in source:
+        rate = str(source.get("XIAOZHI_TTS_RATE") or "").strip()
+    elif cfg_rate is not None:
+        rate = cfg_rate
+    else:
+        rate = DEFAULT_TTS_RATE
+    return voice, rate
+
+
+TTS_CONFIG_FILE = resolve_dot_config_file()
+TTS_VOICE, TTS_RATE = resolve_tts_voice_rate(os.environ, TTS_CONFIG_FILE)
 TTS_MAX_CHUNK_CHARS = int(os.environ.get("XIAOZHI_TTS_MAX_CHUNK_CHARS", "60"))
 TTS_PREFETCH_CHUNKS = max(1, int(os.environ.get("XIAOZHI_TTS_PREFETCH_CHUNKS", "3")))
 TTS_BACKEND_RAW = (os.environ.get("XIAOZHI_TTS_BACKEND") or "edge").strip().lower()
@@ -689,6 +750,94 @@ def _is_voice_exit(text: str) -> bool:
     return bool(t and _VOICE_EXIT_RE.match(t))
 
 
+def _ws_path(ws) -> str:
+    req = getattr(ws, "request", None)
+    path = getattr(req, "path", None) if req is not None else None
+    if isinstance(path, str) and path:
+        return path
+    path = getattr(ws, "path", "") or ""
+    return path if isinstance(path, str) else ""
+
+
+def _ws_headers(ws):
+    """兼容 websockets 新版 ws.request.headers 与旧版 ws.request_headers。"""
+    req = getattr(ws, "request", None)
+    headers = getattr(req, "headers", None) if req is not None else None
+    if headers is None:
+        headers = getattr(ws, "request_headers", None)
+    if headers is None:
+        headers = getattr(ws, "headers", None)
+    return headers
+
+
+def _header_value(headers, name: str) -> str:
+    if headers is None:
+        return ""
+    lower = name.lower()
+    get = getattr(headers, "get", None)
+    if callable(get):
+        val = None
+        for key in (name, lower):
+            try:
+                val = get(key)
+            except Exception:
+                val = None
+            if val is not None:
+                break
+        if isinstance(val, bytes):
+            val = val.decode("utf-8", "ignore")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        items = getattr(headers, "items", None)
+        if callable(items):
+            try:
+                for k, v in items():
+                    if str(k).lower() == lower and v:
+                        s = v.decode("utf-8", "ignore") if isinstance(v, bytes) else str(v)
+                        if s.strip():
+                            return s.strip()
+            except Exception:
+                pass
+    if isinstance(headers, (list, tuple)):
+        for item in headers:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            if str(item[0]).lower() != lower:
+                continue
+            v = item[1]
+            s = v.decode("utf-8", "ignore") if isinstance(v, bytes) else str(v)
+            if s.strip():
+                return s.strip()
+    return ""
+
+
+def sanitize_device_key(value: object) -> str:
+    key = re.sub(r"[^0-9A-Za-z_-]", "", str(value or ""))[:32]
+    return "" if key.lower() == "unknown" else key
+
+
+def extract_ws_device_key(ws) -> str:
+    """从 WS 握手请求头 Device-Id / Client-Id 取设备标识（固件握手时就有，早于 hello）。"""
+    headers = _ws_headers(ws)
+    for name in ("Device-Id", "Client-Id"):
+        key = sanitize_device_key(_header_value(headers, name))
+        if key:
+            return key
+    return ""
+
+
+def hello_device_key(data: dict) -> str:
+    """hello JSON 里的有效设备字段（无效/unknown/缺失返回 ""，不覆盖握手头结果）。"""
+    for key in ("client_id", "device_id", "device"):
+        cand = data.get(key)
+        if isinstance(cand, dict):
+            cand = cand.get("device_id") or cand.get("mac") or cand.get("client_id")
+        clean = sanitize_device_key(cand)
+        if clean:
+            return clean
+    return ""
+
+
 class LimbSession:
     def __init__(self, ws) -> None:
         self.ws = ws
@@ -971,7 +1120,7 @@ class LimbSession:
 
 async def handler(ws) -> None:
     token_expected = _read_token(XZ_TOKEN_FILE)
-    path = getattr(getattr(ws, "request", None), "path", "") or ""
+    path = _ws_path(ws)
     q = urllib.parse.urlparse(path).query
     token_got = urllib.parse.parse_qs(q).get("token", [""])[0]
     if token_expected and token_got != token_expected:
@@ -979,8 +1128,11 @@ async def handler(ws) -> None:
         await ws.close(code=1008, reason="bad token")
         return
     sess = LimbSession(ws)
-    log(f"connected session={sess.session_id}")
-    state_session_connected(sess.session_id)
+    header_device = extract_ws_device_key(ws)
+    if header_device:
+        sess.device_key = header_device
+    log(f"connected session={sess.session_id} device={sess.device_key}")
+    state_session_connected(sess.session_id, sess.device_key)
     try:
         async for msg in ws:
             if isinstance(msg, (bytes, bytearray)):
@@ -993,13 +1145,9 @@ async def handler(ws) -> None:
             mtype = str(data.get("type") or "")
             state = str(data.get("state") or "")
             if mtype == "hello":
-                for key in ("client_id", "device_id", "device"):
-                    cand = data.get(key)
-                    if isinstance(cand, dict):
-                        cand = cand.get("device_id") or cand.get("mac") or cand.get("client_id")
-                    if cand:
-                        sess.device_key = re.sub(r"[^0-9A-Za-z_-]", "", str(cand))[:32] or "unknown"
-                        break
+                cand_device = hello_device_key(data)
+                if cand_device:
+                    sess.device_key = cand_device
                 await sess.send_json({
                     "type": "hello",
                     "id": sess.session_id,
@@ -1064,6 +1212,7 @@ async def main() -> None:
         # 只有显式选 Kokoro 才预热（加载 3–9s、内存 +300MB）；edge/auto 保持懒加载不拖慢默认启动
         await asyncio.to_thread(_get_kokoro_tts)
     update_state()
+    log(f"tts config voice={TTS_VOICE} rate={TTS_RATE or 'default'} backend={TTS_BACKEND} config={TTS_CONFIG_FILE}")
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
     try:
         async with serve(handler, host, port, max_size=4 * 1024 * 1024, ping_interval=30, ping_timeout=90):
