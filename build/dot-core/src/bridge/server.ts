@@ -384,7 +384,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     (voice.enabled && voiceStatus(voice).key_present
       ? createVoiceUpstream(voice, process.env, opts.fetchImpl)
       : voice.enabled
-        ? createLocalVoiceUpstream(voice.voice)
+        ? createLocalVoiceUpstream(voice.voice, voice.rate)
         : null);
 
   function currentToken(): TokenState {

@@ -676,6 +676,10 @@
             "type": "string",
             "default": "alloy"
           },
+          "rate": {
+            "type": "string",
+            "default": ""
+          },
           "max_asr_seconds": {
             "type": "number",
             "default": 58

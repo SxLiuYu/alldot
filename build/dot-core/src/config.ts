@@ -33,6 +33,8 @@ export interface VoiceSettings {
   base_url: string;
   api_key_env: string;
   voice: string;
+  /** 本机 edge-tts 语速（如 "+10%"）；空串 = edge-tts 默认语速。上游 TTS 不读这个字段。 */
+  rate: string;
   max_asr_seconds: number;
   max_tts_chars: number;
 }
@@ -516,6 +518,7 @@ export function defaultConfig(): DotCoreConfig {
       base_url: "https://www.example.com",
       api_key_env: "ALLDOT_VOICE_API_KEY",
       voice: "alloy",
+      rate: "",
       max_asr_seconds: 58,
       max_tts_chars: 450,
     },
@@ -1202,6 +1205,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "base_url",
       "api_key_env",
       "voice",
+      "rate",
       "max_asr_seconds",
       "max_tts_chars",
     ]);
@@ -1213,6 +1217,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       out.voice.api_key_env = nonEmptyStringAt(`${path}.voice.api_key_env`, v["api_key_env"]);
     }
     if (v["voice"] !== undefined) out.voice.voice = nonEmptyStringAt(`${path}.voice.voice`, v["voice"]);
+    if (v["rate"] !== undefined) out.voice.rate = stringAt(`${path}.voice.rate`, v["rate"]);
     if (v["max_asr_seconds"] !== undefined) {
       out.voice.max_asr_seconds = numberAt(`${path}.voice.max_asr_seconds`, v["max_asr_seconds"], 1, 600);
     }

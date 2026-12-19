@@ -22,11 +22,15 @@ const HELPER = join(HERE, "..", "..", "..", "tools", "local-voice.py");
 const PYTHON = process.env.ALLDOT_VOICE_PYTHON || "python";
 const RUN_TIMEOUT_MS = 120_000;
 
-function runPython(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runPython(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(PYTHON, ["-I", HELPER, ...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      child = spawn(PYTHON, ["-I", HELPER, ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: { ...process.env, ...extraEnv },
+      });
     } catch (err) {
       resolve({ code: -1, stdout: "", stderr: (err as Error).message });
       return;
@@ -81,7 +85,7 @@ export function asrExtension(filename: string, contentType: string): string {
   return "webm";
 }
 
-export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural"): VoiceUpstream {
+export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural", defaultRate = ""): VoiceUpstream {
   return {
     async transcript(audio: Uint8Array, filename: string, contentType: string): Promise<string> {
       const dir = mkdtempSync(join(tmpdir(), "dot-asr-"));
@@ -102,15 +106,12 @@ export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural"):
       const outPath = join(dir, "voice.mp3");
       try {
         // 总是显式设音色：不依赖进程环境（可能残留 alloy 等旧值导致 edge-tts 报 NoAudioReceived）。
+        // 语速非空才传；空串留给 edge-tts 默认（进程环境里的 ALLDOT_TTS_RATE 仍可兜底）。
         const chosen = voice ?? defaultVoice;
-        const prev = process.env.ALLDOT_TTS_VOICE;
-        process.env.ALLDOT_TTS_VOICE = chosen;
-        let r;
-        try { r = await runPython(["tts", outPath, text]); }
-        finally {
-          if (prev === undefined) delete process.env.ALLDOT_TTS_VOICE;
-          else process.env.ALLDOT_TTS_VOICE = prev;
-        }
+        const extraEnv: Record<string, string> = { ALLDOT_TTS_VOICE: chosen };
+        const rate = defaultRate.trim();
+        if (rate !== "") extraEnv.ALLDOT_TTS_RATE = rate;
+        const r = await runPython(["tts", outPath, text], extraEnv);
         const j = lastJson<{ ok?: boolean; error?: string; engine?: string }>(r.stdout);
         if (j?.ok !== true) throw new Error(j?.error ?? `本地 TTS 失败（exit ${r.code}）：${r.stderr.slice(0, 160)}`);
         return { bytes: new Uint8Array(readFileSync(outPath)), engine: j.engine ?? "edge-tts" };

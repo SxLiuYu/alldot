@@ -21,8 +21,10 @@ export interface VoiceConfig {
   base_url: string;
   /** 上游 API key 的环境变量名（不存密钥本身）。 */
   api_key_env: string;
-  /** TTS 音色：百度基础音色 alloy=度小美/echo=度小宇/nova=度逍遥 等，由上游映射。 */
+  /** TTS 音色：上游是百度基础音色 alloy=度小美/echo=度小宇/nova=度逍遥 等；本机引擎是 edge-tts 音色名。 */
   voice: string;
+  /** 本机 edge-tts 语速（如 "+10%"）；空串 = 默认语速。 */
+  rate: string;
   /** 单次 ASR 最长秒数（百度 58 秒留余量）。 */
   max_asr_seconds: number;
   /** 单次 TTS 最长字符数（百度 450）。 */
@@ -34,6 +36,7 @@ export const DEFAULT_VOICE: VoiceConfig = {
   base_url: "https://www.example.com",
   api_key_env: "ALLDOT_VOICE_API_KEY",
   voice: "alloy",
+  rate: "",
   max_asr_seconds: 58,
   max_tts_chars: 450,
 };

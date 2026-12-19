@@ -109,6 +109,21 @@ test("keepalive.balance_probe 能被两份校验同时接受（keeper 与 dot-co
   );
 });
 
+test("voice.rate 可配：缺省空串，parseConfig 接受并 trim，写错键名/类型报错", () => {
+  assert.equal(defaultConfig().voice.rate, "");
+  const cfg = parseConfig({ voice: { rate: " +10% " } });
+  assert.equal(cfg.voice.rate, "+10%");
+  assert.equal(cfg.voice.voice, defaultConfig().voice.voice);
+  assert.throws(
+    () => parseConfig({ voice: { rate: 10 } }),
+    (err: unknown) => err instanceof ConfigError && /rate/.test((err as Error).message),
+  );
+  assert.throws(
+    () => parseConfig({ voice: { speed: "+10%" } }),
+    (err: unknown) => err instanceof ConfigError && /未知字段/.test((err as Error).message),
+  );
+});
+
 test("phone 只读手配置：默认值、解析白名单与非法值", () => {
   assert.deepEqual(defaultConfig().phone, {
     enabled: true,

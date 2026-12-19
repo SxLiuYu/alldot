@@ -548,6 +548,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           description: "上游 API key 的环境变量名（默认 ALLDOT_VOICE_API_KEY）",
         },
         voice: { type: "string", default: D.voice.voice, description: "TTS 音色" },
+        rate: {
+          type: "string",
+          default: D.voice.rate,
+          description: "本机 edge-tts 语速（如 +10%）；空串=edge-tts 默认语速。只对本机免费引擎生效，上游 TTS 不读它",
+        },
         max_asr_seconds: { type: "number", default: D.voice.max_asr_seconds },
         max_tts_chars: { type: "number", default: D.voice.max_tts_chars },
       },

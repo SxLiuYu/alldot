@@ -5,6 +5,12 @@
   python local-voice.py tts <输出mp3路径> <文本>
   python local-voice.py asr <音频文件路径>
 输出：stdout 最后一行 JSON {"ok":true,...}，失败 {"ok":false,"error":"..."}。
+
+TTS 可选环境变量：
+  ALLDOT_TTS_VOICE   音色（默认 zh-CN-XiaoxiaoNeural）
+  ALLDOT_TTS_RATE    语速（如 +10%；空=默认）
+  ALLDOT_TTS_PITCH   音高（如 +2Hz；空=默认）
+  ALLDOT_TTS_VOLUME  音量（如 +0%；空=默认）
 """
 
 import json
@@ -23,14 +29,41 @@ def out(obj):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
+_PROXY_KEYS = ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
+
+def clear_proxy_env(env=None):
+    """清掉本机残留的失效代理（1081/1080），避免 trust_env 的请求连错地方。"""
+    target = os.environ if env is None else env
+    for k in _PROXY_KEYS:
+        target.pop(k, None)
+
+
+def tts_options(env=None):
+    """从环境变量读 edge-tts 可选参数（rate/pitch/volume）；空串不传，保持默认。"""
+    source = os.environ if env is None else env
+    opts = {}
+    for env_name, key in (
+        ("ALLDOT_TTS_RATE", "rate"),
+        ("ALLDOT_TTS_PITCH", "pitch"),
+        ("ALLDOT_TTS_VOLUME", "volume"),
+    ):
+        val = str(source.get(env_name) or "").strip()
+        if val:
+            opts[key] = val
+    return opts
+
+
 def do_tts(out_path, text):
+    # edge-tts 直连更稳也更快；本机环境里残留的失效代理会让 trust_env 请求连错地方。
+    clear_proxy_env()
     import asyncio
     import edge_tts
 
     async def go():
-        # zh-CN 女声，免费；音色可由调用方通过环境变量 ALLDOT_TTS_VOICE 覆盖。
-        voice = os.environ.get("ALLDOT_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
-        await edge_tts.Communicate(text, voice).save(out_path)
+        # zh-CN 女声，免费；音色/语速可由调用方通过 ALLDOT_TTS_* 环境变量覆盖。
+        voice = os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
+        await edge_tts.Communicate(text, voice, **tts_options()).save(out_path)
 
     asyncio.run(go())
     size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
@@ -45,8 +78,7 @@ def do_asr(audio_path):
     # huggingface_hub 导入时会按环境里的 ALL_PROXY/HTTP_PROXY 建 httpx 客户端；
     # 本机残留的失效代理（1081/1080）会让纯本地 Whisper 直接 ImportError（2026-12-19 踩到）。
     # ASR 用本机缓存模型，不需要代理，进函数先清掉，不影响 TTS 走网络。
-    for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        os.environ.pop(k, None)
+    clear_proxy_env()
     from faster_whisper import WhisperModel
 
     model_name = os.environ.get("ALLDOT_ASR_MODEL", "small")

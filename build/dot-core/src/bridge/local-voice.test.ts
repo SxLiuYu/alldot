@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { asrExtension, createLocalVoiceUpstream } from "./local-voice.ts";
 
 test("createLocalVoiceUpstream：返回实现 VoiceUpstream 的对象", () => {
@@ -37,4 +38,25 @@ test("asrExtension：按 content-type 给扩展名，手机传 wav 不再被当�
 test("PATH 里能找到 python（本地引擎依赖它跑 edge-tts / whisper）", () => {
   const out = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["--version"], { encoding: "utf8" });
   assert.match(out, /Python 3\./);
+});
+
+test("local-voice.py：ALLDOT_TTS_RATE/PITCH 透传，清失效代理不动 NO_PROXY", () => {
+  const helper = fileURLToPath(new URL("../../../tools/local-voice.py", import.meta.url));
+  const script = [
+    "import importlib.util as u, json",
+    `spec = u.spec_from_file_location("local_voice", ${JSON.stringify(helper)})`,
+    "m = u.module_from_spec(spec); spec.loader.exec_module(m)",
+    'env = {"ALLDOT_TTS_RATE": "+15%", "ALLDOT_TTS_PITCH": "+2Hz", "ALLDOT_TTS_VOLUME": ""}',
+    'proxy_env = {"HTTP_PROXY": "http://127.0.0.1:1081", "ALL_PROXY": "socks5://127.0.0.1:1080", "NO_PROXY": "localhost"}',
+    "out = m.tts_options(env)",
+    "m.clear_proxy_env(proxy_env)",
+    'print(json.dumps({"opts": out, "proxy": proxy_env}, ensure_ascii=True))',
+  ].join("\n");
+  const out = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["-I", "-c", script], {
+    encoding: "utf8",
+  });
+  assert.deepEqual(JSON.parse(out.trim()), {
+    opts: { rate: "+15%", pitch: "+2Hz" },
+    proxy: { NO_PROXY: "localhost" },
+  });
 });
