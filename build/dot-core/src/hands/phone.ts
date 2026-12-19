@@ -55,11 +55,11 @@ export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.free
 });
 
 export const PHONE_ACTION_HELP =
-  "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/助手是否可用）/ " +
-  "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000）/ " +
+  "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/无障碍助手是否可用/远程唤醒解锁许可，辅助你判断能不能读屏幕）/ " +
+  "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000；息屏或锁屏时可能读不到应用和文字）/ " +
   "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
   "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
-  "calls（通话状态）。全部只读，直接做，不用审批。";
+  "calls（通话状态）。全部只读，直接做，不用审批；远程唤醒/解锁许可和锁屏凭据未开启不影响这些只读查询。";
 
 export function normalizePhoneAction(action: unknown): PhoneAction | null {
   const a = typeof action === "string" ? action.trim().toLowerCase() : "";
@@ -205,20 +205,31 @@ function fmtScalar(value: unknown): string {
 
 function renderStatus(obj: Record<string, unknown>): string {
   const device = asRecord(obj["device"]);
-  const parts = [`手机状态：${fmtScalar(obj["status"])}`];
-  parts.push(`助手${obj["enabled"] === true ? "已启用" : "未启用"}`);
-  parts.push(`凭据${obj["credential_configured"] === true ? "已配置" : "未配置"}`);
-  if (obj["attempt_blocked"] === true) parts.push("有尝试被拦截");
+  const rawStatus = textOf(obj["status"]);
+  const statusText =
+    rawStatus === "state"
+      ? "已读到（言出 MCP 正常返回）"
+      : rawStatus === "device_unavailable"
+        ? "读不到设备状态"
+        : (rawStatus ?? "未知");
+  const parts = [`手机状态：${statusText}`];
+  // enabled/credential_configured 是手机本地的「远程唤醒/解锁许可」和「锁屏凭据」，
+  // 只影响 mika_wake_device / mika_unlock_device，不影响只读查询；不能写成「助手未启用」。
+  parts.push(`远程唤醒/解锁许可${obj["enabled"] === true ? "已开启" : "未开启"}`);
+  parts.push(`锁屏凭据${obj["credential_configured"] === true ? "已配置" : "未配置"}`);
+  if (obj["attempt_blocked"] === true) parts.push("有解锁尝试被拦截");
   if (Object.keys(device).length > 0) {
-    parts.push(`屏幕${device["interactive"] === true ? "亮屏/可交互" : "不可交互"}`);
+    parts.push(`屏幕${device["interactive"] === true ? "亮屏/可交互" : "不可交互（息屏或锁屏）"}`);
     parts.push(device["keyguard_showing"] === true ? "锁屏界面显示" : "无锁屏界面");
     parts.push(device["device_locked"] === true ? "已锁定" : "未锁定");
-    parts.push(device["secure"] === true ? "安全锁屏" : "无安全锁屏");
-    parts.push(`助手${device["helper_available"] === true ? "可用" : "不可用"}`);
+    parts.push(device["secure"] === true ? "设置了安全锁屏" : "无安全锁屏");
+    parts.push(`无障碍助手${device["helper_available"] === true ? "可用" : "不可用"}`);
     parts.push(device["user_unlocked"] === true ? "已解锁" : "未解锁");
     parts.push(device["ready"] === true ? "可正常读取" : "暂不可读取");
   }
-  return `${parts.join("；")}。`;
+  const note =
+    "远程唤醒/解锁许可和锁屏凭据只影响远程唤醒/解锁，不影响上面这些只读查询怎么用；这两项只能在手机设置里改，电脑改不了。";
+  return `${parts.join("；")}。（${note}）`;
 }
 
 function renderScreen(obj: Record<string, unknown>): string {
@@ -232,6 +243,7 @@ function renderScreen(obj: Record<string, unknown>): string {
   if (obj["elements"] !== undefined) {
     notes.push(`界面元素：${Array.isArray(obj["elements"]) ? `${obj["elements"].length} 个` : fmtScalar(obj["elements"])}`);
   }
+  if (pkg === "未知包名") notes.push("手机可能息屏或锁屏，读不到当前应用和屏幕文字");
   return [`手机当前屏幕：${app}（${pkg}）`, text, `（${notes.join("；")}）`].join("\n");
 }
 
@@ -267,7 +279,7 @@ function renderCalls(obj: Record<string, unknown>): string {
   const detail = textOf(obj["detail"]);
   if (detail !== undefined) parts.push(`说明：${detail}`);
   parts.push(`通话功能${obj["enabled"] === true ? "已开启" : "未开启"}`);
-  parts.push(`助手${obj["helper_connected"] === true ? "已连接" : "未连接"}`);
+  parts.push(`无障碍助手${obj["helper_connected"] === true ? "已连接" : "未连接"}`);
   if (obj["ai_active"] === true) parts.push("AI 正在通话");
   parts.push(obj["auto_answer"] === true ? "自动接听已开" : "自动接听未开");
   if (obj["credentials_configured"] === false) parts.push("AI 通话凭据未配置");

@@ -141,6 +141,43 @@ test("query_phone：五个只读动作映射到言出 MCP，返回中文摘要�
   }
 });
 
+test("query_phone：真机 status 里 enabled/credential_configured 为 false 不误报成「助手未启用、没连上」", async () => {
+  const { transport } = makeTransport((name) =>
+    name === "mika_device_state"
+      ? {
+          status: "state",
+          enabled: false,
+          credential_configured: false,
+          attempt_blocked: false,
+          device: {
+            interactive: false,
+            keyguard_showing: true,
+            device_locked: true,
+            secure: true,
+            helper_available: true,
+            user_unlocked: true,
+            ready: false,
+          },
+        }
+      : { ok: true },
+  );
+  const runner = createPhoneQueryToolRunner({
+    enabled: true,
+    mcpUrl: "http://127.0.0.1:8765/mcp",
+    token: TOKEN,
+    transport,
+  });
+  assert.ok(runner);
+  const out = await runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.match(out, /手机状态：已读到（言出 MCP 正常返回）/);
+  assert.match(out, /远程唤醒\/解锁许可未开启/);
+  assert.match(out, /锁屏凭据未配置/);
+  assert.match(out, /无障碍助手可用/);
+  assert.match(out, /只影响远程唤醒\/解锁，不影响/);
+  assert.equal(out.includes("助手未启用"), false, out);
+  assert.equal(out.includes("助手未配置"), false, out);
+});
+
 test("query_phone：缺 token 直接说查不到，不碰 MCP；token 文件存在时读文件", async () => {
   const dir = mkdtempSync(join(tmpdir(), "phone-query-"));
   try {

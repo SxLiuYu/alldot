@@ -28,8 +28,9 @@ const PHONE_QUERY_TOOL_DEF = {
     name: PHONE_QUERY_TOOL_NAME,
     description:
       "查手机上的只读数据（通过言出 APK 的电脑连接 MCP，不操作手机）：" +
-      "status=设备状态（亮屏/锁屏/解锁/助手是否可用）、screen=当前屏幕文字（可带 ocr、elements、max_chars）、" +
+      "status=设备状态（亮屏/锁屏/解锁/无障碍助手是否可用/远程唤醒解锁许可）、screen=当前屏幕文字（可带 ocr、elements、max_chars）、" +
       "apps=已装应用（可带 query、limit）、notifications=最近通知（可带 limit、since_ms）、calls=通话状态。" +
+      "远程唤醒/解锁许可和锁屏凭据是手机本地设置，只影响远程唤醒/解锁，未开启不代表没连上，也不影响只读查询；" +
       "手机没连上、没配令牌或读取失败会如实说查不到。",
     parameters: {
       type: "object",
