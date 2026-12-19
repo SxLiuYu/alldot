@@ -14,6 +14,7 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { connect as netConnect } from "node:net";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -71,6 +72,7 @@ import {
 import { buildApprovalNotice, DEFAULT_DSBOT_BOT, DEFAULT_NOTIFY_ERROR_PATH, DEFAULT_NOTIFY_OUTBOX_PATH, DsBotNotifier, joinApprovalText, splitApprovalText, type ApprovalNotice, type Notifier } from "./notify.ts";
 import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, shortTaskId, startPushLoop, type PushSend } from "./push.ts";
 import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
+import { buildXiaozhiOtaResponse, readOrCreateXiaozhiToken, XIAOZHI_WS_PATH } from "./xiaozhi.ts";
 import { renderStatusPage } from "./page.ts";
 import { resolveDotPaths, type DotPathOptions, type DotPaths } from "./paths.ts";
 import {
@@ -1567,6 +1569,40 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     });
   });
 
+  // ESP32 语音肢体（xiaozhi 协议）的 WebSocket：透传给本机 Python sidecar（18801）。
+  // OTA 由下面的 /xz 路由直接回；只有 Opus 编解码/VAD/调语音接口在 Python 里做。
+  const xiaozhiLimbPort = Number(process.env.DOT_XIAOZHI_LIMB_PORT || 18801);
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      const url = parseRequestUrl(req);
+      const p = url.pathname;
+      const isXz = p === XIAOZHI_WS_PATH || p === `${XIAOZHI_WS_PATH}/` || p === `/dot${XIAOZHI_WS_PATH}` || p === `/dot${XIAOZHI_WS_PATH}/`;
+      if (!isXz || !isAddressAllowed(req.socket.remoteAddress ?? undefined, access)) {
+        socket.destroy();
+        return;
+      }
+      const upstream = netConnect(xiaozhiLimbPort, "127.0.0.1", () => {
+        const outPath = p.startsWith("/dot") ? `${p.slice(4) || "/"}${url.search}` : `${url.pathname}${url.search}`;
+        let raw = `${req.method ?? "GET"} ${outPath} HTTP/1.1\r\n`;
+        for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+          raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+        }
+        raw += "\r\n";
+        upstream.write(raw);
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      });
+      upstream.on("error", (err) => {
+        logger(`[dot-bridge] ESP32 语音肢体未就绪（127.0.0.1:${xiaozhiLimbPort}）：${errorMessage(err)}`);
+        socket.destroy();
+      });
+      socket.on("error", () => upstream.destroy());
+    } catch {
+      socket.destroy();
+    }
+  });
+
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!isAddressAllowed(req.socket.remoteAddress ?? undefined, access)) {
       sendJson(res, 403, {
@@ -1611,6 +1647,30 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         return;
       }
       await handleApprovalLink(res, id, url, tokenState);
+      return;
+    }
+
+    // ESP32（xiaozhi 固件）OTA：设备开机来取 WebSocket 地址，固件不带桥 token，免鉴权。
+    // 公网入口是 https://relay.sxliuyu.bond/dot/xz（Caddy 剥掉 /dot 后到这里是 /xz）。
+    if (path === "/xz" || path === "/xiaozhi/ota") {
+      if (method !== "GET" && method !== "POST") {
+        sendEmpty(res, 405, { Allow: "GET, POST" });
+        return;
+      }
+      if (method === "POST") req.resume(); // 设备会上报自身信息，读掉避免连接挂住
+      const host = typeof req.headers.host === "string" ? req.headers.host : "";
+      try {
+        const body = buildXiaozhiOtaResponse({
+          linkBase: dotCfg.notify.approval_link_base,
+          host,
+          token: readOrCreateXiaozhiToken(paths.dotDir),
+          now: now(),
+        });
+        sendJson(res, 200, body);
+      } catch (err) {
+        logger(`[dot-bridge] ESP32 OTA 生成失败：${errorMessage(err)}`);
+        sendJson(res, 500, { ok: false, error: "xiaozhi_ota_failed", message: "OTA 配置生成失败" });
+      }
       return;
     }
 
