@@ -9,7 +9,9 @@
 import {
   REPLY_MAX_INTENT_CHARS,
   REPLY_MAX_MAX_CHARS,
-  REPLY_TASK_HANDOFF_PREFIX,
+  VOICE_VIA,
+  cleanVoiceReply,
+  isTaskHandoffReply,
   replyErrorMessage,
 } from "../reply/index.ts";
 import { parseFeishuCommand, parseProfileCommand } from "./message-commands.ts";
@@ -25,8 +27,10 @@ import {
   detectDirectQuestion,
   isDataSourceStatusQuestion,
   isDirectThinkingRequest,
+  isPureNegatedAction,
   isReadOnlyDataQuestion,
   looksLikeStatement,
+  negatedActionNotice,
 } from "./message-intent.ts";
 import { DEFAULT_PROFILE } from "../personalize/index.ts";
 import {
@@ -106,6 +110,46 @@ export function createMessageRouter(deps: MessageRouterDeps): {
 
   const pad = (n: number): string => String(n).padStart(2, "0");
   const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
+  const CN_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"] as const;
+  const cnMinute = (m: number): string => {
+    if (m < 10) return `零${CN_DIGITS[m]}`;
+    if (m === 10) return "十";
+    if (m < 20) return `十${CN_DIGITS[m - 10]}`;
+    const tens = Math.floor(m / 10);
+    const ones = m % 10;
+    return `${CN_DIGITS[tens]}十${ones === 0 ? "" : CN_DIGITS[ones]}`;
+  };
+  /** 语音通道的口语时间：「现在是下午三点三十七」，不读日期和括号。 */
+  const spokenTime = (d: Date): string => {
+    const h = d.getHours();
+    const m = d.getMinutes();
+    let period: string;
+    let hour: number;
+    if (h === 0) {
+      period = "凌晨";
+      hour = 12;
+    } else if (h < 6) {
+      period = "凌晨";
+      hour = h;
+    } else if (h < 9) {
+      period = "早上";
+      hour = h;
+    } else if (h < 12) {
+      period = "上午";
+      hour = h;
+    } else if (h === 12) {
+      period = "中午";
+      hour = 12;
+    } else if (h < 18) {
+      period = "下午";
+      hour = h - 12;
+    } else {
+      period = "晚上";
+      hour = h - 12;
+    }
+    const hourText = hour === 10 ? "十" : hour === 11 ? "十一" : hour === 12 ? "十二" : CN_DIGITS[hour];
+    return `现在是${period}${hourText}点${m === 0 ? "" : cnMinute(m)}`;
+  };
   const personaName = (): string => {
     try {
       const p = deps.persona?.() ?? null;
@@ -115,10 +159,19 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       return DEFAULT_PROFILE.name;
     }
   };
+  const identityText = (): string => {
+    const name = personaName();
+    return name === "alldot"
+      ? "我是 alldot，飞书、语音、手机都是同一个大脑、同一本账。"
+      : `我是 alldot，平时也叫 ${name}，飞书、语音、手机都是同一个大脑、同一本账。`;
+  };
 
-  /** 动作词要建任务的判断：整理思路（聊天）和设备只读查询（如「把电脑蓝牙列表发我」）不建任务。 */
+  /** 动作词要建任务的判断：否定撤销句、整理思路（聊天）、设备只读查询都不建任务。 */
   const wantsActionTask = (text: string): boolean =>
-    ACTION_RE.test(text) && !isDirectThinkingRequest(text) && !isReadOnlyDataQuestion(text);
+    ACTION_RE.test(text) &&
+    !isPureNegatedAction(text) &&
+    !isDirectThinkingRequest(text) &&
+    !isReadOnlyDataQuestion(text);
 
   async function createTaskFromText(
     text: string,
@@ -203,7 +256,12 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       }
     }
 
-    // 3) 纠正语 / 纯告知短路（旧入口的防误建任务护栏）
+    // 3) 否定/撤销类（「不用提醒了」「别提醒我」「取消提醒」）：明确不建任务，别被动作词「提醒」抓走。
+    //    只认纯否定句：夹着别的动作（「别提醒我，取消明天的会议」）仍按原逻辑建任务。
+    if (isPureNegatedAction(text) && !QUERY_RE.test(text)) {
+      return answer(negatedActionNotice(text));
+    }
+    // 4) 纠正语 / 纯告知短路（旧入口的防误建任务护栏）
     if (CORRECTION_RE.test(text) && !ACTION_RE.test(text) && !QUERY_RE.test(text)) {
       return answer(CORRECTION_NOTICE_TEXT);
     }
@@ -211,7 +269,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       return answer(STATEMENT_NOTICE_TEXT);
     }
 
-    // 4) 动作类请求：旧入口按动手词直接建任务（「帮我发邮件给老板」这类不先浪费一次直答）。
+    // 5) 动作类请求：旧入口按动手词直接建任务（「帮我发邮件给老板」这类不先浪费一次直答）。
     //    「帮我整理一下思路」是聊天/梳理，仍走直答；设备只读查询（查电脑/蓝牙/局域网/手机/小智）
     //    即使带「发我」「发」也走直答只读工具，不建任务。
     if (wantsActionTask(text)) {
@@ -223,7 +281,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       });
     }
 
-    // 4.5) 确定性问句（时间/日期/星期/身份）：整句只问这一件事就短路直答，不调模型、不建任务。
+    // 6) 确定性问句（时间/日期/星期/身份）：整句只问这一件事就短路直答，不调模型、不建任务。
     //      复合句（夹带日程/手机状态/动作）由 detectDirectQuestion 返回 null，照常走下面的直答/工具。
     const directKind = detectDirectQuestion(text);
     if (directKind !== null) {
@@ -231,13 +289,15 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       const dateStr = `${current.getFullYear()}-${pad(current.getMonth() + 1)}-${pad(current.getDate())}`;
       const timeStr = `${pad(current.getHours())}:${pad(current.getMinutes())}`;
       const weekday = weekdayNames[current.getDay()] ?? "星期日";
-      if (directKind === "time") return answer(`现在是 ${dateStr} ${timeStr}（本地时间）。`);
+      if (directKind === "time") {
+        return answer(VOICE_VIA.has(channel) ? `${spokenTime(current)}。` : `现在是 ${dateStr} ${timeStr}（本地时间）。`);
+      }
       if (directKind === "date") return answer(`今天是 ${dateStr}，${weekday}。`);
       if (directKind === "weekday") return answer(`今天是${weekday}。`);
-      return answer(`我是 ${personaName()}，你的助理。`);
+      return answer(identityText());
     }
 
-    // 5) 直答（可调只读手）；失败只给一条失败说明，不建任务
+    // 7) 直答（可调只读手）；失败只给一条失败说明，不建任务
     if (deps.reply === undefined) {
       return answer(replyErrorMessage("reply_not_wired"));
     }
@@ -279,8 +339,8 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       return answer(buildFallbackNoticeText(outcome));
     }
     const replyText = outcome.reply.trim();
-    // 6) 直答模型识别出要动手办的事（【要办】）才建任务
-    if (replyText.startsWith(REPLY_TASK_HANDOFF_PREFIX)) {
+    // 8) 直答模型识别出要动手办的事（【要办】）才建任务；允许最前面带一小段说明。
+    if (isTaskHandoffReply(replyText)) {
       return createTaskFromText(text, {
         channel,
         ...(input.userId === undefined ? {} : { userId: input.userId }),
@@ -289,11 +349,9 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       });
     }
     const answerText = stripMarkdownForFeishu(replyText);
-    // 语音通道（ESP32 / OpenSky）不把表情符号读出来。
-    const voiceChannel = channel === "xiaozhi" || channel === "opensky";
-    const spokenText = voiceChannel
-      ? answerText.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\u{20E3}]/gu, "").replace(/\s+/g, " ").trim()
-      : answerText;
+    // 语音通道（ESP32 / OpenSky）：不读表情/括号报错原文，超长按句界截断。
+    const voiceChannel = VOICE_VIA.has(channel);
+    const spokenText = voiceChannel ? cleanVoiceReply(answerText) : answerText;
     // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
     if (deps.conversation !== undefined) {
       try {

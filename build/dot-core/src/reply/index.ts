@@ -254,7 +254,7 @@ export function buildReplySystemPrompt(
 /** 语音通道（ESP32 的 xiaozhi 与桌面 OpenSky 共用同一套说人话口吻）。 */
 export const VOICE_VIA = new Set(["xiaozhi", "opensky"]);
 export const VOICE_REPLY_HINT =
-  "现在是语音对话，用户听到的是朗读你的回复：按说人话口吻，先给结论，用口语短句；不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题；三四句能说清就三四句，尽量不超过一百五十个字。";
+  "现在是语音对话，用户听到的是朗读你的回复：用口语短句，最多两句、一百二十个字以内；先给结论，不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题或规则；工具没查成就直说“微信没查成”或“没查到”，不要念括号里的报错原文。";
 
 export function withVoiceReplyHint(systemPrompt: string, via: string): string {
   return VOICE_VIA.has(via) ? `${systemPrompt}\n${VOICE_REPLY_HINT}` : systemPrompt;
@@ -314,6 +314,87 @@ function buildMessages(intent: string, context: string | undefined, systemPrompt
 export const REPLY_TASK_HANDOFF_PREFIX = "【要办】";
 export const REPLY_TRUNCATE_NOTE = "（内容有点长，先说到这）";
 export const REPLY_TRUNCATE_ONLY = "内容有点长，先说到这；请让我分段回答。";
+
+const REPLY_HANDOFF_FALLBACK_WINDOW = 10;
+const REPLY_HANDOFF_REJECT_LEAD_RE =
+  /(不用|不要|不是|不需要|不能|没法|没有|别|拒绝|比如|例如|引用|提到|写着|说到|规则|协议|最开头|开头|[「」『』“”"'【】])/;
+const REPLY_HANDOFF_AFFIRM_LEAD_RE = /^(?:好的|好|好嘞|行|嗯|嗯嗯|明白|收到|可以|没问题|OK|ok)[，,、：:！!。.\s]*$/;
+
+/**
+ * 回复是不是【要办】打回：要求最开头；兜底允许 trim 后前 10 个字内出现
+ * （「好的，【要办】…」），但跨句、否定、引用/解释语境不算，避免误建任务。
+ */
+export function isTaskHandoffReply(reply: string): boolean {
+  const text = reply.trim();
+  if (text.startsWith(REPLY_TASK_HANDOFF_PREFIX)) return true;
+  const index = text.indexOf(REPLY_TASK_HANDOFF_PREFIX);
+  if (index <= 0 || index > REPLY_HANDOFF_FALLBACK_WINDOW) return false;
+  const before = text.slice(0, index);
+  if (REPLY_HANDOFF_REJECT_LEAD_RE.test(before)) return false;
+  // 跨句只在整句就是简短肯定（「好的！【要办】…」）时认；别的句子不认，避免引用误判。
+  if (/[。！？!?\n]/.test(before) && !REPLY_HANDOFF_AFFIRM_LEAD_RE.test(before)) return false;
+  return true;
+}
+
+// ── 语音出口清洗（xiaozhi / opensky）──
+
+export const VOICE_REPLY_MAX_CHARS = 180;
+export const VOICE_TRUNCATE_TAIL = "先说到这。";
+
+const VOICE_EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\u{20E3}]/gu;
+const VOICE_FAILURE_BRACKET_RE =
+  /[（(][^（）()\n]{0,80}?(?:失败|取不到|没查成|没查到|错误|异常|超时|查不了)[^（）()\n]{0,80}?[）)]/g;
+
+/** 语音超长：在句号/问号等句末截断，补一句口语收尾；没句末就退到逗号，避免切半句。 */
+export function truncateVoiceReply(text: string, maxChars: number = VOICE_REPLY_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const tail = VOICE_TRUNCATE_TAIL;
+  const budget = Math.max(1, maxChars - tail.length);
+  const head = text.slice(0, budget);
+  let cut = -1;
+  for (let i = head.length - 1; i >= 0; i -= 1) {
+    const ch = head[i];
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "!" || ch === "?") {
+      let end = i + 1;
+      while (end < head.length && /[”’」』）)】]/.test(head[end] ?? "")) end += 1;
+      cut = end;
+      break;
+    }
+  }
+  if (cut <= 0) {
+    for (let i = head.length - 1; i >= 0; i -= 1) {
+      if ("，、；,;".includes(head[i] ?? "")) {
+        cut = i;
+        break;
+      }
+    }
+  }
+  let base: string;
+  if (cut > 0) {
+    base = text.slice(0, cut).replace(/[\s，,、；;]+$/u, "");
+  } else {
+    base = head.replace(/[\s，,、；;]+$/u, "");
+    if (base.length > 0 && isLowSurrogate(base.charCodeAt(base.length - 1))) base = base.slice(0, -1);
+  }
+  if (base === "") return tail;
+  return `${base}${tail}`;
+}
+
+/**
+ * 语音出口清洗：去表情符号；把「（查询失败：…）」这类括号报错原文换成「没查到」或删掉
+ * （旁边已说没查到就不重复）；合并空白；超 180 字按句界截断。
+ * 非语音通道不走这个函数。
+ */
+export function cleanVoiceReply(raw: string): string {
+  let text = raw.replace(VOICE_EMOJI_RE, "");
+  text = text.replace(VOICE_FAILURE_BRACKET_RE, (match: string, offset: number, whole: string) => {
+    const before = whole.slice(Math.max(0, offset - 12), offset);
+    const after = whole.slice(offset + match.length, offset + match.length + 8);
+    return /没查[到成]|查不到|查不了/.test(before + after) ? "" : "没查到";
+  });
+  text = text.replace(/[（(]\s*[）)]/g, "").replace(/\s+/g, " ").trim();
+  return truncateVoiceReply(text, VOICE_REPLY_MAX_CHARS);
+}
 
 const REPLY_CLOSERS = new Set([")", "]", "}", "\"", "'", "」", "』", "”", "’", "】"]);
 const WEAK_REJECT_END = /[，、；：,;:（(「『“[\-—]$/;

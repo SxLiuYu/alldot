@@ -29,6 +29,43 @@ export const STATEMENT_IMPERATIVE_RE =
 export const STATEMENT_FOLLOWUP_RE = /(之后|然后|顺便|你|帮我|给我)/;
 export const TASK_HANDOFF_PREFIX = "【要办】";
 
+/**
+ * 否定/撤销提醒类句子（「不用提醒了」「别提醒我」「取消提醒」「不用管了」）：
+ * 命中时不当动作词建任务。中间不允许跨过并/逗号等连接词，
+ * 所以「取消明天的会议并提醒我」不算（既是取消又是新建，仍走任务）。
+ */
+export const NEGATED_ACTION_RE =
+  /(?:不用|不要|别再|先别|取消|停掉|别)(?:再)?([^\s，,。！!？?；;：:并]{0,6}?)(提醒|通知|管)/;
+
+export interface NegatedActionMatch {
+  verb: "提醒" | "通知" | "管";
+  /** 去掉整段否定短语后的剩余文本（用来判断是否还夹着别的动作词）。 */
+  rest: string;
+}
+
+export function detectNegatedAction(text: string): NegatedActionMatch | null {
+  const m = NEGATED_ACTION_RE.exec(text);
+  if (m === null) return null;
+  const middle = m[1] ?? "";
+  // 连接词之后是新动作（「取消会议然后提醒我」），不是否定提醒本身。
+  if (/(?:然后|顺便|同时|另外|还要|还有|再帮|再来)/.test(middle)) return null;
+  const matched = m[0];
+  const rest = `${text.slice(0, m.index)}${text.slice(m.index + matched.length)}`;
+  return { verb: m[2] as NegatedActionMatch["verb"], rest };
+}
+
+/** 纯否定句：除了被否定的提醒/通知/管之外没有别的动作词。 */
+export function isPureNegatedAction(text: string): boolean {
+  const hit = detectNegatedAction(text);
+  if (hit === null) return false;
+  return !ACTION_RE.test(hit.rest);
+}
+
+export function negatedActionNotice(text: string): string {
+  const hit = detectNegatedAction(text);
+  return hit === null ? CORRECTION_NOTICE_TEXT : `好，这次不${hit.verb}了。`;
+}
+
 export function isDataSourceStatusQuestion(text: string): boolean {
   return (DATA_SOURCE_RE.test(text) || DEVICE_LIMB_RE.test(text)) && !SELF_TASK_RE.test(text);
 }

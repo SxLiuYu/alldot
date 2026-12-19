@@ -618,7 +618,7 @@ test("统一消息入口：确定性时间/日期/星期问句短路直答，不
     ];
     for (let i = 0; i < cases.length; i += 1) {
       const [text, expected] = cases[i]!;
-      const res = await sendMessage(h, { message_id: `om_fast_time_${i}`, text, channel: "xiaozhi" });
+      const res = await sendMessage(h, { message_id: `om_fast_time_${i}`, text, channel: "feishu" });
       assert.equal(res.status, 200);
       assert.equal(res.json.ok, true);
       assert.equal(res.json.kind, "answer");
@@ -631,7 +631,38 @@ test("统一消息入口：确定性时间/日期/星期问句短路直答，不
   }
 });
 
-test("统一消息入口：身份问句短路直答并带 persona 称呼，不调模型", async () => {
+test("统一消息入口：语音通道时间秒回出口语（不读日期括号），覆盖凌晨/早上/中午/下午/晚上", async () => {
+  let current = new Date(2026, 11, 19, 15, 37, 0);
+  const h = await startHarness(okReply("不该走直答"), { now: () => current });
+  try {
+    const cases: Array<[Date, string, string]> = [
+      [new Date(2026, 11, 19, 15, 37, 0), "xiaozhi", "现在是下午三点三十七。"],
+      [new Date(2026, 11, 19, 0, 5, 0), "xiaozhi", "现在是凌晨十二点零五。"],
+      [new Date(2026, 11, 19, 6, 30, 0), "opensky", "现在是早上六点三十。"],
+      [new Date(2026, 11, 18, 9, 5, 0), "xiaozhi", "现在是上午九点零五。"],
+      [new Date(2026, 11, 18, 12, 0, 0), "xiaozhi", "现在是中午十二点。"],
+      [new Date(2026, 11, 18, 23, 7, 0), "opensky", "现在是晚上十一点零七。"],
+    ];
+    for (const [i, [when, channel, expected]] of cases.entries()) {
+      current = when;
+      const res = await sendMessage(h, { message_id: `om_voice_time_${i}`, text: "现在几点了", channel });
+      assert.equal(res.json.kind, "answer");
+      assert.equal(res.json.text, expected, `${channel} ${when.toString()} 应口语化`);
+      assert.ok(!res.json.text.includes("（"), "语音不出现括号");
+      assert.ok(!res.json.text.includes("-"), "语音不读日期");
+    }
+    // 同一时刻非语音仍保留原日期时间格式。
+    current = new Date(2026, 11, 19, 15, 37, 0);
+    const text = await sendMessage(h, { message_id: "om_voice_time_text", text: "现在几点", channel: "feishu" });
+    assert.equal(text.json.text, "现在是 2026-12-19 15:37（本地时间）。");
+    assert.equal(h.replyCalls.length, 0);
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：身份问句短路直答并带 persona 称呼（明确 alldot 同源），不调模型", async () => {
   const h = await startHarness(okReply("不该走直答"), { profile: { name: "小刘", avatar: "🦊" } });
   try {
     for (const [i, text] of ["你是谁", "你是什么", "你叫什么名字"].entries()) {
@@ -639,7 +670,12 @@ test("统一消息入口：身份问句短路直答并带 persona 称呼，不�
       assert.equal(res.status, 200);
       assert.equal(res.json.ok, true);
       assert.equal(res.json.kind, "answer");
-      assert.equal(res.json.text, "我是 小刘，你的助理。", `${text} 应直接答`);
+      assert.equal(
+        res.json.text,
+        "我是 alldot，平时也叫 小刘，飞书、语音、手机都是同一个大脑、同一本账。",
+        `${text} 应直接答`,
+      );
+      assert.ok(res.json.text.includes("alldot"), "身份秒回要明确 alldot 同源");
     }
     assert.equal(h.replyCalls.length, 0, "身份问句不走模型");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "身份问句不建任务");
@@ -650,10 +686,50 @@ test("统一消息入口：身份问句短路直答并带 persona 称呼，不�
   const defaultPersona = await startHarness(okReply("不该走直答"));
   try {
     const res = await sendMessage(defaultPersona, { message_id: "om_fast_who_default", text: "你是谁" });
-    assert.equal(res.json.text, "我是 Dot，你的助理。");
+    assert.equal(res.json.text, "我是 alldot，平时也叫 Dot，飞书、语音、手机都是同一个大脑、同一本账。");
     assert.equal(defaultPersona.replyCalls.length, 0);
   } finally {
     await defaultPersona.cleanup();
+  }
+});
+
+test("统一消息入口：否定/撤销提醒不建任务，正常提醒与既取消又新建仍建任务", async () => {
+  const h = await startHarness(okReply("不该走直答"));
+  try {
+    const negated: Array<[string, string]> = [
+      ["不用提醒了", "好，这次不提醒了。"],
+      ["别提醒我", "好，这次不提醒了。"],
+      ["先别提醒了", "好，这次不提醒了。"],
+      ["取消提醒", "好，这次不提醒了。"],
+      ["不要再提醒我了", "好，这次不提醒了。"],
+      ["不用管了", "好，这次不管了。"],
+    ];
+    for (const [i, [text, expected]] of negated.entries()) {
+      const res = await sendMessage(h, { message_id: `om_neg_${i}`, text });
+      assert.equal(res.json.kind, "answer", `${text} 不能建任务`);
+      assert.equal(res.json.text, expected, `${text} 应短答`);
+      assert.equal(listTasks(h.db, { limit: 10 }).length, 0, `${text} 不建任务`);
+    }
+    assert.equal(h.replyCalls.length, 0, "否定句不走模型");
+
+    // 正常提醒仍是动作：建任务。
+    const remind = await sendMessage(h, { message_id: "om_neg_remind", text: "提醒我吃药" });
+    assert.equal(remind.json.kind, "task", "正常提醒仍建任务");
+
+    // 既取消又新建：不能误判成否定提醒。
+    const compound = await sendMessage(h, { message_id: "om_neg_compound", text: "取消明天的会议并提醒我" });
+    assert.equal(compound.json.kind, "task", "取消会议并提醒仍建任务");
+    const compound2 = await sendMessage(h, { message_id: "om_neg_compound2", text: "别提醒我，取消明天的会议" });
+    assert.equal(compound2.json.kind, "task", "否定提醒夹带取消会议仍建任务");
+
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 3, "只有三条动作句建任务");
+    assert.deepEqual(
+      tasks.map((t) => t.intent).sort(),
+      ["提醒我吃药", "取消明天的会议并提醒我", "别提醒我，取消明天的会议"].sort(),
+    );
+  } finally {
+    await h.cleanup();
   }
 });
 
@@ -676,6 +752,87 @@ test("统一消息入口：复合句/带实质查询不短路，照常走直答�
     assert.equal(voice.json.text, "模型答。");
     assert.equal(h.replyCalls[3]?.via, "xiaozhi", "复合句渠道 via 照常传给直答");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "查询不建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：【要办】不在最开头：前置短说明兜底识别，跨句/否定引用不误判", async () => {
+  let replyText = "好的，【要办】帮你把桌面归档";
+  const h = await startHarness(async () => ({
+    ok: true,
+    reply: replyText,
+    model: "test-model",
+    usage: { input_tokens: 10, output_tokens: 5 },
+    spend_id: "spend_test",
+    event_seq: 1,
+    elapsed_ms: 1,
+    truncated: false,
+  }));
+  try {
+    const first = await sendMessage(h, { message_id: "om_handoff_1", text: "帮我把桌面截图按月份归档？" });
+    assert.equal(first.json.kind, "task", "好的，【要办】… 应识别成要办");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
+
+    replyText = "  嗯，【要办】把桌面整理一下";
+    const second = await sendMessage(h, { message_id: "om_handoff_2", text: "帮我把桌面截图按月份归档？" });
+    assert.equal(second.json.kind, "task", "trim 后前 10 字内的【要办】也识别");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 2);
+
+    // 否定/引用/跨句解释里出现【要办】不能误建任务。
+    for (const [i, text] of [
+      "这段不用【要办】，我直接答。",
+      "规则里说最开头是【要办】，现在只是解释。",
+      "我先说结论。好，【要办】是协议词。",
+      "比如【要办】后面要写清楚。",
+    ].entries()) {
+      replyText = text;
+      const res = await sendMessage(h, { message_id: `om_handoff_quote_${i}`, text: "解释一下这个" });
+      assert.equal(res.json.kind, "answer", `${text} 不能建任务`);
+      assert.equal(res.json.text, text.trim(), "回复原文照常返回");
+    }
+    assert.equal(h.replyCalls.length, 6);
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "引用/否定不新建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：语音出口清理括号报错原文并截断超长；非语音保持原样", async () => {
+  let replyText = "";
+  const h = await startHarness(async () => ({
+    ok: true,
+    reply: replyText,
+    model: "test-model",
+    usage: { input_tokens: 10, output_tokens: 5 },
+    spend_id: "spend_test",
+    event_seq: 1,
+    elapsed_ms: 1,
+    truncated: false,
+  }));
+  try {
+    replyText = "我来看一下（查询失败：读取会话列表失败）。😀";
+    const voiceFail = await sendMessage(h, { message_id: "om_voice_fail", text: "微信有什么消息", channel: "xiaozhi" });
+    assert.equal(voiceFail.json.kind, "answer");
+    assert.ok(!voiceFail.json.text.includes("查询失败"), "不能念括号报错原文");
+    assert.ok(!voiceFail.json.text.includes("（"), "括号报错原文要清理");
+    assert.match(voiceFail.json.text, /没查到/);
+    assert.ok(!/😀/.test(voiceFail.json.text), "表情符号仍要去掉");
+
+    replyText = "微信这边没查成（查询失败：读取会话列表失败）。";
+    const voiceDup = await sendMessage(h, { message_id: "om_voice_dup", text: "微信有什么消息", channel: "opensky" });
+    assert.equal(voiceDup.json.text, "微信这边没查成。", "旁边已说没查成就不重复加没查到");
+
+    replyText = "第一句话说完了。".repeat(30);
+    const voiceLong = await sendMessage(h, { message_id: "om_voice_long", text: "微信有什么消息", channel: "xiaozhi" });
+    assert.ok(voiceLong.json.text.length <= 180, `截断后不超 180 字：${voiceLong.json.text.length}`);
+    assert.ok(voiceLong.json.text.endsWith("先说到这。"), `补一句收尾：${voiceLong.json.text.slice(-20)}`);
+    assert.ok(voiceLong.json.text.startsWith("第一句话说完了。"), "从句子边界截断");
+    assert.ok(!/[^。]{1}先说到这。$/.test(voiceLong.json.text), "不能切在词中");
+
+    replyText = "我来看一下（查询失败：读取会话列表失败）。😀";
+    const feishu = await sendMessage(h, { message_id: "om_voice_feishu", text: "微信有什么消息", channel: "feishu" });
+    assert.equal(feishu.json.text, replyText, "非语音通道原样保留");
   } finally {
     await h.cleanup();
   }

@@ -32,6 +32,10 @@ import {
   truncateReplyText,
   toolSourceLabel,
   isToolFailureText,
+  VOICE_REPLY_HINT,
+  cleanVoiceReply,
+  truncateVoiceReply,
+  isTaskHandoffReply,
   type ReplyToolRunner,
 } from "./index.ts";
 import { ModelPoolError, type ModelComplete, type ModelTurn } from "../dispatch/local-worker.ts";
@@ -2395,4 +2399,38 @@ test("reply_answered：预算用尽没执行工具的轮不算 tool_rounds，too
   const payload = JSON.parse(events[0]!.payload_json) as Record<string, unknown>;
   assert.equal(payload.tool_rounds, 0, "空轮（工具没实际执行）不计 tool_rounds");
   assert.equal(payload.tool_calls, 1, "模型请求的工具调用数照实记");
+});
+
+test("语音提示词收紧：最多两句/120 字、工具失败直说、不复述规则或报错原文", () => {
+  assert.ok(VOICE_REPLY_HINT.includes("最多两句"));
+  assert.ok(VOICE_REPLY_HINT.includes("一百二十"));
+  assert.ok(VOICE_REPLY_HINT.includes("没查成") || VOICE_REPLY_HINT.includes("没查到"));
+  assert.ok(VOICE_REPLY_HINT.includes("报错原文"));
+  assert.ok(VOICE_REPLY_HINT.includes("不要复述"));
+});
+
+test("语音出口清洗：括号失败串换没查到/去重、去 emoji、超长句界截断", () => {
+  const cleaned = cleanVoiceReply("我来看一下（查询失败：读取会话列表失败）。😀");
+  assert.ok(!cleaned.includes("查询失败"));
+  assert.ok(cleaned.includes("没查到"));
+  assert.ok(!cleaned.includes("😀"));
+  assert.equal(cleanVoiceReply("微信这边没查成（查询失败：读取会话列表失败）。"), "微信这边没查成。");
+  assert.equal(cleanVoiceReply("好的😀"), "好的");
+  const long = "第一句话说完了。".repeat(30);
+  const truncated = truncateVoiceReply(long, 180);
+  assert.ok(truncated.length <= 180, `长度 ${truncated.length}`);
+  assert.ok(truncated.endsWith("先说到这。"));
+  assert.ok(truncated.startsWith("第一句话说完了。"));
+  assert.ok(!truncated.slice(0, -"先说到这。".length).match(/[^。]$/), "在句号处截断");
+});
+
+test("【要办】兜底：最开头/前 10 字短说明识别，否定引用跨句不误判", () => {
+  assert.equal(isTaskHandoffReply("【要办】去做"), true);
+  assert.equal(isTaskHandoffReply("  好的，【要办】去做"), true);
+  assert.equal(isTaskHandoffReply("嗯，【要办】整理桌面"), true);
+  assert.equal(isTaskHandoffReply("好的！【要办】整理桌面"), true);
+  assert.equal(isTaskHandoffReply("这段不用【要办】，我直接答。"), false);
+  assert.equal(isTaskHandoffReply("规则里说最开头是【要办】。"), false);
+  assert.equal(isTaskHandoffReply("我先说结论。好，【要办】是协议词。"), false);
+  assert.equal(isTaskHandoffReply("比如【要办】后面要写清楚。"), false);
 });
