@@ -1316,8 +1316,7 @@ export function createPersonalTodoToolRunner(
     function: {
       name: PERSONAL_TODO_TOOL_NAME,
       description:
-        "查用户的个人待办（邮箱、微信、企业微信、飞书四个来源，最近 7 天）。问个人待办就调它，按它给的口径和措辞答。" +
-        "无参数。它会把没查成的来源点名说清；照它说的转述，不要自己推断『本来没有』或『全部完成』。",
+        "查个人待办（只读，四来源近 7 天）；按口径转述，没查成的来源点名说清。",
       parameters: { type: "object", properties: {}, required: [] },
     },
   };

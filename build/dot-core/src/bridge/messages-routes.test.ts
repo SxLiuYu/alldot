@@ -66,7 +66,7 @@ function failedReply(fields: { failedSources?: string[]; attemptedSources?: stri
 
 async function startHarness(
   reply: Reply = okReply("好的。"),
-  opts: { feishuHistory?: unknown } = {},
+  opts: { feishuHistory?: unknown; now?: () => Date; profile?: Record<string, unknown> } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-messages-routes-"));
   const db = openLedger(join(dir, "dot.db"));
@@ -84,6 +84,7 @@ async function startHarness(
     mkdirSync(join(dir, "state"), { recursive: true });
     writeFileSync(join(dir, "state", "feishu-chat-history.json"), JSON.stringify(opts.feishuHistory), "utf8");
   }
+  if (opts.profile !== undefined) writeFileSync(profilePath, JSON.stringify(opts.profile), "utf8");
 
   writeFileSync(configPath, JSON.stringify({ approvals: { auto_approve_max_tier: 0 } }), "utf8");
   writeFileSync(
@@ -125,6 +126,7 @@ async function startHarness(
     messagesStatePath,
     conversationPath,
     reply: trackedReply,
+    ...(opts.now === undefined ? {} : { now: opts.now }),
   };
   const handler = createBridgeRouteHandler(deps as BridgeRouteDeps);
   const server: Server = createServer((req, res) => {
@@ -593,6 +595,87 @@ test("统一消息入口（肢体数据闸门）：任务进度秒回不受影�
     assert.match(res.json.text, /正在办|最近|没在办|还没有/);
     assert.equal(h.replyCalls.length, 0, "任务进度仍秒回");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：确定性时间/日期/星期问句短路直答，不调模型、不建任务", async () => {
+  const fixedNow = new Date(2026, 11, 19, 15, 37, 0);
+  const h = await startHarness(okReply("不该走直答"), { now: () => fixedNow });
+  try {
+    const cases: Array<[string, string]> = [
+      ["请问现在几点了", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["请问，现在几点", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["喂，几点了", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["告诉我，今天几号", "今天是 2026-12-19，星期六。"],
+      ["现在几点了呢？", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["现在几点？", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["今天几点", "现在是 2026-12-19 15:37（本地时间）。"],
+      ["今天几号", "今天是 2026-12-19，星期六。"],
+      ["今天日期", "今天是 2026-12-19，星期六。"],
+      ["今天星期几", "今天是星期六。"],
+    ];
+    for (let i = 0; i < cases.length; i += 1) {
+      const [text, expected] = cases[i]!;
+      const res = await sendMessage(h, { message_id: `om_fast_time_${i}`, text, channel: "xiaozhi" });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.ok, true);
+      assert.equal(res.json.kind, "answer");
+      assert.equal(res.json.text, expected, `${text} 应直接答`);
+    }
+    assert.equal(h.replyCalls.length, 0, "确定性问句不走模型");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "确定性问句不建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：身份问句短路直答并带 persona 称呼，不调模型", async () => {
+  const h = await startHarness(okReply("不该走直答"), { profile: { name: "小刘", avatar: "🦊" } });
+  try {
+    for (const [i, text] of ["你是谁", "你是什么", "你叫什么名字"].entries()) {
+      const res = await sendMessage(h, { message_id: `om_fast_who_${i}`, text });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.ok, true);
+      assert.equal(res.json.kind, "answer");
+      assert.equal(res.json.text, "我是 小刘，你的助理。", `${text} 应直接答`);
+    }
+    assert.equal(h.replyCalls.length, 0, "身份问句不走模型");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "身份问句不建任务");
+  } finally {
+    await h.cleanup();
+  }
+
+  const defaultPersona = await startHarness(okReply("不该走直答"));
+  try {
+    const res = await sendMessage(defaultPersona, { message_id: "om_fast_who_default", text: "你是谁" });
+    assert.equal(res.json.text, "我是 Dot，你的助理。");
+    assert.equal(defaultPersona.replyCalls.length, 0);
+  } finally {
+    await defaultPersona.cleanup();
+  }
+});
+
+test("统一消息入口：复合句/带实质查询不短路，照常走直答且渠道 via 不破坏", async () => {
+  const fixedNow = new Date(2026, 11, 19, 15, 37, 0);
+  const h = await startHarness(okReply("模型答。"), { now: () => fixedNow });
+  try {
+    const texts = ["现在几点，顺便看下日程", "今天几号，查一下手机状态", "你是谁？帮我查下邮箱"];
+    for (let i = 0; i < texts.length; i += 1) {
+      const res = await sendMessage(h, { message_id: `om_fast_compound_${i}`, text: texts[i]! });
+      assert.equal(res.json.kind, "answer");
+      assert.equal(res.json.text, "模型答。", `${texts[i]} 应继续走模型`);
+      assert.equal(h.replyCalls.length, i + 1);
+    }
+    const voice = await sendMessage(h, {
+      message_id: "om_fast_compound_voice",
+      text: "现在几点，顺便看下日程",
+      channel: "xiaozhi",
+    });
+    assert.equal(voice.json.text, "模型答。");
+    assert.equal(h.replyCalls[3]?.via, "xiaozhi", "复合句渠道 via 照常传给直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "查询不建任务");
   } finally {
     await h.cleanup();
   }

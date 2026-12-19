@@ -49,6 +49,8 @@ export interface UnifiedMessageDeps {
   invoke: InternalInvoke;
   /** 幂等状态文件（message_id → 已处理结果）。 */
   statePath: string;
+  /** 当前 persona（名字/头像）；确定性身份问句短路时用名字。 */
+  persona?: () => { name: string; avatar?: string } | null;
   now?: () => Date;
   log?: (line: string) => void;
 }

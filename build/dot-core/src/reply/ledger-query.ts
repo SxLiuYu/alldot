@@ -18,17 +18,14 @@ const LEDGER_QUERY_TOOL_DEF = {
   type: "function",
   function: {
     name: LEDGER_QUERY_TOOL_NAME,
-    description:
-      "查大脑账本里的任务清单和进度（只读，不建任务不改状态）。" +
-      "动作：tasks=最近任务列表（可带 limit 1..30，默认 10）；" +
-      "task=某个任务的进度（要 short 短号或 task_id，短号是 # 后面那一段）。",
+    description: "查账本任务（只读）：tasks 列表；task 用 short/task_id。",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: [...LEDGER_QUERY_ACTIONS], description: "tasks/task" },
-        limit: { type: "number", description: "tasks 返回条数，默认 10，最多 30" },
-        short: { type: "string", description: "task 必填：任务短号（# 后面的 8 位）或任务号前缀" },
-        task_id: { type: "string", description: "task 用：完整任务号（与 short 二选一）" },
+        action: { type: "string", enum: [...LEDGER_QUERY_ACTIONS] },
+        limit: { type: "number" },
+        short: { type: "string" },
+        task_id: { type: "string" },
       },
       required: ["action"],
     },

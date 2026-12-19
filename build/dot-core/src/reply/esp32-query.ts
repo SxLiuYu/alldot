@@ -23,19 +23,16 @@ const ESP32_QUERY_TOOL_DEF = {
   function: {
     name: ESP32_QUERY_TOOL_NAME,
     description:
-      "查 ESP32 小智语音肢体的只读状态（读 18801 sidecar 写的状态文件，不下发指令、不改设备）：" +
-      "是否在线、device_key/session、最近连接/断开时间、最近一轮耗时/回复字数、最近错误、心跳是否过期。",
+      "查 ESP32 小智在线状态（只读，status）；查不到如实说。",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
           enum: [...ESP32_READONLY_ACTIONS],
-          description: "只支持 status",
         },
       },
       required: [],
-      additionalProperties: false,
     },
   },
 };

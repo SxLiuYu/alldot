@@ -22,11 +22,13 @@ import {
   QUERY_RE,
   STATEMENT_NOTICE_TEXT,
   STATUS_RE,
+  detectDirectQuestion,
   isDataSourceStatusQuestion,
   isDirectThinkingRequest,
   isReadOnlyDataQuestion,
   looksLikeStatement,
 } from "./message-intent.ts";
+import { DEFAULT_PROFILE } from "../personalize/index.ts";
 import {
   attachmentNotice,
   buildFallbackNoticeText,
@@ -50,6 +52,8 @@ export interface MessageRouterDeps {
   reply?: ReplyFn;
   conversation?: ConversationContextStore;
   invoke: InternalInvoke;
+  /** 当前 persona（名字/头像）；确定性身份问句用名字回，不调模型。 */
+  persona?: () => { name: string; avatar?: string } | null;
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -99,6 +103,18 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     status: 200,
     body: { ok: true, kind: "command", text: cleanOutgoingText(text) },
   });
+
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
+  const personaName = (): string => {
+    try {
+      const p = deps.persona?.() ?? null;
+      const name = p !== null && typeof p.name === "string" ? p.name.trim() : "";
+      return name !== "" ? name : DEFAULT_PROFILE.name;
+    } catch {
+      return DEFAULT_PROFILE.name;
+    }
+  };
 
   /** 动作词要建任务的判断：整理思路（聊天）和设备只读查询（如「把电脑蓝牙列表发我」）不建任务。 */
   const wantsActionTask = (text: string): boolean =>
@@ -207,12 +223,25 @@ export function createMessageRouter(deps: MessageRouterDeps): {
       });
     }
 
+    // 4.5) 确定性问句（时间/日期/星期/身份）：整句只问这一件事就短路直答，不调模型、不建任务。
+    //      复合句（夹带日程/手机状态/动作）由 detectDirectQuestion 返回 null，照常走下面的直答/工具。
+    const directKind = detectDirectQuestion(text);
+    if (directKind !== null) {
+      const current = now();
+      const dateStr = `${current.getFullYear()}-${pad(current.getMonth() + 1)}-${pad(current.getDate())}`;
+      const timeStr = `${pad(current.getHours())}:${pad(current.getMinutes())}`;
+      const weekday = weekdayNames[current.getDay()] ?? "星期日";
+      if (directKind === "time") return answer(`现在是 ${dateStr} ${timeStr}（本地时间）。`);
+      if (directKind === "date") return answer(`今天是 ${dateStr}，${weekday}。`);
+      if (directKind === "weekday") return answer(`今天是${weekday}。`);
+      return answer(`我是 ${personaName()}，你的助理。`);
+    }
+
     // 5) 直答（可调只读手）；失败只给一条失败说明，不建任务
     if (deps.reply === undefined) {
       return answer(replyErrorMessage("reply_not_wired"));
     }
     const current = now();
-    const pad = (n: number): string => String(n).padStart(2, "0");
     const nowLine = `现在是 ${current.getFullYear()}-${pad(current.getMonth() + 1)}-${pad(current.getDate())} ${pad(current.getHours())}:${pad(current.getMinutes())}（本地时间）。`;
     const via = /^[a-z0-9_-]{1,32}$/.test(channel) ? channel : "messages";
     const attachmentNote = attachmentNotice(attachments);

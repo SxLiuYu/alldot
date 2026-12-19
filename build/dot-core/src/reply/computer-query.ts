@@ -38,32 +38,18 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑上的只读数据（只读，不执行命令、不改设置）：" +
-      "host=local 查本机、host=pc2 查家里 PC2 电脑。" +
-      "action=status 主机名/系统/运行时长/内存/磁盘/IPv4/关键端口/关键进程/蓝牙概览；" +
-      "bluetooth 蓝牙服务、适配器和已配对设备名；lan 网卡和局域网邻居（可带 query 过滤）；" +
-      "processes 进程内存 top（只返回名/PID/内存，可带 query 按进程名过滤）；" +
-      "dir 列白名单根（Documents/Desktop/Downloads/仓库/D:/work）内的目录和大小（只读目录项，不读文件正文，path 必填）。" +
-      "PC2 只支持 status/bluetooth/lan。查不到会如实说查不到。",
+      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir；" +
+      "dir 需 path；limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
     parameters: {
       type: "object",
       properties: {
-        host: {
-          type: "string",
-          enum: [...COMPUTER_HOSTS],
-          description: "local=本机，pc2=家里第二台电脑",
-        },
-        action: {
-          type: "string",
-          enum: [...COMPUTER_READONLY_ACTIONS],
-          description: "要查什么：status/bluetooth/lan/processes/dir",
-        },
-        path: { type: "string", description: "dir 时的目录/文件绝对路径（必须在白名单根内）" },
-        query: { type: "string", description: "可选过滤词：蓝牙设备名/局域网 IP 或 MAC/进程名/目录项名" },
-        limit: { type: "number", description: "列表条数上限，1..20，默认 10" },
+        host: { type: "string", enum: [...COMPUTER_HOSTS] },
+        action: { type: "string", enum: [...COMPUTER_READONLY_ACTIONS] },
+        path: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number" },
       },
       required: ["host", "action"],
-      additionalProperties: false,
     },
   },
 };
@@ -90,7 +76,7 @@ export interface ComputerQueryOptions {
   home?: string;
   /** 额外放开的目录白名单根（测试用；生产只用固定根）。 */
   roots?: readonly string[];
-  /** 本地固定命令超时（默认 2000ms）。 */
+  /** 本地固定命令超时（默认 3000ms）。 */
   localTimeoutMs?: number;
   /** PC2 ssh 连接+探针总超时（默认 9000ms）。 */
   pc2TimeoutMs?: number;
@@ -732,7 +718,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
   const sshConfigPath = opts.sshConfigPath ?? join(home, ".ssh", "config");
   const sshBinary = opts.sshBinary ?? (existsSync(SYSTEM_SSH) ? SYSTEM_SSH : "ssh");
   const probePath = opts.probePath ?? "C:\\ProgramData\\alldot\\limb-probe.ps1";
-  const localTimeoutMs = opts.localTimeoutMs ?? 2000;
+  const localTimeoutMs = opts.localTimeoutMs ?? 3000;
   const pc2TimeoutMs = opts.pc2TimeoutMs ?? 9000;
   const localTtlMs = opts.localCacheTtlMs ?? 5000;
   const pc2TtlMs = opts.pc2CacheTtlMs ?? 15000;

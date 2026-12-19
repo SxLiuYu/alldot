@@ -20,14 +20,13 @@ const SCHEDULE_TOOL_DEF = {
   type: "function",
   function: {
     name: SCHEDULE_TOOL_NAME,
-    description: "查飞书主日历今天或明天的日程（只读，不写任何东西）。",
+    description: "查飞书主日历日程（只读）：today/tomorrow。",
     parameters: {
       type: "object",
       properties: {
         day: {
           type: "string",
           enum: ["today", "tomorrow"],
-          description: "查哪天：today=今天、tomorrow=明天",
         },
       },
       required: ["day"],

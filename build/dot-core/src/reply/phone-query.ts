@@ -27,28 +27,22 @@ const PHONE_QUERY_TOOL_DEF = {
   function: {
     name: PHONE_QUERY_TOOL_NAME,
     description:
-      "查手机上的只读数据（通过言出 APK 的电脑连接 MCP，不操作手机）：" +
-      "status=设备状态（亮屏/锁屏/解锁/无障碍助手是否可用/远程唤醒解锁许可）、screen=当前屏幕文字（可带 ocr、elements、max_chars）、" +
-      "apps=已装应用（可带 query、limit）、notifications=最近通知（可带 limit、since_ms）、calls=通话状态。" +
-      "远程唤醒/解锁许可和锁屏凭据是手机本地设置，只影响远程唤醒/解锁，未开启不代表没连上，也不影响只读查询；" +
-      "手机没连上、没配令牌或读取失败会如实说查不到。",
+      "查手机只读数据：status/screen/apps/notifications/calls；查不到如实说。",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
           enum: [...PHONE_QUERY_ACTIONS],
-          description: "要做什么：status/screen/apps/notifications/calls",
         },
-        ocr: { type: "boolean", description: "screen 时是否在无障碍树不够用时用 OCR，默认 true" },
-        elements: { type: "boolean", description: "screen 时是否返回界面元素，默认 false" },
-        max_chars: { type: "number", description: "screen 文字上限，200..20000，默认 8000" },
-        query: { type: "string", description: "apps 时按应用名或包名过滤（不区分大小写）" },
-        limit: { type: "number", description: "apps 默认 200（1..500）；notifications 默认 20（1..50）" },
-        since_ms: { type: "number", description: "notifications 只看这个毫秒时间戳之后（含）的" },
+        ocr: { type: "boolean" },
+        elements: { type: "boolean" },
+        max_chars: { type: "number" },
+        query: { type: "string" },
+        limit: { type: "number" },
+        since_ms: { type: "number" },
       },
       required: ["action"],
-      additionalProperties: false,
     },
   },
 };

@@ -38,23 +38,21 @@ const WECOM_QUERY_TOOL_DEF = {
   function: {
     name: WECOM_QUERY_TOOL_NAME,
     description:
-      "查企业微信的会话和消息（只读本地解密快照，可能滞后；不发消息、不刷新）。" +
-      "动作：status=库状态与新旧、chats=会话列表、read=读某会话最近消息、history=按时间读历史、search=按关键词搜。",
+      "查企微消息（只读，快照可能滞后）：status/chats/read/history/search；read/history 需 name，search 需 keyword。",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
           enum: [...WECOM_QUERY_ACTIONS],
-          description: "要做什么：status/chats/read/history/search",
         },
-        name: { type: "string", description: "会话名（read/history 要它或 conversation_id；search 可选）" },
-        conversation_id: { type: "string", description: "会话 id（会话名对不上时用）" },
-        keyword: { type: "string", description: "search 必填：要找的词" },
-        days: { type: "number", description: "search 搜最近几天，默认 30" },
-        limit: { type: "number", description: "条数上限：chats 默认 50、read 默认 30、history 默认 200" },
-        since: { type: "string", description: "起始时间：秒时间戳或 2026-12-11 10:00 这类日期串" },
-        until: { type: "string", description: "截止时间，写法同 since" },
+        name: { type: "string" },
+        conversation_id: { type: "string" },
+        keyword: { type: "string" },
+        days: { type: "number" },
+        limit: { type: "number" },
+        since: { type: "string" },
+        until: { type: "string" },
       },
       required: ["action"],
     },

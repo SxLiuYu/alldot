@@ -19,17 +19,15 @@ const FEISHU_IM_TOOL_DEF = {
   type: "function",
   function: {
     name: FEISHU_IM_TOOL_NAME,
-    description:
-      "查飞书机器人能看到的群和群里最近的消息（只读，不发消息）。" +
-      "chats=群/会话列表；messages=读某个群的消息（要 chat_id，先跑 chats）。",
+    description: "查飞书群消息（只读）：chats；messages 需 chat_id。",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["chats", "messages"], description: "chats/messages" },
-        chat_id: { type: "string", description: "messages 必填：群的 chat_id（chats 里拿）" },
-        time_min: { type: "string", description: "messages 起始时间，默认 24 小时前；如 2026-12-11 09:00" },
-        time_max: { type: "string", description: "messages 截止时间，默认现在" },
-        page_size: { type: "number", description: "条数，messages 默认 50" },
+        action: { type: "string", enum: ["chats", "messages"] },
+        chat_id: { type: "string" },
+        time_min: { type: "string" },
+        time_max: { type: "string" },
+        page_size: { type: "number" },
       },
       required: ["action"],
     },

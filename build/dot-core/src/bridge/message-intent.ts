@@ -51,6 +51,37 @@ export function looksLikeStatement(text: string): boolean {
   return true;
 }
 
+/**
+ * 确定性问句（时间/日期/星期/身份）：整句只问一件事、不夹别的查询或动作时走短路直答。
+ * 任何夹带（「现在几点，顺便看下日程」「今天几号，查一下手机状态」）都返回 null，照常走直答/工具/任务。
+ */
+export type DirectQuestionKind = "time" | "date" | "weekday" | "identity";
+
+const DIRECT_PREFIX_RE = /^(?:请问|问一下|问下|我想知道|告诉我|喂)[，,：:\s]*/;
+const DIRECT_TRAIL_RE = /(?:吗|呢|啊|呀|嘛|哈|啦|了)?[。.!！?？~～\s]*$/u;
+const DIRECT_INNER_CLAUSE_RE = /[，,；;。！!？?]/;
+
+export function detectDirectQuestion(text: string): DirectQuestionKind | null {
+  const raw = text.trim();
+  if (raw === "" || raw.length > 40) return null;
+  // 尾助词可连续（「现在几点了呢？」），循环剥到稳定。
+  let trimmed = raw;
+  for (;;) {
+    const next = trimmed.replace(DIRECT_TRAIL_RE, "");
+    if (next === trimmed) break;
+    trimmed = next;
+  }
+  // 先剥前缀再判内部分句：DIRECT_PREFIX_RE 允许前缀后带逗号（「请问，现在几点」），
+  // 先判内部分句会把前缀自带的逗号误当成复合句。
+  const s = trimmed.replace(DIRECT_PREFIX_RE, "").replace(/\s+/g, "");
+  if (s === "" || DIRECT_INNER_CLAUSE_RE.test(s)) return null;
+  if (/^(?:你|您)(?:是|叫)(?:谁|什么|啥|哪位|什么名字)$/.test(s)) return "identity";
+  if (/^(?:现在|今天)?(?:是)?(?:几点(?:钟)?|什么时间)$/.test(s)) return "time";
+  if (/^(?:今天|现在)?(?:是)?(?:几号|几月几号|几月几日|什么日期|日期)$/.test(s)) return "date";
+  if (/^(?:今天|现在)?(?:是)?(?:星期几|礼拜几|周几)$/.test(s)) return "weekday";
+  return null;
+}
+
 /** 「帮我整理一下思路」是聊天/梳理，不是派活；文件、日程类的整理仍走任务。 */
 export function isDirectThinkingRequest(text: string): boolean {
   return /整理(?:一下)?(?:思路|想法|头绪|语言|措辞)/.test(text);

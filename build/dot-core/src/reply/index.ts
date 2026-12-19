@@ -741,6 +741,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       };
     };
     let turn: ModelTurn;
+    // 可观测（reply_answered 事件）：实际跑了几轮工具（至少执行了一个工具的轮）、
+    // 模型请求的工具调用总数（含 tool_ms 截断与预算用尽未执行的）、每次工具调用耗时（按调用顺序，轻量上限）。
+    let toolRounds = 0;
+    let toolRoundAttempts = 0;
+    let toolCallsTotal = 0;
+    const toolMs: number[] = [];
+    const maxToolMsEntries = 16;
     try {
       // 首调：剩余预算与首调上限取小；一开始就不够就压根不发起（不烧一次必然超时的调用）。
       const firstBudget = budgetFor(minCallMs);
@@ -748,9 +755,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       lastCallTimeoutMs = Math.min(firstBudget, firstCallTimeoutMs);
       turn = await deps.complete({ messages, tools, timeoutMs: lastCallTimeoutMs });
       accumulate(turn);
-      let toolRounds = 0;
-      while (turn.toolCalls.length > 0 && runner !== undefined && toolRounds < maxToolRounds) {
-        toolRounds += 1;
+      while (turn.toolCalls.length > 0 && runner !== undefined && toolRoundAttempts < maxToolRounds) {
+        toolRoundAttempts += 1;
         // assistant 这条要把 tool_calls 原样回灌（与工人循环同因：少了它模型会重复调用）。
         messages.push({
           role: "assistant",
@@ -761,41 +767,62 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
             function: { name: call.name, arguments: call.arguments },
           })),
         });
-        for (const call of turn.toolCalls) {
+        // 同轮多个 tool_calls 并发执行（Promise.all）：每个 call 独立兜底，抛错/超时折成
+        // 该 call 的失败文本，不连累同轮其它 call，也不抛整轮；回喂结果按原 toolCalls 顺序处理。
+        const roundCalls = turn.toolCalls;
+        const results = await Promise.all(
+          roundCalls.map(async (call) => {
+            // 本次调用的唯一 token：待办工具按它保存结构化结果，这里按同一个 token 取回。
+            const callToken = `${requestToken}:${call.id}`;
+            const callStartedAt = nowMs();
+            const toolBudget = budgetFor(minToolMs);
+            let result: string;
+            let budgetNull = false;
+            try {
+              if (toolBudget === null) {
+                // 预算尾段：不发起这次工具，如实回喂「没查成」。
+                budgetNull = true;
+                result = `工具没查成：${call.name}（时间预算用尽）`;
+              } else {
+                const p = Promise.resolve().then(() => runner.run(call.name, call.arguments, callToken));
+                // 被 race 掐断的那条仍会自己跑完（只读工具无副作用）：挂个 catch，别变 unhandled rejection。
+                p.catch(() => undefined);
+                result = await new Promise<string>((resolve) => {
+                  const timer = setTimeout(
+                    () => resolve(`工具没查成：${call.name}（时间预算用尽）`),
+                    toolBudget,
+                  );
+                  p.then(
+                    (text) => {
+                      clearTimeout(timer);
+                      resolve(text);
+                    },
+                    (err: unknown) => {
+                      clearTimeout(timer);
+                      resolve(`工具执行失败：${err instanceof Error ? err.message : String(err)}`);
+                    },
+                  );
+                });
+              }
+            } catch (err) {
+              // 极端同步异常也只折成这次调用失败，不抛整轮。
+              result = `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
+            }
+            // 取回**这一次调用**的收集结果（超时/没跑完时为空，按「没查成」处理）。
+            const collected = runner.collectionFor?.(callToken) ?? null;
+            return { result, collected, budgetNull, elapsedMs: Math.max(0, nowMs() - callStartedAt) };
+          }),
+        );
+        // tool_rounds 只算实际执行了工具的轮：预算用尽全被折成「没查成」的空轮不算。
+        if (results.some((r) => !r.budgetNull)) toolRounds += 1;
+        toolCallsTotal += roundCalls.length;
+        for (let idx = 0; idx < roundCalls.length; idx += 1) {
+          const call = roundCalls[idx]!;
+          const { result, collected, budgetNull, elapsedMs } = results[idx]!;
           if (!attempted.includes(call.name)) attempted.push(call.name);
           if (call.name === "query_personal_todo") todoToolCalled = true;
-          // 本次调用的唯一 token：待办工具按它保存结构化结果，这里按同一个 token 取回。
-          const callToken = `${requestToken}:${call.id}`;
-          let result: string;
-          const toolBudget = budgetFor(minToolMs);
-          if (toolBudget === null) {
-            // 预算尾段：不发起这次工具，如实回喂「没查成」。
-            budgetExhausted = true;
-            result = `工具没查成：${call.name}（时间预算用尽）`;
-          } else {
-            const p = runner.run(call.name, call.arguments, callToken);
-            // 被 race 掐断的那条仍会自己跑完（只读工具无副作用）：挂个 catch，别变 unhandled rejection。
-            p.catch(() => undefined);
-            result = await new Promise<string>((resolve) => {
-              const timer = setTimeout(
-                () => resolve(`工具没查成：${call.name}（时间预算用尽）`),
-                toolBudget,
-              );
-              p.then(
-                (text) => {
-                  clearTimeout(timer);
-                  resolve(text);
-                },
-                (err: unknown) => {
-                  clearTimeout(timer);
-                  resolve(`工具执行失败：${err instanceof Error ? err.message : String(err)}`);
-                },
-              );
-            });
-            if (result.includes("时间预算用尽")) budgetExhausted = true;
-          }
-          // 取回**这一次调用**的收集结果（超时/没跑完时为空，按「没查成」处理）。
-          const collected = runner.collectionFor?.(callToken) ?? null;
+          if (budgetNull || result.includes("时间预算用尽")) budgetExhausted = true;
+          if (toolMs.length < maxToolMsEntries) toolMs.push(elapsedMs);
           if (collected !== null) requestCollection = collected;
           if (isToolFailureText(result) && !failed.includes(call.name)) failed.push(call.name);
           // 10-复核 2-2：成功的非待办工具结果留一份，待办护栏整段替换时作为附录带上。
@@ -995,6 +1022,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
             via: input.via,
             intent_sha256: sha256(input.intent),
             usage_missing: usageMissing,
+            tool_rounds: toolRounds,
+            tool_calls: toolCallsTotal,
+            tool_ms: toolMs,
           },
         });
         eventSeq = event.seq;

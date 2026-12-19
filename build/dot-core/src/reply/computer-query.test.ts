@@ -237,7 +237,7 @@ test("本机进程：limit 服务端强制上限 20，输出 ≤15 行，只返�
   assert.ok(itemLines.length <= 14, `进程列表行数 ${itemLines.length}`);
   assert.ok(out.includes("内存 "), out);
   assert.ok(calls[0]?.args.join(" ") === "/FO CSV /NH", "tasklist 参数固定");
-  assert.ok((calls[0]?.timeoutMs ?? 0) <= 2000, "本地命令超时 ≤2s");
+  assert.equal(calls[0]?.timeoutMs, 3000, "本地命令超时 3s（冷启动偶尔超 2s）");
   assert.ok(out.includes("worker39.exe"), "按内存降序应出现最大的 worker39");
 
   // 缓存 5s：同一参数第二次不再 spawn；过了 5s 再 spawn。

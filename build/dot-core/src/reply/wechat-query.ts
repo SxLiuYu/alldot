@@ -39,19 +39,16 @@ const WECHAT_QUERY_TOOL_DEF = {
   function: {
     name: WECHAT_QUERY_TOOL_NAME,
     description:
-      "查微信的会话和消息（只读，走本地微信历史库，不切桌面）。" +
-      "动作：chats=列出最近会话（默认按最近消息倒序 15 个，可带 limit 1..50；第一步先跑它）、" +
-      "history=按名字读该会话历史（要 name；可带 since/until/limit/voice，limit 默认 40、voice 默认 0 不转语音）。" +
-      "先 chats 找最近会话，再对要紧的会话调 history。",
+      "查微信会话和消息（只读，不切桌面）：chats 先跑；history 需 name；日期=YYYY-MM-DD。",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: [...WECHAT_QUERY_ACTIONS], description: "chats/history" },
-        name: { type: "string", description: "会话名（history 必填；先跑 chats 拿名字）" },
-        limit: { type: "number", description: "chats 返回最近会话数（默认 15，最多 50）；history 消息条数（默认 40，最多 200）" },
-        since: { type: "string", description: "history 起始时间，如 2026-12-01" },
-        until: { type: "string", description: "history 截止时间" },
-        voice: { type: "number", description: "history 里最多转几条语音成文字（0=只要占位，默认 0）" },
+        action: { type: "string", enum: [...WECHAT_QUERY_ACTIONS] },
+        name: { type: "string" },
+        limit: { type: "number" },
+        since: { type: "string" },
+        until: { type: "string" },
+        voice: { type: "number" },
       },
       required: ["action"],
     },

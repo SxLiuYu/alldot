@@ -2502,6 +2502,10 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     conversation,
     invoke: invokeInternal,
     statePath: messagesStatePath,
+    persona: () => {
+      const p = personalizeStore.get();
+      return { name: p.name, avatar: p.avatar };
+    },
     ...(deps.now === undefined ? {} : { now: deps.now }),
     log: (line) => console.warn(`[统一消息入口] ${line}`),
   });

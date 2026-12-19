@@ -2055,3 +2055,344 @@ test("出口清洗：内部判定/出处字段从直答最终文本里消失", a
   assert.ok(!out.reply.includes("wecom:"), out.reply);
   assert.ok(out.reply.includes("把周报发我"), out.reply);
 });
+
+// ── 同轮多工具并发 + 可观测字段（tool_rounds / tool_ms） ─────────────────────
+
+test("同轮多工具并发：两个各 200ms 的只读工具总耗时明显小于串行，且回喂顺序不变", async () => {
+  const db = makeDb();
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [
+        { id: "a", name: "query_schedule", arguments: '{"k":"a"}' },
+        { id: "b", name: "query_email", arguments: '{"k":"b"}' },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    { text: "两个都查到了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    return turns[i++]!;
+  };
+  const starts: Record<string, number> = {};
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_email" } },
+      ],
+      async run(name) {
+        starts[name] = Date.now();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return name === "query_schedule" ? "日程结果" : "邮箱结果";
+      },
+    },
+  });
+  const t0 = Date.now();
+  const out = await reply({ intent: "查日程和邮箱", maxChars: 500, via: "mcp" });
+  const wall = Date.now() - t0;
+  assert.equal(out.ok, true);
+  assert.ok(wall < 550, `同轮工具应并发（串行约 400ms + 两轮模型调用，实际 ${wall}ms）`);
+  assert.ok(
+    Math.abs((starts.query_schedule ?? 0) - (starts.query_email ?? 0)) < 150,
+    "两个工具应几乎同时发起",
+  );
+  const msgs = calls[1]?.messages ?? [];
+  const assistantIdx = msgs.findIndex((m) => m.role === "assistant");
+  assert.ok(assistantIdx >= 0, "assistant 的 tool_calls 先回灌");
+  const toolMsgs = msgs.filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["a", "b"], "回喂顺序必须与 toolCalls 原顺序一致");
+  assert.equal(toolMsgs[0]?.content, "日程结果");
+  assert.equal(toolMsgs[1]?.content, "邮箱结果");
+  assert.deepEqual(
+    msgs.slice(assistantIdx + 1).map((m) => m.role),
+    ["tool", "tool"],
+    "assistant 之后紧跟两条 tool 消息，顺序不变",
+  );
+});
+
+test("同轮一个工具抛错只影响自身：另一个结果照常回喂，回答照出", async () => {
+  const db = makeDb();
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [
+        { id: "bad", name: "query_schedule", arguments: "{}" },
+        { id: "good", name: "query_email", arguments: "{}" },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    { text: "邮箱查到了，日程没查成。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    return turns[i++]!;
+  };
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_email" } },
+      ],
+      async run(name) {
+        if (name === "query_schedule") throw new Error("boom");
+        return "邮箱结果";
+      },
+    },
+  });
+  const out = await reply({ intent: "查日程和邮箱", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true, "单个工具抛错不能弄丢回答");
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, "邮箱查到了，日程没查成。");
+  const toolMsgs = (calls[1]?.messages ?? []).filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["bad", "good"], "顺序不变");
+  assert.ok((toolMsgs[0]?.content ?? "").startsWith("工具执行失败：boom"), toolMsgs[0]?.content);
+  assert.equal(toolMsgs[1]?.content, "邮箱结果");
+});
+
+test("同轮一个工具超时只影响自身：回喂「时间预算用尽」且不等待它自然结束", async () => {
+  const db = makeDb();
+  let n = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    n += 1;
+    if (n === 1) {
+      return {
+        text: "",
+        toolCalls: [
+          { id: "slow", name: "query_schedule", arguments: "{}" },
+          { id: "fast", name: "query_email", arguments: "{}" },
+        ],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      };
+    }
+    return { text: "查到邮箱，日程没查成。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+  };
+  const reply = createReplyService({
+    db,
+    complete,
+    // 假时钟不走：超时计时器用真 setTimeout 掐断挂死的工具，但总预算不被消耗，下一轮模型调用照发。
+    now: () => new Date(BASE_CLOCK),
+    deadlineMs: 250,
+    reserveMs: 1,
+    minToolMs: 1,
+    minCallMs: 1,
+    firstCallTimeoutMs: 250,
+    toolRunner: {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_email" } },
+      ],
+      run: (name) => (name === "query_schedule" ? new Promise<string>(() => {}) : Promise.resolve("邮箱结果")),
+    },
+  });
+  const t0 = Date.now();
+  const out = await reply({ intent: "查日程和邮箱", maxChars: 500, via: "mcp" });
+  const wall = Date.now() - t0;
+  assert.ok(wall < 900, `不能等挂死的工具自然结束（实际 ${wall}ms）`);
+  assert.equal(out.ok, true, "超时只影响该工具，回答照出");
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.reply, "查到邮箱，日程没查成。");
+  const toolMsgs = (calls[1]?.messages ?? []).filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["slow", "fast"], "顺序不变");
+  assert.ok((toolMsgs[0]?.content ?? "").includes("query_schedule"), toolMsgs[0]?.content);
+  assert.ok((toolMsgs[0]?.content ?? "").includes("时间预算用尽"), toolMsgs[0]?.content);
+  assert.equal(toolMsgs[1]?.content, "邮箱结果", "另一个工具的结果照常回喂");
+});
+
+test("同轮多工具并发后：超长结果仍截断到 3000 字，短结果原样回喂", async () => {
+  const db = makeDb();
+  const suffix = "…（工具结果过长，已截断）";
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [
+        { id: "long", name: "query_schedule", arguments: "{}" },
+        { id: "short", name: "query_email", arguments: "{}" },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    { text: "都查到了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const calls: Capture["calls"] = [];
+  const complete: ModelComplete = async (input) => {
+    calls.push(input as unknown as Capture["calls"][number]);
+    return turns[i++]!;
+  };
+  const reply = createReplyService({
+    db,
+    complete,
+    toolRunner: {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_email" } },
+      ],
+      async run(name) {
+        return name === "query_schedule" ? "A".repeat(5000) : "短结果";
+      },
+    },
+  });
+  const out = await reply({ intent: "查日程和邮箱", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true);
+  const toolMsgs = (calls[1]?.messages ?? []).filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["long", "short"]);
+  assert.equal(toolMsgs[0]?.content.length, 3000 + suffix.length);
+  assert.ok((toolMsgs[0]?.content ?? "").startsWith("A".repeat(3000)));
+  assert.ok((toolMsgs[0]?.content ?? "").endsWith(suffix));
+  assert.equal(toolMsgs[1]?.content, "短结果");
+});
+
+test("reply_answered 记 tool_rounds 与 tool_ms，旧字段仍在", async () => {
+  const db = makeDb();
+  const turns: ModelTurn[] = [
+    {
+      text: "",
+      toolCalls: [
+        { id: "a", name: "query_schedule", arguments: "{}" },
+        { id: "b", name: "query_email", arguments: "{}" },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    {
+      text: "",
+      toolCalls: [{ id: "c", name: "query_schedule", arguments: "{}" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    { text: "查完了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  let i = 0;
+  const reply = createReplyService({
+    db,
+    complete: async () => turns[i++]!,
+    toolRunner: {
+      tools: [
+        { type: "function", function: { name: "query_schedule" } },
+        { type: "function", function: { name: "query_email" } },
+      ],
+      run: async () => "ok",
+    },
+  });
+  const out = await reply({ intent: "查一下", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true);
+  const events = db
+    .prepare("SELECT payload_json FROM events WHERE type = 'reply_answered' ORDER BY seq DESC LIMIT 1")
+    .all() as Array<{ payload_json: string }>;
+  assert.equal(events.length, 1);
+  const payload = JSON.parse(events[0]!.payload_json) as Record<string, unknown>;
+  assert.equal(payload.tool_rounds, 2, "两轮工具往返");
+  assert.equal(payload.tool_calls, 3, "三次工具调用的总数");
+  assert.ok(Array.isArray(payload.tool_ms), "tool_ms 是数组");
+  const toolMs = payload.tool_ms as unknown[];
+  assert.equal(toolMs.length, 3, "每轮每次工具一次耗时（按调用顺序）");
+  for (const v of toolMs) {
+    assert.equal(typeof v, "number");
+    assert.ok(Number.isFinite(v) && (v as number) >= 0);
+  }
+  assert.equal(payload.via, "mcp", "旧字段不变");
+  assert.equal(typeof payload.usage_missing, "boolean");
+  assert.equal(typeof payload.chars, "number");
+  assert.equal(typeof payload.elapsed_ms, "number");
+});
+
+test("reply_answered：没调工具时 tool_rounds=0、tool_ms=[]", async () => {
+  const db = makeDb();
+  const reply = createReplyService({
+    db,
+    complete: async () => ({ text: "好。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } }),
+  });
+  const out = await reply({ intent: "问一句", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true);
+  const events = db
+    .prepare("SELECT payload_json FROM events WHERE type = 'reply_answered' ORDER BY seq DESC LIMIT 1")
+    .all() as Array<{ payload_json: string }>;
+  const payload = JSON.parse(events[0]!.payload_json) as Record<string, unknown>;
+  assert.equal(payload.tool_rounds, 0);
+  assert.equal(payload.tool_calls, 0);
+  assert.deepEqual(payload.tool_ms, []);
+});
+
+test("reply_answered：20 个并发工具调用只留 16 个 tool_ms，tool_calls 记总数 20", async () => {
+  const db = makeDb();
+  const toolCalls = Array.from({ length: 20 }, (_, i) => ({
+    id: `c${i}`,
+    name: "query_schedule",
+    arguments: "{}",
+  }));
+  let calls = 0;
+  const reply = createReplyService({
+    db,
+    complete: async () => {
+      calls += 1;
+      return calls === 1
+        ? { text: "", toolCalls, usage: { input_tokens: 1, output_tokens: 1 } }
+        : { text: "都查了。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+    toolRunner: {
+      tools: [{ type: "function", function: { name: "query_schedule" } }],
+      run: async () => "ok",
+    },
+  });
+  const out = await reply({ intent: "查一下", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true);
+  const events = db
+    .prepare("SELECT payload_json FROM events WHERE type = 'reply_answered' ORDER BY seq DESC LIMIT 1")
+    .all() as Array<{ payload_json: string }>;
+  const payload = JSON.parse(events[0]!.payload_json) as Record<string, unknown>;
+  assert.equal(payload.tool_rounds, 1);
+  assert.equal(payload.tool_calls, 20, "总调用数要如实记录，不能因 tool_ms 截断而丢失");
+  assert.equal((payload.tool_ms as unknown[]).length, 16, "tool_ms 轻量上限 16 项");
+});
+
+test("reply_answered：预算用尽没执行工具的轮不算 tool_rounds，tool_calls 照实记", async () => {
+  const db = makeDb();
+  let now = Date.parse("2026-12-19T00:00:00Z");
+  let calls = 0;
+  let ran = 0;
+  const reply = createReplyService({
+    db,
+    now: () => new Date(now),
+    deadlineMs: 1000,
+    reserveMs: 0,
+    minCallMs: 100,
+    minToolMs: 900,
+    complete: async () => {
+      calls += 1;
+      if (calls === 1) {
+        now += 850; // 首调耗时后只剩 150ms，不够工具最小段 900ms
+        return {
+          text: "",
+          toolCalls: [{ id: "a", name: "query_schedule", arguments: "{}" }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        };
+      }
+      return { text: "预算不够，没查成。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+    toolRunner: {
+      tools: [{ type: "function", function: { name: "query_schedule" } }],
+      run: async () => {
+        ran += 1;
+        return "ok";
+      },
+    },
+  });
+  const out = await reply({ intent: "查一下日程", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true, out.ok ? "" : out.message);
+  assert.equal(ran, 0, "预算尾段不发起工具");
+  const events = db
+    .prepare("SELECT payload_json FROM events WHERE type = 'reply_answered' ORDER BY seq DESC LIMIT 1")
+    .all() as Array<{ payload_json: string }>;
+  const payload = JSON.parse(events[0]!.payload_json) as Record<string, unknown>;
+  assert.equal(payload.tool_rounds, 0, "空轮（工具没实际执行）不计 tool_rounds");
+  assert.equal(payload.tool_calls, 1, "模型请求的工具调用数照实记");
+});
