@@ -69,6 +69,15 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
         everyMinutes: 30,
         workspace,
         budgetTokens: 60000,
+        auxCalls: false,
+        // 2026-12-19 优化项 1：只在 A 股交易时段触发（工作日 09:30-11:30、13:00-15:00）。
+        timeWindow: {
+          days: [1, 2, 3, 4, 5],
+          windows: [
+            { start: "09:30", end: "11:30" },
+            { start: "13:00", end: "15:00" },
+          ],
+        },
       },
       taskTemplate:
         "交易时段 A 股行情监控。先看当前北京时间：只在工作日 09:30-11:30、13:00-15:00 的交易时段做监控，" +
@@ -84,6 +93,10 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
         everyMinutes: 1440,
         workspace,
         budgetTokens: 60000,
+        auxCalls: false,
+        // 2026-12-19 优化项 1：只在盘前窗口触发（每天北京时间 08:00-09:30）；
+        // 非交易日由模板回「【不推送】非交易日」。
+        timeWindow: { start: "08:00", end: "09:30" },
       },
       taskTemplate:
         "盘前外围行情。用两三句短句汇总隔夜外围市场：美股三大指数（道指、纳指、标普500）涨跌、" +
@@ -114,6 +127,7 @@ export function buildProactiveTriggerTemplates(options: ProactiveTemplateOptions
         everyMinutes: 720,
         workspace,
         budgetTokens: 10000,
+        auxCalls: false,
       },
       taskTemplate:
         "早晚用药提醒。看当前北京时间：早上 05:00-11:00 提醒「早上这一次药该吃了」，晚上 17:00-23:00 提醒「晚上这一次药该吃了」，" +

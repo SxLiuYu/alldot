@@ -19,6 +19,7 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { wrapUntrusted } from "../security/untrusted.ts";
 import { normalizeWebBody, diffWeb } from "../agenda/web-diff.ts";
+import { checkTimeWindow, type TimeWindowInput } from "./time-window.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
@@ -76,6 +77,9 @@ export interface Trigger {
     /** 前置采集器（2026-12-16）：周期巡检写 "work_monitor" 时，先确定性取企微/邮箱增量，
      *  没有新增就不建任务、不调模型；有新增只把 ≤7KB 摘要交给模型。 */
     collector?: "work_monitor" | string;
+    /** 时段约束（2026-12-19 优化项 1）：按北京时间判定，窗口外直接跳过不建任务、不调模型。
+     *  缺省（不写）= 不限制，旧触发器行为不变；配置无效按不通过处理。 */
+    timeWindow?: TimeWindowInput;
   };
   /** 触发后执行的任务描述模板（支持 {{}} 插值）。 */
   taskTemplate: string;
@@ -149,6 +153,8 @@ export interface ProactiveMonitorOptions {
    * 失败只记日志，不影响触发器与本轮巡检。
    */
   onHeartbeatCheck?: () => Promise<void>;
+  /** 测试用时钟（缺省 new Date()）；时段窗口与调度间隔都按它算。 */
+  now?: () => Date;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -210,6 +216,9 @@ export class ProactiveMonitor {
   private readonly onSuggestTick?: () => Promise<void>;
   private readonly onHeartbeatCheck?: () => Promise<void>;
   private readonly log: (line: string) => void;
+  private readonly now: () => Date;
+  /** 每个触发器上一次记过的时段跳过原因：同一段跳过只记一次日志，不每轮刷屏。 */
+  private readonly timeWindowSkipLogged = new Map<string, string>();
   /** 一轮巡检没跑完时不重入，避免共享邮件列表和重复派发。 */
   private ticking = false;
 
@@ -229,6 +238,7 @@ export class ProactiveMonitor {
     this.onSuggestTick = opts.onSuggestTick;
     this.onHeartbeatCheck = opts.onHeartbeatCheck;
     this.log = opts.log ?? (() => {});
+    this.now = opts.now ?? (() => new Date());
     this.load();
   }
 
@@ -356,9 +366,21 @@ export class ProactiveMonitor {
     for (const trigger of this.triggers) {
       if (!trigger.enabled) continue;
 
+      // 时段窗口：在冷却/触发判定之前先判（纯本地时间比较，不建任务、不调模型）。
+      // 缺省 timeWindow 不限（老触发器行为不变）；配置无效不放行并记一次原因。
+      const win = checkTimeWindow(trigger.condition.timeWindow, this.now());
+      if (!win.allowed) {
+        if (this.timeWindowSkipLogged.get(trigger.id) !== win.reason) {
+          this.timeWindowSkipLogged.set(trigger.id, win.reason);
+          this.log(`触发器「${trigger.name}」跳过：${win.reason}`);
+        }
+        continue;
+      }
+      this.timeWindowSkipLogged.delete(trigger.id);
+
       // 冷却期检查
       if (trigger.lastFired) {
-        const elapsed = (Date.now() - new Date(trigger.lastFired).getTime()) / 1000;
+        const elapsed = (this.now().getTime() - new Date(trigger.lastFired).getTime()) / 1000;
         if (elapsed < trigger.cooldownSec) continue;
       }
 
@@ -369,7 +391,7 @@ export class ProactiveMonitor {
       if (checked === null || !checked.fired) continue;
 
       // 先记 lastFired 只是冷却期，不代表事件已处理；游标推进由 checked.commit 决定。
-      trigger.lastFired = new Date().toISOString();
+      trigger.lastFired = this.now().toISOString();
       this.save();
       const failed = new Set<number>(checked.initialFailedIndices);
       const isAgenda = this.onSourceEvent !== undefined && (trigger.agenda?.enabled === true);
@@ -439,7 +461,7 @@ export class ProactiveMonitor {
         // 检查时钳到下限，不用改文件。
         const effective = Math.max(MIN_SCHEDULE_INTERVAL_MINUTES, Math.floor(mins));
         if (!trigger.lastFired) return fired();
-        const elapsed = (Date.now() - new Date(trigger.lastFired).getTime()) / 60000;
+        const elapsed = (this.now().getTime() - new Date(trigger.lastFired).getTime()) / 60000;
         return elapsed >= effective ? fired() : noTrigger;
       }
 

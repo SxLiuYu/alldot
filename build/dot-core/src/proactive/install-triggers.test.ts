@@ -132,6 +132,32 @@ test("触发器安装：传目录写到 triggers.json，传完整路径原样用
   }
 });
 
+test("触发器安装：交易/盘前带 timeWindow 与 auxCalls=false，用药只关附加调用", async () => {
+  const { checkTimeWindow, parseTimeWindow } = await import("./time-window.ts");
+  const byName = new Map(buildProactiveTriggerTemplates({ workspace: "X:/ws" }).map((t) => [t.name, t]));
+
+  const trade = byName.get("交易时段行情监控");
+  const premarket = byName.get("盘前外围行情");
+  const med = byName.get("早晚提醒（用药提醒）");
+  const ai = byName.get("AI 领域巡检");
+  assert.ok(trade && premarket && med && ai);
+
+  assert.equal(trade.condition.auxCalls, false);
+  assert.equal(premarket.condition.auxCalls, false);
+  assert.equal(med.condition.auxCalls, false);
+  assert.equal(ai.condition.auxCalls, undefined, "AI 领域巡检不在本次改动范围");
+  assert.equal(ai.condition.timeWindow, undefined);
+
+  const tradeParsed = parseTimeWindow(trade.condition.timeWindow);
+  assert.equal(tradeParsed.ok, true);
+  assert.equal(checkTimeWindow(trade.condition.timeWindow, new Date("2026-12-21T02:00:00.000Z")).allowed, true, "周一 10:00 北京在交易窗口");
+  assert.equal(checkTimeWindow(trade.condition.timeWindow, new Date("2026-12-19T02:00:00.000Z")).allowed, false, "周六不进交易窗口");
+
+  const pre5 = new Date("2026-12-20T00:15:00.000Z"); // 北京 12-20 08:15
+  assert.equal(checkTimeWindow(premarket.condition.timeWindow, pre5).allowed, true);
+  assert.equal(checkTimeWindow(premarket.condition.timeWindow, new Date("2026-12-20T02:00:00.000Z")).allowed, false, "北京 10:00 已过盘前窗口");
+});
+
 test("触发器安装：模板不包含写死的本机绝对路径", () => {
   const workspace = "X:/test-workspace";
   const templates = buildProactiveTriggerTemplates({ workspace });
