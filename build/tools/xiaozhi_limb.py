@@ -18,7 +18,9 @@
   DOT_FFMPEG              ffmpeg 可执行文件（默认 PATH 里的 ffmpeg）
   XIAOZHI_IDLE_GOODBYE_S  回复后静默多久发 goodbye 让设备回唤醒态（默认 0 = 不断开，保持长连接，下次唤醒立即进入聆听）
   XIAOZHI_TTS_VOICE       音色（默认 zh-CN-XiaoxiaoNeural；可用 ALLDOT_TTS_VOICE 覆盖）
-  XIAOZHI_TTS_RATE        语速（默认 +25%；设空串为默认语速）
+  XIAOZHI_TTS_RATE        语速（默认 +35%；设空串为默认语速）
+  DOT_SENSE_VOICE_DIR     本地 SenseVoice 模型目录（默认 ~/.allbot/dot/models/sense-voice）
+  XIAOZHI_ASR_THREADS     SenseVoice 推理线程数（默认 4）
   XIAOZHI_TTS_MAX_CHUNK_CHARS  单段最长字数（默认 60，短回复整句一次合成，长回复按句拆段并发预取）
   XIAOZHI_TTS_PREFETCH_CHUNKS  并行预取段数（默认 3）
   XIAOZHI_TTS_BACKEND      TTS 后端：edge（默认，仅 edge-tts）/ kokoro（本地 Kokoro，失败回落 edge）/ auto（edge 失败才用 Kokoro）；全失败再回落桥 TTS
@@ -59,6 +61,16 @@ XZ_TOKEN_FILE = Path(os.environ.get("DOT_XZ_TOKEN_FILE", HOME / ".allbot/dot/xia
 BRIDGE_TOKEN_FILE = Path(os.environ.get("DOT_BRIDGE_TOKEN_FILE", HOME / ".allbot/dot/bridge-token"))
 FFMPEG = os.environ.get("DOT_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
 SENSE_VOICE_DIR = Path(os.environ.get("DOT_SENSE_VOICE_DIR", HOME / ".allbot/dot/models/sense-voice"))
+def _asr_threads_from_env(default: int = 4) -> int:
+    # 空串/空白/非数字回落默认 4，不能因为环境变量手滑导致导入崩溃。
+    raw = (os.environ.get("XIAOZHI_ASR_THREADS") or str(default)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+ASR_THREADS = _asr_threads_from_env()
 _sense_lock = threading.Lock()
 _sense_recognizer = None
 
@@ -80,7 +92,7 @@ SILENCE_RMS_DEFAULT = 150
 SIG_RATIO = 2.5
 IDLE_GOODBYE_S = float(os.environ.get("XIAOZHI_IDLE_GOODBYE_S", "0"))
 TTS_VOICE = os.environ.get("XIAOZHI_TTS_VOICE") or os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
-TTS_RATE = os.environ.get("XIAOZHI_TTS_RATE", "+25%")
+TTS_RATE = os.environ.get("XIAOZHI_TTS_RATE", "+35%")
 TTS_MAX_CHUNK_CHARS = int(os.environ.get("XIAOZHI_TTS_MAX_CHUNK_CHARS", "60"))
 TTS_PREFETCH_CHUNKS = max(1, int(os.environ.get("XIAOZHI_TTS_PREFETCH_CHUNKS", "3")))
 TTS_BACKEND_RAW = (os.environ.get("XIAOZHI_TTS_BACKEND") or "edge").strip().lower()
@@ -289,9 +301,18 @@ def _get_sense_recognizer():
             import sherpa_onnx
             t0 = time.monotonic()
             _sense_recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                model=str(model), tokens=str(tokens), use_itn=True, num_threads=2, debug=False,
+                model=str(model), tokens=str(tokens), use_itn=True, num_threads=ASR_THREADS, debug=False,
             )
-            log(f"SenseVoice local ASR ready (load {(time.monotonic() - t0) * 1000:.0f}ms)")
+            log(f"SenseVoice local ASR ready (load {(time.monotonic() - t0) * 1000:.0f}ms threads={ASR_THREADS})")
+            # 预热：加载后先空解码 0.2s 静音，避免首次真实 stt 叠上首次推理初始化开销；失败不影响就绪
+            tw = time.monotonic()
+            try:
+                stream = _sense_recognizer.create_stream()
+                stream.accept_waveform(UPLINK_RATE, np.zeros(UPLINK_RATE // 5, dtype=np.float32))
+                _sense_recognizer.decode_stream(stream)
+                log(f"SenseVoice warmup {(time.monotonic() - tw) * 1000:.0f}ms")
+            except Exception as exc:
+                log(f"SenseVoice warmup failed ({type(exc).__name__}: {exc}), continuing")
         except Exception as exc:
             log(f"SenseVoice load failed: {type(exc).__name__}: {exc}")
             _sense_recognizer = None
@@ -1018,7 +1039,10 @@ async def handler(ws) -> None:
         if sess.reply_task is not None and not sess.reply_task.done():
             sess.reply_task.cancel()
         state_session_disconnected(sess.session_id)
-        log(f"disconnected session={sess.session_id}")
+        close_code = getattr(ws, "close_code", None)
+        close_reason = getattr(ws, "close_reason", "") or ""
+        log(f"disconnected session={sess.session_id} close={close_code}"
+            + (f" reason={close_reason}" if close_reason else ""))
 
 
 async def _heartbeat_loop() -> None:
