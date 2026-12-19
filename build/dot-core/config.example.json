@@ -158,6 +158,11 @@
     "max_asr_seconds": 58,
     "max_tts_chars": 450
   },
+  "xiaozhi": {
+    "lan_base_url": "",
+    "lan_token_file": "",
+    "device_id": ""
+  },
   "context": {
     "context_window": 131072,
     "autocompact_enabled": true,

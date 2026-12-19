@@ -352,6 +352,19 @@ export interface DotCoreConfig {
   /** 语音：默认关，开之前要配好环境变量里的上游 key。 */
   voice: VoiceSettings;
   /**
+   * ESP32（xiaozhi）OTA 的局域网入口。配了 lan_base_url 且 lan_token_file 能读到非空
+   * token（且 device_id 为空或与请求的 Device-Id 头一致）时，/xz 返回局域网代理地址；
+   * 否则回落到 notify.approval_link_base 的公网入口。token 值不进配置。
+   */
+  xiaozhi: {
+    /** 局域网代理基地址（如 http://192.168.1.11:18811）；空串=不启用局域网下发。 */
+    lan_base_url: string;
+    /** 局域网 token 文件路径（~ 展开为家目录）；空串或读不到就回落公网。 */
+    lan_token_file: string;
+    /** 只给这个 Device-Id 下发局域网地址；空串=不按设备过滤。 */
+    device_id: string;
+  };
+  /**
    * 四类敏感数据的开关（读/改写之前是否要人批准）。默认四类全 "ask"。
    * 键名与 gate 的 DataClass、界面 4 个开关 id 写死一致；取值 ask / off / allow。
    */
@@ -502,6 +515,11 @@ export function defaultConfig(): DotCoreConfig {
       max_asr_seconds: 58,
       max_tts_chars: 450,
     },
+    xiaozhi: {
+      lan_base_url: "",
+      lan_token_file: "",
+      device_id: "",
+    },
     data_classes: {
       credential: "ask",
       browser_session: "ask",
@@ -612,6 +630,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "mobile_access",
     "reply",
     "voice",
+    "xiaozhi",
     "data_classes",
   ]);
 
@@ -1196,6 +1215,23 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
   }
 
+  if (root["xiaozhi"] !== undefined) {
+    const x = objectAt(`${path}.xiaozhi`, root["xiaozhi"], [
+      "lan_base_url",
+      "lan_token_file",
+      "device_id",
+    ]);
+    if (x["lan_base_url"] !== undefined) {
+      out.xiaozhi.lan_base_url = stringAt(`${path}.xiaozhi.lan_base_url`, x["lan_base_url"]).replace(/\/+$/, "");
+    }
+    if (x["lan_token_file"] !== undefined) {
+      out.xiaozhi.lan_token_file = stringAt(`${path}.xiaozhi.lan_token_file`, x["lan_token_file"]);
+    }
+    if (x["device_id"] !== undefined) {
+      out.xiaozhi.device_id = stringAt(`${path}.xiaozhi.device_id`, x["device_id"]);
+    }
+  }
+
   if (root["data_classes"] !== undefined) {
     const d = objectAt(`${path}.data_classes`, root["data_classes"], [
       "credential",
@@ -1296,6 +1332,7 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     mobile_access: { ...config.mobile_access, allowed_cidrs: [...config.mobile_access.allowed_cidrs] },
     reply: { ...config.reply },
     voice: { ...config.voice },
+    xiaozhi: { ...config.xiaozhi },
     data_classes: { ...config.data_classes },
   };
 }
@@ -1339,6 +1376,7 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     mobile_access: { ...base.mobile_access, ...override.mobile_access },
     reply: { ...base.reply, ...override.reply },
     voice: { ...base.voice, ...override.voice },
+    xiaozhi: { ...base.xiaozhi, ...override.xiaozhi },
     data_classes: { ...base.data_classes, ...override.data_classes },
   };
 }

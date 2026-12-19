@@ -686,6 +686,24 @@
           }
         }
       },
+      "xiaozhi": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "lan_base_url": {
+            "type": "string",
+            "default": ""
+          },
+          "lan_token_file": {
+            "type": "string",
+            "default": ""
+          },
+          "device_id": {
+            "type": "string",
+            "default": ""
+          }
+        }
+      },
       "data_classes": {
         "type": "object",
         "additionalProperties": false,

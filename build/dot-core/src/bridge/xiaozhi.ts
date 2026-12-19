@@ -9,10 +9,72 @@
 
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const XIAOZHI_TOKEN_FILENAME = "xiaozhi-token";
 export const XIAOZHI_WS_PATH = "/ws/xiaozhi";
+
+/** 把配置里的 ~ 展开成家目录（与 phone-mcp.ts 同一口径）。 */
+function expandUserPath(path: string): string {
+  const t = path.trim();
+  if (t === "~") return homedir();
+  if (t.startsWith("~/") || t.startsWith("~\\")) return join(homedir(), t.slice(2));
+  return t;
+}
+
+/** 读局域网代理的 token 文件；路径为空、读不到或内容为空都返回 null（调用方回落公网）。 */
+export function readXiaozhiLanToken(tokenFile: string): string | null {
+  const p = expandUserPath(tokenFile);
+  if (p === "") return null;
+  try {
+    const token = readFileSync(p, "utf8").trim();
+    return token === "" ? null : token;
+  } catch {
+    return null;
+  }
+}
+
+export interface XiaozhiOtaTargetOptions {
+  /** 公网入口基地址（沿用 notify.approval_link_base）；为空时 build 阶段退回请求 Host。 */
+  publicLinkBase?: string | null;
+  /** 公网入口用的 token（readOrCreateXiaozhiToken 的结果）。 */
+  publicToken: string;
+  /** 局域网代理基地址（如 http://192.168.1.11:18811）；空串=不启用。 */
+  lanBaseUrl?: string | null;
+  /** 局域网 token 文件路径（支持 ~）；空串或读不到=回落公网。 */
+  lanTokenFile?: string | null;
+  /** 配置的设备过滤：非空时只给 Device-Id 匹配的请求下发局域网地址。 */
+  deviceId?: string | null;
+  /** 请求头里的 Device-Id。 */
+  requestDeviceId?: string | null;
+}
+
+export interface XiaozhiOtaTarget {
+  linkBase: string | null;
+  token: string;
+  /** true=命中局域网代理；false=回落公网。 */
+  lan: boolean;
+}
+
+/**
+ * 选择 OTA 下发的入口：局域网配置齐全、token 文件能读到非空值（配了 device_id 时
+ * Device-Id 还要匹配）就走局域网代理，否则原样回落公网入口。
+ */
+export function resolveXiaozhiOtaTarget(opts: XiaozhiOtaTargetOptions): XiaozhiOtaTarget {
+  const lanBase = (opts.lanBaseUrl ?? "").trim();
+  const lanFile = (opts.lanTokenFile ?? "").trim();
+  const wantDevice = (opts.deviceId ?? "").trim();
+  const gotDevice = (opts.requestDeviceId ?? "").trim();
+  const deviceOk = wantDevice === "" || gotDevice === wantDevice;
+  if (lanBase !== "" && lanFile !== "" && deviceOk) {
+    const token = readXiaozhiLanToken(lanFile);
+    if (token !== null) {
+      return { linkBase: lanBase, token, lan: true };
+    }
+  }
+  return { linkBase: opts.publicLinkBase ?? "", token: opts.publicToken, lan: false };
+}
 
 /** 读 dot 目录下的 xiaozhi token；没有就生成一个随机 token 并落盘（0600，失败也不挡服务）。 */
 export function readOrCreateXiaozhiToken(dotDir: string): string {

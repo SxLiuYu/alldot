@@ -552,6 +552,28 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         max_tts_chars: { type: "number", default: D.voice.max_tts_chars },
       },
     },
+    xiaozhi: {
+      type: "object",
+      additionalProperties: false,
+      description: "ESP32（xiaozhi 固件）OTA 下发：配好局域网代理基地址与 token 文件后，/xz 返回局域网地址；未配置或读不到 token 时回落公网入口。只在 ~/.allbot/dot/config.json 生效",
+      properties: {
+        lan_base_url: {
+          type: "string",
+          default: D.xiaozhi.lan_base_url,
+          description: "局域网代理基地址（如 http://192.168.1.11:18811）；空串=不启用局域网下发",
+        },
+        lan_token_file: {
+          type: "string",
+          default: D.xiaozhi.lan_token_file,
+          description: "局域网 token 文件路径（~ 展开为家目录）；空串或读不到时回落公网",
+        },
+        device_id: {
+          type: "string",
+          default: D.xiaozhi.device_id,
+          description: "只给这个 Device-Id 下发局域网地址；空串=不按设备过滤",
+        },
+      },
+    },
     data_classes: {
       type: "object",
       additionalProperties: false,

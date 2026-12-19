@@ -72,7 +72,12 @@ import {
 import { buildApprovalNotice, DEFAULT_DSBOT_BOT, DEFAULT_NOTIFY_ERROR_PATH, DEFAULT_NOTIFY_OUTBOX_PATH, DsBotNotifier, joinApprovalText, splitApprovalText, type ApprovalNotice, type Notifier } from "./notify.ts";
 import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, shortTaskId, startPushLoop, type PushSend } from "./push.ts";
 import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
-import { buildXiaozhiOtaResponse, readOrCreateXiaozhiToken, XIAOZHI_WS_PATH } from "./xiaozhi.ts";
+import {
+  buildXiaozhiOtaResponse,
+  readOrCreateXiaozhiToken,
+  resolveXiaozhiOtaTarget,
+  XIAOZHI_WS_PATH,
+} from "./xiaozhi.ts";
 import { renderStatusPage } from "./page.ts";
 import { resolveDotPaths, type DotPathOptions, type DotPaths } from "./paths.ts";
 import {
@@ -1659,13 +1664,27 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       }
       if (method === "POST") req.resume(); // 设备会上报自身信息，读掉避免连接挂住
       const host = typeof req.headers.host === "string" ? req.headers.host : "";
+      const deviceHeader = req.headers["device-id"];
+      const requestDeviceId = Array.isArray(deviceHeader) ? deviceHeader[0] : deviceHeader;
       try {
+        const target = resolveXiaozhiOtaTarget({
+          publicLinkBase: dotCfg.notify.approval_link_base,
+          publicToken: readOrCreateXiaozhiToken(paths.dotDir),
+          lanBaseUrl: dotCfg.xiaozhi.lan_base_url,
+          lanTokenFile: dotCfg.xiaozhi.lan_token_file,
+          deviceId: dotCfg.xiaozhi.device_id,
+          requestDeviceId,
+        });
         const body = buildXiaozhiOtaResponse({
-          linkBase: dotCfg.notify.approval_link_base,
+          linkBase: target.linkBase,
           host,
-          token: readOrCreateXiaozhiToken(paths.dotDir),
+          token: target.token,
           now: now(),
         });
+        if (target.lan) {
+          // 只记基地址，token 不进日志。
+          logger(`[dot-bridge] ESP32 OTA 下发局域网入口：${dotCfg.xiaozhi.lan_base_url}`);
+        }
         sendJson(res, 200, body);
       } catch (err) {
         logger(`[dot-bridge] ESP32 OTA 生成失败：${errorMessage(err)}`);
