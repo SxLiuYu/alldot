@@ -178,6 +178,55 @@ test("query_phone：真机 status 里 enabled/credential_configured 为 false �
   assert.equal(out.includes("助手未配置"), false, out);
 });
 
+test("query_phone：status 带电量时显示电量与充电状态，旧版 APK 无电量字段保持原样", async () => {
+  const mk = (device: Record<string, unknown>) =>
+    createPhoneQueryToolRunner({
+      enabled: true,
+      mcpUrl: "http://127.0.0.1:8765/mcp",
+      token: TOKEN,
+      transport: makeTransport(() => ({
+        status: "state",
+        enabled: true,
+        credential_configured: true,
+        attempt_blocked: false,
+        device,
+      })).transport,
+    });
+  const baseDevice = {
+    interactive: true,
+    keyguard_showing: false,
+    device_locked: false,
+    secure: true,
+    helper_available: true,
+    user_unlocked: true,
+    ready: true,
+  };
+
+  const charging = mk({ ...baseDevice, battery_percent: 85, battery_charging: true });
+  assert.ok(charging);
+  const chargingOut = await charging.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.match(chargingOut, /电量 85%（充电中）/);
+
+  const discharging = mk({ ...baseDevice, battery_percent: 40, battery_charging: false });
+  assert.ok(discharging);
+  const dischargingOut = await discharging.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.match(dischargingOut, /电量 40%/);
+  assert.equal(dischargingOut.includes("充电中"), false, dischargingOut);
+
+  // 旧版 APK 没有 battery_percent：摘要里不提电量，也不报错。
+  const legacy = mk(baseDevice);
+  assert.ok(legacy);
+  const legacyOut = await legacy.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.match(legacyOut, /可正常读取/);
+  assert.equal(legacyOut.includes("电量"), false, legacyOut);
+
+  // 越界/非数字电量不渲染。
+  const weird = mk({ ...baseDevice, battery_percent: "85" });
+  assert.ok(weird);
+  const weirdOut = await weird.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.equal(weirdOut.includes("电量"), false, weirdOut);
+});
+
 test("query_phone：缺 token 直接说查不到，不碰 MCP；token 文件存在时读文件", async () => {
   const dir = mkdtempSync(join(tmpdir(), "phone-query-"));
   try {

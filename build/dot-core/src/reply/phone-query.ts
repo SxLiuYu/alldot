@@ -27,7 +27,7 @@ const PHONE_QUERY_TOOL_DEF = {
   function: {
     name: PHONE_QUERY_TOOL_NAME,
     description:
-      "查手机只读数据：status/screen/apps/notifications/calls；查不到如实说。",
+      "查手机只读数据：status（含电量/充电）/screen/apps/notifications/calls；查不到如实说。",
     parameters: {
       type: "object",
       properties: {

@@ -55,7 +55,7 @@ export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.free
 });
 
 export const PHONE_ACTION_HELP =
-  "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/无障碍助手是否可用/远程唤醒解锁许可，辅助你判断能不能读屏幕）/ " +
+  "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/无障碍助手是否可用/电量与是否充电/远程唤醒解锁许可，辅助你判断能不能读屏幕）/ " +
   "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000；息屏或锁屏时可能读不到应用和文字）/ " +
   "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
   "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
@@ -226,6 +226,11 @@ function renderStatus(obj: Record<string, unknown>): string {
     parts.push(`无障碍助手${device["helper_available"] === true ? "可用" : "不可用"}`);
     parts.push(device["user_unlocked"] === true ? "已解锁" : "未解锁");
     parts.push(device["ready"] === true ? "可正常读取" : "暂不可读取");
+    // 电量字段是手机 0.2.x 起的新增项：旧版 APK 没有就不提，保持旧摘要不变。
+    const battery = device["battery_percent"];
+    if (typeof battery === "number" && Number.isFinite(battery) && battery >= 0 && battery <= 100) {
+      parts.push(`电量 ${Math.round(battery)}%${device["battery_charging"] === true ? "（充电中）" : ""}`);
+    }
   }
   const note =
     "远程唤醒/解锁许可和锁屏凭据只影响远程唤醒/解锁，不影响上面这些只读查询怎么用；这两项只能在手机设置里改，电脑改不了。";
