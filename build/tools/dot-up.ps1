@@ -110,6 +110,12 @@ $services = @(
        cmd = (Get-StartCmd 'wechat_cmd' ''); waitSec = 90 },
     @{ port = 18796; name = '企微库刷新小工（wecom-refresh）'; kind = 'tcp'; log = 'wecom-refresh.log'
        cmd = (Get-StartCmd 'wecom_refresh_cmd' ''); waitSec = 60 },
+    @{ port = 18801; name = 'ESP32 语音肢体（xiaozhi 协议）'; kind = 'tcp'; log = 'xiaozhi-limb.log'
+       cmd = (Get-StartCmd 'xiaozhi_limb_cmd' ''); waitSec = 30 },
+    @{ port = 8178;  name = 'OpenSky 本地识别（SenseVoice）'; kind = 'tcp'; log = 'opensky-asr.log'
+       cmd = (Get-StartCmd 'opensky_asr_cmd' ''); waitSec = 30 },
+    @{ port = 18802; name = 'OpenSky 大脑桥（alldot）'; kind = 'tcp'; log = 'opensky-brain.log'
+       cmd = (Get-StartCmd 'opensky_brain_cmd' ''); waitSec = 15 },
     @{ port = 0;     name = '飞书长连接（feishu-ws，卡片回调）'; kind = 'feishu-ws'; log = 'feishu-ws.log'
        cmd = ('node "' + (Join-Path $repoRoot 'build\tools\feishu-ws.mjs') + '"'); waitSec = 60 }
 )

@@ -42,6 +42,11 @@ def do_tts(out_path, text):
 
 
 def do_asr(audio_path):
+    # huggingface_hub 导入时会按环境里的 ALL_PROXY/HTTP_PROXY 建 httpx 客户端；
+    # 本机残留的失效代理（1081/1080）会让纯本地 Whisper 直接 ImportError（2026-12-19 踩到）。
+    # ASR 用本机缓存模型，不需要代理，进函数先清掉，不影响 TTS 走网络。
+    for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        os.environ.pop(k, None)
     from faster_whisper import WhisperModel
 
     model_name = os.environ.get("ALLDOT_ASR_MODEL", "small")
