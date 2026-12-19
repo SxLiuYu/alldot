@@ -206,12 +206,20 @@ test("query_phone：status 带电量时显示电量与充电状态，旧版 APK 
   assert.ok(charging);
   const chargingOut = await charging.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
   assert.match(chargingOut, /电量 85%（充电中）/);
+  assert.equal(chargingOut.includes("未充电"), false, chargingOut);
 
   const discharging = mk({ ...baseDevice, battery_percent: 40, battery_charging: false });
   assert.ok(discharging);
   const dischargingOut = await discharging.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
-  assert.match(dischargingOut, /电量 40%/);
+  assert.match(dischargingOut, /电量 40%（未充电）/);
   assert.equal(dischargingOut.includes("充电中"), false, dischargingOut);
+
+  // 缺 battery_charging 字段：只显示电量，不猜充电状态。
+  const unknownCharging = mk({ ...baseDevice, battery_percent: 60 });
+  assert.ok(unknownCharging);
+  const unknownChargingOut = await unknownCharging.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "status" }));
+  assert.match(unknownChargingOut, /电量 60%/);
+  assert.equal(unknownChargingOut.includes("充电"), false, unknownChargingOut);
 
   // 旧版 APK 没有 battery_percent：摘要里不提电量，也不报错。
   const legacy = mk(baseDevice);

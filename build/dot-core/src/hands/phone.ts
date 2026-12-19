@@ -229,7 +229,9 @@ function renderStatus(obj: Record<string, unknown>): string {
     // 电量字段是手机 0.2.x 起的新增项：旧版 APK 没有就不提，保持旧摘要不变。
     const battery = device["battery_percent"];
     if (typeof battery === "number" && Number.isFinite(battery) && battery >= 0 && battery <= 100) {
-      parts.push(`电量 ${Math.round(battery)}%${device["battery_charging"] === true ? "（充电中）" : ""}`);
+      const charging = device["battery_charging"];
+      const chargeText = charging === true ? "（充电中）" : charging === false ? "（未充电）" : "";
+      parts.push(`电量 ${Math.round(battery)}%${chargeText}`);
     }
   }
   const note =
