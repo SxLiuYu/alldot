@@ -701,6 +701,14 @@
           "device_id": {
             "type": "string",
             "default": ""
+          },
+          "lan_heartbeat_file": {
+            "type": "string",
+            "default": ""
+          },
+          "lan_heartbeat_max_age_sec": {
+            "type": "number",
+            "default": 80
           }
         }
       },

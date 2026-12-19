@@ -363,6 +363,10 @@ export interface DotCoreConfig {
     lan_token_file: string;
     /** 只给这个 Device-Id 下发局域网地址；空串=不按设备过滤。 */
     device_id: string;
+    /** 运行态心跳文件路径（支持 ~）；空串=用 <dotDir>/state/xiaozhi-lan-heartbeat.json。 */
+    lan_heartbeat_file: string;
+    /** 心跳最大允许年龄（秒）；超过/缺失/格式坏时 /xz 回落公网。默认 80。 */
+    lan_heartbeat_max_age_sec: number;
   };
   /**
    * 四类敏感数据的开关（读/改写之前是否要人批准）。默认四类全 "ask"。
@@ -519,6 +523,8 @@ export function defaultConfig(): DotCoreConfig {
       lan_base_url: "",
       lan_token_file: "",
       device_id: "",
+      lan_heartbeat_file: "",
+      lan_heartbeat_max_age_sec: 80,
     },
     data_classes: {
       credential: "ask",
@@ -1220,6 +1226,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "lan_base_url",
       "lan_token_file",
       "device_id",
+      "lan_heartbeat_file",
+      "lan_heartbeat_max_age_sec",
     ]);
     if (x["lan_base_url"] !== undefined) {
       out.xiaozhi.lan_base_url = stringAt(`${path}.xiaozhi.lan_base_url`, x["lan_base_url"]).replace(/\/+$/, "");
@@ -1229,6 +1237,20 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     }
     if (x["device_id"] !== undefined) {
       out.xiaozhi.device_id = stringAt(`${path}.xiaozhi.device_id`, x["device_id"]);
+    }
+    if (x["lan_heartbeat_file"] !== undefined) {
+      out.xiaozhi.lan_heartbeat_file = stringAt(
+        `${path}.xiaozhi.lan_heartbeat_file`,
+        x["lan_heartbeat_file"],
+      );
+    }
+    if (x["lan_heartbeat_max_age_sec"] !== undefined) {
+      out.xiaozhi.lan_heartbeat_max_age_sec = numberAt(
+        `${path}.xiaozhi.lan_heartbeat_max_age_sec`,
+        x["lan_heartbeat_max_age_sec"],
+        1,
+        3600,
+      );
     }
   }
 

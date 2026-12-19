@@ -572,6 +572,16 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.xiaozhi.device_id,
           description: "只给这个 Device-Id 下发局域网地址；空串=不按设备过滤",
         },
+        lan_heartbeat_file: {
+          type: "string",
+          default: D.xiaozhi.lan_heartbeat_file,
+          description: "PC2 局域网代理心跳的运行态文件路径（~ 展开为家目录）；空串=<dotDir>/state/xiaozhi-lan-heartbeat.json",
+        },
+        lan_heartbeat_max_age_sec: {
+          type: "number",
+          default: D.xiaozhi.lan_heartbeat_max_age_sec,
+          description: "心跳最大允许年龄（秒）；缺失/过期/格式坏时 /xz 回落公网。默认 80，范围 1..3600",
+        },
       },
     },
     data_classes: {

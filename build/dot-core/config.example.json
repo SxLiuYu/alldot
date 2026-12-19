@@ -161,7 +161,9 @@
   "xiaozhi": {
     "lan_base_url": "",
     "lan_token_file": "",
-    "device_id": ""
+    "device_id": "",
+    "lan_heartbeat_file": "",
+    "lan_heartbeat_max_age_sec": 80
   },
   "context": {
     "context_window": 131072,

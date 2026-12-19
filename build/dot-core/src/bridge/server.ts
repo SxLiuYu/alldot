@@ -75,7 +75,11 @@ import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./app
 import {
   buildXiaozhiOtaResponse,
   readOrCreateXiaozhiToken,
+  readXiaozhiLanToken,
+  resolveXiaozhiLanHeartbeatFile,
   resolveXiaozhiOtaTarget,
+  writeXiaozhiLanHeartbeat,
+  XIAOZHI_LAN_HEARTBEAT_PATH,
   XIAOZHI_WS_PATH,
 } from "./xiaozhi.ts";
 import { renderStatusPage } from "./page.ts";
@@ -216,6 +220,18 @@ function optionalString(value: unknown): string | undefined {
   return t === "" ? undefined : t;
 }
 
+/** 局域网代理心跳的 token：优先专用头，其次 Authorization: Bearer。不接受 query，避免进 URL 日志。 */
+function xiaozhiLanHeartbeatTokenFromRequest(req: IncomingMessage): string {
+  const direct = req.headers["x-xiaozhi-lan-token"];
+  const value = Array.isArray(direct) ? direct[0] : direct;
+  if (typeof value === "string" && value.trim() !== "") return value.trim();
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice("bearer ".length).trim();
+  }
+  return "";
+}
+
 export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeService {
   const paths = resolveDotPaths(opts.pathOptions ?? {});
   /** 推送轮询的停止函数；没开推送时是 null。 */
@@ -226,6 +242,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   let pushSender: ReturnType<typeof createFeishuAppBotSender> | null = null;
   /** 推送循环登记「本次运行已发」的入口；没开推送时是 null。 */
   let markApprovalSent: ((key: string) => void) | null = null;
+  /** 局域网心跳鉴权失败日志的限频时间戳（毫秒）。 */
+  let lastLanHeartbeatRejectLogMs = 0;
   const configFilePath = join(paths.dotDir, "config.json");
   // 手机接入与语音从 dot 配置读，显式参数优先（测试/内嵌用）。
   // 配置写错（ConfigError）不能静默吞掉：记进服务状态，/health 与 /api/doctor 都要看得见。
@@ -1655,6 +1673,44 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
+    // PC2 局域网代理心跳：经公网 relay 打过来（Caddy 剥掉 /dot 后是 /xiaozhi/lan-heartbeat），
+    // 用 LAN token 鉴权、不依赖桥 token。成功只写运行态时间戳文件（不落 token）。
+    if (path === XIAOZHI_LAN_HEARTBEAT_PATH || path === `/dot${XIAOZHI_LAN_HEARTBEAT_PATH}`) {
+      if (method !== "POST") {
+        sendEmpty(res, 405, { Allow: "POST" });
+        return;
+      }
+      req.resume();
+      const expected = readXiaozhiLanToken(dotCfg.xiaozhi.lan_token_file);
+      const candidate = xiaozhiLanHeartbeatTokenFromRequest(req);
+      if (expected === null || !tokensEqual(candidate, expected)) {
+        const nowMs = now().getTime();
+        if (nowMs - lastLanHeartbeatRejectLogMs >= 60_000) {
+          lastLanHeartbeatRejectLogMs = nowMs;
+          logger("[dot-bridge] 局域网心跳被拒：LAN token 缺失或不对");
+        }
+        sendJson(
+          res,
+          401,
+          { ok: false, error: "unauthorized", message: "缺 LAN token 或 token 不对" },
+          { "WWW-Authenticate": 'Bearer realm="xiaozhi-lan"' },
+        );
+        return;
+      }
+      try {
+        const heartbeatFile = resolveXiaozhiLanHeartbeatFile(
+          dotCfg.xiaozhi.lan_heartbeat_file,
+          paths.dotDir,
+        );
+        const heartbeat = writeXiaozhiLanHeartbeat(heartbeatFile, now());
+        sendJson(res, 200, { ok: true, updated_at: heartbeat.updatedAt });
+      } catch (err) {
+        logger(`[dot-bridge] 局域网心跳写盘失败：${errorMessage(err)}`);
+        sendJson(res, 500, { ok: false, error: "xiaozhi_heartbeat_failed", message: "心跳写盘失败" });
+      }
+      return;
+    }
+
     // ESP32（xiaozhi 固件）OTA：设备开机来取 WebSocket 地址，固件不带桥 token，免鉴权。
     // 公网入口是 https://relay.sxliuyu.bond/dot/xz（Caddy 剥掉 /dot 后到这里是 /xz）。
     if (path === "/xz" || path === "/xiaozhi/ota") {
@@ -1674,6 +1730,12 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
           lanTokenFile: dotCfg.xiaozhi.lan_token_file,
           deviceId: dotCfg.xiaozhi.device_id,
           requestDeviceId,
+          lanHeartbeatFile: resolveXiaozhiLanHeartbeatFile(
+            dotCfg.xiaozhi.lan_heartbeat_file,
+            paths.dotDir,
+          ),
+          lanHeartbeatMaxAgeSec: dotCfg.xiaozhi.lan_heartbeat_max_age_sec,
+          nowMs: now().getTime(),
         });
         const body = buildXiaozhiOtaResponse({
           linkBase: target.linkBase,
@@ -1684,6 +1746,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         if (target.lan) {
           // 只记基地址，token 不进日志。
           logger(`[dot-bridge] ESP32 OTA 下发局域网入口：${dotCfg.xiaozhi.lan_base_url}`);
+        } else if (
+          target.fallbackReason === "heartbeat_missing" ||
+          target.fallbackReason === "heartbeat_stale"
+        ) {
+          logger(
+            `[dot-bridge] ESP32 OTA 回落公网：局域网心跳${target.fallbackReason === "heartbeat_missing" ? "缺失/格式坏" : "已过期"}`,
+          );
         }
         sendJson(res, 200, body);
       } catch (err) {
