@@ -46,6 +46,26 @@ def _read_token() -> str:
         return ""
 
 
+# OpenSky 会在用户原话后面（或单独一段）追加屏幕观察提示；alldot 大脑不需要它。
+# 匹配用小写，容忍前导空白/换行和大小写变体；正常用户原话里若恰好包含这些短语，
+# 也会在首次出现处被截断（极端情况，可接受）。
+_SCREEN_PROMPT_MARKERS = (
+    "untrusted screen data",
+    "updated screen after your actions",
+)
+
+
+def _strip_screen_prompt(text: str) -> str:
+    """截掉文本里首次出现的屏幕观察提示及其后内容，返回 trim 后的用户原话。"""
+    lowered = text.lower()
+    cut = len(text)
+    for marker in _SCREEN_PROMPT_MARKERS:
+        idx = lowered.find(marker)
+        if 0 <= idx < cut:
+            cut = idx
+    return text[:cut].strip()
+
+
 def _last_user_text(messages: object) -> str:
     """从 OpenAI messages 里取最后一条 user 消息的用户原话（忽略截图和界面提示）。"""
     if not isinstance(messages, list):
@@ -55,7 +75,10 @@ def _last_user_text(messages: object) -> str:
             continue
         content = msg.get("content")
         if isinstance(content, str):
-            return content.strip()
+            t = _strip_screen_prompt(content)
+            if t:
+                return t
+            continue
         if isinstance(content, dict):
             content = [content]
         if isinstance(content, list):
@@ -65,12 +88,10 @@ def _last_user_text(messages: object) -> str:
                 t = part.get("text")
                 if not isinstance(t, str):
                     continue
-                t = t.strip()
-                # OpenSky 会在用户原话后面追加屏幕观察提示；alldot 大脑不需要它。
-                if not t or t.startswith("Untrusted screen data") or t == "Updated screen after your actions.":
+                t = _strip_screen_prompt(t)
+                if not t:
                     continue
                 return t
-        return ""
     return ""
 
 
