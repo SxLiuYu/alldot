@@ -1879,6 +1879,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
                   // 审批卡片只走应用机器人；回落 webhook 时退回文本（webhook 兜底链路不变）。
                   const r = await appBotSender!(text, card);
                   if (r.ok) return r;
+                  // 卡片发送失败会静默变纯文本链接；把原因留进日志便于定位（2026-12-19）。
+                  logger(`[dot-bridge] 应用机器人发送失败，回落 webhook：${r.detail}`);
                   if (webhookSender !== null) return webhookSender(text);
                   return r;
                 }

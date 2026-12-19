@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
 import { approvalLinkQuery } from "./approval-link.ts";
 import { buildApprovalCard, proposalBodyLines, type FeishuCard } from "./feishu-card.ts";
+import { createDirectHttpInstance } from "./feishu-http.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
@@ -786,6 +787,11 @@ export function createFeishuAppBotSender(creds: FeishuAppBotCreds): PushSend {
           appId: creds.appId,
           appSecret: creds.appSecret,
           domain: creds.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
+          // SDK 默认 axios 会读环境变量 HTTP_PROXY/HTTPS_PROXY。本机环境里残留了指向
+          // 127.0.0.1:1081 的死代理：每条审批卡都 ECONNREFUSED、悄悄回落 webhook 变成
+          // 纯文本链接（2026-12-19 用户「飞书卡片都这样了」）。飞书开放平台可直连，
+          // 这里给 SDK 一个不走代理的 axios 实例，并照 SDK 默认实例解包 response.data。
+          httpInstance: await createDirectHttpInstance(),
         });
         return {
           send: async (text, card) => {

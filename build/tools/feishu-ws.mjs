@@ -13,6 +13,8 @@ import { createFeishuMessageRunner, FeishuDedupeStore, resolveDedupeFilePath } f
 
 const lark = await import("@larksuiteoapi/node-sdk").then((m) => m.default ?? m);
 const { createCardActionHandler } = await import("../dot-core/src/bridge/feishu-card.ts");
+const { createDirectHttpInstance } = await import("../dot-core/src/bridge/feishu-http.ts");
+const httpInstance = await createDirectHttpInstance();
 
 function readCreds() {
   const p = join(homedir(), ".allbot", "allbot.json");
@@ -26,7 +28,7 @@ function readCreds() {
 }
 
 const creds = readCreds();
-const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret, domain: creds.domain });
+const client = new lark.Client({ appId: creds.appId, appSecret: creds.appSecret, domain: creds.domain, httpInstance });
 
 const log = (...a) => console.log(new Date().toISOString(), "[feishu-ws]", ...a);
 
@@ -125,7 +127,7 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
   "im.message.receive_v1": (data) => messageRunner.handle(data),
 });
 
-const ws = new lark.WSClient({ appId: creds.appId, appSecret: creds.appSecret, domain: creds.domain, loggerLevel: "info" });
+const ws = new lark.WSClient({ appId: creds.appId, appSecret: creds.appSecret, domain: creds.domain, loggerLevel: "info", httpInstance });
 log("启动长连接", `appId=${creds.appId}`);
 await ws.start({ eventDispatcher });
 log("长连接已建立，等消息");

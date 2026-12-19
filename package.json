@@ -16,6 +16,7 @@
     "typescript": "^6.0.2"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.77.0"
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "axios": "^1.22.0"
   }
 }
