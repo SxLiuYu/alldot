@@ -9,7 +9,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,11 +23,20 @@ const HELPER = join(HERE, "..", "..", "..", "tools", "local-voice.py");
 const PYTHON = process.env.ALLDOT_VOICE_PYTHON || "python";
 const RUN_TIMEOUT_MS = 120_000;
 
-function runPython(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+interface PythonOpts {
+  python?: string;
+  helper?: string;
+  timeoutMs?: number;
+}
+
+function runPython(args: string[], extraEnv: Record<string, string> = {}, opts: PythonOpts = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const python = opts.python ?? PYTHON;
+  const helper = opts.helper ?? HELPER;
+  const timeoutMs = opts.timeoutMs ?? RUN_TIMEOUT_MS;
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(PYTHON, ["-I", HELPER, ...args], {
+      child = spawn(python, ["-I", helper, ...args], {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         env: { ...process.env, ...extraEnv },
@@ -40,7 +49,7 @@ function runPython(args: string[], extraEnv: Record<string, string> = {}): Promi
     let err = "";
     // 超时 child.kill() 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
     guardChildStreams(child);
-    const timer = setTimeout(() => child.kill(), RUN_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill(), timeoutMs);
     child.stdout?.on("data", (d) => { out += String(d); });
     child.stderr?.on("data", (d) => { err += String(d); });
     child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, stdout: out, stderr: e.message }); });
@@ -88,14 +97,159 @@ export function asrExtension(filename: string, contentType: string): string {
   return "webm";
 }
 
-export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural", defaultRate = ""): VoiceUpstream {
+export interface LocalVoiceOptions {
+  /** 覆盖系统 python / helper 路径（测试注入用，默认走 PYTHON / HELPER）。 */
+  python?: string;
+  helper?: string;
+  /** 单次子进程超时（毫秒）。 */
+  runTimeoutMs?: number;
+}
+
+export interface LocalVoiceUpstream extends VoiceUpstream {
+  /** 结束常驻 TTS worker（测试/退出用）。 */
+  close(): void;
+}
+
+interface WorkerReply {
+  id?: number | string;
+  ok?: boolean;
+  error?: string;
+  engine?: string;
+  bytes?: number;
+}
+
+interface Inflight {
+  id: number;
+  resolve: (msg: WorkerReply) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export function createLocalVoiceUpstream(
+  defaultVoice = "zh-CN-XiaoxiaoNeural",
+  defaultRate = "",
+  options: LocalVoiceOptions = {},
+): LocalVoiceUpstream {
+  const python = options.python ?? PYTHON;
+  const helper = options.helper ?? HELPER;
+  const runTimeoutMs = options.runTimeoutMs ?? RUN_TIMEOUT_MS;
+  const run = (args: string[], extraEnv: Record<string, string> = {}) =>
+    runPython(args, extraEnv, { python, helper, timeoutMs: runTimeoutMs });
+
+  // 常驻 TTS worker：每次冷启动 python -I + import edge_tts 约 1.5s，改成进程常驻、
+  // 请求走 stdin/stdout 的 JSON 行。worker 崩溃/超时/返回失败时回落单次 tts 子进程。
+  let worker: ReturnType<typeof spawn> | null = null;
+  let workerBuf = "";
+  let seq = 0;
+  let inflight: Inflight | null = null;
+  let chain: Promise<unknown> = Promise.resolve();
+
+  function failInflight(err: Error): void {
+    if (inflight === null) return;
+    const p = inflight;
+    inflight = null;
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+
+  function killWorker(): void {
+    const w = worker;
+    worker = null;
+    workerBuf = "";
+    if (w !== null) {
+      try { w.stdin?.end(); } catch { /* 已关闭 */ }
+      try { w.kill(); } catch { /* 已退出 */ }
+    }
+  }
+
+  function ensureWorker(): ReturnType<typeof spawn> {
+    if (worker !== null && worker.exitCode === null && !worker.killed) return worker;
+    workerBuf = "";
+    const child = spawn(python, ["-I", helper, "worker"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: { ...process.env },
+    });
+    worker = child;
+    guardChildStreams(child);
+    child.stdout?.on("data", (d) => {
+      if (worker !== child) return;
+      workerBuf += String(d);
+      for (;;) {
+        const nl = workerBuf.indexOf("\n");
+        if (nl < 0) break;
+        const line = workerBuf.slice(0, nl).trim();
+        workerBuf = workerBuf.slice(nl + 1);
+        if (line === "") continue;
+        let msg: WorkerReply;
+        try { msg = JSON.parse(line) as WorkerReply; } catch { continue; }
+        if (inflight !== null && msg !== null && String(msg.id) === String(inflight.id)) {
+          const p = inflight;
+          inflight = null;
+          clearTimeout(p.timer);
+          p.resolve(msg);
+        }
+      }
+    });
+    // stderr 只丢弃也要挂监听，否则管道写满会阻塞 worker。
+    child.stderr?.on("data", () => { /* 错误经 stdout JSON 行回报 */ });
+    child.on("error", (e) => {
+      if (worker === child) worker = null;
+      failInflight(new Error(e.message));
+    });
+    child.on("close", (code) => {
+      if (worker === child) worker = null;
+      failInflight(new Error(`TTS worker 退出（${code}）`));
+    });
+    return child;
+  }
+
+  function workerSpeak(text: string, voice: string, rate: string, outPath: string): Promise<WorkerReply> {
+    return new Promise((resolve, reject) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = ensureWorker();
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      if (child.exitCode !== null) {
+        reject(new Error("TTS worker 不可用"));
+        return;
+      }
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        if (inflight !== null && inflight.id === id) {
+          inflight = null;
+          killWorker();
+          reject(new Error("TTS worker 超时"));
+        }
+      }, runTimeoutMs);
+      inflight = { id, resolve, reject, timer };
+      // 空 rate 不发字段：让 worker 沿用进程环境里的 ALLDOT_TTS_RATE，与单次路径行为一致。
+      const payload = rate === "" ? { id, text, out: outPath, voice } : { id, text, out: outPath, voice, rate };
+      try {
+        child.stdin?.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        failInflight(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** 同一时刻只让一个请求在 worker 上跑，避免 stdout 响应交错、id 对不上。 */
+  function serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = chain.then(task, task);
+    chain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
   return {
     async transcript(audio: Uint8Array, filename: string, contentType: string): Promise<string> {
       const dir = mkdtempSync(join(tmpdir(), "dot-asr-"));
       const audioPath = join(dir, `voice.${asrExtension(filename, contentType)}`);
       try {
         writeFileSync(audioPath, audio);
-        const r = await runPython(["asr", audioPath]);
+        const r = await run(["asr", audioPath]);
         const j = lastJson<{ ok?: boolean; text?: string; error?: string }>(r.stdout);
         if (j?.ok === true && typeof j.text === "string" && j.text.trim() !== "") return j.text.trim();
         throw new Error(j?.error ?? `本地 ASR 失败（exit ${r.code}）：${r.stderr.slice(0, 160)}`);
@@ -111,16 +265,31 @@ export function createLocalVoiceUpstream(defaultVoice = "zh-CN-XiaoxiaoNeural", 
         // 总是显式设音色：不依赖进程环境（可能残留 alloy 等旧值导致 edge-tts 报 NoAudioReceived）。
         // 语速非空才传；空串留给 edge-tts 默认（进程环境里的 ALLDOT_TTS_RATE 仍可兜底）。
         const chosen = voice ?? defaultVoice;
-        const extraEnv: Record<string, string> = { ALLDOT_TTS_VOICE: chosen };
         const rate = defaultRate.trim();
+
+        // 先走常驻 worker；任何异常（崩溃/超时/单条失败）都回落单次 tts 子进程。
+        let j: { ok?: boolean; error?: string; engine?: string } | null = null;
+        try {
+          const reply = await serialize(() => workerSpeak(text, chosen, rate, outPath));
+          if (reply.ok === true && existsSync(outPath)) {
+            return { bytes: new Uint8Array(readFileSync(outPath)), engine: reply.engine ?? "edge-tts" };
+          }
+        } catch { /* 回落单次路径 */ }
+
+        const extraEnv: Record<string, string> = { ALLDOT_TTS_VOICE: chosen };
         if (rate !== "") extraEnv.ALLDOT_TTS_RATE = rate;
-        const r = await runPython(["tts", outPath, text], extraEnv);
-        const j = lastJson<{ ok?: boolean; error?: string; engine?: string }>(r.stdout);
+        const r = await run(["tts", outPath, text], extraEnv);
+        j = lastJson<{ ok?: boolean; error?: string; engine?: string }>(r.stdout);
         if (j?.ok !== true) throw new Error(j?.error ?? `本地 TTS 失败（exit ${r.code}）：${r.stderr.slice(0, 160)}`);
         return { bytes: new Uint8Array(readFileSync(outPath)), engine: j.engine ?? "edge-tts" };
       } finally {
         try { rmSync(dir, { recursive: true, force: true }); } catch { /* 同上 */ }
       }
+    },
+
+    close(): void {
+      failInflight(new Error("local-voice 已关闭"));
+      killWorker();
     },
   };
 }

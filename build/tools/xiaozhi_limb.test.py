@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+import numpy as np
+import opuslib
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("xiaozhi_limb_under_test", HERE / "xiaozhi_limb.py")
@@ -177,6 +181,169 @@ class HandlerIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_hello_device_keeps_header(self) -> None:
         state, _ = await self._run_handler({"type": "hello", "device_id": "unknown"})
         self.assertEqual(state["device_key"], "AABBCC")
+
+
+class _FakeWs:
+    def __init__(self) -> None:
+        self.sent: list[object] = []
+
+    async def send(self, data) -> None:
+        self.sent.append(json.loads(data) if isinstance(data, str) else data)
+
+
+def _tone_stream(segments: list[tuple[int, int]], freq: float = 300.0) -> list[bytes]:
+    """按 (振幅, 帧数) 段生成同一编码器流的 60ms 16k 单声道 Opus 帧（解码 RMS ≈ amp*0.67）。"""
+    enc = opuslib.Encoder(limb.UPLINK_RATE, 1, opuslib.APPLICATION_VOIP)
+    t = np.arange(limb.UPLINK_SAMPLES) / limb.UPLINK_RATE
+    pkts: list[bytes] = []
+    for amp, count in segments:
+        pcm = (amp * np.sin(2 * np.pi * freq * t)).astype("<i2").tobytes()
+        pkts.extend(enc.encode(pcm, limb.UPLINK_SAMPLES) for _ in range(count))
+    return pkts
+
+
+def _tone_pkt(amp: int, freq: float = 300.0) -> bytes:
+    return _tone_stream([(amp, 1)], freq)[0]
+
+
+def _tts_stop_sent(ws: _FakeWs) -> bool:
+    return any(isinstance(m, dict) and m.get("type") == "tts" and m.get("state") == "stop" for m in ws.sent)
+
+
+class PlaybackInterruptTest(unittest.IsolatedAsyncioTestCase):
+    """播放中允许打断：低 RMS 忽略，高 RMS 连续帧触发 cancel_reply 并开始新一句。"""
+
+    def _speaking_session(self) -> tuple[limb.LimbSession, _FakeWs, asyncio.Task]:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+
+        async def hang() -> None:
+            await asyncio.sleep(30)
+
+        task = asyncio.create_task(hang())
+        sess.reply_task = task
+        return sess, ws, task
+
+    async def _cleanup(self, task: asyncio.Task) -> None:
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def test_low_rms_during_playback_does_not_interrupt(self) -> None:
+        sess, ws, task = self._speaking_session()
+        try:
+            low = _tone_pkt(200)  # 解码后 RMS 约 120，低于普通起始阈值
+            for _ in range(12):
+                await sess.handle_frame(low)
+            self.assertFalse(task.cancelled())
+            self.assertFalse(_tts_stop_sent(ws))
+            self.assertFalse(sess.active)
+        finally:
+            await self._cleanup(task)
+
+    async def test_high_rms_frames_interrupt_and_start_new_utterance(self) -> None:
+        sess, ws, task = self._speaking_session()
+        try:
+            high = _tone_pkt(8000)
+            for _ in range(limb.INTERRUPT_FRAMES - 1):
+                await sess.handle_frame(high)
+            self.assertFalse(task.cancelled(), "连续帧数不够时不应打断")
+            await sess.handle_frame(high)
+            self.assertTrue(task.cancelled(), "连续高 RMS 帧应取消当前回复")
+            self.assertTrue(_tts_stop_sent(ws))
+            # 触发打断的那一帧作为新一句起点：继续喂高 RMS 帧应进入 active
+            for _ in range(limb.BARGE_IN_FRAMES):
+                await sess.handle_frame(high)
+            self.assertTrue(sess.active)
+        finally:
+            await self._cleanup(task)
+
+
+class UtteranceFramingTest(unittest.IsolatedAsyncioTestCase):
+    """VAD 收尾静音帧数与最长句上限（改常量后的行为验收）。"""
+
+    async def _collect(self, pkts: list[bytes]) -> list[list[bytes]]:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        started: list[list[bytes]] = []
+
+        async def fake_start(frames: list[bytes]) -> None:
+            started.append(frames)
+
+        sess.start_reply = fake_start  # type: ignore[method-assign]
+        for pkt in pkts:
+            await sess.handle_frame(pkt)
+        return started
+
+    async def test_utterance_ends_after_silence_frames(self) -> None:
+        speech_frames = limb.BARGE_IN_FRAMES + 4  # 过起始阈值且 ≥ MIN_SPEECH_FRAMES
+        # 紧接语音后的第 1 帧静音受 Opus 编码器拖尾影响仍高于阈值（实测 RMS≈850–1080），
+        # 会被计入语音；真正算静音的从第 2 帧开始。
+        hangover = 1
+        pkts = _tone_stream([(8000, speech_frames), (0, hangover + limb.SILENCE_FRAMES)])
+        started = await self._collect(pkts[: speech_frames + hangover + limb.SILENCE_FRAMES - 1])
+        self.assertEqual(started, [], f"{limb.SILENCE_FRAMES - 1} 帧静音还不该收尾")
+        started = await self._collect(pkts)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(len(started[0]), len(pkts))
+
+    async def test_utterance_capped_at_max_frames(self) -> None:
+        pkts = _tone_stream([(8000, limb.MAX_UTTERANCE_FRAMES)])
+        # 前 BARGE_IN_FRAMES 帧进 active，之后每帧追加 1 个，直到 MAX_UTTERANCE_FRAMES 触发硬收尾
+        before = await self._collect(pkts[: limb.MAX_UTTERANCE_FRAMES - 1])
+        self.assertEqual(before, [])
+        started = await self._collect(pkts)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(len(started[0]), limb.MAX_UTTERANCE_FRAMES)
+
+    def test_framing_constants_within_budget(self) -> None:
+        # 收尾静音 ≤ 0.4s、最长句 ≤ 10s（60ms/帧）；防止有人再把上限调回 24s
+        self.assertLessEqual(limb.SILENCE_FRAMES * limb.FRAME_MS, 400)
+        self.assertLessEqual(limb.MAX_UTTERANCE_FRAMES * limb.FRAME_MS, 10000)
+        self.assertGreaterEqual(limb.MAX_UTTERANCE_FRAMES, 10 * 1000 // limb.FRAME_MS // 2)
+
+
+class FillerNoiseTest(unittest.IsolatedAsyncioTestCase):
+    def test_single_interjections_are_filler(self) -> None:
+        for t in ("嗯", "啊", "呵", "哦", "呃", "唉", "嗯嗯", "啊？", " 哦。 "):
+            self.assertTrue(limb._is_filler_noise(t), t)
+
+    def test_real_short_questions_are_kept(self) -> None:
+        for t in ("在吗", "你好", "几点了", "今天天气怎么样", "嗯什么", "啊不对"):
+            self.assertFalse(limb._is_filler_noise(t), t)
+
+    async def _run_process(self, asr_text: str) -> tuple[list[str], list[object]]:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        brain_calls: list[str] = []
+        saved = (limb.STATE_FILE, limb._decode_frames_to_pcm, limb._asr_sense_pcm, limb._brain_reply)
+        with tempfile.TemporaryDirectory() as d:
+            limb.STATE_FILE = Path(d) / "state.json"
+            limb._decode_frames_to_pcm = lambda frames: b"\x00" * 400
+            limb._asr_sense_pcm = lambda pcm: asr_text
+
+            def fake_brain(text: str, device_key: str) -> str:
+                brain_calls.append(text)
+                return ""
+
+            limb._brain_reply = fake_brain
+            try:
+                await sess.process_utterance([b"x"])
+            finally:
+                limb.STATE_FILE, limb._decode_frames_to_pcm, limb._asr_sense_pcm, limb._brain_reply = saved
+        return brain_calls, ws.sent
+
+    async def test_filler_does_not_call_brain(self) -> None:
+        calls, sent = await self._run_process("嗯")
+        self.assertEqual(calls, [])
+        self.assertFalse(any(isinstance(m, dict) and m.get("type") == "tts" for m in sent))
+
+    async def test_normal_short_question_calls_brain(self) -> None:
+        calls, _ = await self._run_process("现在几点了")
+        self.assertEqual(calls, ["现在几点了"])
 
 
 if __name__ == "__main__":

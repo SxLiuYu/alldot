@@ -5,8 +5,10 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { asrExtension, createLocalVoiceUpstream } from "./local-voice.ts";
 
@@ -60,3 +62,193 @@ test("local-voice.py：ALLDOT_TTS_RATE/PITCH 透传，清失效代理不动 NO_P
     proxy: { NO_PROXY: "localhost" },
   });
 });
+
+/** 写一个假 helper：worker 模式按 JSON 行处理，tts 单次模式照旧，每次启动记到 counter 文件。 */
+function makeFakeHelper(opts: { workerMode: "ok" | "crash" | "hang"; delayByText?: boolean } = { workerMode: "ok" }): {
+  dir: string;
+  helper: string;
+  counter: string;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "dot-fake-voice-"));
+  const helper = join(dir, "fake-voice.py");
+  const counter = join(dir, "spawns.log");
+  const script = `
+import json, os, sys, time
+
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+
+COUNTER = ${JSON.stringify(counter)}
+MODE = ${JSON.stringify(opts.workerMode)}
+DELAY = ${opts.delayByText === true ? "True" : "False"}
+
+def log(kind):
+    with open(COUNTER, "a", encoding="utf-8") as f:
+        f.write(kind + "\\n")
+
+def write_audio(path, text):
+    with open(path, "wb") as f:
+        f.write(("MP3:" + text).encode("utf-8"))
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "worker":
+        log("worker")
+        if MODE == "crash":
+            sys.exit(3)
+        if MODE == "hang":
+            time.sleep(30)
+            sys.exit(0)
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            if DELAY and req.get("text", "").startswith("slow"):
+                time.sleep(0.2)
+            write_audio(req["out"], req["text"])
+            print(json.dumps({"id": req.get("id"), "ok": True, "bytes": len(req["text"]) + 4, "engine": "fake"}), flush=True)
+        return 0
+    if args and args[0] == "tts":
+        log("single")
+        write_audio(args[1], args[2])
+        print(json.dumps({"ok": True, "bytes": len(args[2]) + 4, "engine": "fake-single"}), flush=True)
+        return 0
+    print(json.dumps({"ok": False, "error": "unknown"}), flush=True)
+    return 2
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+        code = 5
+    sys.exit(code)
+`;
+  writeFileSync(helper, script);
+  return { dir, helper, counter };
+}
+
+test("常驻 TTS worker：连续两次 speak 只 spawn 一次 worker，返回各自音频", async () => {
+  const fx = makeFakeHelper();
+  const voice = createLocalVoiceUpstream("zh-CN-XiaoyiNeural", "+10%", { helper: fx.helper });
+  try {
+    const a = await voice.speak("你好");
+    const b = await voice.speak("再见");
+    assert.equal(Buffer.from(a.bytes).toString("utf8"), "MP3:你好");
+    assert.equal(Buffer.from(b.bytes).toString("utf8"), "MP3:再见");
+    assert.equal(a.engine, "fake");
+    const spawns = readFileSync(fx.counter, "utf8").trim().split(/\r?\n/);
+    assert.deepEqual(spawns, ["worker"], `应只起一个常驻 worker，实际：${spawns.join(",")}`);
+  } finally {
+    voice.close();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("常驻 TTS worker 崩溃后回落单次 tts，仍能返回音频", async () => {
+  const fx = makeFakeHelper({ workerMode: "crash" });
+  const voice = createLocalVoiceUpstream("zh-CN-XiaoyiNeural", "", { helper: fx.helper });
+  try {
+    const a = await voice.speak("崩溃回落");
+    assert.equal(Buffer.from(a.bytes).toString("utf8"), "MP3:崩溃回落");
+    assert.equal(a.engine, "fake-single");
+    const spawns = readFileSync(fx.counter, "utf8").trim().split(/\r?\n/);
+    assert.deepEqual(spawns, ["worker", "single"]);
+  } finally {
+    voice.close();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("常驻 TTS worker 超时后回落单次 tts，仍能返回音频", async () => {
+  const fx = makeFakeHelper({ workerMode: "hang" });
+  const voice = createLocalVoiceUpstream("zh-CN-XiaoyiNeural", "", {
+    helper: fx.helper,
+    runTimeoutMs: 500,
+  });
+  try {
+    const a = await voice.speak("超时回落");
+    assert.equal(Buffer.from(a.bytes).toString("utf8"), "MP3:超时回落");
+    assert.equal(a.engine, "fake-single");
+  } finally {
+    voice.close();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("常驻 TTS worker 并发请求串行且按 id 匹配，不串文本", async () => {
+  const fx = makeFakeHelper({ workerMode: "ok", delayByText: true });
+  const voice = createLocalVoiceUpstream("zh-CN-XiaoyiNeural", "", { helper: fx.helper });
+  try {
+    const [a, b, c] = await Promise.all([
+      voice.speak("slow-甲"),
+      voice.speak("fast-乙"),
+      voice.speak("fast-丙"),
+    ]);
+    assert.equal(Buffer.from(a.bytes).toString("utf8"), "MP3:slow-甲");
+    assert.equal(Buffer.from(b.bytes).toString("utf8"), "MP3:fast-乙");
+    assert.equal(Buffer.from(c.bytes).toString("utf8"), "MP3:fast-丙");
+    const spawns = readFileSync(fx.counter, "utf8").trim().split(/\r?\n/);
+    assert.deepEqual(spawns, ["worker"]);
+  } finally {
+    voice.close();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("local-voice.py worker 模式：按行 JSON 协议，id 对应、音色/语速透传、写到指定路径", () => {
+  const helper = fileURLToPath(new URL("../../../tools/local-voice.py", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "dot-voice-py-worker-"));
+  try {
+    const fakeDir = join(dir, "fake");
+    const outDir = join(dir, "out");
+    mkdirSync(fakeDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(
+      join(fakeDir, "edge_tts.py"),
+      [
+        "import asyncio, json, os",
+        "class Communicate:",
+        "    def __init__(self, text, voice, **kw):",
+        "        self.text = text; self.voice = voice; self.kw = kw",
+        "        with open(os.environ.get('FAKE_EDGE_LOG', 'log.jsonl'), 'a', encoding='utf-8') as f:",
+        "            f.write(json.dumps({'text': text, 'voice': voice, 'kw': kw}) + '\\n')",
+        "    async def save(self, path):",
+        "        with open(path, 'wb') as f: f.write(('AUDIO:' + self.text).encode('utf-8'))",
+        "    async def stream(self):",
+        "        yield {'type': 'audio', 'data': ('AUDIO:' + self.text).encode('utf-8')}",
+        "",
+      ].join("\n"),
+    );
+    const runner = [
+      "import runpy, sys",
+      "sys.path.insert(0, sys.argv[2])",
+      "sys.argv = [sys.argv[1], 'worker']",
+      "runpy.run_path(sys.argv[0], run_name='__main__')",
+    ].join("\n");
+    const out1 = join(outDir, "a.mp3");
+    const out2 = join(outDir, "b.mp3");
+    const requests = [
+      JSON.stringify({ id: "r1", text: "第一条", out: out1, voice: "zh-CN-XiaoyiNeural", rate: "+10%" }),
+      JSON.stringify({ id: "r2", text: "第二条", out: out2, voice: "zh-CN-YunxiNeural", rate: "" }),
+    ].join("\n") + "\n";
+    const logPath = join(dir, "edge.log");
+    const res = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["-I", "-c", runner, helper, fakeDir], {
+      input: requests,
+      encoding: "utf8",
+      env: { ...process.env, FAKE_EDGE_LOG: logPath },
+    });
+    const lines = res.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.deepEqual(lines.map((l) => l.id), ["r1", "r2"]);
+    assert.deepEqual(lines.map((l) => l.ok), [true, true]);
+    assert.equal(readFileSync(out1, "utf8"), "AUDIO:第一条");
+    assert.equal(readFileSync(out2, "utf8"), "AUDIO:第二条");
+    const calls = readFileSync(logPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.deepEqual(calls.map((c) => c.voice), ["zh-CN-XiaoyiNeural", "zh-CN-YunxiNeural"]);
+    assert.deepEqual(calls.map((c) => c.kw.rate), ["+10%", undefined]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

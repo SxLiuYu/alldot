@@ -4,7 +4,13 @@
 用法（由 local-voice.ts 拼参数，不直接给用户用）：
   python local-voice.py tts <输出mp3路径> <文本>
   python local-voice.py asr <音频文件路径>
+  python local-voice.py worker
 输出：stdout 最后一行 JSON {"ok":true,...}，失败 {"ok":false,"error":"..."}。
+
+worker 模式：常驻进程，import edge_tts 只做一次；从 stdin 按行读 JSON 请求
+  {"id":..., "text":..., "out":..., "voice":..., "rate":..., "pitch":..., "volume":...}
+每行处理完立刻向 stdout 写一行 JSON 响应（带原 id 与 ok/error/bytes/engine/ms），
+直到 stdin 关闭退出。单次 tts/asr 子命令保留，供回落与 ASR 用。
 
 TTS 可选环境变量：
   ALLDOT_TTS_VOICE   音色（默认 zh-CN-XiaoxiaoNeural）
@@ -16,6 +22,7 @@ TTS 可选环境变量：
 import json
 import os
 import sys
+import time
 
 # huggingface.co 在本机连不上（2026-12 实测 ConnectTimeout），模型只能走镜像；
 # ALLDOT_HF_ENDPOINT 可覆盖。必须在 import faster_whisper 之前设好，它读 env 决定去哪个 Hub。
@@ -23,6 +30,8 @@ os.environ.setdefault("HF_ENDPOINT", os.environ.get("ALLDOT_HF_ENDPOINT", "https
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# Windows 上 stdin 默认是本地代码页（cp936），Node 写的是 utf-8；不显式改会解码失败/乱码。
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
 
 def out(obj):
@@ -74,6 +83,68 @@ def do_tts(out_path, text):
     return 0
 
 
+def worker_tts_options(req):
+    """worker 请求里的 voice/rate/pitch/volume 优先于环境变量；rate 等显式空串表示用默认。"""
+    opts = tts_options()
+    for key in ("rate", "pitch", "volume"):
+        if key in req:
+            val = str(req.get(key) or "").strip()
+            if val:
+                opts[key] = val
+            else:
+                opts.pop(key, None)
+    voice = str(req.get("voice") or "").strip() or os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
+    return voice, opts
+
+
+async def _worker_tts(edge_tts, text, voice, opts, out_path):
+    await edge_tts.Communicate(text, voice, **opts).save(out_path)
+
+
+def do_worker():
+    """常驻 TTS：import edge_tts 只做一次（每次冷启动约 1.5s），之后逐行处理请求。"""
+    clear_proxy_env()
+    import asyncio
+    import edge_tts
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        req_id = None
+        started = time.monotonic()
+        try:
+            req = json.loads(line)
+            req_id = req.get("id")
+            out_path = str(req.get("out") or "")
+            text = str(req.get("text") or "")
+            if not out_path or not text:
+                out({"id": req_id, "ok": False, "error": "缺少 out 或 text"})
+                continue
+            voice, opts = worker_tts_options(req)
+            loop.run_until_complete(_worker_tts(edge_tts, text, voice, opts, out_path))
+            size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+            if size == 0:
+                out({"id": req_id, "ok": False, "error": "TTS 输出为空"})
+                continue
+            out({
+                "id": req_id,
+                "ok": True,
+                "bytes": size,
+                "engine": "edge-tts",
+                "ms": int((time.monotonic() - started) * 1000),
+            })
+        except Exception as e:  # noqa: BLE001
+            # 单条失败不退出 worker；回错误行让调用方决定是否回落单次路径。
+            out({"id": req_id, "ok": False, "error": f"{type(e).__name__}: {e}"})
+    return 0
+
+
 def do_asr(audio_path):
     # huggingface_hub 导入时会按环境里的 ALL_PROXY/HTTP_PROXY 建 httpx 客户端；
     # 本机残留的失效代理（1081/1080）会让纯本地 Whisper 直接 ImportError（2026-12-19 踩到）。
@@ -94,8 +165,10 @@ def do_asr(audio_path):
 
 def main():
     args = sys.argv[1:]
+    if len(args) >= 1 and args[0] == "worker":
+        return do_worker()
     if len(args) < 2:
-        out({"ok": False, "error": "用法: local-voice.py tts <out> <text> | asr <audio>"})
+        out({"ok": False, "error": "用法: local-voice.py tts <out> <text> | asr <audio> | worker"})
         return 2
     mode = args[0]
     if mode == "tts" and len(args) >= 3:

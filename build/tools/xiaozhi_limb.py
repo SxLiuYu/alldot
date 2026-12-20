@@ -30,6 +30,10 @@
   XIAOZHI_KOKORO_SPEED     Kokoro 语速（默认 1.15）
   XIAOZHI_KOKORO_THREADS   Kokoro ONNX 线程数（默认 2）
   XIAOZHI_STATE_FILE      只读状态文件（默认 ~/.allbot/dot/state/xiaozhi.json；供 query_esp32 查，不存语音原文）
+  XIAOZHI_SILENCE_FRAMES   句尾收尾静音帧数（默认 6，60ms/帧≈0.36s）
+  XIAOZHI_MAX_UTTERANCE_FRAMES  单句最长帧数（默认 160，≈9.6s）
+  XIAOZHI_INTERRUPT_FRAMES / XIAOZHI_INTERRUPT_RMS_MIN / XIAOZHI_INTERRUPT_RMS_RATIO
+                           播放中打断的连续帧数（默认 4）与 RMS 阈值（默认 max(起始阈值×4, 1200)）
 """
 
 from __future__ import annotations
@@ -85,10 +89,17 @@ DOWNLINK_FRAME_BYTES = DOWNLINK_SAMPLES * 2
 # 端点的能量 VAD（对齐 Charlie xiaozhi_ws 的 RMS 参数；Silero 模型不在本机也不强求）
 HEAD_START_FRAMES = 4
 MIN_SPEECH_FRAMES = 5      # 约 0.30s 有效语音就收（“你好”这类短句实测只有 7 帧过阈值）
-SILENCE_FRAMES = 8         # 约 0.48s 静音收尾（对齐 Charlie VAD 实测）
-MAX_UTTERANCE_FRAMES = 400  # 24s 硬上限
+SILENCE_FRAMES = max(1, int(os.environ.get("XIAOZHI_SILENCE_FRAMES", "6")))  # 约 0.36s 静音收尾（原 8=0.48s）
+MAX_UTTERANCE_FRAMES = max(
+    SILENCE_FRAMES, int(os.environ.get("XIAOZHI_MAX_UTTERANCE_FRAMES", "160"))
+)  # 约 9.6s 硬上限（原 400=24s，避免长句拖尾）
 BARGE_IN_FRAMES = 3
 NOISE_DROP_FRAMES = 100
+# 播放中打断：连续 INTERRUPT_FRAMES 帧 RMS ≥ max(普通语音起始阈值 × INTERRUPT_RMS_RATIO, INTERRUPT_RMS_MIN) 才打断。
+# 阈值要高于自家 TTS 回声基线（回声一般远低于正常说话）；真机按实际回声调 XIAOZHI_INTERRUPT_RMS_MIN / XIAOZHI_INTERRUPT_RMS_RATIO / XIAOZHI_INTERRUPT_FRAMES。
+INTERRUPT_RMS_RATIO = float(os.environ.get("XIAOZHI_INTERRUPT_RMS_RATIO", "4"))
+INTERRUPT_RMS_MIN = float(os.environ.get("XIAOZHI_INTERRUPT_RMS_MIN", "1200"))
+INTERRUPT_FRAMES = max(1, int(os.environ.get("XIAOZHI_INTERRUPT_FRAMES", "4")))  # 约 0.24s 连续大声才打断
 SILENCE_RMS_DEFAULT = 150
 SIG_RATIO = 2.5
 IDLE_GOODBYE_S = float(os.environ.get("XIAOZHI_IDLE_GOODBYE_S", "0"))
@@ -750,6 +761,16 @@ def _is_voice_exit(text: str) -> bool:
     return bool(t and _VOICE_EXIT_RE.match(t))
 
 
+# 纯语气词（“嗯/啊/呵/哦”等）单字或连说，几乎都是环境噪声误触发，不值得走一次 LLM。
+_FILLER_CHARS = "嗯啊呵哦呃唉哎喔噢呜唔哼"
+_FILLER_MAX_LEN = 3
+
+
+def _is_filler_noise(text: str) -> bool:
+    t = re.sub(r"[\s\u3000，。！？、,.!?~～…\"'“”‘’]+", "", text or "")
+    return bool(t) and len(t) <= _FILLER_MAX_LEN and all(ch in _FILLER_CHARS for ch in t)
+
+
 def _ws_path(ws) -> str:
     req = getattr(ws, "request", None)
     path = getattr(req, "path", None) if req is not None else None
@@ -858,6 +879,7 @@ class LimbSession:
         self.active = False
         self.hot = 0
         self.noise_floor = 0.0
+        self.interrupt_hot = 0
 
     async def send_json(self, obj: dict) -> None:
         if self.closing:
@@ -884,6 +906,9 @@ class LimbSession:
 
     def _is_speaking(self) -> bool:
         return self.reply_task is not None and not self.reply_task.done()
+
+    def _interrupt_threshold(self) -> float:
+        return max(self._speech_threshold() * INTERRUPT_RMS_RATIO, INTERRUPT_RMS_MIN)
 
     def _cancel_idle(self) -> None:
         if self.idle_task is not None and not self.idle_task.done():
@@ -923,10 +948,6 @@ class LimbSession:
         await self.send_json({"type": "tts", "state": "stop"})
 
     async def handle_frame(self, pkt: bytes) -> None:
-        if self._is_speaking():
-            # 第一版不做打断：播报期间忽略麦克风残余帧，避免自家 TTS 回声把识别打环。
-            return
-        self._cancel_idle()
         try:
             pcm = self.decoder.decode(pkt, frame_size=UPLINK_SAMPLES)
             rms = _pcm_rms(pcm)
@@ -934,6 +955,23 @@ class LimbSession:
             return
         if not pcm:
             return
+        if self._is_speaking():
+            # 播放中允许打断：平时忽略麦克风残余帧（避免自家 TTS 回声打环），
+            # 只有连续多帧明显高于回声基线的 RMS 才当作新一句的开头，取消当前播报。
+            if rms >= self._interrupt_threshold():
+                self.interrupt_hot += 1
+                if self.interrupt_hot >= INTERRUPT_FRAMES:
+                    log(f"barge-in during playback rms={rms} frames={self.interrupt_hot} session={self.session_id}")
+                    self.interrupt_hot = 0
+                    await self.cancel_reply()
+                    self._reset_utterance()
+                    # 触发打断的这一帧作为新一句的起点
+                    self.tail.append(pkt)
+                    self.hot = 1
+            else:
+                self.interrupt_hot = 0
+            return
+        self._cancel_idle()
         thr = self._speech_threshold()
 
         if not self.active:
@@ -1056,6 +1094,9 @@ class LimbSession:
             log(f"stt {len(frames)} frames -> {text!r} ({engine} {asr_ms:.0f}ms)")
             update_state(last_stt_chars=len(text), last_stt_at=_iso_now())
             await self.send_json({"type": "stt", "text": text})
+            if _is_filler_noise(text):
+                log(f"filler noise ignored: {text!r}")
+                return
             exit_after = _is_voice_exit(text)
             if exit_after:
                 log(f"voice exit: {text!r}")
