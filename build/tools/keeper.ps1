@@ -135,6 +135,22 @@ function Start-HiddenProcess {
     return [System.Diagnostics.Process]::Start($psi)
 }
 
+# 网关启动带日志（2026-12-20）：原来 Start-HiddenProcess 起 cmd.exe /c gateway.cmd 没接
+# stdout/stderr，08:33–08:45 网关连崩 3 次现场什么都没留下。重定向交给 cmd 自己开文件
+# （> 日志 2>&1），不用 RedirectStandardOutput 管道：keeper 是计划任务，跑完就退出，
+# 管道读端一关，网关再写 stdout 就是 EPIPE，反而把网关打死；文件句柄由 cmd 开、
+# node 继承，keeper 退出不影响。日志命名与 ~/.allbot/dot/logs 下现有 gateway-*.log 同目录，
+# 带上日期避免跨天同名覆盖。引号写法同 start_stack（cmd /s /c 外层双引号）。
+function Start-GatewayWithLog {
+    param([string]$CmdPath)
+    $logDir = Join-Path $env:USERPROFILE '.allbot\dot\logs'
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+    $logPath = Join-Path $logDir ('gateway-' + [datetime]::Now.ToString('yyyyMMdd-HHmmss') + '.log')
+    $gwArgs = '/s /c ""' + $CmdPath + '" > "' + $logPath + '" 2>&1"'
+    $null = Start-HiddenProcess 'cmd.exe' $gwArgs
+    return $logPath
+}
+
 function Format-Iso {
     param([datetime]$At)
     return $At.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
@@ -1360,9 +1376,9 @@ function Invoke-KeeperActions {
             switch ($a.id) {
                 'start_gateway' {
                     $cmdPath = [string](Get-Prop -Obj $startables -Name 'gatewayPath' '')
-                    $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $cmdPath + '"')
+                    $gwLog = Start-GatewayWithLog -CmdPath $cmdPath
                     $rec.ok = $true
-                    $rec.detail = '已起 gateway.cmd'
+                    $rec.detail = ('已起 gateway.cmd（日志 ' + $gwLog + '）')
                 }
                 'stop_gateway' {
                     $endOut = & schtasks /End /TN 'AllBot Gateway' 2>&1
@@ -1392,10 +1408,10 @@ function Invoke-KeeperActions {
                         $rec.ok = $false
                         $rec.detail = '重启失败：找不到 gateway.cmd（' + $cmdPath + '），部署请求保留'
                     } else {
-                        $null = Start-HiddenProcess 'cmd.exe' ('/c "' + $cmdPath + '"')
+                        $gwLog = Start-GatewayWithLog -CmdPath $cmdPath
                         try { Remove-Item -LiteralPath $ReloadRequestPath -Force -ErrorAction SilentlyContinue } catch { }
                         $rec.ok = $true
-                        $rec.detail = ('已按部署请求重启网关（按端口停 ' + [string]$stopped + ' 个；冷启动约 150 秒）')
+                        $rec.detail = ('已按部署请求重启网关（按端口停 ' + [string]$stopped + ' 个；冷启动约 150 秒；日志 ' + $gwLog + '）')
                     }
                 }
                 'start_stack' {
