@@ -36,6 +36,7 @@ import {
 } from "./hand.ts";
 import { PracticeError } from "./practice.ts";
 import { declaredWorkspaceOf } from "./files.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 /**
  * 明文凭据目标（手层最后一道，闸门 judge.ts 已有同一条规则）：
@@ -924,6 +925,9 @@ const execSpec: HandSpec<ExecContext> = {
         // 环境里带上 UTF-8，免得中文输出在 Windows 上乱码
         env: { ...process.env, PYTHONIOENCODING: "utf-8", LANG: "en_US.UTF-8" },
       });
+      // 2026-12-20：输出超 4MB 后 child.kill()，Windows 上管道读端可能发
+      // ECONNRESET/EPIPE 的 'error' 事件；没监听就是 uncaughtException → 网关退出。
+      guardChildStreams(child);
       let stdout = "";
       let stderr = "";
       let timedOut = false;

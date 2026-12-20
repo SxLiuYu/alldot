@@ -17,6 +17,7 @@ import {
 import { createIsolatedHome, type IsolatedHome } from "./isolation.ts";
 import { parseStreamEvent, type RegisteredRun, ZCodeBridge } from "./bridge.ts";
 import type { DelegationContract, ZCodeCapability, ZCodeStreamEvent, ZCodeStructuredFinish, ZCodeUsage } from "./types.ts";
+import { guardChildStreams } from "../../runtime/child-streams.ts";
 
 export const DEFAULT_DISALLOWED_TOOLS = Object.freeze([
   "WebFetch",
@@ -524,6 +525,8 @@ export class ZCodeProcessManager {
         stdio: ["ignore", "pipe", "pipe"],
       });
       this.active.set(registered.runId, { child, home, runDir });
+      // 超时 killTree 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       child.stdout?.on("data", (chunk: Buffer) => {
         const textChunk = chunk.toString("utf8");
         stdout = `${stdout}${textChunk}`.slice(-16 * 1024 * 1024);

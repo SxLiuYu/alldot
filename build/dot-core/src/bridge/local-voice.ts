@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VoiceUpstream } from "./voice.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** build/dot-core/src/bridge → build/tools */
@@ -37,6 +38,8 @@ function runPython(args: string[], extraEnv: Record<string, string> = {}): Promi
     }
     let out = "";
     let err = "";
+    // 超时 child.kill() 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+    guardChildStreams(child);
     const timer = setTimeout(() => child.kill(), RUN_TIMEOUT_MS);
     child.stdout?.on("data", (d) => { out += String(d); });
     child.stderr?.on("data", (d) => { err += String(d); });

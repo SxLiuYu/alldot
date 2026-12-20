@@ -44,6 +44,7 @@ import {
 } from "./hand.ts";
 import { PracticeError } from "./practice.ts";
 import { commandOf, execContextOf, type ExecContext } from "./exec.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 export const BASH_TOOL_NAME = "bash";
 
@@ -278,6 +279,9 @@ const bashSpec: HandSpec<ExecContext> = {
         return;
       }
       closeSync(fd);
+      // stdio 走文件描述符，但子进程对象仍可能带管道流（超时杀进程组后发 ECONNRESET/EPIPE）；
+      // 挂上监听，别让流错误变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       let timedOut = false;
       let settled = false;
       const timer = setTimeout(() => {

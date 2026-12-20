@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
 import { runHandShell } from "./hand.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 export const EMAIL_TOOL_NAME = "email";
 
@@ -418,6 +419,8 @@ export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: Email
       let err = "";
       let killed = false;
       let settled = false;
+      // 超时 child.kill() 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       const timer = setTimeout(() => {
         killed = true;
         child.kill();

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { sweepSnapshots } from "../maintenance/index.ts";
 import { listTasks, openLedger, OPEN_TASK_STATES } from "../ledger/index.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 export type FixError = "unknown_action" | "fix_failed";
 
@@ -105,6 +106,8 @@ function defaultRunCapture(cmd: string, timeoutMs = 30000): Promise<RunCaptureRe
     };
     try {
       const child = spawn(cmd, { shell: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      // 超时 child.kill() 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       const timer = setTimeout(() => {
         try {
           child.kill();

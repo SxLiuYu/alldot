@@ -2,6 +2,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import type { AdapterRequest, AdapterResult, ExecutionAdapter } from "./execution.ts";
+import { guardChildStreams } from "./child-streams.ts";
 
 export const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
 export const DEFAULT_EXEC_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -65,6 +66,8 @@ export class ProcessExecutionAdapter implements ExecutionAdapter {
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
+      // 超时/输出超限 killTree 后管道读端可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       let stdout = "";
       let stderr = "";
       let bytes = 0;

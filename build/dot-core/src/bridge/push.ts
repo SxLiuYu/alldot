@@ -32,6 +32,7 @@ import {
   approvalLifecycleNotice,
   parseReclaimedPayload,
 } from "../dispatch/approval-lifecycle.ts";
+import { guardChildStreams } from "../runtime/child-streams.ts";
 
 /** 一句话摘要的截断长度：手机上三行内看完，原文太长反而没人读。 */
 const BRIEF = 60;
@@ -866,6 +867,8 @@ export function createWechatSender(pythonExe: string, scriptPath: string, marker
       let out = "";
       let err = "";
       let settled = false;
+      // 子进程被 kill 后管道可能发 ECONNRESET/EPIPE；没监听会变成未捕获异常（2026-12-20）。
+      guardChildStreams(child);
       const done = (r: { ok: boolean; detail: string }): void => {
         if (settled) return;
         settled = true;
