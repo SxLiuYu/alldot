@@ -534,6 +534,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.reply.memory_extract_cooldown_sec,
           description: "直答记忆提炼的冷却秒数；默认 600（10 分钟）",
         },
+        model: {
+          type: "string",
+          default: D.reply.model,
+          description: "直答通道用的模型 id；留空沿用默认 deepseek-v4.1-flash",
+        },
       },
     },
     voice: {

@@ -800,7 +800,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   //   ESP32 小智语音肢体（只读状态文件）。
   // 哪个依赖不满足就不挂哪个，不许全有或全无；没挂的由提示词按实际缺失如实说查不了。
   // 看数据的工具都只读：写动作（发消息/发邮件/开关蓝牙/执行命令）照旧走工人任务 + 审批，不在这条通道里。
-  const poolReply = createPoolModelComplete(config, undefined, undefined, {
+  const replyModel = config.reply.model === "" ? undefined : config.reply.model;
+  const poolReply = createPoolModelComplete(config, replyModel, undefined, {
     maxTokens: 2000,
     timeoutMs: config.reply.deadline_ms,
   });
@@ -862,6 +863,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   const reply = createReplyService({
     db,
     complete: poolReply,
+    ...(replyModel === undefined ? {} : { model: replyModel }),
     deadlineMs: config.reply.deadline_ms,
     firstCallTimeoutMs: config.reply.first_call_timeout_ms,
     logger: log,

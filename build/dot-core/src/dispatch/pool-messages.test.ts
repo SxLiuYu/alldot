@@ -96,3 +96,32 @@ test("没有 system 时原样发送；只有 system 时补一条 user；空 syst
   ]);
   assert.deepEqual(emptySystem.messages, [{ role: "user", content: "你好" }]);
 });
+
+
+test("createPoolModelComplete：model 走构造参数，per-call maxTokens 覆盖构造上限", async () => {
+  const realFetch = globalThis.fetch;
+  const seen: Array<{ model?: string; max_tokens?: number }> = [];
+  try {
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      seen.push(JSON.parse(String(init?.body ?? "{}")) as { model?: string; max_tokens?: number });
+      return new Response(JSON.stringify({ choices: [{ message: { content: "好" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const complete = createPoolModelComplete(
+      undefined,
+      "agnes-2.5-flash",
+      () => ({ baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key" }),
+      { maxTokens: 2000 },
+    );
+    await complete({ messages: [{ role: "user", content: "你好" }], tools: [] });
+    await complete({ messages: [{ role: "user", content: "你好" }], tools: [], maxTokens: 512 });
+    assert.equal(seen[0]?.model, "agnes-2.5-flash");
+    assert.equal(seen[0]?.max_tokens, 2000);
+    assert.equal(seen[1]?.model, "agnes-2.5-flash");
+    assert.equal(seen[1]?.max_tokens, 512);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

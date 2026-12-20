@@ -33,6 +33,7 @@ import {
   toolSourceLabel,
   isToolFailureText,
   VOICE_REPLY_HINT,
+  VOICE_REPLY_MAX_TOKENS,
   VOICE_HANDOFF_CONFIRM,
   cleanVoiceReply,
   truncateVoiceReply,
@@ -2452,4 +2453,57 @@ test("【要办】兜底：最开头/前 10 字短说明识别，否定引用跨
   assert.equal(isTaskHandoffReply("规则里说最开头是【要办】。"), false);
   assert.equal(isTaskHandoffReply("我先说结论。好，【要办】是协议词。"), false);
   assert.equal(isTaskHandoffReply("比如【要办】后面要写清楚。"), false);
+});
+
+
+test("语音通道单次调用传 VOICE_REPLY_MAX_TOKENS；文字通道不传 maxTokens", async () => {
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({
+    text: "好。",
+    toolCalls: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const reply = createReplyService({ db, complete: cap.complete });
+  await reply({ intent: "你好", maxChars: 180, via: "opensky" });
+  assert.equal(
+    (cap.calls[0] as unknown as { maxTokens?: number })?.maxTokens,
+    VOICE_REPLY_MAX_TOKENS,
+    "语音通道要走短输出上限",
+  );
+  const capText = fakeComplete(async () => ({
+    text: "好。",
+    toolCalls: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const replyText = createReplyService({ db, complete: capText.complete });
+  await replyText({ intent: "你好", maxChars: 500, via: "mcp" });
+  assert.equal((capText.calls[0] as unknown as { maxTokens?: number })?.maxTokens, undefined);
+});
+
+test("voiceMaxTokens 可覆盖默认值", async () => {
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({
+    text: "好。",
+    toolCalls: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const reply = createReplyService({ db, complete: cap.complete, voiceMaxTokens: 256 });
+  await reply({ intent: "你好", maxChars: 180, via: "xiaozhi" });
+  assert.equal((cap.calls[0] as unknown as { maxTokens?: number })?.maxTokens, 256);
+});
+
+test("deps.model 会写进 outcome 与 spend_ledger", async () => {
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({
+    text: "好。",
+    toolCalls: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const reply = createReplyService({ db, complete: cap.complete, model: "agnes-2.5-flash" });
+  const out = await reply({ intent: "你好", maxChars: 500, via: "mcp" });
+  assert.equal(out.ok, true);
+  if (!out.ok) throw new Error("unreachable");
+  assert.equal(out.model, "agnes-2.5-flash");
+  const spend = db.prepare("SELECT model FROM spend_ledger").all() as Array<{ model: string }>;
+  assert.equal(spend[0]?.model, "agnes-2.5-flash");
 });

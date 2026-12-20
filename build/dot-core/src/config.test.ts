@@ -408,6 +408,7 @@ test("D14：14 个新配置键默认值即安全值，且每个都能被 parseCo
   assert.equal(d.reply.first_call_timeout_ms, 55_000);
   assert.equal(d.reply.memory_extract_enabled, true);
   assert.equal(d.reply.memory_extract_cooldown_sec, 600);
+  assert.equal(d.reply.model, "");
   assert.equal(d.dispatch.max_auto_milestones, 3);
   assert.equal(d.dispatch.background_max_parallel, 3);
   assert.equal(d.dispatch.delegate_default_background, "off");
@@ -426,6 +427,7 @@ test("D14：14 个新配置键默认值即安全值，且每个都能被 parseCo
     ["reply.first_call_timeout_ms", { reply: { first_call_timeout_ms: 20_000 } }, (c) => c.reply.first_call_timeout_ms, 20_000],
     ["reply.memory_extract_enabled", { reply: { memory_extract_enabled: false } }, (c) => c.reply.memory_extract_enabled, false],
     ["reply.memory_extract_cooldown_sec", { reply: { memory_extract_cooldown_sec: 1_800 } }, (c) => c.reply.memory_extract_cooldown_sec, 1_800],
+    ["reply.model", { reply: { model: " agnes-2.5-flash " } }, (c) => c.reply.model, "agnes-2.5-flash"],
     ["dispatch.max_auto_milestones", { dispatch: { max_auto_milestones: 1 } }, (c) => c.dispatch.max_auto_milestones, 1],
     ["dispatch.background_max_parallel", { dispatch: { background_max_parallel: 2 } }, (c) => c.dispatch.background_max_parallel, 2],
     ["dispatch.delegate_default_background", { dispatch: { delegate_default_background: "explore" } }, (c) => c.dispatch.delegate_default_background, "explore"],
@@ -490,4 +492,13 @@ test("D14：reply.first_call_timeout_ms 必须小于 deadline_ms，越界/非法
   assert.throws(() => parseConfig({ dispatch: { max_auto_milestones: 0 } }), ConfigError);
   assert.throws(() => parseConfig({ dispatch: { background_max_parallel: 0 } }), ConfigError);
   assert.throws(() => parseConfig({ notify: { child_result_max_per_parent: 0 } }), ConfigError);
+});
+
+
+test("reply.model：非字符串报错，空串保持默认", () => {
+  assert.equal(parseConfig({ reply: { model: "" } }).reply.model, "");
+  assert.throws(
+    () => parseConfig({ reply: { model: 123 } }),
+    (err: unknown) => err instanceof ConfigError && /reply\.model/.test((err as Error).message),
+  );
 });

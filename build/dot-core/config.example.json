@@ -149,7 +149,8 @@
     "deadline_ms": 150000,
     "first_call_timeout_ms": 55000,
     "memory_extract_enabled": true,
-    "memory_extract_cooldown_sec": 600
+    "memory_extract_cooldown_sec": 600,
+    "model": ""
   },
   "voice": {
     "enabled": false,

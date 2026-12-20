@@ -630,6 +630,8 @@ export type ModelComplete = (input: {
   messages: WorkerMessage[];
   tools: unknown[];
   timeoutMs?: number;
+  /** 这一次调用的输出上限，覆盖池客户端构造时的基线（语音直答用短预算）。 */
+  maxTokens?: number;
 }) => Promise<ModelTurn>;
 
 /**
@@ -3741,7 +3743,7 @@ export function createPoolModelComplete(
   // 这是构造基线；调用方可以按次覆盖（D1：直答通道每次调用都传自己的 per-call 预算，
   // 首次 55s、之后 min(剩余预算, 55s)）。池客户端不再把超时固化成「一次构造管到底」。
   const timeoutMs = opts.timeoutMs ?? 180000;
-  return async ({ messages, tools, timeoutMs: callTimeoutMs }) => {
+  return async ({ messages, tools, timeoutMs: callTimeoutMs, maxTokens: callMaxTokens }) => {
     let baseUrl: string;
     let apiKey: string;
     try {
@@ -3754,7 +3756,7 @@ export function createPoolModelComplete(
       messages: serializePoolMessages(messages),
       tools,
       tool_choice: "auto",
-      max_tokens: maxTokens,
+      max_tokens: callMaxTokens ?? maxTokens,
     };
     const ac = new AbortController();
     // per-call 超时优先（D1）：直答通道的每次模型调用都在总预算里分一段，不再吃构造期基线。

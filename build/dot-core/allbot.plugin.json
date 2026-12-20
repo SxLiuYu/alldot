@@ -657,6 +657,10 @@
           "memory_extract_cooldown_sec": {
             "type": "number",
             "default": 600
+          },
+          "model": {
+            "type": "string",
+            "default": ""
           }
         }
       },

@@ -339,6 +339,8 @@ export function isTaskHandoffReply(reply: string): boolean {
 // ── 语音出口清洗（xiaozhi / opensky）──
 
 export const VOICE_REPLY_MAX_CHARS = 180;
+/** 语音直答单次模型调用的输出上限：语音回复最多 120–180 字，512 足够且能挡住思考/长尾。 */
+export const VOICE_REPLY_MAX_TOKENS = 512;
 export const VOICE_TRUNCATE_TAIL = "先说到这。";
 /** 纯交接句（只有「我去办：」没有内容）在语音里给的短确认。 */
 export const VOICE_HANDOFF_CONFIRM = "好的，我去安排。";
@@ -657,6 +659,8 @@ export interface ReplyServiceDeps {
   complete: ModelComplete;
   model?: string;
   maxTokens?: number;
+  /** 语音通道（xiaozhi/opensky）单次模型调用的输出上限，默认 VOICE_REPLY_MAX_TOKENS。 */
+  voiceMaxTokens?: number;
   /** 单条直答总墙钟预算（模型 + 工具），默认 REPLY_DEADLINE_MS；生产值来自 config.reply.deadline_ms。 */
   deadlineMs?: number;
   /** 首调超时上限，默认 REPLY_FIRST_CALL_TIMEOUT_MS；生产值来自 config.reply.first_call_timeout_ms。 */
@@ -748,6 +752,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
   const minCallMs = deps.minCallMs ?? REPLY_MIN_CALL_MS;
   const minToolMs = deps.minToolMs ?? REPLY_MIN_TOOL_MS;
   const reserveMs = deps.reserveMs ?? REPLY_RESERVE_MS;
+  const voiceMaxTokens = deps.voiceMaxTokens ?? VOICE_REPLY_MAX_TOKENS;
   const nowMs = (): number => (deps.now?.() ?? new Date()).getTime();
 
   let requestSeq = 0;
@@ -793,6 +798,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       return left >= min ? left : null;
     };
     const messages = buildMessages(input.intent, context, systemPrompt);
+    const callMaxTokens = VOICE_VIA.has(input.via) ? voiceMaxTokens : undefined;
     const noTools = isSmallTalkNoTools(input.intent);
     if (noTools && messages[0] !== undefined) {
       messages[0].content = `${String(messages[0].content)}
@@ -872,7 +878,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       const firstBudget = budgetFor(minCallMs);
       if (firstBudget === null) return budgetFailure(nowMs() - startedAt);
       lastCallTimeoutMs = Math.min(firstBudget, firstCallTimeoutMs);
-      turn = await deps.complete({ messages, tools, timeoutMs: lastCallTimeoutMs });
+      turn = await deps.complete({
+        messages,
+        tools,
+        timeoutMs: lastCallTimeoutMs,
+        ...(callMaxTokens === undefined ? {} : { maxTokens: callMaxTokens }),
+      });
       accumulate(turn);
       while (turn.toolCalls.length > 0 && runner !== undefined && toolRoundAttempts < maxToolRounds) {
         toolRoundAttempts += 1;
@@ -962,7 +973,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           break;
         }
         lastCallTimeoutMs = Math.min(nextBudget, REPLY_TIMEOUT_MS);
-        turn = await deps.complete({ messages, tools, timeoutMs: lastCallTimeoutMs });
+        turn = await deps.complete({
+          messages,
+          tools,
+          timeoutMs: lastCallTimeoutMs,
+          ...(callMaxTokens === undefined ? {} : { maxTokens: callMaxTokens }),
+        });
         accumulate(turn);
       }
       // 轮数用尽时模型可能还在伸手要工具、正文是空的（2026-12-11 用户实测「今天还有待办吗」：
@@ -984,7 +1000,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
           content: "工具已经查完了，不要再调工具。现在把上面查到的结果直接说给用户听；没查到的部分如实说没查到。",
         });
         lastCallTimeoutMs = Math.min(tailBudget, REPLY_TIMEOUT_MS);
-        turn = await deps.complete({ messages, tools: [], timeoutMs: lastCallTimeoutMs });
+        turn = await deps.complete({
+          messages,
+          tools: [],
+          timeoutMs: lastCallTimeoutMs,
+          ...(callMaxTokens === undefined ? {} : { maxTokens: callMaxTokens }),
+        });
         accumulate(turn);
       }
     } catch (err) {

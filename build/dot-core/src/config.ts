@@ -358,6 +358,8 @@ export interface DotCoreConfig {
     memory_extract_enabled: boolean;
     /** 直答记忆提炼的冷却秒数（D9）。默认 600（10 分钟）。 */
     memory_extract_cooldown_sec: number;
+    /** 直答通道用的模型 id；空串 = 沿用 DEFAULT_MODEL（deepseek-v4.1-flash）。 */
+    model: string;
   };
   /** 语音：默认关，开之前要配好环境变量里的上游 key。 */
   voice: VoiceSettings;
@@ -521,6 +523,7 @@ export function defaultConfig(): DotCoreConfig {
       first_call_timeout_ms: 55_000,
       memory_extract_enabled: true,
       memory_extract_cooldown_sec: 600,
+      model: "",
     },
     voice: {
       enabled: false,
@@ -1186,6 +1189,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "first_call_timeout_ms",
       "memory_extract_enabled",
       "memory_extract_cooldown_sec",
+      "model",
     ]);
     if (r["deadline_ms"] !== undefined) {
       out.reply.deadline_ms = Math.floor(numberAt(`${path}.reply.deadline_ms`, r["deadline_ms"], 30_000, 160_000));
@@ -1209,6 +1213,9 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       out.reply.memory_extract_cooldown_sec = Math.floor(
         numberAt(`${path}.reply.memory_extract_cooldown_sec`, r["memory_extract_cooldown_sec"], 0, 7 * 24 * 3600),
       );
+    }
+    if (r["model"] !== undefined) {
+      out.reply.model = stringAt(`${path}.reply.model`, r["model"]);
     }
   }
 
