@@ -33,6 +33,7 @@ import {
   toolSourceLabel,
   isToolFailureText,
   VOICE_REPLY_HINT,
+  VOICE_HANDOFF_CONFIRM,
   cleanVoiceReply,
   truncateVoiceReply,
   isTaskHandoffReply,
@@ -2422,6 +2423,24 @@ test("语音出口清洗：括号失败串换没查到/去重、去 emoji、超�
   assert.ok(truncated.endsWith("先说到这。"));
   assert.ok(truncated.startsWith("第一句话说完了。"));
   assert.ok(!truncated.slice(0, -"先说到这。".length).match(/[^。]$/), "在句号处截断");
+});
+
+test("语音出口清洗：交接前缀去掉、保留内容；纯交接句给短确认；不误伤正常句子", () => {
+  // 有实质内容：剥掉交接前缀和【要办】标记，保留内容。
+  assert.equal(cleanVoiceReply("好，我去办：打开电视。"), "打开电视。");
+  assert.equal(cleanVoiceReply("【要办】好，我去办：把桌面整理一下。"), "把桌面整理一下。");
+  assert.equal(cleanVoiceReply("好的，我去办：查一下日程。"), "查一下日程。");
+  assert.equal(cleanVoiceReply("我这就去办：发邮件给老板。"), "发邮件给老板。");
+  // 纯交接句（去掉前缀没内容）：给一句自然短确认，不念半截前缀。
+  assert.equal(cleanVoiceReply("好的，我去办："), VOICE_HANDOFF_CONFIRM);
+  assert.equal(cleanVoiceReply("我去办："), VOICE_HANDOFF_CONFIRM);
+  assert.equal(cleanVoiceReply("我这就去办："), VOICE_HANDOFF_CONFIRM);
+  assert.equal(cleanVoiceReply("交给我办："), VOICE_HANDOFF_CONFIRM);
+  assert.equal(cleanVoiceReply("【要办】"), VOICE_HANDOFF_CONFIRM);
+  assert.equal(cleanVoiceReply("好的，我去安排。"), VOICE_HANDOFF_CONFIRM);
+  // 正常句子不动。
+  assert.equal(cleanVoiceReply("我去看看屏幕。"), "我去看看屏幕。");
+  assert.equal(cleanVoiceReply("邮箱里有 2 封重要邮件。"), "邮箱里有 2 封重要邮件。");
 });
 
 test("【要办】兜底：最开头/前 10 字短说明识别，否定引用跨句不误判", () => {

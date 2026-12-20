@@ -21,7 +21,7 @@ import {
 } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
 import { conversationContextForTask } from "../conversation/index.ts";
-import type { ReplyFn, ReplyInput } from "../reply/index.ts";
+import { VOICE_HANDOFF_CONFIRM, type ReplyFn, type ReplyInput } from "../reply/index.ts";
 
 const TOKEN = "messages-route-test-token-0123456789";
 
@@ -793,6 +793,64 @@ test("统一消息入口：【要办】不在最开头：前置短说明兜底�
     }
     assert.equal(h.replyCalls.length, 6);
     assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "引用/否定不新建任务");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：语音通道建任务回执不念「好，我去办：」；非语音回执不变", async () => {
+  const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
+  try {
+    const voice = await sendMessage(h, {
+      message_id: "om_voice_task_1",
+      text: "帮我把桌面截图按月份归档",
+      channel: "xiaozhi",
+    });
+    assert.equal(voice.json.kind, "task");
+    assert.ok(!voice.json.text.includes("我去办"), `语音回执不能念交接前缀：${voice.json.text}`);
+    assert.ok(!voice.json.text.includes("【要办】"), "不能念【要办】标记");
+    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM, "纯确认用自然短句");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 1, "语音也照常建任务");
+
+    const opensky = await sendMessage(h, {
+      message_id: "om_voice_task_2",
+      text: "帮我发邮件给老板",
+      channel: "opensky",
+    });
+    assert.equal(opensky.json.kind, "task");
+    assert.equal(opensky.json.text, VOICE_HANDOFF_CONFIRM, "动作类语音回执同样不念前缀");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "动作类仍建任务");
+
+    const feishu = await sendMessage(h, {
+      message_id: "om_voice_task_3",
+      text: "帮我把桌面截图按月份归档",
+      channel: "feishu",
+    });
+    assert.equal(feishu.json.kind, "task");
+    assert.match(feishu.json.text, /好，我去办：/, "非语音回执保持原样");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：语音直答带「好，我去办：」前缀时剥掉前缀、保留内容", async () => {
+  const h = await startHarness(okReply("好，我去办：打开电视。"));
+  try {
+    const voice = await sendMessage(h, {
+      message_id: "om_voice_prefix_1",
+      text: "打开电视",
+      channel: "xiaozhi",
+    });
+    assert.equal(voice.json.kind, "answer");
+    assert.ok(!voice.json.text.includes("我去办："), `不能念半截前缀：${voice.json.text}`);
+    assert.ok(voice.json.text.includes("打开电视"), "保留实质内容");
+
+    const feishu = await sendMessage(h, {
+      message_id: "om_voice_prefix_2",
+      text: "打开电视",
+      channel: "feishu",
+    });
+    assert.equal(feishu.json.text, "好，我去办：打开电视。", "非语音通道原样保留");
   } finally {
     await h.cleanup();
   }

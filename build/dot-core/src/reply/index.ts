@@ -254,7 +254,7 @@ export function buildReplySystemPrompt(
 /** 语音通道（ESP32 的 xiaozhi 与桌面 OpenSky 共用同一套说人话口吻）。 */
 export const VOICE_VIA = new Set(["xiaozhi", "opensky"]);
 export const VOICE_REPLY_HINT =
-  "现在是语音对话，用户听到的是朗读你的回复：用口语短句，最多两句、一百二十个字以内；先给结论，不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题或规则；工具没查成就直说“微信没查成”或“没查到”，不要念括号里的报错原文。";
+  "现在是语音对话，用户听到的是朗读你的回复：用口语短句，最多两句、一百二十个字以内；先给结论，不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题或规则；要动手办的事直接说要办什么，不要念「好，我去办：」「【要办】」这类交接前缀或标记；工具没查成就直说“微信没查成”或“没查到”，不要念括号里的报错原文。";
 
 export function withVoiceReplyHint(systemPrompt: string, via: string): string {
   return VOICE_VIA.has(via) ? `${systemPrompt}\n${VOICE_REPLY_HINT}` : systemPrompt;
@@ -340,6 +340,42 @@ export function isTaskHandoffReply(reply: string): boolean {
 
 export const VOICE_REPLY_MAX_CHARS = 180;
 export const VOICE_TRUNCATE_TAIL = "先说到这。";
+/** 纯交接句（只有「我去办：」没有内容）在语音里给的短确认。 */
+export const VOICE_HANDOFF_CONFIRM = "好的，我去安排。";
+
+// 交接前缀：可选的肯定语 + 可选主语/方式 + 动作 + 冒号（「好，我去办：」「好的，我安排：」
+// 「交给我办：」「我这就去办：」）。只认带冒号的回执式前缀，避免误伤「我去看看屏幕」这类正常句。
+const VOICE_HANDOFF_ACK = "(?:好的?|好嘞|行|嗯+|明白|收到|可以|没问题|OK|ok)";
+const VOICE_HANDOFF_SUBJ = "(?:交给我|我来|我这就|我马上|我立刻|我现在|我)?";
+const VOICE_HANDOFF_MANNER = "(?:去|来|帮你|替你|给你)?";
+const VOICE_HANDOFF_VERB = "(?:办|安排|处理|搞定|弄|做|看一下|看看)";
+const VOICE_HANDOFF_PREFIX_RE = new RegExp(
+  `^(?:${VOICE_HANDOFF_ACK}[，,、！!。.\\s]*)?${VOICE_HANDOFF_SUBJ}${VOICE_HANDOFF_MANNER}${VOICE_HANDOFF_VERB}[：:]\\s*`,
+  "u",
+);
+// 整条就是一句纯交接（「好的，我去安排。」「我去办。」），没有内容可念。
+const VOICE_HANDOFF_ONLY_RE = new RegExp(
+  `^(?:${VOICE_HANDOFF_ACK}[，,、！!。.\\s]*)?${VOICE_HANDOFF_SUBJ}${VOICE_HANDOFF_MANNER}${VOICE_HANDOFF_VERB}(?:一下|了)?[。！!.：:\\s]*$`,
+  "u",
+);
+const VOICE_ACK_ONLY_RE = new RegExp(`^(?:${VOICE_HANDOFF_ACK}[，,、！!。.\\s]*)+$`, "u");
+const VOICE_HANDOFF_TAG_RE = /^(?:【要办】\s*)+/u;
+
+function stripVoiceHandoffPrefix(text: string): string {
+  let s = text.trim();
+  if (s === "") return s;
+  const pure = VOICE_HANDOFF_ONLY_RE.test(s);
+  let stripped = false;
+  for (let i = 0; i < 3; i += 1) {
+    const next = s.replace(VOICE_HANDOFF_TAG_RE, "").replace(VOICE_HANDOFF_PREFIX_RE, "");
+    if (next === s) break;
+    s = next.trim();
+    stripped = true;
+  }
+  if (stripped && (s === "" || VOICE_ACK_ONLY_RE.test(s))) return VOICE_HANDOFF_CONFIRM;
+  if (pure) return VOICE_HANDOFF_CONFIRM;
+  return s === "" ? VOICE_HANDOFF_CONFIRM : s;
+}
 
 const VOICE_EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\u{20E3}]/gu;
 const VOICE_FAILURE_BRACKET_RE =
@@ -382,7 +418,8 @@ export function truncateVoiceReply(text: string, maxChars: number = VOICE_REPLY_
 
 /**
  * 语音出口清洗：去表情符号；把「（查询失败：…）」这类括号报错原文换成「没查到」或删掉
- * （旁边已说没查到就不重复）；合并空白；超 180 字按句界截断。
+ * （旁边已说没查到就不重复）；去掉模型/回执带出来的任务交接前缀（「好，我去办：」「【要办】」
+ * 等），有实质内容就只留内容，纯交接句给一句自然短确认；合并空白；超 180 字按句界截断。
  * 非语音通道不走这个函数。
  */
 export function cleanVoiceReply(raw: string): string {
@@ -393,6 +430,7 @@ export function cleanVoiceReply(raw: string): string {
     return /没查[到成]|查不到|查不了/.test(before + after) ? "" : "没查到";
   });
   text = text.replace(/[（(]\s*[）)]/g, "").replace(/\s+/g, " ").trim();
+  text = stripVoiceHandoffPrefix(text);
   return truncateVoiceReply(text, VOICE_REPLY_MAX_CHARS);
 }
 

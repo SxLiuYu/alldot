@@ -9,6 +9,7 @@
 import {
   REPLY_MAX_INTENT_CHARS,
   REPLY_MAX_MAX_CHARS,
+  VOICE_HANDOFF_CONFIRM,
   VOICE_VIA,
   cleanVoiceReply,
   isTaskHandoffReply,
@@ -187,12 +188,15 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
+      // 语音通道（ESP32 / OpenSky）不念「好，我去办：<原话>」回执：只说一句自然短确认。
+      // 非语音通道保持原回执不变。
+      const receipt = VOICE_VIA.has(meta.channel) ? VOICE_HANDOFF_CONFIRM : receiptText(intent);
       return {
         status: 200,
         body: {
           ok: true,
           kind: "task",
-          text: cleanOutgoingText(receiptText(intent)),
+          text: cleanOutgoingText(receipt),
           ...(taskId === undefined ? {} : { task_id: taskId }),
         },
       };
