@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { listMilestones, listSteps, migrate } from "../ledger/index.ts";
+import { listMilestones, listSteps, migrate, queryEvents } from "../ledger/index.ts";
 import type { DelegationResult } from "../agents/zcode/types.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
@@ -192,6 +192,11 @@ test("delegate：工头不可用时回落本机子工人，里程碑跟着本地
     const milestones = listMilestones(f.db.db, child.id);
     assert.equal(milestones.length, 1, "工头尝试时建的那条里程碑要沿用");
     assert.equal(milestones[0]?.state, "done", "不能留一条永远 active 的里程碑");
+    const events = queryEvents(f.db.db, { type: "zcode_foreman_unavailable", taskId: child.id });
+    assert.equal(events.length, 1, "工头不可用时子任务账本要记一条 zcode_foreman_unavailable");
+    const payload = JSON.parse(String(events[0]?.payload_json ?? "{}")) as { reason?: string; fallback?: string };
+    assert.equal(payload.reason, "ZCode 未安装", "事件里带上工头给的 reason");
+    assert.equal(payload.fallback, "local", "事件标明回落本机子工人");
   } finally {
     f.cleanup();
   }
@@ -220,6 +225,90 @@ test("delegate：没给 done_when/acceptance_commands 时不碰工头", async ()
     const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
     await rt.waitForRun({ runId, timeoutMs: 5000 });
     assert.equal(foreman.calls.length, 0, "契约不全时不该调用工头");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("delegate：没传预算时补默认预算（tokens 取 config.budget.tokens，timeMs 默认 15 分钟）", async () => {
+  const f = fixture();
+  try {
+    f.config.budget.tokens = 1_234_567;
+    const parentId = createTask(f.db.db, { intent: "把结论写进 out.txt" });
+    f.db.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
+      .run(JSON.stringify({ workspace: f.practiceRoot }), parentId);
+    const foreman = fakeForeman(async (request) => doneResult(request));
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: scripted([
+        {
+          text: "",
+          toolCalls: [{
+            id: "p1",
+            name: "delegate",
+            arguments: JSON.stringify({
+              brief: "写 out.txt 并跑一次测试",
+              done_when: ["out.txt 存在"],
+              acceptance_commands: ["node out.test.mjs"],
+              allowed_paths: ["out.txt"],
+            }),
+          }],
+        },
+        { text: "工头做完了", toolCalls: [] },
+      ]),
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 4,
+      zcode: foreman,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(foreman.calls.length, 1, "契约齐全应交给工头一次");
+    assert.equal(foreman.calls[0]!.budget.tokens, 1_234_567, "没传 budget_tokens 时用 config.budget.tokens");
+    assert.equal(foreman.calls[0]!.budget.timeMs, 15 * 60_000, "没传 budget_minutes 时默认 15 分钟");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("delegate：只传 budget_tokens 时 timeMs 仍补默认 15 分钟", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "把结论写进 out.txt" });
+    f.db.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?")
+      .run(JSON.stringify({ workspace: f.practiceRoot }), parentId);
+    const foreman = fakeForeman(async (request) => doneResult(request));
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: scripted([
+        {
+          text: "",
+          toolCalls: [{
+            id: "p1",
+            name: "delegate",
+            arguments: JSON.stringify({
+              brief: "写 out.txt",
+              done_when: ["out.txt 存在"],
+              acceptance_commands: ["node out.test.mjs"],
+              budget_tokens: 8000,
+            }),
+          }],
+        },
+        { text: "工头做完了", toolCalls: [] },
+      ]),
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 4,
+      zcode: foreman,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.equal(foreman.calls[0]!.budget.tokens, 8000);
+    assert.equal(foreman.calls[0]!.budget.timeMs, 15 * 60_000);
   } finally {
     f.cleanup();
   }

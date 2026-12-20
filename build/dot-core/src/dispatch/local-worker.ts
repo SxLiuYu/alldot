@@ -152,6 +152,12 @@ export const DELEGATE_TOOL_NAME = "delegate";
 /** 子任务最多几步。它只该做一小块边界清楚的活。 */
 export const DELEGATE_MAX_STEPS = 15;
 /**
+ * 交给 ZCode 工头时没传 budget_minutes 的默认时长（分钟）。
+ * 工头契约要求 tokens/timeMs 至少一项 >0，runner 又拿 timeMs 当进程超时
+ * （null 会退成 120 秒）；给 15 分钟，与子任务步数上限同量级。
+ */
+export const DEFAULT_DELEGATE_BUDGET_MINUTES = 15;
+/**
  * 上一轮只派了后台调研时，下一次模型请求前最多等这么久，让终态通知先落地。
  * 不等的话父模型只看到「已派出」，会以为没派成、把同一批调研再派一遍
  * （2026-12-02 真机：一个 4 调研任务最后派了 3 批共 12 个）。
@@ -2026,6 +2032,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
       const allowedPaths = stringList(args["allowed_paths"]);
       const budgetTokens = Number(args["budget_tokens"]);
       const budgetMinutes = Number(args["budget_minutes"]);
+      // 模型没传预算（或传了无效值）时补默认：工头契约要求至少一项 >0，
+      // 且 runner 用 timeMs 当进程超时（null 会退成 120 秒，太短）。
+      // tokens 取全局预算 config.budget.tokens，timeMs 默认 15 分钟。
+      const configTokens = Number(deps.config.budget.tokens);
+      const defaultTokens = Number.isFinite(configTokens) && configTokens > 0 ? configTokens : null;
+      const effectiveTokens = Number.isFinite(budgetTokens) && budgetTokens > 0 ? budgetTokens : defaultTokens;
+      const effectiveTimeMs = Number.isFinite(budgetMinutes) && budgetMinutes > 0
+        ? budgetMinutes * 60_000
+        : DEFAULT_DELEGATE_BUDGET_MINUTES * 60_000;
       const milestone = createMilestone(deps.db, {
         task_id: child.id,
         seq: 1,
@@ -2053,8 +2068,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         doneWhen,
         acceptanceCommands: acceptance,
         budget: {
-          tokens: Number.isFinite(budgetTokens) && budgetTokens > 0 ? budgetTokens : null,
-          timeMs: Number.isFinite(budgetMinutes) && budgetMinutes > 0 ? budgetMinutes * 60_000 : null,
+          tokens: effectiveTokens,
+          timeMs: effectiveTimeMs,
         },
         skills: stringList(args["skills"]),
         // D7：usage 语义与 live 落账由配置显式传入（runner 侧默认关）。
@@ -2111,6 +2126,15 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           step,
         );
         return text;      }
+      try {
+        appendEvent(deps.db, {
+          task_id: child.id,
+          type: "zcode_foreman_unavailable",
+          payload: { reason: delegated.reason, fallback: "local" },
+        });
+      } catch (err) {
+        log("warn", `记 zcode_foreman_unavailable 失败（${child.id}）：${(err as Error).message}`);
+      }
       log("info", `ZCode 工头不可用（${delegated.reason}），子任务 ${child.id} 回落本机子工人`);
     }
 
