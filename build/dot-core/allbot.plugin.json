@@ -341,6 +341,10 @@
             ],
             "default": "off"
           },
+          "main_delegate_only": {
+            "type": "boolean",
+            "default": false
+          },
           "zcode_usage_semantics": {
             "type": "string",
             "enum": [

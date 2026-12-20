@@ -63,3 +63,16 @@ test("批准后重排：提示词点名「这几步已经批了，原样再调�
   // 没批准单时不能凭空冒出这段
   assert.doesNotMatch(buildWorkerPrompt(task).message, /已经有人批过了/);
 });
+
+test("方案 B（main_delegate_only）：追加段换成强制 delegate 规则，不再教按手挑", () => {
+  const { extraSystemPrompt } = buildWorkerPrompt(task, [], { mainDelegateOnly: true });
+  assert.match(extraSystemPrompt, /你不能亲自执行，必须先 delegate/);
+  assert.match(extraSystemPrompt, /workspace.*做什么.*怎么验收/);
+  assert.doesNotMatch(extraSystemPrompt, /动手用手，按任务挑/);
+  assert.doesNotMatch(extraSystemPrompt, /clean_browser/);
+  assert.doesNotMatch(extraSystemPrompt, /FREEHAND|你是一个能自己造工具的编码工人/);
+  // 默认（不传 opts）不变
+  const normal = buildWorkerPrompt(task);
+  assert.match(normal.extraSystemPrompt, /动手用手，按任务挑/);
+  assert.doesNotMatch(normal.extraSystemPrompt, /你不能亲自执行，必须先 delegate/);
+});

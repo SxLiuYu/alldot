@@ -1019,7 +1019,7 @@ export class Dispatcher {
     } catch {
       // 查不到就不点名，不影响派发
     }
-    const prompt = buildWorkerPrompt(task, approvedNow);
+    const prompt = buildWorkerPrompt(task, approvedNow, { mainDelegateOnly: cfg.main_delegate_only === true });
 
     let runId: string | null = null;
     try {

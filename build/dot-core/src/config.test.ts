@@ -411,6 +411,7 @@ test("D14：14 个新配置键默认值即安全值，且每个都能被 parseCo
   assert.equal(d.dispatch.max_auto_milestones, 3);
   assert.equal(d.dispatch.background_max_parallel, 3);
   assert.equal(d.dispatch.delegate_default_background, "off");
+  assert.equal(d.dispatch.main_delegate_only, false);
   assert.equal(d.dispatch.zcode_usage_semantics, "snapshot");
   assert.equal(d.dispatch.zcode_live_usage, true);
   assert.equal(d.approvals.orphan_sweep_enabled, false);
@@ -428,6 +429,7 @@ test("D14：14 个新配置键默认值即安全值，且每个都能被 parseCo
     ["dispatch.max_auto_milestones", { dispatch: { max_auto_milestones: 1 } }, (c) => c.dispatch.max_auto_milestones, 1],
     ["dispatch.background_max_parallel", { dispatch: { background_max_parallel: 2 } }, (c) => c.dispatch.background_max_parallel, 2],
     ["dispatch.delegate_default_background", { dispatch: { delegate_default_background: "explore" } }, (c) => c.dispatch.delegate_default_background, "explore"],
+    ["dispatch.main_delegate_only", { dispatch: { main_delegate_only: true } }, (c) => c.dispatch.main_delegate_only, true],
     ["dispatch.zcode_usage_semantics", { dispatch: { zcode_usage_semantics: "delta" } }, (c) => c.dispatch.zcode_usage_semantics, "delta"],
     ["dispatch.zcode_live_usage", { dispatch: { zcode_live_usage: false } }, (c) => c.dispatch.zcode_live_usage, false],
     ["approvals.orphan_sweep_enabled", { approvals: { orphan_sweep_enabled: false } }, (c) => c.approvals.orphan_sweep_enabled, false],

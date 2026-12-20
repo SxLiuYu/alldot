@@ -87,6 +87,7 @@
     "max_auto_milestones": 3,
     "background_max_parallel": 3,
     "delegate_default_background": "off",
+    "main_delegate_only": false,
     "zcode_usage_semantics": "snapshot",
     "zcode_live_usage": true
   },

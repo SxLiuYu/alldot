@@ -251,6 +251,11 @@ export const DOT_CORE_CONFIG_SCHEMA = {
           default: D.dispatch.delegate_default_background,
           description: "delegate 子任务默认在后台跑：off=与今天一致（同步阻塞），explore/general=默认进后台队列；默认 off",
         },
+        main_delegate_only: {
+          type: "boolean",
+          default: D.dispatch.main_delegate_only,
+          description: "主工人强制 delegate 模式（方案 B）：父工人只给 delegate + 子任务管理工具（可保留只读 recall/skillbook），不给真实手，提示词强制必须先 delegate；子工人仍拿全手。默认关",
+        },
         zcode_usage_semantics: {
           type: "string",
           enum: ["snapshot", "delta"],

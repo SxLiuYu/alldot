@@ -208,6 +208,14 @@ export interface DotCoreConfig {
      */
     delegate_default_background: "off" | "explore" | "general";
     /**
+     * 主工人强制 delegate 模式（方案 B）：true = 父工人（非子任务的工人）工具表只给
+     * delegate + subagent_send + subagent_stop（外加只读的 recall / skillbook），不给
+     * 任何真实手（files/exec/bash/browser/desktop/feishu/wechat/localmcp/phone…），
+     * 系统提示词把「按手路由直接干活」换成强制规则（不能亲自执行，必须先 delegate）。
+     * 子工人仍拿全手工具表，且不能 delegate（一层限制不变）。默认 false：与今天逐字一致。
+     */
+    main_delegate_only: boolean;
+    /**
      * ZCode usage 事件语义（D7）：「snapshot」= 每个事件是累计快照（后到的覆盖先到的）；
      * 「delta」= 每个事件是增量（逐条累加）。本机源码未证（S7），默认 snapshot；
      * 部署阶段探针对账，偏差大就切这里，不改代码。四层透传到 zcode runner。
@@ -451,6 +459,7 @@ export function defaultConfig(): DotCoreConfig {
       max_auto_milestones: 3,
       background_max_parallel: 3,
       delegate_default_background: "off",
+      main_delegate_only: false,
       zcode_usage_semantics: "snapshot",
       zcode_live_usage: true,
     },
@@ -860,6 +869,7 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
       "max_auto_milestones",
       "background_max_parallel",
       "delegate_default_background",
+      "main_delegate_only",
       "zcode_usage_semantics",
       "zcode_live_usage",
     ]);
@@ -924,6 +934,9 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
         fail(`${path}.dispatch.delegate_default_background`, "只能是 off / explore / general");
       }
       out.dispatch.delegate_default_background = v;
+    }
+    if (d["main_delegate_only"] !== undefined) {
+      out.dispatch.main_delegate_only = boolAt(`${path}.dispatch.main_delegate_only`, d["main_delegate_only"]);
     }
     if (d["zcode_usage_semantics"] !== undefined) {
       const v = nonEmptyStringAt(`${path}.dispatch.zcode_usage_semantics`, d["zcode_usage_semantics"]);

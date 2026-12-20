@@ -4592,3 +4592,136 @@ test("D1：createPoolModelComplete 的 per-call timeoutMs 覆盖构造基线（�
     globalThis.fetch = realFetch;
   }
 });
+
+test("方案 B（main_delegate_only）：父工人工具表只剩 delegate + 子任务管理工具，提示词强制必须先 delegate", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.main_delegate_only = true;
+    const taskId = createTask(f.db.db, { intent: "把结论写进 out.txt，再汇报" });
+    const fakeFiles = {
+      name: "files",
+      description: "工作区文件",
+      parameters: { type: "object", required: ["action"], properties: { action: { type: "string" }, path: { type: "string" } } },
+      async run(req: { action?: string; path?: string }) {
+        return {
+          ok: true, code: "ok" as const, text: `写入完成：${req.path ?? ""}`, taskId,
+          stepId: null, approvalId: null, tier: 2, rule: "test.allow", sideEffect: "replayable" as const,
+          resultRef: null, snapshotRef: null,
+        } as never;
+      },
+    };
+    let parentTools: string[] = [];
+    let parentSystem = "";
+    let parentRefusal = "";
+    let childTools: string[] = [];
+    let parentTurns = 0;
+    const complete: ModelComplete = async ({ messages, tools }) => {
+      const names = (tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+      const isParent = names.includes("delegate");
+      if (isParent) {
+        parentTurns += 1;
+        if (parentTurns === 1) {
+          parentTools = names;
+          parentSystem = messages[0]?.role === "system" ? messages[0].content : "";
+          // 硬调工具表外的真实手：必须被就地拒掉，不执行
+          return { text: "", toolCalls: [{ id: "x1", name: "files", arguments: JSON.stringify({ action: "write", path: "out.txt" }) }] };
+        }
+        if (parentTurns === 2) {
+          parentRefusal = messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n");
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "把结论写进 out.txt，写完说一声" }) }] };
+        }
+        return { text: "子任务做完了，收工", toolCalls: [] };
+      }
+      childTools = names;
+      return { text: "写好了：out.txt", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeFiles as never],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+
+    assert.deepEqual(parentTools, ["delegate", "subagent_send", "subagent_stop"], "父工人只给 delegate + 子任务管理工具");
+    assert.match(parentSystem, /强制 delegate 模式/, "提示词要有强制规则");
+    assert.match(parentSystem, /你不能亲自执行，必须先 delegate/, "提示词要写清不能亲自执行");
+    assert.match(parentSystem, /workspace.*做什么.*怎么验收/, "brief 三要素要写进提示词");
+    assert.doesNotMatch(parentSystem, /按任务挑对手/, "按手路由直接干活的段落要换掉");
+    assert.match(parentRefusal, /主工人不能亲自执行/, "硬调工具表外的工具要就地拒掉");
+
+    // delegate 仍能建子任务，子工人仍拿全手
+    const children = f.db.db.prepare("SELECT id, state FROM tasks WHERE parent_id = ?").all(taskId) as Array<{ id: string; state: string }>;
+    assert.equal(children.length, 1, "父工人仍能派子任务");
+    assert.equal(children[0]?.state, "done");
+    assert.deepEqual(childTools, ["practice", "files"], "子工人仍拿全手工具表");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("方案 B（main_delegate_only）：子工人不能 delegate（一层限制不变），且保留只读 recall/skillbook", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.main_delegate_only = true;
+    const parentId = createTask(f.db.db, { intent: "派活" });
+    let parentTools: string[] = [];
+    let childTools: string[] = [];
+    let calls = 0;
+    const complete: ModelComplete = async ({ tools }) => {
+      const names = (tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+      calls += 1;
+      if (names.includes("delegate")) {
+        parentTools = names;
+        if (calls === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "再派一个" }) }] };
+        }
+        return { text: "收工", toolCalls: [] };
+      }
+      childTools = names;
+      return { text: "我不能再派子任务", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      enableRecall: true,
+      extraHands: [],
+      maxSteps: 4,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+
+    assert.deepEqual(parentTools, ["dot_recall", "delegate", "subagent_send", "subagent_stop"], "只读 recall 保留");
+    assert.equal(childTools.includes("delegate"), false, "子工人的工具表里不该有 delegate");
+    assert.ok(childTools.includes("practice"), "子工人仍拿全手（practice）");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("方案 B：systemPrompt 默认（不传 opts）不受影响，传 mainDelegateOnly 才换成强制规则", async () => {
+  const f = fixture();
+  try {
+    const { systemPrompt } = await import("./local-worker.ts");
+    const taskId = createTask(f.db.db, { intent: "写一个文件" });
+    const task = getTask(f.db.db, taskId);
+    assert.ok(task);
+    const names = ["practice", "files", "delegate", "subagent_send", "subagent_stop"];
+    const normal = systemPrompt(f.db.db, task, names);
+    assert.match(normal, /按任务挑对手/, "默认提示词仍是按手路由");
+    assert.doesNotMatch(normal, /强制 delegate 模式/, "默认不带强制规则");
+    const forced = systemPrompt(f.db.db, task, names, { mainDelegateOnly: true });
+    assert.match(forced, /强制 delegate 模式/);
+    assert.doesNotMatch(forced, /按任务挑对手/);
+  } finally {
+    f.cleanup();
+  }
+});
+

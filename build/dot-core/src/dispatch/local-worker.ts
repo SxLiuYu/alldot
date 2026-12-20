@@ -874,7 +874,14 @@ export function approvedApprovalsText(db: LedgerDb, taskId: string): string {
   return lines.join("\n");
 }
 
-export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): string {
+export function systemPrompt(
+  db: LedgerDb,
+  task: TaskRow,
+  toolNames: string[],
+  opts: { mainDelegateOnly?: boolean } = {},
+): string {
+  // 方案 B：主工人强制 delegate 模式（父工人没有真实手，必须先 delegate）。
+  const delegateOnly = opts.mainDelegateOnly === true && toolNames.includes(DELEGATE_TOOL_NAME);
   let context = "";
   try {
     // 锚点 + 已结束里程碑的小结（src/context/inject.ts）。以前只放锚点，
@@ -895,11 +902,15 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
       "技能里的命令这台机器跑不了，只借做法。"
     : "";
   // 子工人（delegate）：只给父工人这一条。子工人自己的工具表里没有它，所以提示词里也不会出现。
-  const delegateHint = toolNames.includes(DELEGATE_TOOL_NAME)
-    ? "10) 有一块活边界清楚、能独立验收（例如「把某个文件改好并跑一遍它的测试」）时，用 delegate 交给子工人；" +
-      "brief 写清做什么、做完怎么算成。子工人看不到你和用户的对话，别让它猜上下文。" +
-      "子任务的结论会以一句话回到你这里，你再决定下一步。"
-    : "";
+  const delegateHint = delegateOnly
+    ? "10) 你不能亲自执行，必须先 delegate：每次要查资料、改文件、跑命令、发消息、操作程序，都调 delegate 派给子工人。" +
+      "brief 必须写清三件事：workspace（工作区路径）、做什么、怎么验收（做完怎么算成）；" +
+      "子工人看不到你和用户的对话，brief 里写全上下文。子任务结论回来后你再决定下一步。"
+    : toolNames.includes(DELEGATE_TOOL_NAME)
+      ? "10) 有一块活边界清楚、能独立验收（例如「把某个文件改好并跑一遍它的测试」）时，用 delegate 交给子工人；" +
+        "brief 写清做什么、做完怎么算成。子工人看不到你和用户的对话，别让它猜上下文。" +
+        "子任务的结论会以一句话回到你这里，你再决定下一步。"
+      : "";
   // 当前时间直接写进提示词：不然模型会为了「今天是几号」去开浏览器跑 new Date()（真机见过）。
   const nowText = new Date().toLocaleString("zh-CN", {
     hour12: false,
@@ -985,7 +996,17 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
       "发出去的话不用 markdown 排版（加粗、标题、列表符号都不用，聊天里是纯文本）；" +
       "说完结果就收，结尾不加「需要我帮你…吗」这类客服式问句，除非任务本身要求给选项。",
     "5.1) 用户先表达情绪（累、焦虑、烦），后面又问数据或要办事：先用半句接住情绪，再把事办完；纯情绪不查数据。",
-    "6) 按任务挑对手，不要一律用 practice：",
+    // 方案 B：主工人强制 delegate 模式——把「按手路由直接干活」整段换成强制规则。
+    ...(delegateOnly
+      ? [
+          "6) 强制 delegate 模式：你不能亲自执行，必须先 delegate 把活派给子工人。",
+          "   · brief 写清三件事：workspace（工作区路径）、做什么、怎么验收（做完怎么算成）。",
+          "   · 子工人看不到你和用户的对话，brief 里写全上下文；一块活派一个子任务，互相独立的可以同时派。",
+          "   · 子任务结论回来后核对是否达到验收标准；没达到就再派子任务补做，不要自己动手。",
+          "7) 子任务里的点击、输入、提交会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
+        ]
+      : [
+          "6) 按任务挑对手，不要一律用 practice：",
     ...(has("todo_rules")
       ? [
           "   · 用户在陈述长期口径（以后 / 每次都 / 长期：什么事要提醒、什么不用提醒、哪个群先忽略）→ todo_rules：" +
@@ -1058,6 +1079,7 @@ export function systemPrompt(db: LedgerDb, task: TaskRow, toolNames: string[]): 
     "   · 只读收集类任务：按任务点名的来源查一遍就够，不要拿「今天/会议/下午/上午」这类关键词在企微/微信里穷举搜索。",
     "7.3) 用 files / practice 的 mkdir、write 时 path 必须给（相对工作区的名字，例如 \"dot-验收文件夹\"）。" +
       "只发 {\"action\":\"mkdir\"} 会被拒；被拒一次就补上 path 再调，别原样重发。",
+        ]),
     recallHint,
     skillHint,
     delegateHint,
@@ -1227,6 +1249,8 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   const backgroundStartLimit = deps.config.dispatch.background_max_parallel;
   // D5a：delegate 的说明书按配置生成（默认规则改了，说明文字跟着变）。
   const delegateToolDecl = buildDelegateToolDecl(deps.config.dispatch.delegate_default_background);
+  // 方案 B：主工人强制 delegate 模式。默认 false，与今天逐字一致。
+  const mainDelegateOnly = deps.config.dispatch.main_delegate_only === true;
   const runs = new Map<string, LocalRun>();
   /** 后台子任务失败记忆去重：同一个 run 的终态只沉一条。 */
   const backgroundFailureRemembered = new WeakSet<BackgroundChildRun>();
@@ -1241,21 +1265,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   // skillbook 和 dot_recall 一样是只读工具，不是手（不判档、不落步骤）。
   const enableSkills = typeof deps.skillIndexPath === "string" && deps.skillIndexPath !== "";
   const skillCache: { index?: import("../skills/index.ts").SkillIndex | null } = {};
+  const skillbookDecl = enableSkills
+    ? {
+        type: "function",
+        function: {
+          name: SKILLBOOK_TOOL_DEFINITION.name,
+          description: SKILLBOOK_TOOL_DEFINITION.description,
+          parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
+        },
+      }
+    : null;
   const toolDecls: unknown[] = [
     PRACTICE_TOOL_DECL,
     ...(enableRecall ? [RECALL_TOOL_DECL] : []),
-    ...(enableSkills
-      ? [
-          {
-            type: "function",
-            function: {
-              name: SKILLBOOK_TOOL_DEFINITION.name,
-              description: SKILLBOOK_TOOL_DEFINITION.description,
-              parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
-            },
-          },
-        ]
-      : []),
+    ...(skillbookDecl === null ? [] : [skillbookDecl]),
     ...extraHands.map((hand) => ({
       type: "function",
       function: { name: hand.name, description: hand.description, parameters: hand.parameters },
@@ -1269,23 +1292,43 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   ];
   // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
   // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
-  const toolSearchEnabled = shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
+  // 主工人强制 delegate 模式不挂 tool_search：它的目录含全部手，挂上等于把真实手泄露给主工人。
+  const toolSearchEnabled =
+    !mainDelegateOnly &&
+    shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
   const toolSearchDecls = [...toolDecls, delegateToolDecl, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
   /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
-  const parentDecls: unknown[] = [
-    ...toolDecls,
-    delegateToolDecl,
-    SUBAGENT_SEND_TOOL_DECL,
-    SUBAGENT_STOP_TOOL_DECL,
-    ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
-  ];
-  const parentNames: string[] = [
-    ...toolNames,
-    DELEGATE_TOOL_NAME,
-    SUBAGENT_SEND_TOOL_NAME,
-    SUBAGENT_STOP_TOOL_NAME,
-    ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
-  ];
+  const parentDecls: unknown[] = mainDelegateOnly
+    ? [
+        // 方案 B：主工人只派活，不给任何真实手；只保留只读的 recall / skillbook。
+        ...(enableRecall ? [RECALL_TOOL_DECL] : []),
+        ...(skillbookDecl === null ? [] : [skillbookDecl]),
+        delegateToolDecl,
+        SUBAGENT_SEND_TOOL_DECL,
+        SUBAGENT_STOP_TOOL_DECL,
+      ]
+    : [
+        ...toolDecls,
+        delegateToolDecl,
+        SUBAGENT_SEND_TOOL_DECL,
+        SUBAGENT_STOP_TOOL_DECL,
+        ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
+      ];
+  const parentNames: string[] = mainDelegateOnly
+    ? [
+        ...(enableRecall ? [RECALL_TOOL_NAME] : []),
+        ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
+        DELEGATE_TOOL_NAME,
+        SUBAGENT_SEND_TOOL_NAME,
+        SUBAGENT_STOP_TOOL_NAME,
+      ]
+    : [
+        ...toolNames,
+        DELEGATE_TOOL_NAME,
+        SUBAGENT_SEND_TOOL_NAME,
+        SUBAGENT_STOP_TOOL_NAME,
+        ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
+      ];
   /**
    * explore 只读代理的工具面：与常规子工人同一套（含 files / exec 的真实手），
    * 但判档换成只读包装——tier ≥ 2 的动作（写文件、mkdir、提交类）一律拒。
@@ -2292,12 +2335,17 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
     // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
     const explore = sub.readOnlyJudge === true;
+    // 方案 B：只有父工人走强制 delegate 模式；子工人仍是全手工具表。
+    const delegateOnly = mainDelegateOnly && !sub.isSub;
     const baseDecls = sub.isSub ? (explore ? readOnlyDecls : toolDecls) : parentDecls;
     const baseNames = sub.isSub ? (explore ? readOnlyNames : toolNames) : parentNames;
     // 任务声明的可用工具白名单（2026-12-16 优化，审计第 2 条）：declared_json.allowed_tools
     // 写了就只把这几只工具交给模型（工具目录跟着缩小），硬调名单外的工具在下面 dispatch 里再拒一次。
     // 没声明 = 不限制（旧行为）。只读巡检的触发器声明 ["wecom","email","files"]，不给 bash。
-    const allowedTools = declaredAllowedTools(task);
+    // 方案 B：主工人强制 delegate 模式下父工人手里本来就没有真实手（只剩 delegate + 管理
+    // 工具 + 只读 recall/skillbook），allowed_tools 白名单只约束手，这里不适用——否则会把
+    // 父工人唯一的出口 delegate 也滤掉，活派不出去。
+    const allowedTools = delegateOnly ? null : declaredAllowedTools(task);
     const decls =
       allowedTools === null
         ? baseDecls
@@ -2335,7 +2383,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         "读完 3 个文件必须动笔，边写边补；写作过程中不许再回头重读。"
       );
     })();
-    const systemText = `${systemPrompt(deps.db, task, names)}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}${priorReadsNotice === "" ? "" : `\n\n${priorReadsNotice}`}`;
+    const systemText = `${systemPrompt(deps.db, task, names, { mainDelegateOnly: delegateOnly })}${extraSystemPrompt === "" ? "" : `\n\n${extraSystemPrompt}`}${priorReadsNotice === "" ? "" : `\n\n${priorReadsNotice}`}`;
     const messages: WorkerMessage[] = [
       { role: "system", content: systemText },
       { role: "user", content: task.intent },
@@ -2747,9 +2795,13 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             } catch { /* 账本失败不影响对话 */ }
             messages.push({
               role: "user",
-              content: lastChance
-                ? "（收工检查）你两次宣布完成，但本次任务至今没有执行过任何动手操作。最后一次机会：要么现在真正动手把任务需要的步骤做完（写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop），做完再收工；要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
-                : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作——查资料、想思路不算动手，只把内容说在回话里也不算交付。请现在真正去做：写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop，做完任务需要的步骤再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。",
+              content: delegateOnly
+                ? lastChance
+                  ? "（收工检查）你两次宣布完成，但本次任务至今没有派过任何子任务。最后一次机会：要么现在用 delegate 把活派给子工人（brief 写清 workspace、做什么、怎么验收），要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
+                  : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作。你不能亲自执行，请现在用 delegate 把任务派给子工人（brief 写清 workspace、做什么、怎么验收），等子任务结论回来再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。"
+                : lastChance
+                  ? "（收工检查）你两次宣布完成，但本次任务至今没有执行过任何动手操作。最后一次机会：要么现在真正动手把任务需要的步骤做完（写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop），做完再收工；要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
+                  : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作——查资料、想思路不算动手，只把内容说在回话里也不算交付。请现在真正去做：写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop，做完任务需要的步骤再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。",
             });
             continue;
           }
@@ -2889,6 +2941,33 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           if (aliasTarget !== undefined && handByName.get(aliasTarget) !== undefined) {
             log("info", `工人（${task.id}）第 ${step} 步把工具名 ${call.name} 认成 ${aliasTarget}`);
             call.name = aliasTarget;
+          }
+          // 方案 B（主工人强制 delegate 模式）：父工人手里没有真实手，模型硬调工具表外的工具
+          // （比如自己喊 files/exec）就地拒掉——工具表裁剪只是「不给声明」，这里才是硬闸。
+          if (!sub.isSub && mainDelegateOnly && !names.includes(call.name)) {
+            const refuseText = `主工人不能亲自执行：${call.name} 不在你的工具表里（可用的只有 ${names.join(" / ")}）。请改用 delegate 把这块活派给子工人。`;
+            log("warn", `工人（${task.id}）第 ${step} 步在强制 delegate 模式下调了工具表外的工具 ${call.name}`);
+            recordCallStep(
+              task,
+              call,
+              {
+                ok: false,
+                code: "bad_action",
+                text: refuseText,
+                taskId: task.id,
+                stepId: null,
+                approvalId: null,
+                tier: 1,
+                rule: "main_delegate_only",
+                sideEffect: "safe",
+                resultRef: null,
+                snapshotRef: null,
+              },
+              step,
+            );
+            lastResults.set(`${call.name}|${call.arguments}`, refuseText);
+            messages.push({ role: "tool", tool_call_id: call.id, content: refuseText });
+            continue;
           }
           // 任务声明的可用工具白名单（2026-12-16 优化）：模型硬调名单外的工具就地拒掉并回给模型，
           // 不落成 task failed，也不算一步失败——只让它换允许的工具重来。

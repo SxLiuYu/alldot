@@ -58,7 +58,11 @@ export interface WorkerPrompt {
  * 2026-11-25 真机事故：建日程批了之后重排，工人换成了再查一遍 events，然后就收工了，
  * 批准的那一步永远没执行。原因就是提示词里没人告诉它「这一步已经批了，原样再调一次」。
  */
-export function buildWorkerPrompt(task: TaskRow, approved: readonly string[] = []): WorkerPrompt {
+export function buildWorkerPrompt(
+  task: TaskRow,
+  approved: readonly string[] = [],
+  opts: { mainDelegateOnly?: boolean } = {},
+): WorkerPrompt {
   const declared = (task.declared_json ?? "").trim();
   const declaredText =
     declared.length > DECLARED_LIMIT ? `${declared.slice(0, DECLARED_LIMIT)}…（已截断）` : declared;
@@ -76,6 +80,26 @@ export function buildWorkerPrompt(task: TaskRow, approved: readonly string[] = [
     lines.push("调完就把结果回报出来。");
   }
   lines.push("现在开始做。做完在本轮末尾回报结果。");
+
+  // 方案 B（主工人强制 delegate 模式）：工人没有真实手，追加段必须与 systemPrompt 一致，
+  // 不能再教它「动手用手、按任务挑」，否则模型会照着去调手里没有的工具。
+  if (opts.mainDelegateOnly === true) {
+    const extraSystemPrompt = [
+      `你是 dot 的主会话工人，只负责任务 ${task.id} 这一件事。`,
+      "1. 你不能亲自执行，必须先 delegate：每次要查资料、改文件、跑命令、发消息、操作程序，都调 delegate 派给子工人。",
+      "   brief 必须写清三件事：workspace（工作区路径）、做什么、怎么验收（做完怎么算成）；子工人看不到你和用户的对话，brief 里写全上下文。",
+      "   一块活派一个子任务，互相独立的可以同时派；不要为同一件事重复派。",
+      "2. 子任务结论回来后核对是否达到验收标准；没达到就再派子任务补做，不要自己动手。",
+      "3. 子任务里的点击、输入、提交会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
+      "4. 每做一步先想清楚它能不能重来；拿不准就停下来问，不要猜。",
+      "5. 只碰这个任务范围内的东西；任务结束就停手，不要继续动作。",
+      "6. 本轮末尾用一段话回报：做成了什么、放在哪里，卡住了就说卡在什么上。" +
+        "回报是给用户看的，像给同事发微信：先说结论再补一句关键细节，用短句，" +
+        "不写「已成功完成」「执行完毕」这类公文腔；数字、路径、文件名原样保留；" +
+        "里程碑、步骤号、工具名这些内部术语不进回报，除非用户问。",
+    ].join("\n");
+    return { message: lines.join("\n"), extraSystemPrompt };
+  }
 
   const extraSystemPrompt = [
     `你是 dot 的工人会话，只负责任务 ${task.id} 这一件事。`,
