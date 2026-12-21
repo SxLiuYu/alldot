@@ -40,9 +40,17 @@ namespace Alldot
         public static string AllbotJson = Path.Combine(Home, ".allbot", "allbot.json");
         public static string BridgeToken = Path.Combine(DotDir, "bridge-token");
         public static string Gateway = "http://127.0.0.1:18789";
+        // 桥版本：默认 v2；DOT_BRIDGE_API=v1 只让本 exe 退回旧路径，不影响其他客户端。
+        public static string BridgeApi = ResolveBridgeApi();
         // 注意：GetFolderPath 在个别启动方式下会返回空串（那就是当前目录），所以先读环境变量兜底。
         public static string LocalApp = ResolveLocalApp();
         public static string LogFile = Path.Combine(LocalApp, "ui.log");
+
+        private static string ResolveBridgeApi()
+        {
+            string v = (Environment.GetEnvironmentVariable("DOT_BRIDGE_API") ?? "v2").Trim().ToLowerInvariant();
+            return v == "v1" ? "v1" : "v2";
+        }
 
         private static string ResolveLocalApp()
         {
@@ -788,7 +796,7 @@ namespace Alldot
             }
             try
             {
-                var req = new HttpRequestMessage(new HttpMethod(method), Paths.Gateway + "/dot/bridge/v1" + path);
+                var req = new HttpRequestMessage(new HttpMethod(method), Paths.Gateway + "/dot/bridge/" + Paths.BridgeApi + path);
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", gw);
                 req.Headers.Add("x-dot-bridge-token", bt);
                 if (body != null)

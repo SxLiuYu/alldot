@@ -74,14 +74,11 @@ export {
 
 export {
   buildApprovalNotice,
-  DsBotNotifier,
-  BridgeNotifyClient,
-  DEFAULT_DSBOT_BOT,
-  DEFAULT_NOTIFY_ERROR_PATH,
+  joinApprovalText,
+  splitApprovalText,
+  APPROVAL_INSTRUCTION_PREFIX,
   type ApprovalNotice,
-  type Notifier,
-  type NotifyResult,
-} from "./notify.ts";
+} from "./approval-notice.ts";
 
 export {
   renderStatusPage,

@@ -16,7 +16,16 @@ import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
 import { approvalLinkQuery } from "./approval-link.ts";
 import { buildApprovalCard, proposalBodyLines, type FeishuCard } from "./feishu-card.ts";
-import { createDirectHttpInstance } from "./feishu-http.ts";
+import {
+  FeishuWebhookError,
+  sendCard,
+  sendText,
+  sendWebhook,
+  type FeishuCredentials,
+} from "./feishu-transport.ts";
+import { formatProgressText, userQuoteText } from "./message-format.ts";
+import { submitToOutbox } from "./outbox-host.ts";
+import type { OutboxEvent } from "../outbox/types.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
@@ -243,57 +252,10 @@ function startedAtMs(t: TaskRow, steps: Array<{ started_at: string | null }>): n
 }
 
 /**
- * 账本 steps.status 的中文标签（N9：推送文案里不许印 succeeded 这类英文状态）。
- * 取值来自 ledger/schema.ts 的 steps.status CHECK；未知状态回落原值，不吞。
+ * 账本 steps.status 的中文标签与进度文案都只在 message-format.ts 拼装一次；
+ * 这里 re-export 保持旧调用方/测试不变，push 自己不再复制一份（标点口径以那里为准）。
  */
-export const STEP_STATUS_LABEL: Record<string, string> = {
-  pending: "未开始",
-  started: "进行中",
-  succeeded: "已完成",
-  failed: "失败",
-  interrupted: "被打断",
-  skipped: "跳过",
-  rolled_back: "已回滚",
-};
-
-function stepStatusLabel(status: string): string {
-  return STEP_STATUS_LABEL[status] ?? status;
-}
-
-/**
- * 长任务进度文案（2026-12-15 调性）：intent 摘要 + 一句白话说明。
- * 口径：
- * - 只说「已做 N 步」和最近一步的中文状态，不露内部工具名（todo_rules/query_email 这类用户看不懂）；
- * - 进度段叫「第 k/n 段」不叫「里程碑」；k = min(已完成数 + 1, n)，skipped 不算，全部完成时 k = n；
- * - 一步都没落（total=0）时整条文案里不出现「步」字；
- * - token 还没结算写「token 待结算」不显示 0；过万按「约 X.X 万」说。
- */
-function spendText(spent: number): string {
-  if (spent <= 0) return "token 待结算";
-  if (spent >= 10_000) return `花了约 ${(spent / 10_000).toFixed(1)} 万 token`;
-  return `花了 ${spent} token`;
-}
-
-function progressText(db: ReturnType<typeof openLedger>, t: TaskRow, now: Date, startedAt: number): string {
-  const steps = listSteps(db, t.id);
-  const total = steps.length;
-  const last = total === 0 ? undefined : steps[total - 1];
-  const bits: string[] = [];
-  if (total > 0) {
-    bits.push(`已做 ${total} 步`);
-    if (last !== undefined) bits.push(`最近一步：${stepStatusLabel(last.status)}`);
-  }
-  const milestones = listMilestones(db, t.id);
-  const msTotal = milestones.length;
-  const msDone = milestones.filter((m) => m.state === "done").length;
-  const msIndex = msTotal === 0 ? 0 : Math.min(msDone + 1, msTotal);
-  const msTitle = msTotal === 0 ? "" : (milestones[msIndex - 1]?.title ?? "");
-  if (msTotal > 0) bits.push(`第 ${msIndex}/${msTotal} 段：${msTitle}`);
-  bits.push(spendText(sumSpend(db, t.id)));
-  const minutes = Math.floor((now.getTime() - startedAt) / 60_000);
-  bits.push(`已跑 ${minutes} 分钟`);
-  return [`还在办：${brief(t.intent)}`, bits.join("，")].join("\n");
-}
+export { STEP_STATUS_LABEL } from "./message-format.ts";
 
 /** 推送抑制标记（2026-12-10 审查修复「没变化也推」）：写在任务 intent/declared_json 里的字面约定。
  *  - [push:silent]：巡检静默——空轮（终态结论含「本轮无新增」或连结论都没有）不推，
@@ -337,15 +299,28 @@ export interface PushEvent {
   /** 审批专用的飞书 interactive 卡片（同意/拒绝按钮走 card.action.trigger 回调）。
    *  只有应用机器人通道发卡片；webhook 兜底和微信仍发 text，text 里保留一键链接。 */
   card?: FeishuCard;
+  /** progress / result 走出口时带任务号；出口按它节流/抢占。 */
+  taskId?: string;
+  /** result 必填：用户原话前 30 字的引用，出口把它放在正文前面。 */
+  userQuote?: string;
+  /** approval_cleanup：这张卡还在等人决策，出口永不折叠（带 pending:true）。 */
+  pending?: boolean;
+}
+
+/** PushEvent 的 key 形如 approval:<id> / orphan:<id> / approval_cleanup:<seq>；
+ *  出口按审批 id 去重与折叠，去掉前缀才是那段 id。 */
+function outboxKeyOf(key: string): string {
+  const at = key.indexOf(":");
+  return at < 0 ? key : key.slice(at + 1);
 }
 
 /** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
  *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。
  *  2026-12-15：结果正文前不再加短号与「（i/n 段）」前缀——那是机器话，用户看不懂也不需要。 */
-function resultEvents(taskId: string, text: string): PushEvent[] {
+function resultEvents(taskId: string, text: string, userQuote: string): PushEvent[] {
   const t = text.trim();
   if (t.length <= PUSH_MESSAGE_CHARS) {
-    return [{ key: `result:${taskId}`, kind: "result", text: t }];
+    return [{ key: `result:${taskId}`, kind: "result", text: t, taskId, userQuote }];
   }
   const parts: string[] = [];
   let start = 0;
@@ -368,6 +343,8 @@ function resultEvents(taskId: string, text: string): PushEvent[] {
     key: `result:${taskId}:part:${i + 1}`,
     kind: "result",
     text: part,
+    taskId,
+    userQuote,
   }));
 }
 
@@ -480,12 +457,13 @@ function childAbandonedAtMs(
 function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
   const body = toPushBody(conclusion);
   const tag = `（父任务 ${parentId} 的子任务）`;
+  const quote = userQuoteText(t.intent, t.source);
   if (t.state === "done" && body !== "") {
-    return resultEvents(`child:${t.id}`, `${tag}\n${body}`);
+    return resultEvents(`child:${t.id}`, `${tag}\n${body}`, quote);
   }
   const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
   const tail = failureReason(t.intent, t.state_reason);
-  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`);
+  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`, quote);
 }
 
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
@@ -646,9 +624,11 @@ export function pickPushEvents(
       // 跑偏裁判说跑偏时，done 的结果正文前面加一行复核提示；别的终态、别的结论不动。
       const driftReview = done ? latestDriftReviewLine(db, t.id) : null;
       const withReview = (text: string): string => (driftReview === null ? text : `${driftReview}\n${text}`);
+      // result 的每个分段都带同一句用户原话引用，并发时两条结果各带各的。
+      const quote = userQuoteText(t.intent, t.source);
       // 完成且有正文：正文本身就是结论，直接推正文；正文为空才退回标题式。
       if (done && body !== "") {
-        out.push(...resultEvents(t.id, withReview(body)));
+        out.push(...resultEvents(t.id, withReview(body), quote));
         continue;
       }
       // 零步骤 done：工人没调工具、直接回的那句话就是答复，上面已经按正文推出去了；
@@ -663,13 +643,13 @@ export function pickPushEvents(
       if (!done && body !== "" && !isNoChangeConclusion(body) && !looksLikeFailureApology(body) &&
           (isSubstantialConclusion(body) || looksLikeShortConfirmation(body)) &&
           !hasRealFailureReason(t.state_reason)) {
-        out.push(...resultEvents(t.id, body));
+        out.push(...resultEvents(t.id, body, quote));
         continue;
       }
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
       const tail = failureReason(t.intent, t.state_reason);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
-      out.push(...resultEvents(t.id, withReview(text)));
+      out.push(...resultEvents(t.id, withReview(text), quote));
     }
     // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
     // 被截掉的记一行日志，不静默丢。L5：已经推过的子结果不占名额（按 seen 游标跳过），
@@ -712,12 +692,21 @@ export function pickPushEvents(
       out.push({
         key: `progress:${t.id}:${bucket}`,
         kind: "progress",
-        text: progressText(db, t, now, started),
+        // 文案只在 message-format.ts 拼装；push 这里只喂账本数据，不再自己写一份。
+        text: formatProgressText({
+          intent: t.intent,
+          steps: listSteps(db, t.id),
+          milestones: listMilestones(db, t.id),
+          spent: sumSpend(db, t.id),
+          minutes: Math.floor((now.getTime() - started) / 60_000),
+        }),
+        taskId: t.id,
       });
     }
     // D4：批过没执行的卡（只读检测 + 告知，不自动重放）。逐张一条，key 用审批 id。
-    // 每轮上限（默认 3）：检测端 7 天窗口挡掉了历史存量，这里再防新卡扎堆刷屏；
-    // 溢出的张数附在最后一条文本末尾，不逐条推。
+    // 每轮上限（默认 3）：检测端 7 天窗口挡掉历史存量，这里再防新卡扎堆刷屏。
+    // 溢出的张数不再写进逐条正文——出口按 approval_cleanup 折叠成一条「另有 N 张」；
+    // 折叠开关关掉时出口逐张发，两条路互斥，不会既逐张又摘要。
     if (opts?.approvalLifecycleEnabled === true) {
       // 2026-12-18：回收已由大脑 reconcileApprovalLifecycle 做掉，这里只把每次回收
       // 合并成一条提示（key 按事件 seq 唯一），不再逐张卡推、也不刷「另有 N 张」。
@@ -734,17 +723,12 @@ export function pickPushEvents(
       const orphans = findUnexecutedApproved(db, { now });
       const maxPerSweep = Math.max(1, opts?.orphanMaxPerSweep ?? 3);
       const shown = orphans.slice(0, maxPerSweep);
-      const overflow = orphans.length - shown.length;
-      shown.forEach((orphan, i) => {
+      shown.forEach((orphan) => {
         const text =
           orphan.reason === "task_ended"
             ? `你批过的这张卡没执行（任务已经结束）：${brief(orphan.title, 120)}`
             : `你批过的这张卡挂了很久还没执行：${brief(orphan.title, 120)}`;
-        const suffix =
-          i === shown.length - 1 && overflow > 0
-            ? `（另有 ${overflow} 张同类卡没逐条列出，要清的话找我说一声）`
-            : "";
-        out.push({ key: `orphan:${orphan.id}`, kind: "orphan_approval", text: text + suffix });
+        out.push({ key: `orphan:${orphan.id}`, kind: "orphan_approval", text });
       });
     }
   } catch {
@@ -759,10 +743,9 @@ export function pickPushEvents(
   return out;
 }
 
-/** 飞书应用机器人（charlie）发送：用官方 SDK 走 im.v1.message，消息从头像和名字都对。
- *  审批带 card 时发 msg_type=interactive（真卡片，按钮走 card.action.trigger 回调），
- *  其余仍发 text。凭据复用 ~/.allbot/allbot.json 的 channels.feishu，目标会话是
- *  config 的 notify.feishu_app_chat_id。SDK 只在这个函数里动态 import，别的测试不装它也能跑。 */
+/** 飞书应用机器人（charlie）发送：统一走 feishu-transport 的直连 HTTP 原语。
+ *  审批带 card 时发 interactive 真卡片（按钮走 card.action.trigger 回调），
+ *  其余仍发 text。凭据由 server 从 allbot.json 读出后传进来，不在这里另建 SDK Client。 */
 export interface FeishuAppBotCreds {
   appId: string;
   appSecret: string;
@@ -773,53 +756,17 @@ export interface FeishuAppBotCreds {
 }
 
 export function createFeishuAppBotSender(creds: FeishuAppBotCreds): PushSend {
-  let clientPromise: Promise<{ send: (text: string, card?: FeishuCard) => Promise<{ ok: boolean; detail: string }> }> | null = null;
-  const getClient = (): typeof clientPromise => {
-    if (clientPromise === null) {
-      clientPromise = (async () => {
-        const mod = await import("@larksuiteoapi/node-sdk");
-        const lark = ((mod as unknown as { default?: unknown }).default ?? mod) as {
-          Client: new (o: Record<string, unknown>) => {
-            im: { v1: { message: { create: (o: Record<string, unknown>) => Promise<{ code?: number; msg?: string; data?: { message_id?: string } }> } } };
-          };
-          Domain: { Feishu: string; Lark: string };
-        };
-        const client = new lark.Client({
-          appId: creds.appId,
-          appSecret: creds.appSecret,
-          domain: creds.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
-          // SDK 默认 axios 会读环境变量 HTTP_PROXY/HTTPS_PROXY。本机环境里残留了指向
-          // 127.0.0.1:1081 的死代理：每条审批卡都 ECONNREFUSED、悄悄回落 webhook 变成
-          // 纯文本链接（2026-12-19 用户「飞书卡片都这样了」）。飞书开放平台可直连，
-          // 这里给 SDK 一个不走代理的 axios 实例，并照 SDK 默认实例解包 response.data。
-          httpInstance: await createDirectHttpInstance(),
-        });
-        return {
-          send: async (text, card) => {
-            const payload =
-              card !== undefined
-                ? { msg_type: "interactive", content: JSON.stringify(card) }
-                : { msg_type: "text", content: JSON.stringify({ text }) };
-            const res = await client.im.v1.message.create({
-              params: { receive_id_type: "chat_id" },
-              data: { receive_id: creds.chatId, ...payload },
-            });
-            const ok = res?.code === 0 || (res?.code === undefined && res?.data?.message_id !== undefined);
-            return { ok, detail: ok ? "已发" : `飞书 code=${String(res?.code ?? "?")}：${String(res?.msg ?? "").slice(0, 120)}` };
-          },
-        };
-      })();
-    }
-    return clientPromise;
+  const feishuCreds: FeishuCredentials = {
+    appId: creds.appId,
+    appSecret: creds.appSecret,
+    domain: creds.domain ?? "feishu",
   };
   return async (text, card) => {
     try {
-      const c = await getClient();
-      if (c === null) return { ok: false, detail: "SDK 没装（@larksuiteoapi/node-sdk）" };
-      return await c.send(text, card);
+      if (card !== undefined) await sendCard(creds.chatId, card, { creds: feishuCreds });
+      else await sendText(creds.chatId, text, { creds: feishuCreds });
+      return { ok: true, detail: "已发" };
     } catch (err) {
-      // 连接级失败别把 SDK 缓存成坏的，下次重试重新建。
-      clientPromise = null;
       return { ok: false, detail: `发不出去：${(err as Error).message}` };
     }
   };
@@ -829,16 +776,10 @@ export function createFeishuAppBotSender(creds: FeishuAppBotCreds): PushSend {
 export function createFeishuWebhookSender(webhook: string, fetchImpl: typeof fetch = fetch): PushSend {
   return async (text) => {
     try {
-      const res = await fetchImpl(webhook, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ msg_type: "text", content: { text } }),
-      });
-      const body = await res.text().catch(() => "");
-      // 飞书成功返回 {"code":0,...} 或老版 {"StatusCode":0,...}
-      const ok = res.ok && /"(?:code|StatusCode)"\s*:\s*0\b/.test(body);
-      return { ok, detail: ok ? "已发" : `HTTP ${res.status}：${body.slice(0, 160)}` };
+      await sendWebhook(webhook, { msg_type: "text", content: { text } }, fetchImpl);
+      return { ok: true, detail: "已发" };
     } catch (err) {
+      if (err instanceof FeishuWebhookError) return { ok: false, detail: err.detail };
       return { ok: false, detail: `发不出去：${(err as Error).message}` };
     }
   };
@@ -961,6 +902,8 @@ export interface PushLoopOptions {
   link?: ApprovalLinkSource;
   /** 覆盖轮询周期（毫秒，测试用）；默认 pollSec * 1000。 */
   tickMs?: number;
+  /** 测试用：替换出口提交口（默认 submitToOutbox），断言 progress/result 只走出口。 */
+  submitEvent?: (event: OutboxEvent) => void;
 }
 
 function appendDeadLetter(path: string, e: PushEvent, attempts: number, now: Date): void {
@@ -989,9 +932,8 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   const delays = o.retryDelaysSec ?? RETRY_DELAYS_SEC;
   const deadLetterPath = o.deadLetterPath ?? join(dirname(o.seenPath), "push-dead-letter.jsonl");
   const seen = new Set<string>(readSeen(o.seenPath));
-  // 审批卡单独记「本次运行已发」：没批完的卡在每次桥重启后要重新推一次
-  // （2026-12-09 实测：凌晨生成的卡被启动登记吞掉，用户一整天没收到，单子干等）。
-  // 运行中发过就不再重复，靠 approvalSent + seen 双保险。
+  // 审批卡去重用落盘 seen（同一 id 只发一次，跨重启也认）；approvalSent 只留给
+  // markApprovalSent（桥的 /api/approvals/resend 成功登记）与 L5 限额的兼容口径。
   const approvalSent = new Set<string>();
   const retries = new Map<string, RetryState>();
   let stopped = false;
@@ -1044,15 +986,52 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
     for (const e of events) {
       if (stopped) return;
       const isApproval = e.kind === "approval";
-      if (isApproval ? approvalSent.has(e.key) : seen.has(e.key)) continue;
+      const isCleanup = e.kind === "orphan_approval";
+      // 审批卡与失效回收只走出口；paused 没有出口事件种类，仍走 sender。
+      const viaOutbox = e.kind === "progress" || e.kind === "result" || isApproval || isCleanup;
+      // 审批/失效卡也吃落盘 seen：同一 id 只发一次，跨重启不再重推。
+      if (seen.has(e.key)) continue;
       if (!announce) {
-        // 登记阶段：审批卡不登记（留给第一轮 announce 重发），其余登记不发。
-        if (!isApproval) seen.add(e.key);
+        // 登记阶段：审批/失效卡不登记（留给第一轮 announce 发），progress/result/paused 照旧登记。
+        if (!isApproval && !isCleanup) seen.add(e.key);
         continue;
       }
       const state = retries.get(e.key);
       if (state !== undefined && now().getTime() < state.nextAt) continue;
       const attempt = (state?.attempts ?? 0) + 1;
+      if (viaOutbox) {
+        let event: OutboxEvent;
+        if (isApproval) {
+          event = { kind: "approval", key: outboxKeyOf(e.key), chatId: "", text: e.text };
+        } else if (isCleanup) {
+          event = {
+            kind: "approval_cleanup",
+            // 失效回收按批折叠：同一轮回收的卡共用一个 key，出口才合成一条「另有 N 张」。
+            // 待决策卡例外：它不折叠，仍按审批 id 去重，免得一批里只发出第一张。
+            key: e.pending === true ? outboxKeyOf(e.key) : "approval_cleanup_batch",
+            chatId: "",
+            text: e.text,
+            ...(e.pending === true ? { pending: true } : {}),
+          };
+        } else if (e.kind === "progress" || e.kind === "result") {
+          event = {
+            kind: e.kind,
+            chatId: "",
+            text: e.text,
+            ...(e.taskId === undefined ? {} : { taskId: e.taskId }),
+            ...(e.userQuote === undefined ? {} : { userQuote: e.userQuote }),
+          };
+        } else {
+          event = { kind: "notice", chatId: "", text: e.text };
+        }
+        (o.submitEvent ?? submitToOutbox)(event);
+        retries.delete(e.key);
+        seen.add(e.key);
+        if (isApproval) approvalSent.add(e.key);
+        appendSeen(o.seenPath, e.key);
+        o.log?.(`推送成功 ${e.key}（出口）`);
+        continue;
+      }
       const r = await o.sender(e.text, e.card);
       if (r.ok) {
         retries.delete(e.key);
@@ -1085,6 +1064,8 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   }) as PushLoopHandle;
   stop.markApprovalSent = (key: string): void => {
     approvalSent.add(key);
+    seen.add(key);
+    appendSeen(o.seenPath, key);
   };
   return stop;
 }

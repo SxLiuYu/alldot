@@ -696,5 +696,83 @@ class DownlinkAudioQualityTest(unittest.TestCase):
         self.assertLess(abs(elapsed - ideal), 0.08, f"20 帧应约 {ideal:.2f}s，实际 {elapsed:.3f}s")
 
 
+class BridgeApiTest(unittest.TestCase):
+    """言出的桥版本：默认 v2 直连网关，DOT_BRIDGE_API=v1 回退 8799；请求体两版一致。"""
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"ok": True, "text": "收到"}, ensure_ascii=False).encode("utf-8")
+
+    class _Opener:
+        def __init__(self, calls):
+            self.calls = calls
+
+        def open(self, req, timeout=None):
+            self.calls.append({
+                "url": req.full_url,
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "body": json.loads(req.data.decode("utf-8")),
+                "timeout": timeout,
+            })
+            return BridgeApiTest._Resp()
+
+    def _run(self, version: str):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "allbot.json"
+            cfg.write_text(json.dumps({"gateway": {"auth": {"token": "gw-token"}}}), encoding="utf-8")
+            token = Path(d) / "bridge-token"
+            token.write_text("bridge-token\n", encoding="utf-8")
+            saved = (limb.BRIDGE_API, limb.GATEWAY_BASE, limb.BRIDGE_BASE,
+                     limb.ALLBOT_JSON, limb.BRIDGE_TOKEN_FILE, limb._OPENER)
+            try:
+                limb.BRIDGE_API = version
+                limb.GATEWAY_BASE = "http://gw.test:18789"
+                limb.BRIDGE_BASE = "http://bridge.test:8799"
+                limb.ALLBOT_JSON = cfg
+                limb.BRIDGE_TOKEN_FILE = token
+                limb._OPENER = self._Opener(calls)
+                reply = limb._brain_reply("你好", "dev1")
+            finally:
+                (limb.BRIDGE_API, limb.GATEWAY_BASE, limb.BRIDGE_BASE,
+                 limb.ALLBOT_JSON, limb.BRIDGE_TOKEN_FILE, limb._OPENER) = saved
+        self.assertEqual(reply, "收到")
+        self.assertEqual(len(calls), 1)
+        return calls[0]
+
+    def test_switch_defaults_to_v2_and_only_explicit_v1_falls_back(self) -> None:
+        self.assertEqual(limb.resolve_bridge_api({}), "v2")
+        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": ""}), "v2")
+        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": "v1"}), "v1")
+        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": "typo"}), "v2")
+
+    def test_default_v2_posts_to_gateway_with_contract_body(self) -> None:
+        call = self._run(limb.resolve_bridge_api({}))
+        self.assertEqual(call["url"], "http://gw.test:18789/dot/bridge/v2/messages")
+        self.assertEqual(call["headers"].get("authorization"), "Bearer gw-token")
+        self.assertEqual(call["headers"].get("x-dot-bridge-token"), "bridge-token")
+        self.assertEqual(call["timeout"], 160)
+        self.assertEqual(set(call["body"]), {"channel", "session_id", "user_id", "message_id", "text"})
+        self.assertEqual(call["body"]["channel"], "xiaozhi")
+        self.assertEqual(call["body"]["session_id"], "xiaozhi-dev1")
+        self.assertEqual(call["body"]["user_id"], "esp32")
+        self.assertTrue(call["body"]["message_id"].startswith("xz-"))
+        self.assertEqual(call["body"]["text"], "你好")
+
+    def test_v1_fallback_posts_to_8799_with_same_body(self) -> None:
+        call = self._run("v1")
+        self.assertEqual(call["url"], "http://bridge.test:8799/bridge/messages")
+        self.assertNotIn("authorization", call["headers"])
+        self.assertEqual(call["headers"].get("x-dot-bridge-token"), "bridge-token")
+        self.assertEqual(set(call["body"]), {"channel", "session_id", "user_id", "message_id", "text"})
+        self.assertEqual(call["body"]["text"], "你好")
+
+
 if __name__ == "__main__":
     unittest.main()

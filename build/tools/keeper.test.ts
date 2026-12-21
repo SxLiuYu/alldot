@@ -513,7 +513,7 @@ test("-Execute 与 -DryRun 同时给：仍按 dry-run", () => {
 
 test("ds-bot 没跑：黄，文案是「脸没开，审批没人点」，不产生代拉动作", () => {
   const r = runKeeper({
-    plan: basePlan({ probes: { dsbot: { running: false, detail: "8797 不通、进程也没找到" } } }),
+    plan: basePlan({ probes: { dsbot: { running: false, detail: "已下线（不再探活）" } } }),
     noState: true,
   });
   const d = row(r.json, "dsbot");

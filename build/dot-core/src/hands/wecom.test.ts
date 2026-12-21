@@ -13,7 +13,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,6 +32,9 @@ import {
   resolveConversation,
   timeOf,
   validateWecomRequest,
+  WECOM_ASSISTANT_ID,
+  WECOM_SELF_ID,
+  WECOM_SELF_IDS,
   wecomStaleness,
   wecomStatus,
   wecomTypeLabel,
@@ -694,4 +697,17 @@ test("chats/read 不受影响：照旧不走审批、照常执行", async () => 
     lib.cleanup();
     f.cleanup();
   }
+});
+
+// ── 桥 v2 迁移核对（微信手没有 HTTP 桥调用）────────────────────────────────
+
+test("微信手：自回话应用账号仍在名单里，源码没有 v1 桥路径", () => {
+  assert.equal(WECOM_ASSISTANT_ID, "36131023332812341");
+  assert.ok(WECOM_SELF_IDS.includes(WECOM_ASSISTANT_ID), "alldot 自己发的消息不能被当成别人派的活");
+  assert.ok(WECOM_SELF_IDS.includes(WECOM_SELF_ID));
+  // 这只手读写本地解密库 + 调 wecom-driver.exe，不直连桥；没有 v1 路径可改，也没有 DOT_BRIDGE_API 开关可用。
+  const src = readFileSync(new URL("./wecom.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /\/dot\/bridge\/v1|\/bridge\/v1/);
+  const driverSrc = readFileSync(new URL("../../../tools/wecom-driver/src/main.rs", import.meta.url), "utf8");
+  assert.doesNotMatch(driverSrc, /\/dot\/bridge\/v1|\/bridge\/v1/);
 });

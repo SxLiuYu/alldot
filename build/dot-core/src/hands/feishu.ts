@@ -19,6 +19,13 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
+import {
+  feishuBaseUrl,
+  getTenantToken,
+  loadFeishuCredentials,
+  parseFeishuCredentials,
+  type FeishuCredentials,
+} from "../bridge/feishu-transport.ts";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { declaredWorkspaceOfTask } from "../task-declared.ts";
 import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
@@ -62,12 +69,8 @@ export const FEISHU_ACTION_HELP =
   "（那条规则是防本机 rm/卸载的），飞书自己的接口也叫「取消日程」。取消同样要人点同意；" +
   "send_image/send_file/download_image/download_file 也会先出请示卡。";
 
-export interface FeishuCreds {
-  appId: string;
-  appSecret: string;
-  /** feishu → open.feishu.cn；lark → open.larksuite.com */
-  domain: string;
-}
+/** 凭据结构直接复用发送原语那份，不再各自定义一份。 */
+export type FeishuCreds = FeishuCredentials;
 
 export interface FeishuConfigLike {
   channels?: { feishu?: { appId?: unknown; appSecret?: unknown; domain?: unknown } };
@@ -75,26 +78,11 @@ export interface FeishuConfigLike {
 
 /** 从 allbot.json 的形状里取飞书凭据；缺一个就返回 null（这只手就不该挂上）。 */
 export function readFeishuCreds(allbotConfig: unknown): FeishuCreds | null {
-  const cfg = allbotConfig as FeishuConfigLike | null;
-  const f = cfg?.channels?.feishu;
-  if (f === undefined || f === null) return null;
-  const appId = typeof f.appId === "string" ? f.appId.trim() : "";
-  const appSecret = typeof f.appSecret === "string" ? f.appSecret.trim() : "";
-  if (appId === "" || appSecret === "") return null;
-  const domain = typeof f.domain === "string" && f.domain.trim() !== "" ? f.domain.trim() : "feishu";
-  return { appId, appSecret, domain };
+  return parseFeishuCredentials(allbotConfig);
 }
 
 export function readFeishuCredsFromFile(configPath: string): FeishuCreds | null {
-  try {
-    return readFeishuCreds(JSON.parse(readFileSync(configPath, "utf8")));
-  } catch {
-    return null;
-  }
-}
-
-function baseUrl(creds: FeishuCreds): string {
-  return creds.domain === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
+  return loadFeishuCredentials(configPath);
 }
 
 export function normalizeFeishuAction(action: unknown): FeishuAction | null {
@@ -459,25 +447,13 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
   const doFetch = opts.fetchImpl ?? fetch;
   const nowSec = opts.now ?? (() => Math.floor(Date.now() / 1000));
   const timeoutMs = opts.timeoutMs ?? 20_000;
-  /** token 缓存：飞书给 2 小时，这里按 100 分钟换一次。 */
-  let token: { value: string; at: number } | null = null;
-
-  async function ensureToken(): Promise<string> {
-    if (creds === null) throw new FeishuApiError("no_creds", "allbot.json 里没有飞书 appId/appSecret");
-    if (token === null || Date.now() - token.at > 100 * 60 * 1000) {
-      const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      const j = (await res.json()) as { code?: number; msg?: string; tenant_access_token?: string };
-      if (typeof j.tenant_access_token !== "string" || j.tenant_access_token === "") {
-        throw new FeishuApiError("auth_failed", `换飞书 token 失败：${j.code ?? "?"} ${j.msg ?? ""}`.trim());
-      }
-      token = { value: j.tenant_access_token, at: Date.now() };
-    }
-    return token.value;
+  /** token 的换取与缓存统一由 feishu-transport 负责；这里只传本手的凭据与 fetch。 */
+  function ensureToken(): Promise<string> {
+    return getTenantToken({
+      ...(creds === null ? {} : { creds }),
+      fetchImpl: doFetch,
+      timeoutMs,
+    });
   }
 
   async function parseReply<T>(path: string, res: Response): Promise<T> {
@@ -508,7 +484,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
 
   async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
     const tok = await ensureToken();
-    const res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${path}`, {
+    const res = await doFetch(`${feishuBaseUrl((creds as FeishuCreds).domain)}/open-apis${path}`, {
       method: init.method ?? "GET",
       headers: {
         authorization: `Bearer ${tok}`,
@@ -523,7 +499,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
   /** multipart 上传（发图片/发文件用）：不能走 api()，那里固定按 JSON 发。 */
   async function upload<T>(path: string, form: FormData): Promise<T> {
     const tok = await ensureToken();
-    const res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${path}`, {
+    const res = await doFetch(`${feishuBaseUrl((creds as FeishuCreds).domain)}/open-apis${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${tok}` },
       body: form,
@@ -649,7 +625,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
       const apiPath = `/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${isImage ? "image" : "file"}`;
       let res: Response;
       try {
-        res = await doFetch(`${baseUrl(creds as FeishuCreds)}/open-apis${apiPath}`, {
+        res = await doFetch(`${feishuBaseUrl((creds as FeishuCreds).domain)}/open-apis${apiPath}`, {
           method: "GET",
           headers: { authorization: `Bearer ${tok}` },
           signal: AbortSignal.timeout(timeoutMs),

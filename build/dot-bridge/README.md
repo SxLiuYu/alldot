@@ -8,11 +8,8 @@
 - `GET /artifact/<hash>`：账本 `artifacts` 明细全文；真被回收回 404「已回收·原因」，
   哈希格式不对回 400、账本打不开回 503（不混用「已回收」）。
 - `POST /mcp`：MCP streamable-http，五个工具 `brain_task / brain_status / brain_answer / brain_cancel / brain_reply`（brain_reply 只回答、不建任务）。
-- `POST /notify`：把一张请示卡转给 ds-bot 8797 的 `send_to_bot`（A.6 的通知转发）。
-  `send_to_bot` 的真实契约（`mcp-server.js:44-51/:193/:116-122/:268-276`）要求 `arguments`
-  必带 `{bot, text}`；桥默认发总管 Chief 的 id，可用 `--dsbot-bot <id|名字>` 改。
-  8797 回非 2xx 或 `result.isError:true`（HTTP 200 也可能）一律判失败：桥回 502，
-  把 8797 原话带出来，并在 `<data-dir>/state/notify-errors.jsonl` 落一条 JSON 错误记录。
+- `POST /notify`：老的通知转发通道**已下线**。仍渲染请示卡正文并返回退役提示（`sent:false`），
+  不产生任何发送；审批卡只从桥 v2 出口发送。网关侧 `/dot/bridge/v1/notify` 回 410。
 
 转发到 `http://127.0.0.1:18789/dot/bridge/v1/{tasks,status,approvals/<id>/decide,tasks/<id>/cancel}`。
 
@@ -46,16 +43,16 @@ curl -s http://127.0.0.1:8799/health     # {"ok":true,...}
 curl -s "http://127.0.0.1:8799/?token=$(cat ~/.allbot/dot/bridge-token)" | head
 ```
 
-参数：`--port`、`--host`、`--data-dir`、`--ledger`、`--token-file`、`--keep`、`--config`、`--upstream`、`--dsbot`、`--dsbot-bot`、`--notify-error-log`、`--min-free-mb`、`--version`。
+参数：`--port`、`--host`、`--data-dir`、`--ledger`、`--token-file`、`--keep`、`--config`、`--upstream`、`--notify-error-log`、`--min-free-mb`、`--version`。
 默认 `--data-dir ~/.allbot/dot`，其下 `bridge-token`、`ledger/dot.db`、`state/keep.json`；
 `--config` 默认 `~/.allbot/allbot.json`（只读）。
 
 ## 装的时候要做什么（都写成了脚本，没动正式安装）
 
 1. **建 `~/.allbot/dot/bridge-token`**（一行、非空）。没有它 `/health` 回 503，其余 503。
-2. **给 ds-bot 的 10 个机器人挂 MCP 能力 `brain`**：
+2. **给 ds-bot 的机器人挂 MCP 能力 `brain`（历史脚本，ds-bot 已下线，仅在需要时手工跑）**：
    ```bash
-   # 先关 ds-bot（它运行中会写回 state.json）
+   # ds-bot 已下线；只有历史排查才需要关停它并写回 state.json
    node build/dot-bridge/install-brain-capability.mjs          # 预演
    node build/dot-bridge/install-brain-capability.mjs --apply  # 备份 + 写 + 回读校验
    ```
@@ -65,13 +62,9 @@ curl -s "http://127.0.0.1:8799/?token=$(cat ~/.allbot/dot/bridge-token)" | head
 3. **dot-core 侧挂 `/dot/bridge/v1` 路由**：在 dot-core 插件入口里调
    `registerBridgeRoutes(api, { db: () => ledger.db })`（`build/dot-core/src/bridge/routes.ts`）。
    路由用 `auth: "gateway"`（第一层），handler 里查 `x-dot-bridge-token`（第二层）。
-4. **通知转发**：闸门建完 approvals 行后调
-   `new BridgeNotifyClient({ token }).notify(approvalId)`，或调
-   `POST http://127.0.0.1:8799/notify {"approval_id": "..."}`。
-   桥会读账本 `detail_json` 渲染请示卡，再转 8797 的 `send_to_bot`；
-   `arguments` 带 `bot`（默认 Chief 的 id，可 `--dsbot-bot` 改）和 `text`（卡片正文）。
-   失败（非 2xx、`result.isError`、超时）桥回 502 并把 8797 原话带出来，同时落一条
-   JSON 错误记录到 `<data-dir>/state/notify-errors.jsonl`。8797 的令牌发放仍未验证（S0-8）。
+4. **通知转发已下线**：闸门建完 approvals 行后，请示卡由桥 v2 出口统一发送。
+   `POST http://127.0.0.1:8799/notify {"approval_id": "..."}` 仍返回渲染后的正文与退役提示（`sent:false`），
+   但不再连任何下游。网关侧 v1 入口回 410。
 5. **keeper**：`GET http://127.0.0.1:8799/health` 通 → 绿；失败 → `node build/dot-bridge/index.mjs`
    （当前 keeper.ps1:341/374 找的就是 `build\dot-bridge\index.mjs`；`start.cmd` 兼容直接 cmd 启动的版本）。
 
@@ -83,7 +76,7 @@ curl -s "http://127.0.0.1:8799/?token=$(cat ~/.allbot/dot/bridge-token)" | head
 | B.6 `/artifact/<hash>` | `view.ts: readArtifact`、`server.ts` |
 | B.6 转发四路 + 两层 Bearer | `upstream.ts`、`routes.ts` |
 | B.6 只读账本兜底、三种掉线提示 | `view.ts`、`page.ts`、`server.ts: probeBrain` |
-| A.6 通知转发（→8797 send_to_bot） | `notify.ts`、`server.ts: /notify`、`routes.ts: /dot/bridge/v1/notify` |
+| A.6 通知转发（已下线） | `server.ts: /notify` 退役提示、`routes.ts: /dot/bridge/v1/notify` 回 410 |
 | A.9 恢复报告在顶部 | `page.ts` |
 | B.7 盘紧拒新任务 | `tools.ts: runBrainTask`、`keep.ts: diskAdmission` |
 | B.7 keep.json 顶部一行 | `keep.ts: keepHeaderLine`（认 `disk.freeMb`、`backups.bytes/totalMb`、`balance.*.level`、`components` 映射与 `rows`） |

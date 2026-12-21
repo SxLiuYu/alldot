@@ -28,7 +28,6 @@ import {
   type DecidedBy,
   type LedgerDb,
 } from "../ledger/index.ts";
-import { staleApprovalSummary } from "../dispatch/approval-lifecycle.ts";
 
 /** detail_json 里的自我优化提案素材（why/proposedChange/risk），推送正文用它，
  *  不再把标题当正文重复一遍（2026-12-11 用户：审批卡只有标题两遍）。 */
@@ -198,16 +197,14 @@ export function answerApproval(
       }
 
       if (row.status !== "pending") {
-        const merged = staleApprovalSummary(db, id, now);
-        const tail = merged.text === "" ? "" : `；${merged.text}`;
         if (row.status === "expired" || row.status === "revoked") {
           return {
             ok: false,
             status: 409,
             error: "expired",
             message: row.status === "expired"
-              ? `这张卡已经过期，已自动回收${tail}`
-              : `这张卡已经失效（任务已结束或已作废），已自动回收${tail}`,
+              ? "这张卡已经过期，已自动回收"
+              : "这张卡已经失效（任务已结束或已作废），已自动回收",
             title: row.title,
           } as const;
         }
@@ -215,7 +212,7 @@ export function answerApproval(
           ok: false,
           status: 409,
           error: "already_decided",
-          message: `批单 ${id} 已经是 ${row.status}，不重复记账${tail}`,
+          message: `批单 ${id} 已经是 ${row.status}，不重复记账`,
           title: row.title,
         } as const;
       }
@@ -225,13 +222,11 @@ export function answerApproval(
         const task = getTask(db, row.task_id);
         if (task !== null && (TERMINAL_TASK_STATES as readonly string[]).includes(task.state)) {
           revokeApproval(db, id, "任务已结束，自动回收");
-          const merged = staleApprovalSummary(db, id, now);
-          const tail = merged.text === "" ? "" : `；${merged.text}`;
           return {
             ok: false,
             status: 409,
             error: "expired",
-            message: `这张卡对应的任务已经结束，已自动作废${tail}`,
+            message: "这张卡对应的任务已经结束，已自动作废",
             title: row.title,
           } as const;
         }

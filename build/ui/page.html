@@ -680,7 +680,7 @@ function loadApprovals() {
     if (!d.ok) return;
     var pend = d.pending || [];
     $("apBadge").textContent = pend.length > 0 ? pend.length : "";
-    // 审计 G5：ds-bot 的通知通道（8797）经常没开，通知发不出去时至少 exe 自己要提醒。
+    // 审计 G5：老的通知通道已下线，通知发不出去时至少 exe 自己要提醒。
     var fresh = [];
     for (var k = 0; k < pend.length; k++) {
       if (!S.seenAp[pend[k].id]) { S.seenAp[pend[k].id] = 1; fresh.push(pend[k]); }

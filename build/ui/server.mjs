@@ -9,7 +9,8 @@
  *
  * 数据来源分两路：
  *   读  → C:/Users/user/.allbot/dot/ledger/dot.db（只读打开；WAL 下可与网关并发读）
- *   写  → POST http://127.0.0.1:18789/dot/bridge/v1/...（下单 / 审批 / 取消）
+ *   写  → POST http://127.0.0.1:18789/dot/bridge/v2/...（下单 / 审批 / 取消）
+ *         DOT_BRIDGE_API=v1 可单独把这份界面服务退回旧版桥路径
  * 令牌都在本机用户目录里，前端永远拿不到（浏览器只跟本进程说话）。
  */
 
@@ -24,6 +25,8 @@ const LEDGER_PATH = process.env.ALLDOT_LEDGER ?? `${DOT_DIR}/ledger/dot.db`;
 const ALLBOT_JSON = process.env.ALLDOT_ALLBOT ?? `${HOME}/.allbot/allbot.json`;
 const GATEWAY = process.env.ALLDOT_GATEWAY ?? "http://127.0.0.1:18789";
 const PORT = Number(process.env.ALLDOT_UI_PORT ?? 18790);
+/** 桥版本：默认 v2；只有显式写 v1 才回退，值写错按 v2 处理。 */
+const BRIDGE_API = String(process.env.DOT_BRIDGE_API ?? "v2").trim().toLowerCase() === "v1" ? "v1" : "v2";
 
 const STARTED_AT = Date.now();
 
@@ -78,7 +81,7 @@ async function bridge(method, path, body) {
     return { status: 500, json: { ok: false, error: "no_credentials", message: `读不到本机令牌：${err?.message ?? err}` } };
   }
   try {
-    const res = await fetch(`${GATEWAY}/dot/bridge/v1${path}`, {
+    const res = await fetch(`${GATEWAY}/dot/bridge/${BRIDGE_API}${path}`, {
       method,
       headers: {
         "content-type": "application/json",

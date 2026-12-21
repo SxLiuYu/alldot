@@ -12,10 +12,11 @@
  *   其他事件类型不丢，归入 other_events
  * - 失败原因 Top：state_reason 聚合，只看 failed（按 updated_at 归属日期）
  *
- * 用法：node build/tools/daily-report.mjs [--days 7] [--complete-days] [--db <路径>] [--json] [--save] [--push-feishu [地址]]
+ * 用法：node build/tools/daily-report.mjs [--days 7] [--complete-days] [--db <路径>] [--json] [--save] [--push-feishu] [--webhook [地址]]
  * 只读打开账本；--save 把日报存到 ~/.allbot/dot/reports/<日期>.md（定时任务用）；
- * --push-feishu 把日报推到飞书群机器人（webhook 地址优先用参数，
- * 没给就读 dot-core 配置里的 notify.feishu_webhook），发送格式与桥的推送完全一致。
+ * --push-feishu 默认把日报作为 notice 事件提交到桥 v2（/dot/bridge/v2/outbox/events），
+ * 会话 id 读 ~/.allbot/dot/config.json 的 notify.feishu_app_chat_id；
+ * 需要 webhook 语义时用 --webhook [地址] 直发（地址没给就读 notify.feishu_webhook）。
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -24,11 +25,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { PROGRESS_STALL_LIMIT } from "../dot-core/src/progress/index.ts";
+import { FeishuWebhookError, sendWebhook } from "../dot-core/src/bridge/feishu-transport.ts";
+import { submitOutboxEvent } from "./feishu-message-pipeline.mjs";
 
 const DEFAULT_DB = join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 
 function parseArgv(argv, env = process.env, homeDir = homedir()) {
-  const out = { days: 7, completeDays: false, db: DEFAULT_DB, json: false, save: false, pushFeishu: env.FEISHU_WEBHOOK ?? "" };
+  const out = { days: 7, completeDays: false, db: DEFAULT_DB, json: false, save: false, pushFeishu: false, webhook: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--days") out.days = Math.max(1, Number.parseInt(argv[++i] ?? "7", 10) || 7);
@@ -38,14 +41,14 @@ function parseArgv(argv, env = process.env, homeDir = homedir()) {
     else if (arg.startsWith("--db=")) out.db = arg.slice(5);
     else if (arg === "--json") out.json = true;
     else if (arg === "--save") out.save = true;
-    else if (arg === "--push-feishu") out.pushFeishu = argv[++i] ?? "";
-    else if (arg.startsWith("--push-feishu=")) out.pushFeishu = arg.slice(15);
+    else if (arg === "--push-feishu") out.pushFeishu = true;
+    else if (arg === "--webhook") { out.pushFeishu = true; out.webhook = argv[++i] ?? ""; }
+    else if (arg.startsWith("--webhook=")) { out.pushFeishu = true; out.webhook = arg.slice(10); }
     else {
       console.error(`未知参数：${arg}`);
       process.exit(2);
     }
   }
-  if (out.pushFeishu === "") out.pushFeishu = readDotConfigFeishuWebhook(homeDir);
   return out;
 }
 
@@ -266,38 +269,55 @@ export function buildDailyReport(dbPath, { days = 7, now = new Date(), completeD
 }
 
 /**
- * 推到飞书群机器人。webhook 载荷与成功判据和 dot-core/bridge/push.ts 的
- * createFeishuWebhookSender 完全一致：{msg_type:"text",content:{text}}，
- * 返回体里 code/StatusCode 为 0 才算成功。日报一天一次，用子进程发，避免
- * 让本工具常驻事件循环。
+ * 推到飞书群机器人。发送本身走 dot-core/bridge/feishu-transport.ts 的 sendWebhook，
+ * 载荷与成功判据只有一份：{msg_type:"text",content:{text}}，返回体里
+ * code/StatusCode 为 0 才算成功。这里只保留日报自己的返回形状。
  */
 export function pushViaFeishu(markdown, webhook, fetchImpl = null) {
   if (webhook === undefined || webhook === null || webhook.trim() === "") {
-    return { ok: false, detail: "没配飞书 webhook：--push-feishu <地址> 或在 ~/.allbot/dot/config.json 的 notify.feishu_webhook 里填" };
+    return { ok: false, detail: "没配飞书 webhook：--webhook <地址> 或在 ~/.allbot/dot/config.json 的 notify.feishu_webhook 里填" };
   }
   const doFetch = fetchImpl ?? fetch;
-  const request = doFetch(webhook.trim(), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ msg_type: "text", content: { text: markdown } }),
-  });
-  if (typeof request?.then !== "function") {
-    // 注入的假 fetch 返回了普通对象（测试用）
-    return finishFeishu(request, webhook);
-  }
-  return request.then(
-    (response) => finishFeishu(response, webhook),
-    (error) => ({ ok: false, detail: `发不出去：${error.message}` }),
-  );
+  const payload = { msg_type: "text", content: { text: markdown } };
+  return Promise.resolve()
+    .then(() => sendWebhook(webhook.trim(), payload, doFetch))
+    .then(
+      () => ({ ok: true, detail: "已发", webhook }),
+      (error) => ({
+        ok: false,
+        detail: error instanceof FeishuWebhookError ? error.detail : `发不出去：${error.message}`,
+        webhook,
+      }),
+    );
 }
 
-async function finishFeishu(response, webhook) {
+/** 会话 id 从 dot 配置读；读不到报清晰错误，不硬编码真实 id。 */
+function readNotifyChatId({ homeDir = homedir(), readFile = readFileSync } = {}) {
   try {
-    const body = await response.text().catch(() => "");
-    const ok = response.ok === true && /"(?:code|StatusCode)"\s*:\s*0\b/.test(body);
-    return { ok, detail: ok ? "已发" : `HTTP ${response.status}：${body.slice(0, 160)}`, webhook };
+    const dot = JSON.parse(readFile(join(homeDir, ".allbot", "dot", "config.json"), "utf8"));
+    const chatId = dot?.notify?.feishu_app_chat_id;
+    if (typeof chatId === "string" && chatId.trim() !== "") return chatId.trim();
+  } catch {
+    /* 下面统一报清晰错误 */
+  }
+  return "";
+}
+
+/** 默认推送：把日报作为 notice 事件提交到桥 v2。失败带出可读原因，不静默。 */
+export async function pushViaEvent(markdown, deps = {}) {
+  const { homeDir = homedir(), readFile = readFileSync, fetchImpl = fetch, env = process.env } = deps;
+  const chatId = readNotifyChatId({ homeDir, readFile });
+  if (chatId === "") {
+    return { ok: false, detail: "没配 notify.feishu_app_chat_id：在 ~/.allbot/dot/config.json 的 notify.feishu_app_chat_id 里填会话 id" };
+  }
+  try {
+    await submitOutboxEvent(
+      { kind: "notice", chatId, text: markdown },
+      { homeDir, readFile, fetchImpl, env },
+    );
+    return { ok: true, detail: "已提交事件", chatId };
   } catch (error) {
-    return { ok: false, detail: `发不出去：${error.message}`, webhook };
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -325,6 +345,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     homeDir = homedir(),
     fetchImpl = null,
     existsSyncImpl = existsSync,
+    readFileImpl = readFileSync,
     mkdirSyncImpl = mkdirSync,
     writeFileSyncImpl = writeFileSync,
     buildReportImpl = buildDailyReport,
@@ -363,8 +384,14 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     }
   }
 
-  if (errors.length === 0 && args.pushFeishu !== "") {
-    const pushed = await pushViaFeishu(report.markdown, args.pushFeishu, fetchImpl);
+  if (errors.length === 0 && args.pushFeishu) {
+    let pushed;
+    if (args.webhook !== null) {
+      const webhook = args.webhook !== "" ? args.webhook : readDotConfigFeishuWebhook(homeDir);
+      pushed = await pushViaFeishu(report.markdown, webhook, fetchImpl);
+    } else {
+      pushed = await pushViaEvent(report.markdown, { homeDir, readFile: readFileImpl, fetchImpl, env });
+    }
     if (pushed.ok) printNotice(consoleObj, "飞书推送：已发", args.json);
     else {
       const message = `飞书推送失败：${pushed.detail}`;

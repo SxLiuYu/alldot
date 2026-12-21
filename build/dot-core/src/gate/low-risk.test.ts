@@ -6,7 +6,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { isLowRiskReadOnlyCommand, isSafeInlinePython } from "./low-risk.ts";
+import { isLowRiskReadOnlyCommand, isSafeInlinePython, lowRiskAllowLine } from "./low-risk.ts";
+import { judgeTier } from "./judge.ts";
 
 test("只读低风险：纯计算/打印的内联 python 放行（含 py -3 写法与引号内分号）", () => {
   assert.equal(isLowRiskReadOnlyCommand('python -c "import datetime; print(datetime.datetime.now())"'), true);
@@ -44,6 +45,8 @@ test("只读低风险：echo/date/pwd 等无副作用的只读命令放行", () 
     "pwd",
     "whoami",
     "uname -s",
+    "ls -la",
+    "ls /tmp",
   ]) {
     assert.equal(isLowRiskReadOnlyCommand(cmd), true, `应放行：${cmd}`);
   }
@@ -69,4 +72,45 @@ test("只读低风险：写/删除/网络/外部脚本/命令替换一律不放�
   ]) {
     assert.equal(isLowRiskReadOnlyCommand(cmd), false, `不能放行：${cmd}`);
   }
+});
+
+test("档位判定入口：只读低风险命令直接判低危放行，不建审批卡，结果里能列一行", () => {
+  for (const cmd of [
+    'python -c "import datetime; print(datetime.datetime.now())"',
+    "date",
+    'date "+%Y-%m-%d"',
+  ]) {
+    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command: cmd } });
+    assert.equal(verdict.tier, 1, `${cmd} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.rule, "low_risk_readonly", cmd);
+    assert.equal(verdict.handling, "allow", cmd);
+    assert.equal(verdict.sideEffect, "safe", cmd);
+    assert.equal(verdict.reason, lowRiskAllowLine(cmd), cmd);
+    assert.match(verdict.reason, /^已自动放行：/, cmd);
+  }
+  // ls 本来就走闸门只读白名单（exec_readonly），同样不建卡；低危判定也认它。
+  const ls = judgeTier({ tool: "exec", action: "exec", args: { command: "ls -la" } });
+  assert.equal(ls.tier, 1);
+  assert.equal(ls.handling, "allow");
+  assert.equal(isLowRiskReadOnlyCommand("ls -la"), true);
+});
+
+test("档位判定入口：写/危险/敏感数据仍不放行，低危规则不越权", () => {
+  for (const cmd of [
+    'python -c "open(\'a.txt\', \'w\').write(\'x\')"',
+    'python -c "import os; os.system(\'whoami\')"',
+    "date -s 2026-01-01",
+    "echo hi > out.txt",
+  ]) {
+    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command: cmd } });
+    assert.notEqual(verdict.rule, "low_risk_readonly", cmd);
+    assert.notEqual(verdict.handling, "allow", cmd);
+  }
+  // 敏感数据路径在档位处先拦，ls 不搭低危便车。
+  const sensitive = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "ls C:/Users/user/.ssh/id_ed25519" },
+  });
+  assert.notEqual(sensitive.rule, "low_risk_readonly");
 });

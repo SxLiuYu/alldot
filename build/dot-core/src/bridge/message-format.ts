@@ -221,18 +221,69 @@ export function cleanOutgoingText(text: string): string {
   return String(text ?? "").replace(/\btask_[0-9a-f]{6,}\b/gi, (m) => `#${shortTaskId(m)}`);
 }
 
-export function trimTrailingPunct(value: string): string {
-  return value.replace(/[\s。！？!?.,，；;：:、）)]+$/u, "").trim();
-}
-
-export function receiptText(intent: string): string {
-  const shown = trimTrailingPunct(intent.replace(/\s+/g, " ").trim()).slice(0, 60);
-  return shown === "" ? "好，我去办，办完在这儿说一声。" : `好，我去办：${shown}。`;
-}
-
 export function briefIntent(value: unknown, max = 20): string {
   const s = String(value ?? "").replace(/\s+/g, " ").trim();
   return s.length <= max ? s : `${s.slice(0, max)}…`;
+}
+
+// ── 进度文案（唯一拼装处；push.ts 复用，不再自己拼一份） ──
+
+/** 账本 steps.status 的中文标签；未知状态回落原值，不吞。 */
+export const STEP_STATUS_LABEL: Record<string, string> = {
+  pending: "未开始",
+  started: "进行中",
+  succeeded: "已完成",
+  failed: "失败",
+  interrupted: "被打断",
+  skipped: "跳过",
+  rolled_back: "已回滚",
+};
+
+/** token 还没结算写「token 待结算」，不显示 0；过万按「约 X.X 万」说。 */
+export function formatSpendText(spent: number): string {
+  if (spent <= 0) return "token 待结算";
+  if (spent >= 10_000) return `花了约 ${(spent / 10_000).toFixed(1)} 万 token`;
+  return `花了 ${spent} token`;
+}
+
+/**
+ * 长任务进度文案：意图摘要 + 一句白话说明。
+ * - 只说「已做 N 步」和最近一步的中文状态，不露内部工具名；
+ * - 进度段叫「第 k/n 段」不叫「里程碑」；
+ * - 一步都没落（total=0）时整条文案里不出现「步」字；
+ * - 标点统一用中文全角冒号与逗号（与 result 文案同一口径）。
+ */
+export function formatProgressText(input: {
+  intent: string;
+  steps: readonly { status: string }[];
+  milestones: readonly { state: string; title?: string }[];
+  spent: number;
+  minutes: number;
+}): string {
+  const { steps, milestones } = input;
+  const total = steps.length;
+  const last = total === 0 ? undefined : steps[total - 1];
+  const bits: string[] = [];
+  if (total > 0) {
+    bits.push(`已做 ${total} 步`);
+    if (last !== undefined) bits.push(`最近一步：${STEP_STATUS_LABEL[last.status] ?? last.status}`);
+  }
+  const msTotal = milestones.length;
+  const msDone = milestones.filter((m) => m.state === "done").length;
+  const msIndex = msTotal === 0 ? 0 : Math.min(msDone + 1, msTotal);
+  const msTitle = msTotal === 0 ? "" : (milestones[msIndex - 1]?.title ?? "");
+  if (msTotal > 0) bits.push(`第 ${msIndex}/${msTotal} 段：${msTitle}`);
+  bits.push(formatSpendText(input.spent));
+  bits.push(`已跑 ${input.minutes} 分钟`);
+  return [`还在办：${briefIntent(input.intent, 60)}`, bits.join("，")].join("\n");
+}
+
+/** 结果消息的用户原话引用：并发多任务时各带各的原话；原话/标题都空也不留空。 */
+export function userQuoteText(intent: unknown, fallback?: unknown): string {
+  const raw = String(intent ?? "").replace(/\s+/g, " ").trim();
+  const alt = String(fallback ?? "").replace(/\s+/g, " ").trim();
+  const shown = (raw !== "" ? raw : alt !== "" ? alt : "这件事").slice(0, 30);
+  return `关于「${shown}」：`;
 }
 
 export function attachmentNotice(

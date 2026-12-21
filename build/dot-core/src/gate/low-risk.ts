@@ -36,7 +36,7 @@ const SAFE_PY_MODULES = new Set([
 const PYTHON_PROGRAMS = new Set(["python", "python3", "py"]);
 
 /** 只读、无副作用、参数不收路径也不会写东西的简单命令。 */
-const SAFE_COMMANDS = new Set(["echo", "printf", "date", "pwd", "whoami", "uname"]);
+const SAFE_COMMANDS = new Set(["echo", "printf", "date", "pwd", "whoami", "uname", "ls"]);
 
 const MAX_COMMAND_CHARS = 4000;
 
@@ -223,6 +223,17 @@ function isSafeSimpleCommand(program: string, args: readonly string[]): boolean 
   if (program === "uname") {
     return args.every((a) => /^-[a-zA-Z]+$/.test(String(a)) || /^--[a-z-]+$/.test(String(a)));
   }
+  if (program === "ls") {
+    // ls 只读；shell 元字符/命令替换已在 hasUnquotedShellMeta 里挡掉。
+    // 只认旗标与路径/通配符参数，不接受会改变行为的 --color=always 之外的写法。
+    return args.every((a) => {
+      const token = String(a ?? "");
+      if (token === "") return false;
+      if (token.startsWith("--color=")) return true;
+      if (token.startsWith("-")) return /^-[a-zA-Z@#0-9]+$/.test(token);
+      return true;
+    });
+  }
   return false;
 }
 
@@ -236,4 +247,9 @@ export function isLowRiskReadOnlyCommand(command: string): boolean {
   const program = normalizeProgramName(argv[0] ?? "");
   if (PYTHON_PROGRAMS.has(program)) return isSafeInlinePythonCommand(argv);
   return isSafeSimpleCommand(program, argv.slice(1));
+}
+
+/** 放行事实：结果消息里可以原样列一行，说明哪条命令被自动放行了。 */
+export function lowRiskAllowLine(command: string): string {
+  return `已自动放行：${String(command ?? "").trim().slice(0, 200)}`;
 }

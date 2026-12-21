@@ -32,7 +32,6 @@ function setup(opts: { injectToken?: string } = {}) {
       ledgerPath: join(dotDir, "ledger", "dot.db"),
       configPath: join(dotDir, "allbot.json"),
     },
-    notifier: { send: async () => ({ ok: true, detail: "test" }) },
   });
   return { dir, dotDir, tokenPath, service, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }

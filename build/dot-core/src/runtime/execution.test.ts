@@ -98,7 +98,8 @@ test("5 档交还人手不受自动同意影响", async () => {
 test("ask 卡片 title 说人话，question 带判档事由", async () => {
   const f = fixture(() => 0);
   try {
-    const command = "python -c \"print(1)\"";
+    // 用非安全模块的内联 python：纯 print(1) 已在档位处判低危放行、不再出卡。
+    const command = "python -c \"import os; print(os.getcwd())\"";
     // 自我验证判档，别猜
     const verdict = judgeTier({ tool: "exec", action: "exec", command, workspace: f.dir });
     assert.equal(verdict.tier, 4);
@@ -111,7 +112,7 @@ test("ask 卡片 title 说人话，question 带判档事由", async () => {
     const row1 = f.executor.getApproval(r1.approvalId);
     assert.ok(row1);
     const card1 = approvalDetail(row1);
-    assert.equal(card1.title, "要执行：python -c \"print(1)\"");
+    assert.equal(card1.title, "要执行：python -c \"import os; print(os.getcwd())\"");
     assert.equal(card1.question, `允许这一步吗：${verdict.reason}`);
     assert.notEqual(card1.question, "允许这一步吗：需要人工决定");
 

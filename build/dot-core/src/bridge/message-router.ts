@@ -11,7 +11,6 @@ import {
   REPLY_MAX_MAX_CHARS,
   VOICE_CONVERSATION_MAX_CHARS,
   VOICE_CONVERSATION_TURNS,
-  VOICE_HANDOFF_CONFIRM,
   VOICE_VIA,
   cleanVoiceReply,
   isTaskHandoffReply,
@@ -40,7 +39,6 @@ import {
   attachmentNotice,
   buildFallbackNoticeText,
   cleanOutgoingText,
-  receiptText,
   stripMarkdownForFeishu,
 } from "./message-format.ts";
 import { statusText } from "./message-tasks.ts";
@@ -190,15 +188,15 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
-      // 语音通道（ESP32 / OpenSky）不念「好，我去办：<原话>」回执：只说一句自然短确认。
-      // 非语音通道保持原回执不变。
-      const receipt = VOICE_VIA.has(meta.channel) ? VOICE_HANDOFF_CONFIRM : receiptText(intent);
+      // 受理回执整条删除：子 agent 的进度/结果由出口统一发，不再由这里同步回一条模板话。
+      // 主 agent 的第一条消息就是任务结果（带 userQuote），本层不再占用一个发言位。
       return {
         status: 200,
         body: {
           ok: true,
           kind: "task",
-          text: cleanOutgoingText(receipt),
+          text: "",
+          silent: true,
           ...(taskId === undefined ? {} : { task_id: taskId }),
         },
       };

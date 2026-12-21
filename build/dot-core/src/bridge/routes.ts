@@ -15,7 +15,7 @@
  *   POST /dot/bridge/v1/approvals/<id>/decide
  *   POST /dot/bridge/v1/tasks/<id>/cancel
  *   POST /dot/bridge/v1/tasks/<id>/replan（人改主意：写一次 user_changed_mind 重排）
- *   POST /dot/bridge/v1/notify（转交给桥，再转 8797 send_to_bot）
+ *   POST /dot/bridge/v1/notify（v1 已退役，回 410；v2 走注入的出口）
  *   POST /dot/bridge/v1/reply（只回答：brain_reply 的大脑一侧，不建任务）
  *   POST /dot/bridge/v1/messages（统一消息入口：幂等 → 设置/状态命令 → 直答 → 建任务）
  *   GET  /dot/bridge/v1/self-improve（只读自我优化状态）
@@ -51,8 +51,9 @@ import {
 } from "./http.ts";
 import { diskAdmission, readKeepState } from "./keep.ts";
 import { redactDiagnostics } from "./diagnostics.ts";
-import { BridgeNotifyClient } from "./notify.ts";
 import { lastConclusion } from "./push.ts";
+import { submitToOutbox } from "./outbox-host.ts";
+import type { OutboxEvent, OutboxEventKind } from "../outbox/types.ts";
 import { createUnifiedMessageEntry, type InternalInvoke } from "./messages.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
@@ -134,6 +135,89 @@ import { readSelfImproveStatus } from "../selfimprove/status.ts";
 import type { SelfImproveConfigSlice } from "../selfimprove/types.ts";
 
 export const BRIDGE_ROUTE_BASE = "/dot/bridge/v1";
+export const BRIDGE_V2_BASE = "/dot/bridge/v2";
+
+/**
+ * v2 端点唯一清单。handler 的路径匹配、注册、测试都从这里取，
+ * 别在别处再写 `/dot/bridge/v2/...` 字面量。`:id` 是路径参数占位。
+ */
+export const BRIDGE_V2_ENDPOINTS = {
+  health: `${BRIDGE_V2_BASE}/health`,
+  status: `${BRIDGE_V2_BASE}/status`,
+  tasks: `${BRIDGE_V2_BASE}/tasks`,
+  task: `${BRIDGE_V2_BASE}/tasks/:id`,
+  taskCancel: `${BRIDGE_V2_BASE}/tasks/:id/cancel`,
+  taskResume: `${BRIDGE_V2_BASE}/tasks/:id/resume`,
+  taskReplan: `${BRIDGE_V2_BASE}/tasks/:id/replan`,
+  approvalDecide: `${BRIDGE_V2_BASE}/approvals/:id/decide`,
+  reply: `${BRIDGE_V2_BASE}/reply`,
+  messages: `${BRIDGE_V2_BASE}/messages`,
+  notify: `${BRIDGE_V2_BASE}/notify`,
+  outboxEvents: `${BRIDGE_V2_BASE}/outbox/events`,
+  settings: `${BRIDGE_V2_BASE}/settings`,
+  profile: `${BRIDGE_V2_BASE}/profile`,
+  dataClasses: `${BRIDGE_V2_BASE}/data-classes`,
+  permissions: `${BRIDGE_V2_BASE}/permissions`,
+  permissionsSentinel: `${BRIDGE_V2_BASE}/permissions/sentinel`,
+  triggers: `${BRIDGE_V2_BASE}/triggers`,
+  triggerState: `${BRIDGE_V2_BASE}/triggers/:id/state`,
+  triggerItem: `${BRIDGE_V2_BASE}/triggers/:id`,
+  models: `${BRIDGE_V2_BASE}/models`,
+  modelsRollback: `${BRIDGE_V2_BASE}/models/rollback`,
+  memory: `${BRIDGE_V2_BASE}/memory`,
+  memoryItem: `${BRIDGE_V2_BASE}/memory/:id`,
+  costSummary: `${BRIDGE_V2_BASE}/cost/summary`,
+  selfImprove: `${BRIDGE_V2_BASE}/self-improve`,
+  patches: `${BRIDGE_V2_BASE}/patches`,
+  deploy: `${BRIDGE_V2_BASE}/deploy`,
+  feedback: `${BRIDGE_V2_BASE}/feedback`,
+} as const;
+
+type V2RouteKey = keyof typeof BRIDGE_V2_ENDPOINTS;
+
+interface V2PathMatch {
+  key: V2RouteKey;
+  /** 换成既有 handler 认的 v1 风格 rest 路径，handler 本体只写一份。 */
+  rest: string;
+  params: Record<string, string>;
+  decodeError: boolean;
+}
+
+/** 用端点表匹配 v2 全路径，命中后把 `:id` 换成真实参数，复用现有 handler 的 rest 分派。 */
+function matchV2Path(path: string): V2PathMatch | null {
+  for (const [key, template] of Object.entries(BRIDGE_V2_ENDPOINTS) as Array<[V2RouteKey, string]>) {
+    const templateSegments = template.split("/");
+    const pathSegments = path.split("/");
+    if (templateSegments.length !== pathSegments.length) continue;
+    const params: Record<string, string> = {};
+    let matched = true;
+    let decodeError = false;
+    for (let i = 0; i < templateSegments.length; i += 1) {
+      const expected = templateSegments[i]!;
+      const actual = pathSegments[i]!;
+      if (expected.startsWith(":")) {
+        try {
+          params[expected.slice(1)] = decodeURIComponent(actual);
+        } catch {
+          decodeError = true;
+        }
+      } else if (expected !== actual) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+    const rest = template
+      .slice(BRIDGE_V2_BASE.length)
+      .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (_all, name: string) => params[name] ?? "");
+    return { key, rest, params, decodeError };
+  }
+  return null;
+}
+
+const OUTBOX_EVENT_KINDS: readonly OutboxEventKind[] = [
+  "progress", "result", "approval", "approval_cleanup", "notice",
+];
 
 /** 成本汇总的硬边界：明细最多 200 行，窗口最多 90 天，intent 摘要最多 80 字，结论最多 260 字。
  *  结论给全部返回行算：events 已有 (task_id, type) 索引，200 行回查实测 48ms（10 万事件），
@@ -820,31 +904,39 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       });
       return;
     }
-    if (deps.notify !== undefined) {
-      const out = await deps.notify({ approval_id: approvalId });
-      sendJson(res, out.status, out.body);
-      return;
-    }
-    const tokenState = resolveTokenState(deps);
-    if (tokenState.token === null) {
-      sendJson(res, 503, {
+    if (deps.notify === undefined) {
+      // 老的通知转发客户端已下线；没有注入出口时只回退役提示，不再找桥 token。
+      sendJson(res, 410, {
         ok: false,
-        error: "bridge_token_missing",
-        message: `桥 token 没配置：${tokenState.path}；通知转发没有可用的鉴权`,
+        error: "v1_push_retired",
+        message: `主动推送已迁到 ${BRIDGE_V2_ENDPOINTS.notify}（或直接提交 ${BRIDGE_V2_ENDPOINTS.outboxEvents}）`,
       });
       return;
     }
-    const client = new BridgeNotifyClient({
-      baseUrl: deps.bridgeUrl,
-      token: tokenState.token,
-    });
-    const result = await client.notify(approvalId);
-    sendJson(res, result.ok ? 200 : 502, {
-      ok: result.ok,
-      approval_id: approvalId,
-      message: result.detail,
-      ...(result.raw === undefined ? {} : { upstream: result.raw }),
-    });
+    const out = await deps.notify({ approval_id: approvalId });
+    sendJson(res, out.status, out.body);
+  }
+
+  /** v2 新增：把一条 OutboxEvent 交给进程内出口；鉴权与 v1 同一层，不另开免鉴权口子。 */
+  async function handleOutboxEvent(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = bodyRecord(await readJsonBody(req));
+    const fields: string[] = [];
+    if (typeof body.chatId !== "string" || body.chatId.trim() === "") fields.push("chatId");
+    if (typeof body.text !== "string" || body.text.trim() === "") fields.push("text");
+    if (typeof body.kind !== "string" || !(OUTBOX_EVENT_KINDS as readonly string[]).includes(body.kind)) {
+      fields.push("kind");
+    }
+    if (fields.length > 0) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "bad_event",
+        message: `字段不合法：${fields.join("、")}`,
+        fields,
+      });
+      return;
+    }
+    submitToOutbox(body as unknown as OutboxEvent);
+    sendJson(res, 202, { accepted: true });
   }
 
   /**
@@ -2513,7 +2605,9 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   return async (req, res) => {
     const url = parseRequestUrl(req);
     const path = url.pathname;
-    if (path !== BRIDGE_ROUTE_BASE && !path.startsWith(`${BRIDGE_ROUTE_BASE}/`)) return false;
+    const isV1 = path === BRIDGE_ROUTE_BASE || path.startsWith(`${BRIDGE_ROUTE_BASE}/`);
+    const isV2 = path === BRIDGE_V2_BASE || path.startsWith(`${BRIDGE_V2_BASE}/`);
+    if (!isV1 && !isV2) return false;
 
     const auth = checkAuth(req, url, deps);
     if (!auth.ok) {
@@ -2534,8 +2628,34 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       return true;
     }
 
-    const rest = path.slice(BRIDGE_ROUTE_BASE.length) || "/";
     const method = req.method ?? "GET";
+    let rest = path.slice((isV2 ? BRIDGE_V2_BASE : BRIDGE_ROUTE_BASE).length) || "/";
+    let routeUrl = url;
+    let v2Key: V2RouteKey | null = null;
+
+    if (isV2) {
+      const matched = matchV2Path(path);
+      if (matched === null) {
+        sendJson(res, 404, { ok: false, error: "unknown_route", message: `没有这个桥路由：${method} ${path}` });
+        return true;
+      }
+      if (matched.decodeError) {
+        sendJson(res, 400, { ok: false, error: "bad_id", message: "路径参数解码失败" });
+        return true;
+      }
+      v2Key = matched.key;
+      rest = matched.rest;
+      // GET /tasks/:id 是 /status?task_id= 的资源化写法，仍走同一个 status handler。
+      if (v2Key === "task") {
+        if (method !== "GET") {
+          res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        routeUrl = new URL(url.toString());
+        routeUrl.searchParams.set("task_id", matched.params.id ?? "");
+      }
+    }
 
     if (method === "OPTIONS") {
       res.writeHead(204, {
@@ -2550,6 +2670,19 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
 
     try {
       const db = dbOf();
+      if (v2Key === "outboxEvents") {
+        if (method !== "POST") {
+          res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+          res.end();
+          return true;
+        }
+        await handleOutboxEvent(req, res);
+        return true;
+      }
+      if (v2Key === "task") {
+        await handleStatus(req, res, routeUrl, db);
+        return true;
+      }
       if (rest === "/health" || rest === "/") {
         const open = listTasks(db, { state: [...OPEN_TASK_STATES], limit: 100 }).length;
         sendJson(res, 200, {
@@ -2562,7 +2695,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         return true;
       }
       if (rest === "/status") {
-        await handleStatus(req, res, url, db);
+        await handleStatus(req, res, routeUrl, db);
         return true;
       }
       if (rest === "/tasks") {
@@ -2663,7 +2796,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           res.end();
           return true;
         }
-        handleMemoryGet(res, url);
+        handleMemoryGet(res, routeUrl);
         return true;
       }
       const memoryItem = /^\/memory\/([^/]+)$/.exec(rest);
@@ -2685,7 +2818,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
           res.end();
           return true;
         }
-        await handleCostSummary(res, url, db);
+        await handleCostSummary(res, routeUrl, db);
         return true;
       }
       // 只读：自我优化状态（开关/上限/今日处置/最近提案）。之前被 cancel 的任务
@@ -2732,6 +2865,15 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         return true;
       }
       if (rest === "/notify") {
+        if (isV1) {
+          // v1 冻结：主动推送一律不再发，只留明确指引；v2 才有同一入口。
+          sendJson(res, 410, {
+            ok: false,
+            error: "v1_push_retired",
+            message: `主动推送已迁到 ${BRIDGE_V2_ENDPOINTS.notify}（或直接提交 ${BRIDGE_V2_ENDPOINTS.outboxEvents}）`,
+          });
+          return true;
+        }
         if (method !== "POST") {
           res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
           res.end();
@@ -2835,10 +2977,13 @@ export function registerBridgeRoutes(
   opts: { basePath?: string } = {},
 ): void {
   const handler = createBridgeRouteHandler(deps);
-  api.registerHttpRoute({
-    path: opts.basePath ?? BRIDGE_ROUTE_BASE,
-    match: "prefix",
-    auth: "gateway",
-    handler,
-  });
+  // v1 与 v2 共用同一个 handler 和同一层 gateway 鉴权，v2 不另开免鉴权口子。
+  for (const routePath of new Set([opts.basePath ?? BRIDGE_ROUTE_BASE, BRIDGE_V2_BASE])) {
+    api.registerHttpRoute({
+      path: routePath,
+      match: "prefix",
+      auth: "gateway",
+      handler,
+    });
+  }
 }

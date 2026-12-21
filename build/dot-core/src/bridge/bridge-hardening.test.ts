@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createBridgeService } from "./server.ts";
+import { bridgeUpstreamPath, createBridgeService } from "./server.ts";
 
 const TOKEN = "hardening-test-bridge-token";
 
@@ -30,7 +30,6 @@ function setup(opts: { forwardTimeoutMs?: number; fetchImpl?: typeof fetch } = {
     pathOptions: { dotDir, tokenPath, ledgerPath, configPath },
     forwardTimeoutMs: opts.forwardTimeoutMs,
     fetchImpl: opts.fetchImpl,
-    notifier: { send: async () => ({ ok: true, detail: "test" }) },
   });
   return { dir, dotDir, service, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
@@ -127,6 +126,39 @@ test("/health 没带 token 只回粗状态；带有效 token 才给路径与错�
       await fetch(`${url}/health`, { headers: { "x-dot-bridge-token": "wrong" } })
     ).json()) as Record<string, unknown>;
     assert.equal("token" in wrong, false, "错 token 同样只给粗状态");
+  } finally {
+    await fx.service.stop();
+    fx.cleanup();
+  }
+});
+
+test("/bridge/v2/* 经 8799 转发到 /dot/bridge/v2（LAN/手机访问 v2 不能 404）", () => {
+  assert.equal(bridgeUpstreamPath("/v2/tasks"), "/dot/bridge/v2/tasks");
+  assert.equal(bridgeUpstreamPath("/v2/outbox/events"), "/dot/bridge/v2/outbox/events");
+  assert.equal(bridgeUpstreamPath("/v2"), "/dot/bridge/v2/");
+  assert.equal(bridgeUpstreamPath("/v2?x=1"), "/dot/bridge/v2?x=1");
+  // v1 客户端不带版本号，保持原行为
+  assert.equal(bridgeUpstreamPath("/tasks"), "/dot/bridge/v1/tasks");
+  assert.equal(bridgeUpstreamPath("/"), "/dot/bridge/v1/");
+});
+
+test("/bridge/v2/outbox/events 真的转到网关 v2 端点", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (url: string | URL | Request) => {
+    seen.push(String(url));
+    return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+  }) as typeof fetch;
+  const fx = setup({ fetchImpl });
+  try {
+    const { url } = await fx.service.start();
+    const res = await fetch(`${url}/bridge/v2/outbox/events`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ kind: "notice", chatId: "oc_x", text: "hi" }),
+    });
+    assert.equal(res.status, 202);
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0].endsWith("/dot/bridge/v2/outbox/events"), `上游应是 v2：${seen[0]}`);
   } finally {
     await fx.service.stop();
     fx.cleanup();

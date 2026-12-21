@@ -351,6 +351,8 @@ test("e2e：进消息→建任务→审批→推送留痕，核 steps/events 完
         sent.push(text);
         return { ok: true, detail: "测试 sender" };
       },
+      // progress/result 只进出口；用注入口接住结果事件，审批仍走假 sender。
+      submitEvent: (e) => { sent.push(e.text); },
       seenPath: join(dir, "push-seen.jsonl"),
       deadLetterPath: join(dir, "push-dead-letter.jsonl"),
       pollSec: 1,

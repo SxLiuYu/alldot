@@ -24,7 +24,7 @@ export interface DiagnosticsInput {
   secrets?: readonly string[];
 }
 
-const KNOWN_PORTS = ["18789", "18799", "8799", "8797", "8931", "8932", "8933", "8000", "3065"];
+const KNOWN_PORTS = ["18789", "18799", "8799", "8931", "8932", "8933", "8000", "3065"];
 
 /**
  * 脱敏。顺序有讲究：先按已知秘密值整串替换，再处理邮箱/IP/端口，

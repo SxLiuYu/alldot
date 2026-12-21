@@ -40,12 +40,11 @@ import {
   sweepSnapshotsAsync,
 } from "./src/maintenance/index.ts";
 import {
-  BridgeNotifyClient,
-  readBridgeToken,
   registerBridgeRoutes,
   resolveDotPaths,
   type DotPaths,
 } from "./src/bridge/index.ts";
+import { configureOutboxHost } from "./src/bridge/outbox-host.ts";
 import {
   assertStartup,
   configPathIn,
@@ -326,6 +325,10 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     `配置：${opts.config === undefined ? configFile : "(注入对象)"}；练习根 ${config.practice.root ?? "(未配)"}`,
   );
 
+  // 出口在插件启动时接上：开关读 dot 配置，默认会话读 notify.feishu_app_chat_id（读不到就是空串）。
+  // 不打印配置、不硬编码真实 id；其余场景一律 submitToOutbox 提交事件。
+  configureOutboxHost({ config, defaultChatId: config.notify.feishu_app_chat_id });
+
   // ── 2) 账本：打开 + 迁移 ────────────────────────────────────────────────
   let db: LedgerDb;
   try {
@@ -382,18 +385,12 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     log("info", `心跳：${heartbeat.path}（间隔 ${heartbeat.intervalMs}ms）`);
   }
 
-  // ── 4) 通知通道：请示卡交给桥 ───────────────────────────────────────────
+  // ── 4) 通知入口：老通道已下线，请示卡统一从出口发 ─────────────────────────
+  // 保留这个回调签名给动作层（请示卡建好后调一次），但不碰任何下游通道。
   const notify = async (approvalId: string): Promise<{ ok: boolean; detail: string }> => {
-    const token = readBridgeToken(paths.tokenPath);
-    if (token.token === null) {
-      const detail = `桥 token 读不到（${token.error ?? "未知"}）：请示卡 #${approvalId} 没有转发`;
-      log("warn", detail);
-      return { ok: false, detail };
-    }
-    const client = new BridgeNotifyClient({ token: token.token });
-    const result = await client.notify(approvalId);
-    log(result.ok ? "info" : "warn", `请示卡 #${approvalId} 转给桥：${result.detail}`);
-    return { ok: result.ok, detail: result.detail };
+    const detail = "通知转发已停用：审批卡统一从出口发送，本条未产生任何发送";
+    log("info", `请示卡 #${approvalId}：${detail}`);
+    return { ok: true, detail };
   };
 
   // ── 5) 手：身份表 + 练习工具 + 内置工具治理 ──────────────────────────────
@@ -1621,22 +1618,19 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
             log,
           });
         },
-        // 工单 08：心跳自检——触发器超期、网关停摆超过阈值时，走桥 /notify 的 text 直发
-        // 主动通知用户一次（去重/节流在 src/proactive/heartbeat.ts，正常时不打扰）。
+        // 工单 08：心跳自检——触发器超期、网关停摆超过阈值时提醒一次
+        // （去重/节流在 src/proactive/heartbeat.ts，正常时不打扰）。老的通知客户端已下线：
+        // 没注入 proactiveNotifier 时不发任何东西，只在日志里记下该提醒。
         onHeartbeatCheck: async () => {
           const triggersPath = join(paths.dotDir, "triggers.json");
-          const notifyProactive = opts.proactiveNotifier ?? (async (text: string): Promise<void> => {
-            const token = readBridgeToken(paths.tokenPath);
-            if (token.token === null) throw new Error(`桥 token 读不到（${token.error ?? "未知"}）`);
-            const client = new BridgeNotifyClient({ token: token.token });
-            const sent = await client.notifyText(text);
-            if (!sent.ok) throw new Error(sent.detail);
+          const proactiveNotifier = opts.proactiveNotifier ?? (async (_text: string): Promise<void> => {
+            log("warn", "主动自检该提醒了，但老的通知通道已下线，未发送");
           });
           const checked = await runProactiveHeartbeatCheck({
             triggersPath,
             gatewayHeartbeatPath: heartbeatPathIn(paths.dotDir),
             statePath: join(paths.dotDir, "state", "proactive-heartbeat.json"),
-            notify: notifyProactive,
+            notify: proactiveNotifier,
             log: (line) => log("info", line),
           });
           if (checked.shouldNotify && checked.sent) {

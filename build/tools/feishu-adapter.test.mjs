@@ -15,7 +15,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createMessageProcessor } from "./feishu-message-pipeline.mjs";
+import { createMessageProcessor, createBridgeRequester, bridgeEndpoint, resolveBridgeApi } from "./feishu-message-pipeline.mjs";
 import { createCardActionHandler } from "../dot-core/src/bridge/feishu-card.ts";
 
 function eventOf({
@@ -117,6 +117,15 @@ test("适配器：入口不可达/失败/空 text 只发一条提示，不抛、
   }
 });
 
+test("适配器：入口要求静默时一个字都不发（任务已受理，结果由出口另发）", async () => {
+  const { entryCalls, sends } = await processWith(
+    async () => ({ status: 200, body: { ok: true, kind: "task", text: "", silent: true, task_id: "t1" } }),
+    eventOf(),
+  );
+  assert.equal(entryCalls.length, 1);
+  assert.deepEqual(sends, [], "静默时不能补「大脑暂时没接上」的兜底文案");
+});
+
 test("适配器：图片/文件消息仍单条回执，附件信息随请求带出", async () => {
   const image = eventOf({ messageType: "image", content: { image_key: "img_key_1" } });
   const gotImage = await processWith(
@@ -195,5 +204,62 @@ test("入口源码不再有分流/直答/建任务/设置命令/历史写入", (
     assert.equal(ws.includes(forbidden), false, `feishu-ws.mjs 不应再有 ${forbidden}`);
     assert.equal(pipeline.includes(forbidden), false, `feishu-message-pipeline.mjs 不应再有 ${forbidden}`);
   }
-  assert.ok(ws.includes("/bridge/messages"), "飞书入口只调统一消息入口 /bridge/messages");
+  assert.ok(ws.includes('bridgeRequest("messages"'), "飞书入口只调统一消息入口 messages");
+  assert.ok(pipeline.includes("/dot/bridge/v2"), "默认走 v2 端点");
+  assert.equal(pipeline.includes("/dot/bridge/v1"), false, "链上不再有 v1 路径");
+});
+
+test("桥客户端：默认 v2 请求统一消息入口，URL 是网关 /dot/bridge/v2/messages，带两层 token", async () => {
+  const calls = [];
+  const request = createBridgeRequester({
+    env: {},
+    homeDir: "/fake/home",
+    readToken: () => "bridge-tok",
+    readGatewayToken: () => "gw-tok",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const out = await request("messages", { method: "POST", body: { text: "hi" } });
+  assert.equal(out.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:18789/dot/bridge/v2/messages");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer gw-tok");
+  assert.equal(calls[0].init.headers["x-dot-bridge-token"], "bridge-tok");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { text: "hi" });
+});
+
+test("桥客户端：DOT_BRIDGE_API=v1 回退旧路径 /bridge/messages，不读网关 token", async () => {
+  const calls = [];
+  const request = createBridgeRequester({
+    env: { DOT_BRIDGE_API: "v1" },
+    homeDir: "/fake/home",
+    readToken: () => "bridge-tok",
+    readGatewayToken: () => {
+      throw new Error("v1 不该读网关 token");
+    },
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  await request("messages", { method: "POST", body: { text: "hi" } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:8799/bridge/messages");
+  assert.equal(calls[0].init.headers.Authorization, undefined);
+  assert.equal(calls[0].init.headers["x-dot-bridge-token"], "bridge-tok");
+  assert.equal(resolveBridgeApi({ DOT_BRIDGE_API: "v1" }), "v1");
+  assert.equal(resolveBridgeApi({}), "v2");
+  assert.deepEqual(bridgeEndpoint("messages", { DOT_BRIDGE_API: "v1" }), {
+    base: "http://127.0.0.1:8799",
+    path: "/bridge/messages",
+  });
 });

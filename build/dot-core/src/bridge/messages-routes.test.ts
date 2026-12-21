@@ -21,7 +21,7 @@ import {
 } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
 import { conversationContextForTask } from "../conversation/index.ts";
-import { VOICE_HANDOFF_CONFIRM, type ReplyFn, type ReplyInput } from "../reply/index.ts";
+import { type ReplyFn, type ReplyInput } from "../reply/index.ts";
 
 const TOKEN = "messages-route-test-token-0123456789";
 
@@ -276,7 +276,7 @@ test("统一消息入口：状态类秒回读账本，不建任务、不调直�
   }
 });
 
-test("统一消息入口：直答回【要办】才建任务，回执无内部 id、无重复标点", async () => {
+test("统一消息入口：直答回【要办】才建任务，受理回执整条删除", async () => {
   const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
   try {
     const res = await sendMessage(h, { message_id: "om_task_1", text: "帮我把桌面截图按月份归档？" });
@@ -286,7 +286,7 @@ test("统一消息入口：直答回【要办】才建任务，回执无内部 i
     assert.ok(typeof res.json.task_id === "string" && res.json.task_id.startsWith("task_"));
     assert.ok(!res.json.text.includes(res.json.task_id), "回执不含 32 位内部任务 id");
     assert.ok(!/task_[0-9a-f]{32}/.test(res.json.text));
-    assert.match(res.json.text, /好，我去办：/);
+    assert.equal(res.json.text, "", "受理回执整条删除，不再同步回模板话");
     assert.ok(!/[？?。！!，,；;：:]{2,}/.test(res.json.text), `回执不能有重复标点：${res.json.text}`);
     assert.equal(res.json.text.split("\n").length, 1, "只返回一条文本");
     const tasks = listTasks(h.db, { limit: 10 });
@@ -432,7 +432,7 @@ test("统一消息入口：动作类请求建任务，不先走直答", async ()
     assert.equal(res.status, 200);
     assert.equal(res.json.ok, true);
     assert.equal(res.json.kind, "task");
-    assert.match(res.json.text, /好，我去办：/);
+    assert.equal(res.json.text, "", "受理回执整条删除");
     const tasks = listTasks(h.db, { limit: 10 });
     assert.equal(tasks.length, 1, "动作类要建任务");
     assert.equal(tasks[0]?.intent, "帮我发邮件给老板");
@@ -463,7 +463,7 @@ test("统一消息入口：动作类在直答失败或未接入时仍建任务�
     assert.equal(res.status, 200);
     assert.equal(res.json.ok, true);
     assert.equal(res.json.kind, "task", "直答失败也仍由大脑决定建任务");
-    assert.match(res.json.text, /好，我去办：/);
+    assert.equal(res.json.text, "", "受理回执整条删除");
     assert.equal(res.json.text.includes("没查成"), false, "不能只回没查成");
     assert.equal(listTasks(failed.db, { limit: 10 }).length, 1, "动作类仍建任务");
   } finally {
@@ -512,7 +512,7 @@ test("统一消息入口：直答未接入时动作类仍建任务，查询类�
       };
       const action = await post({ message_id: "om_noreply_action", text: "帮我发邮件给老板" });
       assert.equal(action.json.kind, "task", "直答未接入时动作类仍建任务");
-      assert.match(action.json.text, /好，我去办：/);
+      assert.equal(action.json.text, "", "受理回执整条删除");
       const query = await post({ message_id: "om_noreply_query", text: "邮箱里有什么重要邮件" });
       assert.equal(query.json.kind, "answer");
       assert.match(query.json.text, /没查成|查询|直答|回答不了/);
@@ -820,7 +820,7 @@ test("统一消息入口：【要办】不在最开头：前置短说明兜底�
   }
 });
 
-test("统一消息入口：语音通道建任务回执不念「好，我去办：」；非语音回执不变", async () => {
+test("统一消息入口：语音通道建任务也不产生受理回执；非语音同样没有", async () => {
   const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
   try {
     const voice = await sendMessage(h, {
@@ -831,7 +831,7 @@ test("统一消息入口：语音通道建任务回执不念「好，我去办�
     assert.equal(voice.json.kind, "task");
     assert.ok(!voice.json.text.includes("我去办"), `语音回执不能念交接前缀：${voice.json.text}`);
     assert.ok(!voice.json.text.includes("【要办】"), "不能念【要办】标记");
-    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM, "纯确认用自然短句");
+    assert.equal(voice.json.text, "", "受理回执整条删除，语音通道也不念");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1, "语音也照常建任务");
 
     const opensky = await sendMessage(h, {
@@ -840,7 +840,7 @@ test("统一消息入口：语音通道建任务回执不念「好，我去办�
       channel: "opensky",
     });
     assert.equal(opensky.json.kind, "task");
-    assert.equal(opensky.json.text, VOICE_HANDOFF_CONFIRM, "动作类语音回执同样不念前缀");
+    assert.equal(opensky.json.text, "", "动作类语音也不产生受理回执");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "动作类仍建任务");
 
     const feishu = await sendMessage(h, {
@@ -849,7 +849,7 @@ test("统一消息入口：语音通道建任务回执不念「好，我去办�
       channel: "feishu",
     });
     assert.equal(feishu.json.kind, "task");
-    assert.match(feishu.json.text, /好，我去办：/, "非语音回执保持原样");
+    assert.equal(feishu.json.text, "", "非语音同样没有受理回执");
   } finally {
     await h.cleanup();
   }
@@ -878,7 +878,7 @@ test("统一消息入口：语音直答带「好，我去办：」前缀时剥�
   }
 });
 
-test("统一消息入口：语音说「打开电视」按动作词直接建任务并回短确认（不先浪费直答）", async () => {
+test("统一消息入口：语音说「打开电视」按动作词直接建任务，不产生受理回执（不先浪费直答）", async () => {
   const h = await startHarness(okReply("【要办】打开电视"));
   try {
     const voice = await sendMessage(h, {
@@ -887,7 +887,7 @@ test("统一消息入口：语音说「打开电视」按动作词直接建任�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM, "语音建任务回执是短确认");
+    assert.equal(voice.json.text, "", "受理回执整条删除");
     assert.equal(h.replyCalls.length, 0, "动作词直接建任务，不先调直答");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
   } finally {
@@ -895,7 +895,7 @@ test("统一消息入口：语音说「打开电视」按动作词直接建任�
   }
 });
 
-test("统一消息入口：语音直答回【要办】也建任务并回短确认", async () => {
+test("统一消息入口：语音直答回【要办】也建任务，不产生受理回执", async () => {
   const h = await startHarness(okReply("【要办】打开电视"));
   try {
     const voice = await sendMessage(h, {
@@ -904,7 +904,7 @@ test("统一消息入口：语音直答回【要办】也建任务并回短确�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM);
+    assert.equal(voice.json.text, "");
     assert.equal(h.replyCalls.length, 1, "没命中动作词的句子走直答，直答回【要办】再建任务");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
   } finally {

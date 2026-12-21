@@ -230,7 +230,7 @@ test("没有失效卡时不产出清理提示（不打扰）", () => {
 });
 
 
-test("用户点旧卡只回一条合并提示（不再逐张/「另有 N 张」刷屏），任务已结束当场作废", () => {
+test("用户点旧卡只回那一张的一句话（不再逐张重念同批失效卡），任务已结束当场作废", () => {
   const t = temp();
   try {
     const failed = createTask(t.db, { state: "failed" });
@@ -238,13 +238,13 @@ test("用户点旧卡只回一条合并提示（不再逐张/「另有 N 张」�
       pendingApproval(t.db, { taskId: failed, subject: `s:old-${i}`, title: `旧卡 ${i + 1}` }),
     );
 
-    // 还没等到生命周期扫描时点其中一张：当场作废，回包只有一条且带合并计数。
+    // 还没等到生命周期扫描时点其中一张：当场作废，回包只讲这一张，不重念同批 12 张。
     const clicked = answerApproval(t.path, ids[0]!, "agree", NOW);
     assert.equal(clicked.ok, false);
     assert.equal(clicked.status, 409);
     assert.equal(clicked.error, "expired");
     assert.match(clicked.message, /任务已经结束/);
-    assert.match(clicked.message, /另有 12 张失效卡已合并回收/);
+    assert.equal(clicked.message.includes("另有"), false, `点击回包不该重念同批失效卡：${clicked.message}`);
     assert.equal(getApproval(t.db, ids[0]!)?.status, "revoked");
 
     // 生命周期统一回收其余 12 张：只落一条合并事件、推送只出一条提示。

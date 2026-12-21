@@ -22,6 +22,8 @@ export interface UnifiedMessageBody {
   ok: boolean;
   kind?: UnifiedKind;
   text: string;
+  /** 这次处理刻意不说话（例如任务已受理、结果由出口另发）：入口适配器不要补任何兜底文案。 */
+  silent?: boolean;
   task_id?: string;
   error?: string;
   message?: string;

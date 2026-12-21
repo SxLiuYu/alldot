@@ -3,7 +3,7 @@
  *
  * 覆盖审核点：
  * - A.3 两层 token：Authorization 走网关 token，x-dot-bridge-token 走桥 token（见 bridge.test.ts 的转发断言）；
- * - A.6/B.6 通知转发：/notify → 8797 send_to_bot，请示卡文字取自账本；
+ * - A.6/B.6 通知转发：老通道已下线，/notify 只渲染不发送；
  * - B.6/B.7 keep.json 真实形状（totalMb / components 映射 / balance level）；
  * - A.9 恢复报告在状态页顶部；
  * - B.3 dot-core 未加载与连不上分开报；
@@ -15,8 +15,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createBridgeService, DEFAULT_DSBOT_BOT, keepHeaderLine, readKeepState } from "./index.ts";
-import { makeFixture, startFakeBrain, startFakeDsBot } from "./test-fixtures.ts";
+import { createBridgeService, keepHeaderLine, readKeepState } from "./index.ts";
+import { makeFixture, startFakeBrain } from "./test-fixtures.ts";
 
 const GATEWAY_TOKEN = "test-gateway-token";
 
@@ -125,16 +125,14 @@ test("/artifact 哈希格式不对回 400，不套「已回收」", async () => 
   }
 });
 
-test("通知转发：/notify 从账本渲染请示卡，转给 8797 的 send_to_bot", async () => {
+test("通知转发已停用：/notify 仍从账本渲染请示卡，但不产生任何发送", async () => {
   const fx = makeFixture();
   const brain = await startFakeBrain();
-  const dsbot = await startFakeDsBot();
   const service = createBridgeService({
     port: 0,
     pathOptions: { dotDir: fx.dotDir },
     gatewayToken: GATEWAY_TOKEN,
     upstreamBaseUrl: brain.url,
-    dsBotBaseUrl: dsbot.url,
   });
   try {
     const { url } = await service.start();
@@ -145,164 +143,11 @@ test("通知转发：/notify 从账本渲染请示卡，转给 8797 的 send_to_
     });
     assert.equal(res.status, 200);
     const json = (await res.json()) as Record<string, any>;
-    assert.equal(json.sent, true);
-    assert.ok(json.text.includes("同意把 12 张截图移到月份文件夹？"), "问题必须取自 detail_json 原文");
-    assert.ok(json.text.includes("1) 同意"), "选项必须取自 detail_json 原文");
-
-    assert.equal(dsbot.calls.length, 1);
-    const call = dsbot.calls[0];
-    assert.equal(call?.path, "/mcp");
-    const params = (call?.body as Record<string, any>).params;
-    assert.equal(params.name, "send_to_bot");
-    // 真实契约 mcp-server.js:44-51/193：send_to_bot 只认 bot + text。
-    assert.equal(params.arguments.bot, DEFAULT_DSBOT_BOT, "必须带总管 bot，8797 才不拒");
-    assert.ok(String(params.arguments.text).includes(fx.seeded.approvalId));
-    assert.ok(String(params.arguments.text).includes("brain_answer(approval_id="));
-    assert.ok(String(params.arguments.text).includes("同意把 12 张截图移到月份文件夹？"));
+    assert.equal(json.ok, true);
+    assert.equal(json.sent, false, "审批卡通知只走出口，老通道一次都不许调");
+    assert.match(json.detail, /通知转发已停用/);
   } finally {
     await service.stop();
-    await dsbot.close();
-    await brain.close();
-    fx.cleanup();
-  }
-});
-
-test("通知失败（8797 没开）：/notify 回 502 且说清是 8797", async () => {
-  const fx = makeFixture();
-  const brain = await startFakeBrain();
-  const service = createBridgeService({
-    port: 0,
-    pathOptions: { dotDir: fx.dotDir },
-    gatewayToken: GATEWAY_TOKEN,
-    upstreamBaseUrl: brain.url,
-    dsBotBaseUrl: "http://127.0.0.1:9",
-    dsBotTimeoutMs: 300,
-  });
-  try {
-    const { url } = await service.start();
-    const res = await fetch(`${url}/notify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${fx.token as string}` },
-      body: JSON.stringify({ approval_id: fx.seeded.approvalId }),
-    });
-    assert.equal(res.status, 502);
-    const json = (await res.json()) as Record<string, any>;
-    assert.equal(json.error, "dsbot_notify_failed");
-    assert.match(json.message, /8797/);
-    const logPath = join(fx.dotDir, "state", "notify-errors.jsonl");
-    assert.ok(readFileSync(logPath, "utf8").includes("transport"), "失败要落一条错误记录");
-  } finally {
-    await service.stop();
-    await brain.close();
-    fx.cleanup();
-  }
-});
-
-test("假 8797 回 400：桥报 502，不报成功，并落错误记录", async () => {
-  const fx = makeFixture();
-  const brain = await startFakeBrain();
-  const dsbot = await startFakeDsBot({ httpStatus: 400, httpBody: { error: "bad request" } });
-  const service = createBridgeService({
-    port: 0,
-    pathOptions: { dotDir: fx.dotDir },
-    gatewayToken: GATEWAY_TOKEN,
-    upstreamBaseUrl: brain.url,
-    dsBotBaseUrl: dsbot.url,
-  });
-  try {
-    const { url } = await service.start();
-    const res = await fetch(`${url}/notify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${fx.token as string}` },
-      body: JSON.stringify({ approval_id: fx.seeded.approvalId }),
-    });
-    assert.equal(res.status, 502, "上游非 2xx 时桥必须报失败");
-    const json = (await res.json()) as Record<string, any>;
-    assert.equal(json.ok, false);
-    assert.equal(json.error, "dsbot_notify_failed");
-    assert.match(json.message, /HTTP 400/);
-    const lines = readFileSync(join(fx.dotDir, "state", "notify-errors.jsonl"), "utf8").trim().split("\n");
-    assert.equal(lines.length, 1);
-    assert.equal(JSON.parse(lines[0] as string).kind, "http_400");
-  } finally {
-    await service.stop();
-    await dsbot.close();
-    await brain.close();
-    fx.cleanup();
-  }
-});
-
-test("假 8797 回 200 但 result.isError：缺 bot 必须红，带出 No Bot 原话", async () => {
-  const fx = makeFixture();
-  const brain = await startFakeBrain();
-  const dsbot = await startFakeDsBot();
-  // 不配 bot：直接 new DsBotNotifier 传空 bot，复现 mcp-server.js:116-122 的拒绝。
-  const { DsBotNotifier } = await import("./notify.ts");
-  const notifier = new DsBotNotifier({ baseUrl: dsbot.url, bot: "", errorLogPath: join(fx.dotDir, "state", "notify-errors.jsonl") });
-  const service = createBridgeService({
-    port: 0,
-    pathOptions: { dotDir: fx.dotDir },
-    gatewayToken: GATEWAY_TOKEN,
-    upstreamBaseUrl: brain.url,
-    notifier,
-  });
-  try {
-    const { url } = await service.start();
-    const res = await fetch(`${url}/notify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${fx.token as string}` },
-      body: JSON.stringify({ approval_id: fx.seeded.approvalId }),
-    });
-    assert.equal(res.status, 502, "HTTP 200 + isError 也必须判红");
-    const json = (await res.json()) as Record<string, any>;
-    assert.equal(json.ok, false);
-    assert.match(json.message, /No Bot "" for this client\. Call list_bots\./);
-    // 2026-11-26：8797 不通不再等于「这张卡丢了」，回包必须说清它已经进了本机发件箱。
-    assert.equal(json.delivered, "outbox");
-    assert.match(json.message, /本机发件箱/);
-    const log = readFileSync(join(fx.dotDir, "state", "notify-errors.jsonl"), "utf8");
-    assert.match(log, /tool_isError/);
-    assert.match(log, /No Bot/, "错误记录要带出 8797 的原话");
-    // 错误日志仍记 8797 自己的原话（不带「已进发件箱」这层包装），回包在它后面补一句说明。
-    assert.ok(String(json.message).startsWith(JSON.parse(log.trim()).detail), "回包以日志原话开头");
-    const outbox = readFileSync(join(fx.dotDir, "state", "notify-outbox.jsonl"), "utf8");
-    const queued = JSON.parse(outbox.trim()) as Record<string, any>;
-    assert.equal(queued.delivered, "local", "发件箱要标清这张卡只留在本机");
-    assert.equal(queued.approval_id, fx.seeded.approvalId);
-  } finally {
-    await service.stop();
-    await dsbot.close();
-    await brain.close();
-    fx.cleanup();
-  }
-});
-
-test("通知目标可配：--dsbot-bot 指定的 bot 原样发给 8797", async () => {
-  const fx = makeFixture();
-  const brain = await startFakeBrain();
-  const dsbot = await startFakeDsBot();
-  const service = createBridgeService({
-    port: 0,
-    pathOptions: { dotDir: fx.dotDir },
-    gatewayToken: GATEWAY_TOKEN,
-    upstreamBaseUrl: brain.url,
-    dsBotBaseUrl: dsbot.url,
-    dsBotBot: "Chief",
-  });
-  try {
-    const { url } = await service.start();
-    const res = await fetch(`${url}/notify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${fx.token as string}` },
-      body: JSON.stringify({ text: "直接发一条通知" }),
-    });
-    assert.equal(res.status, 200);
-    const args = ((dsbot.calls[0]?.body as Record<string, any>).params as Record<string, any>).arguments;
-    assert.equal(args.bot, "Chief");
-    assert.equal(args.text, "直接发一条通知");
-  } finally {
-    await service.stop();
-    await dsbot.close();
     await brain.close();
     fx.cleanup();
   }

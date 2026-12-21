@@ -41,7 +41,6 @@ function setup(opts: {
       keepPath: join(dotDir, "state", "keep.json"),
       configPath: join(dotDir, "allbot.json"),
     },
-    notifier: { send: async () => ({ ok: true, detail: "test" }) },
     logger: () => {},
   });
   return { service, dir, f: (p: string) => join(dotDir, p) };

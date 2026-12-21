@@ -19,6 +19,8 @@ import {
   type PushEvent,
   type PushSend,
 } from "./push.ts";
+import { formatProgressText } from "./message-format.ts";
+import type { OutboxEvent } from "../outbox/types.ts";
 import { appendEvent, createApproval, createMilestone, migrate, updateMilestone } from "../ledger/index.ts";
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 
@@ -44,8 +46,9 @@ function eventSource(): { pick: () => PushEvent[]; set: (events: PushEvent[]) =>
   };
 }
 
+/** 通用时序测试用的事件：paused 仍走 sender（审批卡已改走出口，不能再用来测退避）。 */
 function ev(i: number): PushEvent {
-  return { key: `approval:apv_test_${i}`, kind: "approval", text: `要你批一下 ${i}` };
+  return { key: `paused:test_${i}`, kind: "paused", text: `停住了 ${i}` };
 }
 
 /** 2026-12-15：结果正文不再前置 8 位短号；断言旧文案时直接取正文，并确认没有旧前缀。 */
@@ -267,14 +270,15 @@ test("pickPushEvents：自我优化提案卡正文是「想改什么/为什么/�
   }
 });
 
-test("startPushLoop：审批卡的 card 参数原样交给 sender（2026-12-09）", async () => {
+test("startPushLoop：审批卡只进出口提交处，sender 一次都不调（2026-12-09 卡片口径改）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-push-card-"));
   const src = eventSource();
-  const got: Array<{ text: string; card?: unknown }> = [];
-  const sender: PushSend = async (text, card) => {
-    got.push({ text, card });
+  let senderCalls = 0;
+  const sender: PushSend = async () => {
+    senderCalls += 1;
     return { ok: true, detail: "已发" };
   };
+  const submitted: OutboxEvent[] = [];
   const stop = startPushLoop({
     ledgerPath: join(dir, "unused.db"),
     sender,
@@ -283,14 +287,18 @@ test("startPushLoop：审批卡的 card 参数原样交给 sender（2026-12-09�
     tickMs: 10,
     log: () => {},
     pickEvents: src.pick,
+    submitEvent: (event) => submitted.push(event),
   });
   try {
     src.set([
       { key: "approval:apv_c1", kind: "approval", text: "要你批一下", card: { header: { title: { content: "卡" } } } },
     ]);
     await oneTick();
-    assert.equal(got.length, 1);
-    assert.deepEqual(got[0]?.card, { header: { title: { content: "卡" } } }, "card 要透传给 sender");
+    assert.equal(senderCalls, 0, "审批卡不许再直接交给 sender");
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0]?.kind, "approval");
+    assert.equal(submitted[0]?.key, "apv_c1");
+    assert.equal(submitted[0]?.text, "要你批一下");
   } finally {
     teardown(dir, stop);
   }
@@ -582,10 +590,8 @@ test("startPushLoop：启动只登记不发；同一 key 失败后不会每个 t
     calls++;
     return { ok: false, detail: "暂时发不出去" };
   };
-  // 启动 tick(false) 在 startPushLoop 返回前就同步跑完了（announce=false 路径里没有 await），
-  // 所以事件必须在启动前放好：启动后立刻断言 calls===0 是确定的，
-  // 不用 setTimeout(0) 跟 10ms 的轮询抢时间（2026-12-12 实测：0ms 定时器被压到 10ms 之后就会误判）。
-  src.set([ev(1)]);
+  // 启动 tick(false) 在 startPushLoop 返回前就同步跑完，paused 事件会在登记阶段落 seen；
+  // 所以事件要在启动后才放出来，测的才是真正的 announce/重试路径。
   const stop = startPushLoop({
     ledgerPath: join(dir, "unused.db"),
     sender,
@@ -598,7 +604,7 @@ test("startPushLoop：启动只登记不发；同一 key 失败后不会每个 t
   });
   try {
     assert.equal(calls, 0, "启动只登记，不许发送");
-
+    src.set([ev(1)]);
     await oneTick();
     assert.equal(calls, 1, "第一次轮询只发一次");
     assert.equal(lines(seenPath).length, 0, "失败不写 seen");
@@ -736,7 +742,7 @@ test("startPushLoop：达到上限写死信、加入 seen、停止重试，且�
     assert.ok(existsSync(deadPath), "写了死信文件");
     const dead = lines(deadPath);
     assert.equal(dead.length, 1, "只写一条死信");
-    assert.match(dead[0] ?? "", /"key":"approval:apv_test_1"/);
+    assert.match(dead[0] ?? "", /"key":"paused:test_1"/);
     assert.match(dead[0] ?? "", /"attempts":5/);
     assert.equal(lines(seenPath).length, 1, "加入 seen");
     assert.equal(logs.filter((l) => l.includes("放弃推送")).length, 1, "只记一次放弃推送");
@@ -837,7 +843,7 @@ test("startPushLoop：markApprovalSent 登记的审批卡不再重复推", async
     pickEvents: src.pick,
   });
   try {
-    const event = ev(1);
+    const event: PushEvent = { key: "approval:apv_marked", kind: "approval", text: "要你批一下" };
     stop.markApprovalSent(event.key);
     src.set([event]);
     await oneTick();
@@ -1158,6 +1164,8 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
       tickMs: 10,
       log: () => {},
       now: clock.now,
+      // progress 只进出口，不走 fake sender；用注入口断言事件内容。
+      submitEvent: (e) => { sent.push(e.text); },
     });
     try {
       // 启动那一下只登记不发：当前桶的 key 落进 seen
@@ -1525,6 +1533,7 @@ test("startPushLoop：子结果限额不会让余下的永久挨饿（3 条后�
       log: () => {},
       now: clock.now,
       pickOptions: { childResultWhenParentDone: true },
+      submitEvent: (e) => { sent.push(e.text); },
     });
     try {
       await oneTick(); // 启动登记：此时还没有子任务
@@ -1546,21 +1555,13 @@ test("startPushLoop：子结果限额不会让余下的永久挨饿（3 条后�
   }
 });
 
-test("R2-L5 startPushLoop：长子结果 part1 成功、part2 失败一次 → 下一轮只补 part2", async () => {
+test("R2-L5 startPushLoop：长子结果按段进出口（分段不再由 sender 逐条重试）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-push-part-retry-"));
   const t = makeTempDb();
   const clock = fakeClock("2026-12-03T12:00:00.000Z");
-  const sentTexts: string[] = [];
-  let part2Failures = 0;
-  let attempts = 0;
-  const sender: PushSend = async (text) => {
-    sentTexts.push(text);
-    attempts += 1;
-    if (attempts === 2 && part2Failures === 0) {
-      part2Failures += 1;
-      return { ok: false, detail: "模拟第二段失败" };
-    }
-    return { ok: true, detail: "已发" };
+  const submitted: Array<{ text: string; userQuote?: string }> = [];
+  const sender: PushSend = async () => {
+    assert.fail("分段结果只能进出口，不许直发 sender");
   };
   try {
     migrate(t.db);
@@ -1572,27 +1573,25 @@ test("R2-L5 startPushLoop：长子结果 part1 成功、part2 失败一次 → �
       seenPath: join(dir, "state", "push-seen.jsonl"),
       pollSec: 1,
       tickMs: 10,
-      retryDelaysSec: [1],
       log: () => {},
       now: clock.now,
       pickOptions: { childResultWhenParentDone: true },
+      submitEvent: (e) => { submitted.push({ text: e.text, userQuote: e.userQuote }); },
     });
     try {
       await oneTick(); // 启动登记
       const child = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
       appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
       await new Promise((r) => setTimeout(r, 150));
-      const firstRound = [...sentTexts];
-      assert.ok(firstRound.length >= 3, `首轮至少三段都要尝试：${firstRound.length}`);
-      assert.equal(part2Failures, 1);
-      assert.equal(firstRound.some((x) => /（\d+\/\d+ 段）/.test(x)), false, "不再带分段前缀");
-
-      const beforeRetry = sentTexts.length;
+      assert.ok(submitted.length >= 3, `长结果要分多段进出口：${submitted.length}`);
+      assert.equal(submitted.some((x) => /（\d+\/\d+ 段）/.test(x.text)), false, "不再带分段前缀");
+      for (const e of submitted) {
+        assert.match(e.userQuote ?? "", /^关于「/, "每段结果都带子任务自己的原话引用");
+      }
+      const before = submitted.length;
       clock.advance(2_000);
       await new Promise((r) => setTimeout(r, 150));
-      const retry = sentTexts.slice(beforeRetry);
-      assert.equal(retry.length, 1, `下一轮只补失败的那段：${JSON.stringify(retry.map((x) => x.slice(0, 24)))}`);
-      assert.equal(sentTexts.length, firstRound.length + 1, "只有失败的那段重试一次");
+      assert.equal(submitted.length, before, "已提交的分段靠 seen 去重，不重复进出口");
     } finally {
       stop();
     }
@@ -1624,6 +1623,7 @@ test("R2-L5 startPushLoop：长结果全部分段发完后不再占每父名额�
       log: () => {},
       now: clock.now,
       pickOptions: { childResultWhenParentDone: true, childResultMaxPerParent: 1 },
+      submitEvent: (e) => { sentTexts.push(e.text); },
     });
     try {
       await oneTick(); // 启动登记
@@ -1720,7 +1720,7 @@ test("D14 消费者：approvals.orphan_sweep_enabled=true → 产出孤儿卡事
   }
 });
 
-test("D4 上限：孤儿卡扎堆时每轮最多 3 条，溢出张数附在最后一条；orphanMaxPerSweep 可收紧", () => {
+test("D4 上限：孤儿卡扎堆时每轮最多 3 条，溢出交给出口折叠；orphanMaxPerSweep 可收紧", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1730,13 +1730,13 @@ test("D4 上限：孤儿卡扎堆时每轮最多 3 条，溢出张数附在最�
     assert.equal(events.length, 3, "默认上限 3 条");
     const shown = events.map((e) => e.key);
     assert.ok(shown.every((k) => ids.some((id) => k === `orphan:${id}`)), "推的都是真卡");
-    assert.ok((events[2]?.text ?? "").includes("另有 2 张"), `最后一条要带溢出说明：${events[2]?.text}`);
+    assert.ok(events.every((e) => !e.text.includes("另有")), "逐条正文不再自带溢出说明，出口折叠时才写");
     assert.ok(!shown.includes(`orphan:${ids[4]}`) || !shown.includes(`orphan:${ids[3]}`), "至少一张被限额挡住");
-    // 显式收紧到 1：只出 1 条，溢出说明写 4。
+    // 显式收紧到 1：只出 1 条，同样不自己写溢出说明。
     const one = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { orphanSweepEnabled: true, orphanMaxPerSweep: 1 })
       .filter((e) => e.kind === "orphan_approval");
     assert.equal(one.length, 1);
-    assert.ok((one[0]?.text ?? "").includes("另有 4 张"), `收紧时溢出说明也要对：${one[0]?.text}`);
+    assert.ok(!(one[0]?.text ?? "").includes("另有"));
   } finally {
     t.cleanup();
   }
@@ -2510,6 +2510,125 @@ test("pickPushEvents：非 proactive 任务说「不推送」仍照常推（不�
     appendEvent(t.db, { task_id: done, type: "worker_conclusion", payload: { text: "好的，以后这类不推送。" } });
     const out = pickPushEvents(t.path, FIXED_NOW);
     assert.ok(out.find((e) => e.key === `result:${done}`), `用户任务的结果该照常推：${JSON.stringify(out.map((e) => e.key))}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 工单 03：主 agent 代言（progress/result 只进出口、原话对号、失败人话） ──
+
+test("工单03：progress 只进出口不直发 sender，文案复用 message-format 唯一拼装处", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-outbox-progress-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const submitted: OutboxEvent[] = [];
+  let senderCalls = 0;
+  const sender: PushSend = async () => {
+    senderCalls += 1;
+    return { ok: true, detail: "已发" };
+  };
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "整理季度报表", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+      submitEvent: (e) => { submitted.push(e); },
+    });
+    try {
+      await oneTick(); // 启动只登记
+      clock.advance(TEN_MIN);
+      await oneTick();
+      assert.equal(senderCalls, 0, "进度不许直发 sender");
+      assert.equal(submitted.length, 1);
+      assert.equal(submitted[0]?.kind, "progress");
+      assert.equal(submitted[0]?.taskId, id);
+      const expected = formatProgressText({
+        intent: "整理季度报表",
+        steps: [],
+        milestones: [],
+        spent: 0,
+        minutes: 16,
+      });
+      assert.equal(submitted[0]?.text, expected, "文本逐字等于 message-format 的输出，push 不再自己拼");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("工单03：result 进出口带 userQuote，两个任务各带各的用户原话", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-outbox-result-"));
+  const t = makeTempDb();
+  const clock = fakeClock("2026-12-03T12:00:00.000Z");
+  const submitted: OutboxEvent[] = [];
+  const sender: PushSend = async () => {
+    assert.fail("result 不许直发 sender");
+  };
+  try {
+    migrate(t.db);
+    const stop = startPushLoop({
+      ledgerPath: t.path,
+      sender,
+      seenPath: join(dir, "state", "push-seen.jsonl"),
+      pollSec: 1,
+      tickMs: 10,
+      log: () => {},
+      now: clock.now,
+      submitEvent: (e) => { submitted.push(e); },
+    });
+    try {
+      await oneTick(); // 启动登记；任务在其后才出现，避免被登记吞掉
+      const first = createTask(t.db, { intent: "把上周的报销单整理成表格", state: "done" });
+      setTimestamps(t.db, first, isoAgo(600_000), isoAgo(300_000));
+      appendEvent(t.db, { task_id: first, type: "worker_conclusion", payload: { text: "第一份结果" } });
+      const second = createTask(t.db, { intent: "给客户回一封确认邮件", state: "done" });
+      setTimestamps(t.db, second, isoAgo(600_000), isoAgo(300_000));
+      appendEvent(t.db, { task_id: second, type: "worker_conclusion", payload: { text: "第二份结果" } });
+      await oneTick();
+      assert.equal(submitted.length, 2);
+      for (const e of submitted) {
+        assert.equal(e.kind, "result");
+        assert.match(e.userQuote ?? "", /^关于「.{1,30}」：$/, "出口收到的引用以用户原话开头");
+      }
+      assert.equal(new Set(submitted.map((e) => e.userQuote)).size, 2, "并发两条结果各带各的引用");
+    } finally {
+      stop();
+    }
+  } finally {
+    t.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("工单03：失败任务进出口一条人话兜底，不带错误 JSON / task_id / 工作区路径", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, {
+      intent: "备份项目资料",
+      state: "failed",
+      state_reason: '{"error":{"code":500,"message":"boom"}} 在 C:/Users/1/Documents/研究/dot 下 task_backup_123 失败',
+    });
+    setTimestamps(t.db, id, isoAgo(600_000), isoAgo(300_000));
+    const events = pickPushEvents(t.path, FIXED_NOW).filter((e) => e.kind === "result" && e.taskId === id);
+    assert.equal(events.length, 1, "失败必出一条结果");
+    const ev = events[0]!;
+    assert.match(ev.userQuote ?? "", /^关于「备份项目资料」：$/);
+    assert.match(ev.text, /没做成|没办成|失败/, "是人话兜底，不是空消息");
+    assert.equal(ev.text.includes(id), false, "不出现 task_id");
+    assert.equal(/"error"\s*:/.test(ev.text), false, "不出现原始错误 JSON");
+    assert.equal(/[A-Za-z]:[\\/]/.test(ev.text), false, "不出现工作区路径");
+    assert.equal(ev.text.includes("没有步骤"), false, "不把内部判定词原样给用户");
   } finally {
     t.cleanup();
   }

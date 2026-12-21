@@ -43,6 +43,8 @@ import {
   registerBridgeRoutes,
   type BridgeRouteDeps,
 } from "./index.ts";
+import { BRIDGE_V2_BASE, BRIDGE_V2_ENDPOINTS } from "./routes.ts";
+import { configureOutboxHost, disposeOutboxHost } from "./outbox-host.ts";
 
 const TOKEN = "route-test-token-0123456789";
 
@@ -225,7 +227,7 @@ test("桥 token：没给 401；deps 里 token 为 null 时 503；非本路由 40
     const ok = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/status`, {});
     assert.equal(ok.status, 200);
 
-    const elsewhere = await call(h, "GET", "/dot/bridge/v2/status", undefined);
+    const elsewhere = await call(h, "GET", "/dot/bridge/other/status", undefined);
     assert.equal(elsewhere.status, 404);
   } finally {
     await h.cleanup();
@@ -411,11 +413,189 @@ test("registerBridgeRoutes：前缀挂载、auth=gateway、handler 是函数", (
   };
   const db = { fake: true } as unknown as LedgerDb;
   registerBridgeRoutes(api as never, { db, token: TOKEN });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.path, "/dot/bridge/v1");
-  assert.equal(calls[0]?.match, "prefix");
-  assert.equal(calls[0]?.auth, "gateway");
-  assert.equal(typeof calls[0]?.handler, "function");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.path, BRIDGE_ROUTE_BASE);
+  assert.equal(calls[1]?.path, BRIDGE_V2_BASE);
+  for (const registered of calls) {
+    assert.equal(registered.match, "prefix");
+    assert.equal(registered.auth, "gateway");
+    assert.equal(typeof registered.handler, "function");
+  }
+  assert.equal(calls[0]?.handler, calls[1]?.handler, "v1/v2 共用同一 handler 与鉴权层");
+});
+
+test("v2 端点表：完整清单只定义在 BRIDGE_V2_ENDPOINTS", () => {
+  const expected: Record<string, string> = {
+    health: "/dot/bridge/v2/health",
+    status: "/dot/bridge/v2/status",
+    tasks: "/dot/bridge/v2/tasks",
+    task: "/dot/bridge/v2/tasks/:id",
+    taskCancel: "/dot/bridge/v2/tasks/:id/cancel",
+    taskResume: "/dot/bridge/v2/tasks/:id/resume",
+    taskReplan: "/dot/bridge/v2/tasks/:id/replan",
+    approvalDecide: "/dot/bridge/v2/approvals/:id/decide",
+    reply: "/dot/bridge/v2/reply",
+    messages: "/dot/bridge/v2/messages",
+    notify: "/dot/bridge/v2/notify",
+    outboxEvents: "/dot/bridge/v2/outbox/events",
+    settings: "/dot/bridge/v2/settings",
+    profile: "/dot/bridge/v2/profile",
+    dataClasses: "/dot/bridge/v2/data-classes",
+    permissions: "/dot/bridge/v2/permissions",
+    permissionsSentinel: "/dot/bridge/v2/permissions/sentinel",
+    triggers: "/dot/bridge/v2/triggers",
+    triggerState: "/dot/bridge/v2/triggers/:id/state",
+    triggerItem: "/dot/bridge/v2/triggers/:id",
+    models: "/dot/bridge/v2/models",
+    modelsRollback: "/dot/bridge/v2/models/rollback",
+    memory: "/dot/bridge/v2/memory",
+    memoryItem: "/dot/bridge/v2/memory/:id",
+    costSummary: "/dot/bridge/v2/cost/summary",
+    selfImprove: "/dot/bridge/v2/self-improve",
+    patches: "/dot/bridge/v2/patches",
+    deploy: "/dot/bridge/v2/deploy",
+    feedback: "/dot/bridge/v2/feedback",
+  };
+  assert.deepEqual({ ...BRIDGE_V2_ENDPOINTS }, expected);
+  assert.equal(Object.values(BRIDGE_V2_ENDPOINTS).length, new Set(Object.values(BRIDGE_V2_ENDPOINTS)).size);
+  for (const value of Object.values(BRIDGE_V2_ENDPOINTS)) {
+    assert.ok(value.startsWith(`${BRIDGE_V2_BASE}/`));
+  }
+});
+
+test("v2 薄映射：status/tasks/tasks/:id/decide/reply 与 v1 语义一致，鉴权同一层", async () => {
+  const fakeReply: ReplyFn = async (input) => ({
+    ok: true,
+    reply: `回：${input.intent}`,
+    model: "fake-v2",
+    usage: { input_tokens: 1, output_tokens: 1 },
+    spend_id: "spend_v2",
+    event_seq: 1,
+    elapsed_ms: 1,
+    truncated: false,
+  });
+  const h = await startHarness({ reply: fakeReply });
+  try {
+    const noToken = await call(h, "GET", BRIDGE_V2_ENDPOINTS.status, undefined, null);
+    assert.equal(noToken.status, 401);
+    const wrong = await call(h, "GET", BRIDGE_V2_ENDPOINTS.status, undefined, "wrong");
+    assert.equal(wrong.status, 401);
+    const xHeader = await fetch(`${h.url}${BRIDGE_V2_ENDPOINTS.status}`, {
+      headers: { "x-dot-bridge-token": TOKEN },
+    });
+    assert.equal(xHeader.status, 200);
+
+    const status = await call(h, "GET", BRIDGE_V2_ENDPOINTS.status);
+    assert.equal(status.status, 200);
+    assert.ok(Array.isArray(status.json.tasks));
+
+    const created = await call(h, "POST", BRIDGE_V2_ENDPOINTS.tasks, { intent: "v2 建任务" });
+    assert.equal(created.status, 201);
+    const taskId = String(created.json.task_id);
+    const one = await call(h, "GET", `${BRIDGE_V2_BASE}/tasks/${encodeURIComponent(taskId)}`);
+    assert.equal(one.status, 200);
+    assert.equal(one.json.task.id, taskId);
+
+    const decided = await call(h, "POST", `${BRIDGE_V2_BASE}/approvals/${encodeURIComponent(h.approvalId)}/decide`, {
+      decision: "approved",
+    });
+    assert.equal(decided.status, 200);
+    assert.equal(getApproval(h.db, h.approvalId)?.status, "approved");
+
+    const replied = await call(h, "POST", BRIDGE_V2_ENDPOINTS.reply, { intent: "你好" });
+    assert.equal(replied.status, 200);
+    assert.equal(replied.json.reply, "回：你好");
+
+    const cancel = await call(h, "POST", `${BRIDGE_V2_BASE}/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      reason: "v2 取消",
+    });
+    assert.equal(cancel.status, 200);
+    assert.equal(getTask(h.db, taskId)?.state, "cancelled");
+
+    const unknown = await call(h, "GET", `${BRIDGE_V2_BASE}/nope`);
+    assert.equal(unknown.status, 404);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("POST v2 /outbox/events：202 提交事件；400 点名字段；鉴权沿用", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const outboxKey = Symbol.for("dot-core.outbox");
+  const globals = globalThis as unknown as Record<symbol, unknown>;
+  const previous = globals[outboxKey];
+  globals[outboxKey] = {
+    instance: {
+      submit: (event: unknown) => {
+        seen.push(event as Record<string, unknown>);
+      },
+      flush: () => {},
+      dispose: () => {},
+    },
+  };
+  configureOutboxHost({ seenPath: join(tmpdir(), `dot-v2-outbox-${Date.now()}.json`) });
+  const h = await startHarness();
+  try {
+    const noToken = await call(
+      h,
+      "POST",
+      BRIDGE_V2_ENDPOINTS.outboxEvents,
+      { kind: "notice", chatId: "c1", text: "hi" },
+      null,
+    );
+    assert.equal(noToken.status, 401);
+    assert.equal(seen.length, 0, "没鉴权不能提交事件");
+
+    const ok = await call(h, "POST", BRIDGE_V2_ENDPOINTS.outboxEvents, {
+      kind: "progress", chatId: "c1", text: "开始", taskId: "task_v2",
+    });
+    assert.equal(ok.status, 202);
+    assert.deepEqual(ok.json, { accepted: true });
+    assert.deepEqual(seen, [{ kind: "progress", chatId: "c1", text: "开始", taskId: "task_v2" }]);
+
+    const bad = await call(h, "POST", BRIDGE_V2_ENDPOINTS.outboxEvents, {
+      kind: "progress", chatId: "", text: "  ",
+    });
+    assert.equal(bad.status, 400);
+    assert.deepEqual(bad.json.fields, ["chatId", "text"]);
+    assert.equal(seen.length, 1, "校验失败不能提交");
+
+    const badKind = await call(h, "POST", BRIDGE_V2_ENDPOINTS.outboxEvents, {
+      kind: "bogus", chatId: "c1", text: "x",
+    });
+    assert.equal(badKind.status, 400);
+    assert.deepEqual(badKind.json.fields, ["kind"]);
+
+    const get = await call(h, "GET", BRIDGE_V2_ENDPOINTS.outboxEvents);
+    assert.equal(get.status, 405);
+  } finally {
+    await h.cleanup();
+    disposeOutboxHost();
+    globals[outboxKey] = previous;
+  }
+});
+
+test("v1 冻结：被动查询与建任务行为不变", async () => {
+  const h = await startHarness();
+  try {
+    const health = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.json.name, "dot-core-bridge-routes");
+
+    const status = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/status`, { task_id: h.taskId });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.task.id, h.taskId);
+
+    const created = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks`, { intent: "v1 仍可建任务" });
+    assert.equal(created.status, 201);
+    assert.equal(getTask(h.db, created.json.task_id)?.source, "dsbot");
+
+    const bad = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/tasks`, {});
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error, "bad_intent");
+  } finally {
+    await h.cleanup();
+  }
 });
 
 test("建任务走的是账本公开函数：事件链、状态读模型都能对上", async () => {
@@ -474,7 +654,7 @@ test("restated 原样落库（B.8 tasks.restated）", async () => {
   }
 });
 
-test("通知入口：POST /dot/bridge/v1/notify 交给桥转发，并回桥的结果", async () => {
+test("通知入口：v1 主动推送 410 不再发，v2 仍交给桥转发且只发一次", async () => {
   const seen: string[] = [];
   const h = await startHarness({
     notify: async (payload) => {
@@ -483,16 +663,25 @@ test("通知入口：POST /dot/bridge/v1/notify 交给桥转发，并回桥的�
     },
   });
   try {
-    const res = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/notify`, { approval_id: h.approvalId });
+    const retired = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/notify`, { approval_id: h.approvalId });
+    assert.equal(retired.status, 410);
+    assert.equal(retired.json.error, "v1_push_retired");
+    assert.deepEqual(seen, [], "v1 一次都不能触发发送");
+
+    const retiredGet = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/notify`);
+    assert.equal(retiredGet.status, 410);
+
+    const res = await call(h, "POST", BRIDGE_V2_ENDPOINTS.notify, { approval_id: h.approvalId });
     assert.equal(res.status, 200);
     assert.equal(res.json.sent, true);
-    assert.deepEqual(seen, [h.approvalId]);
+    assert.deepEqual(seen, [h.approvalId], "只有 v2 发了一次");
 
-    const missing = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/notify`, { approval_id: "apv_nope" });
+    const missing = await call(h, "POST", BRIDGE_V2_ENDPOINTS.notify, { approval_id: "apv_nope" });
     assert.equal(missing.status, 404);
 
-    const bad = await call(h, "POST", `${BRIDGE_ROUTE_BASE}/notify`, {});
+    const bad = await call(h, "POST", BRIDGE_V2_ENDPOINTS.notify, {});
     assert.equal(bad.status, 400);
+    assert.deepEqual(seen, [h.approvalId], "坏请求不能多发");
   } finally {
     await h.cleanup();
   }

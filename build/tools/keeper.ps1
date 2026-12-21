@@ -568,21 +568,9 @@ function Get-RealPlan {
     $wx = @{ ok = (Test-TcpPort -Port 8933); detail = '' }
     if ($wx.ok) { $wx.detail = 'TCP 8933 通' } else { $wx.detail = 'TCP 8933 连不上' }
 
-    # ds-bot：只看进程/端口，不主动拉（脸由人自己开）
+    # ds-bot（脸）：已下线，不再探活、不主动拉。
     $dsbotRunning = $false
-    $dsbotDetail = '8797 不通、进程也没找到'
-    if (Test-TcpPort -Port 8797) {
-        $dsbotRunning = $true
-        $dsbotDetail = '8797 在听（对外接口在）'
-    } else {
-        $names = @('ds-bot', 'dsbot', 'DS Bot', 'dsh', 'DeepSeek Harness')
-        $hit = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
-        if (@($hit).Count -gt 0) {
-            $dsbotRunning = $true
-            $procNames = @($hit | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
-            $dsbotDetail = '进程在：' + ($procNames -join ',')
-        }
-    }
+    $dsbotDetail = '已下线（不再探活）'
 
     # 口闸 verify：每小时最多一次（B.7）。dry-run 不跑（会起子进程），只报「到点没跑」。
     $gate = @{ ok = $false; ran = $false; detail = '' }

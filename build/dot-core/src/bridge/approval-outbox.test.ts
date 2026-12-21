@@ -1,0 +1,199 @@
+/**
+ * 审批只留一条通知路：桥轮询 → 出口 → 发送；老的通知转发通道不再发送。
+ * 覆盖同 id 去重、失效卡折叠、pending 不折叠、折叠开关互斥、低危不出卡。
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { startPushLoop, type PushEvent, type PushSend } from "./push.ts";
+import { createOutbox } from "../outbox/outbox.ts";
+import type { OutboxConfig, OutboxEvent, OutboxStore } from "../outbox/types.ts";
+import { judgeTier } from "../gate/judge.ts";
+
+const oneTick = () => new Promise((r) => setTimeout(r, 30));
+
+function memStore(): OutboxStore {
+  const seen = new Set<string>();
+  return { has: (k) => seen.has(k), add: (k) => { seen.add(k); }, keys: () => [...seen] };
+}
+
+/** 起一轮推送循环；事件固定，走注入的 submitEvent 捕获出口提交。 */
+function loopWith(opts: {
+  dir: string;
+  events: PushEvent[];
+  seenPath: string;
+  submit: (event: OutboxEvent) => void;
+  sender?: PushSend;
+}) {
+  const sender = opts.sender ?? (async () => ({ ok: true, detail: "已发" }));
+  return startPushLoop({
+    ledgerPath: join(opts.dir, "unused.db"),
+    sender,
+    seenPath: opts.seenPath,
+    pollSec: 1,
+    tickMs: 10,
+    log: () => {},
+    pickEvents: () => opts.events,
+    submitEvent: opts.submit,
+  });
+}
+
+test("审批卡同 id 只发一次：两个 seen 实例跨重启也不重发，sender 不调", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-once-"));
+  const seenPath = join(dir, "state", "push-seen.jsonl");
+  const submitted: OutboxEvent[] = [];
+  let senderCalls = 0;
+  const event: PushEvent = { key: "approval:apv_same", kind: "approval", text: "要你批一下" };
+  const first = loopWith({
+    dir, seenPath, events: [event], submit: (e) => submitted.push(e),
+    sender: async () => { senderCalls += 1; return { ok: true, detail: "已发" }; },
+  });
+  try {
+    await oneTick();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0]?.kind, "approval");
+    assert.equal(submitted[0]?.key, "apv_same");
+    const second = loopWith({ dir, seenPath, events: [event], submit: (e) => submitted.push(e) });
+    try {
+      await oneTick();
+      assert.equal(submitted.length, 1, "第二个 seen 实例从磁盘读到已发标记，不再提交");
+      assert.equal(senderCalls, 0, "审批卡不许走 sender");
+    } finally {
+      second();
+    }
+  } finally {
+    first();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("审批卡只从出口提交：不出现 sender 调用，也不带卡片发送", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-path-"));
+  const submitted: OutboxEvent[] = [];
+  let senderCalls = 0;
+  const stop = loopWith({
+    dir,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    events: [{ key: "approval:apv_path", kind: "approval", text: "批一下", card: { header: { title: { content: "卡" } } } }],
+    submit: (e) => submitted.push(e),
+    sender: async () => { senderCalls += 1; return { ok: true, detail: "已发" }; },
+  });
+  try {
+    await oneTick();
+    assert.equal(submitted.length, 1);
+    assert.equal(senderCalls, 0);
+    assert.deepEqual(Object.keys(submitted[0] ?? {}).sort(), ["chatId", "key", "kind", "text"]);
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("三张失效卡折叠成一条：1 条含「另有 2 张」", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-fold-"));
+  const got: string[] = [];
+  const box = createOutbox({
+    sender: { sendText: async (_chatId, text) => { got.push(text); } },
+    config: { merge: true, dedupe: true, approvalFold: true },
+    store: memStore(),
+    clock: () => 0,
+  });
+  const events: PushEvent[] = [1, 2, 3].map((i) => ({ key: `orphan:apv_${i}`, kind: "orphan_approval", text: `失效卡 ${i}` }));
+  const stop = loopWith({ dir, seenPath: join(dir, "state", "push-seen.jsonl"), events, submit: (e) => box.submit(e) });
+  try {
+    await oneTick();
+    box.flush(0);
+    assert.equal(got.length, 1, `三张只发一条：${JSON.stringify(got)}`);
+    assert.match(got[0] ?? "", /另有 2 张/);
+    assert.match(got[0] ?? "", /失效卡 1/);
+  } finally {
+    stop();
+    box.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("待决策卡带 pending:true 永不折叠", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-pending-"));
+  const submitted: OutboxEvent[] = [];
+  const stop = loopWith({
+    dir,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    events: [{ key: "orphan:apv_pending", kind: "orphan_approval", text: "还在等决策", pending: true }],
+    submit: (e) => submitted.push(e),
+  });
+  try {
+    await oneTick();
+    assert.equal(submitted[0]?.kind, "approval_cleanup");
+    assert.equal(submitted[0]?.pending, true);
+
+    const got: string[] = [];
+    const box = createOutbox({
+      sender: { sendText: async (_chatId, text) => { got.push(text); } },
+      config: { merge: true, dedupe: true, approvalFold: true },
+      store: memStore(),
+      clock: () => 0,
+    });
+    try {
+      box.submit({ kind: "approval_cleanup", key: "apv_pending", chatId: "c", text: "还在等决策", pending: true });
+      box.flush(0);
+      assert.equal(got.length, 1);
+      assert.equal(got[0], "还在等决策");
+      assert.equal(got[0]?.includes("另有"), false);
+    } finally {
+      box.dispose();
+    }
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("折叠开/关互斥：开时只走摘要，关时只走逐张", async () => {
+  const config: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
+  const events: OutboxEvent[] = [1, 2, 3].map((i) => ({
+    kind: "approval_cleanup", key: "approval_cleanup_batch", chatId: "c", text: `失效卡 ${i}`,
+  }));
+  const on: string[] = [];
+  const boxOn = createOutbox({
+    sender: { sendText: async (_c, text) => { on.push(text); } },
+    config, store: memStore(), clock: () => 0,
+  });
+  events.forEach((e) => boxOn.submit(e));
+  boxOn.flush(0);
+  boxOn.dispose();
+
+  const off: string[] = [];
+  const boxOff = createOutbox({
+    sender: { sendText: async (_c, text) => { off.push(text); } },
+    config: { ...config, approvalFold: false }, store: memStore(), clock: () => 0,
+  });
+  events.forEach((e) => boxOff.submit(e));
+  boxOff.flush(0);
+  boxOff.dispose();
+
+  assert.equal(on.length, 1, "折叠开：只有一条摘要");
+  assert.match(on[0] ?? "", /另有 2 张/);
+  assert.equal(off.length, 3, "折叠关：三条逐张发");
+  assert.ok(off.every((t) => !t.includes("另有")), "折叠关：不写摘要");
+});
+
+test("低危只读在档位处放行：不建卡，理由可列一行「已自动放行」", () => {
+  for (const cmd of [
+    'python -c "import datetime; print(datetime.datetime.now())"',
+    "date",
+    "ls -la",
+  ]) {
+    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command: cmd } });
+    assert.equal(verdict.tier, 1, cmd);
+    assert.equal(verdict.handling, "allow", cmd);
+    assert.notEqual(verdict.handling, "ask", cmd);
+    if (cmd.startsWith("ls")) assert.equal(verdict.rule, "exec_readonly", "ls 走闸门只读白名单");
+    else assert.equal(verdict.rule, "low_risk_readonly", cmd);
+  }
+  const python = judgeTier({ tool: "exec", action: "exec", args: { command: "date" } });
+  assert.match(python.reason, /^已自动放行：/);
+});

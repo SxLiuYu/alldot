@@ -6,7 +6,7 @@
  *   GET  /                   只读状态页（恢复报告在最上面、任务、待批、组件红绿）
  *   GET  /artifact/<hash>    账本 artifacts 的明细全文（找不到回「已回收·原因」）
  *   POST /mcp                MCP streamable-http：brain_task/status/answer/cancel
- *   POST /notify             把请示卡转给 ds-bot 8797（A.6 的「通知转发」）
+ *   POST /notify             老通道已下线的退役提示（正文仍渲染，不发送）
  *
  * 这一层**从不写账本**：账本只用 openLedger(readOnly) 打开（view.ts）。
  * 大脑掉线时状态页照常出：连不上标「大脑掉线（X 时起）」，
@@ -69,7 +69,7 @@ import {
   LATEST_PROTOCOL_VERSION,
   type McpContext,
 } from "./mcp.ts";
-import { buildApprovalNotice, DEFAULT_DSBOT_BOT, DEFAULT_NOTIFY_ERROR_PATH, DEFAULT_NOTIFY_OUTBOX_PATH, DsBotNotifier, joinApprovalText, splitApprovalText, type ApprovalNotice, type Notifier } from "./notify.ts";
+import { buildApprovalNotice, joinApprovalText, splitApprovalText, type ApprovalNotice } from "./approval-notice.ts";
 import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, shortTaskId, startPushLoop, type PushSend } from "./push.ts";
 import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
 import {
@@ -110,6 +110,9 @@ export const BRIDGE_NAME = "dot-bridge";
 export const BRIDGE_VERSION = "0.1.0";
 export const DEFAULT_PORT = 8799;
 export const DEFAULT_MIN_FREE_MB = 800;
+/** 老通道退役后 /notify 的统一回话；审批卡只从桥 v2 出口发。 */
+export const NOTIFY_RETIRED_DETAIL = "通知转发已停用：审批卡统一从出口发送，本条未产生任何发送";
+const DEFAULT_NOTIFY_ERROR_PATH = join("state", "notify-errors.jsonl");
 /**
  * /bridge/* 转发给网关的超时：网关不回包时不能让手机一直挂着。
  * 300s 而不是 60s：长模型推理和长工具调用（跑脚本、抓网页、多轮 agent）
@@ -117,6 +120,18 @@ export const DEFAULT_MIN_FREE_MB = 800;
  * 手机侧还要继续等，所以兜底放宽到 5 分钟；注入项 forwardTimeoutMs 仍可调。
  */
 export const DEFAULT_FORWARD_TIMEOUT_MS = 300_000;
+
+/**
+ * `/bridge/*` 进来的路径 → 网关上游路径。
+ * v1 客户端打 `/bridge/tasks`（不带版本号，保持原行为）；
+ * v2 客户端打 `/bridge/v2/tasks` → `/dot/bridge/v2/tasks`。
+ */
+export function bridgeUpstreamPath(targetPath: string): string {
+  const isV2 = targetPath === "/v2" || targetPath.startsWith("/v2/") || targetPath.startsWith("/v2?");
+  if (!isV2) return `/dot/bridge/v1${targetPath}`;
+  const rest = targetPath.slice("/v2".length);
+  return `/dot/bridge/v2${rest === "" ? "/" : rest}`;
+}
 
 export type BrainMode = "online" | "offline" | "route_missing" | "token_rejected" | "unknown";
 
@@ -153,18 +168,8 @@ export interface BridgeServiceOptions {
   now?: () => Date;
   fetchImpl?: typeof fetch;
   logger?: (line: string) => void;
-  /** ds-bot 对外接口（A.6:8797）。 */
-  dsBotBaseUrl?: string;
-  dsBotToken?: string | null;
-  /** send_to_bot 的目标 bot（id 或名字）；默认总管 Chief 的 id。 */
-  dsBotBot?: string | null;
-  dsBotTimeoutMs?: number;
   /** 通知失败记录路径；默认 <dotDir>/state/notify-errors.jsonl，null 关掉。 */
   notifyErrorLogPath?: string | null;
-  /** 发件箱路径；默认 <dotDir>/state/notify-outbox.jsonl，null 关掉。 */
-  notifyOutboxPath?: string | null;
-  /** 测试可注入假通知器。 */
-  notifier?: Notifier;
   /**
    * 说人话改写（第 3 步 C）。**不传 = 请示卡逐字不动**；只有 config.say.enabled=true 时
    * dot-bridge 入口才注入。注入后只改「给人看的部分」，给总管的指令原样保留。
@@ -292,51 +297,6 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   const gatewayCache =
     opts.gatewayToken === undefined ? new GatewayTokenCache(paths.configPath) : null;
   const fixedGatewayToken: string | null | undefined = opts.gatewayToken;
-  const notifier: Notifier =
-    opts.notifier ??
-    new DsBotNotifier({
-      baseUrl: opts.dsBotBaseUrl,
-      token: opts.dsBotToken ?? null,
-      bot: opts.dsBotBot === undefined ? DEFAULT_DSBOT_BOT : opts.dsBotBot,
-      timeoutMs: opts.dsBotTimeoutMs,
-      fetchImpl: opts.fetchImpl,
-      errorLogPath:
-        opts.notifyErrorLogPath === undefined
-          ? join(paths.dotDir, DEFAULT_NOTIFY_ERROR_PATH)
-          : opts.notifyErrorLogPath,
-    });
-
-  /**
-   * 发件箱：每张请示卡在 send 之后都落一行，`delivered` 说清送到了哪。
-   * 放在桥这一层而不是通知器里，是因为通知器可以被测试或别的实现替换；
-   * 而「这张卡到底有没有留下底账」必须对任何实现都成立（审计 G5：11 条全失败、0 成功、没人知道）。
-   */
-  const notifyOutboxPath: string | null =
-    opts.notifyOutboxPath === undefined ? join(paths.dotDir, DEFAULT_NOTIFY_OUTBOX_PATH) : opts.notifyOutboxPath;
-
-  function recordOutbox(notice: ApprovalNotice, ok: boolean, detail: string): void {
-    if (notifyOutboxPath === null) return;
-    try {
-      mkdirSync(dirname(notifyOutboxPath), { recursive: true });
-      appendFileSync(
-        notifyOutboxPath,
-        `${JSON.stringify({
-          time: now().toISOString(),
-          approval_id: notice.approvalId,
-          task_id: notice.taskId,
-          title: notice.title,
-          question: notice.question,
-          options: notice.options,
-          delivered: ok ? "dsbot" : "local",
-          detail,
-        })}\n`,
-        "utf8",
-      );
-    } catch {
-      // 落盘失败不该改结论（和错误日志同一原则）。
-    }
-  }
-
   const state: BridgeRuntimeState = {
     startedAt: now(),
     brainOnline: null,
@@ -392,6 +352,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
   }
 
   /** 把 /bridge/* 原样转给网关的 dot-core 路由（本机 127.0.0.1:18789）。 */
+  /**
+   * 8799 转发到网关时补的路径前缀。
+   * v1 客户端打 `/bridge/tasks`（不带版本号）；v2 客户端打 `/bridge/v2/tasks`。
+   * 这里必须跟着版本走，否则手机/LAN 经 8799 访问 v2 会 404（v2 是主动消息的唯一来源）。
+   */
   async function forwardToGateway(req: IncomingMessage, res: ServerResponse, targetPath: string): Promise<void> {
     const gateway = (process.env.DOT_GATEWAY_URL ?? "http://127.0.0.1:18789").replace(/\/$/, "");
     const gatewayToken = currentGatewayToken();
@@ -420,7 +385,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     }
     try {
       const fetchImpl = opts.fetchImpl ?? fetch;
-      const upstream = await fetchImpl(`${gateway}/dot/bridge/v1${targetPath}`, {
+      const upstream = await fetchImpl(`${gateway}${bridgeUpstreamPath(targetPath)}`, {
         method: req.method ?? "GET",
         signal: AbortSignal.timeout(opts.forwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS),
         headers: {
@@ -938,27 +903,14 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
-    const result = await notifier.send(notice);
-    recordOutbox(notice, result.ok, result.detail);
-    if (!result.ok) {
-      // 2026-11-26 改：8797 不通不再等于「这张卡丢了」。DsBotNotifier 已把它写进
-      // state/notify-outbox.jsonl（delivered=local），用户的 exe 审批页照样看得到这条待批。
-      // 仍回 502，但把「本机留底了」说清楚，调用方不会误以为要重发。
-      sendJson(res, 502, {
-        ok: false,
-        error: "dsbot_notify_failed",
-        message: `${result.detail}（这张卡已写进本机发件箱，exe 的审批页能看到）`,
-        delivered: "outbox",
-        approval_id: approvalId ?? null,
-      });
-      return;
-    }
+    // 老的通知转发通道已下线：只把正文渲染出来给老调用方核对，不产生任何发送。
     sendJson(res, 200, {
       ok: true,
-      sent: true,
+      sent: false,
+      retired: true,
       approval_id: approvalId ?? null,
       mode: approvalId === undefined ? "text" : "approval",
-      detail: result.detail,
+      detail: NOTIFY_RETIRED_DETAIL,
       text: notice.text,
     });
   }

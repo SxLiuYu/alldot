@@ -14,9 +14,7 @@
 //   --keep <path>         默认 <data-dir>/state/keep.json
 //   --config <path>       默认 ~/.allbot/allbot.json（只读它拿网关 token，A.3 第一层）
 //   --upstream <url>      默认 http://127.0.0.1:18789
-//   --dsbot <url>         默认 http://127.0.0.1:8797（通知转发的下一跳）
-//   --dsbot-bot <id|name> 默认总管 Chief 的 id（send_to_bot 必填的 bot，见 mcp-server.js:44-51）
-//   --notify-error-log <path>  默认 <data-dir>/state/notify-errors.jsonl（通知失败记录）
+//   --notify-error-log <path>  默认 <data-dir>/state/notify-errors.jsonl（老通道退役前的历史记录）
 //   --min-free-mb <n>     默认 800（低于它拒新任务，B.7）
 //   --version <s>         状态页/initialize 里报的版本
 //
@@ -129,8 +127,6 @@ const service = createBridgeService({
     configPath: dotPaths.configPath,
   },
   upstreamBaseUrl: args.upstream,
-  dsBotBaseUrl: args.dsbot,
-  dsBotBot: args["dsbot-bot"],
   notifyErrorLogPath: args["notify-error-log"],
   minFreeMb,
   version: args.version,

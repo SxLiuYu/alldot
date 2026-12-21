@@ -2,13 +2,18 @@
 // 数据源：新浪 hq.sinajs.cn（要带 Referer）。纯抓数，不花模型 token。
 // 指数：上证 sh000001 / 深成 sz399001 / 创业板 sz399006 / 科创50 sh000688 / 沪深300 sh000300
 //       国证算力 sz399363 / CSSW电子 sz399811
-// 发送：走 charlie（应用机器人），凭据读 ~/.allbot/allbot.json，会话读 ~/.allbot/dot/config.json
-// 的 notify.feishu_app_chat_id。失败写 stderr、退出码 1，交给计划任务记录。
+// 发送：走桥 v2 的事件提交端点（POST /dot/bridge/v2/outbox/events，notice 事件）。
+// 凭据读 ~/.allbot/allbot.json 的 gateway.auth.token + ~/.allbot/dot/bridge-token；
+// 会话读 ~/.allbot/dot/config.json 的 notify.feishu_app_chat_id（读不到报清晰错误，不硬编码）。
+// 发送失败抛错、退出码 1，交给计划任务记录。
 // 用法：node build/tools/market-digest.mjs [--push]
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { submitOutboxEvent } from "./feishu-message-pipeline.mjs";
 
 const INDICES = [
   { code: "sh000001", name: "上证" },
@@ -24,9 +29,9 @@ function fmt(n) {
   return Number(n).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
 }
 
-async function fetchQuotes() {
+async function fetchQuotes(fetchImpl = fetch) {
   const list = INDICES.map((i) => i.code).join(",");
-  const res = await fetch(`https://hq.sinajs.cn/list=${list}`, {
+  const res = await fetchImpl(`https://hq.sinajs.cn/list=${list}`, {
     headers: { Referer: "https://finance.sina.com.cn" },
     signal: AbortSignal.timeout(15_000),
   });
@@ -68,34 +73,47 @@ function compose(rows) {
   return `【alldot 行情】A股快照 ${hh}:${mm}\n${lines.join("\n")}\n口径：${mood}（科技两指数 vs 上证/创业板）。数据：新浪实时。`;
 }
 
-async function sendViaCharlie(text) {
-  const cfg = JSON.parse(readFileSync(join(homedir(), ".allbot", "allbot.json"), "utf8"));
-  const f = (cfg.channels ?? {}).feishu ?? {};
-  const dot = JSON.parse(readFileSync(join(homedir(), ".allbot", "dot", "config.json"), "utf8"));
-  const chatId = (dot.notify ?? {}).feishu_app_chat_id ?? "";
-  if (typeof f.appId !== "string" || typeof f.appSecret !== "string" || chatId === "") {
-    throw new Error("凭据或 feishu_app_chat_id 没配齐");
+/** 会话 id 从 dot 配置读；读不到报清晰错误，绝不硬编码真实 id。 */
+export function readNotifyChatId({ homeDir = homedir(), readFile = readFileSync } = {}) {
+  try {
+    const dot = JSON.parse(readFile(join(homeDir, ".allbot", "dot", "config.json"), "utf8"));
+    const chatId = dot?.notify?.feishu_app_chat_id;
+    if (typeof chatId === "string" && chatId.trim() !== "") return chatId.trim();
+  } catch {
+    /* 下面统一报清晰错误 */
   }
-  const mod = await import("@larksuiteoapi/node-sdk");
-  const lark = mod.default ?? mod;
-  const client = new lark.Client({
-    appId: f.appId,
-    appSecret: f.appSecret,
-    domain: f.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
-  });
-  const res = await client.im.v1.message.create({
-    params: { receive_id_type: "chat_id" },
-    data: { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text }) },
-  });
-  const code = res?.code;
-  if (code !== 0 && code !== undefined) throw new Error(`飞书 code=${code}：${String(res?.msg ?? "").slice(0, 120)}`);
+  return "";
 }
 
-const push = process.argv.includes("--push");
-const rows = await fetchQuotes();
-const text = compose(rows);
-console.log(text);
-if (push) {
-  await sendViaCharlie(text);
-  console.log("\n[pushed via charlie]");
+/** 提交一条 notice 事件到桥 v2；失败抛错，不静默。 */
+export async function sendViaBridge(text, deps = {}) {
+  const { homeDir = homedir(), readFile = readFileSync, fetchImpl = fetch, env = process.env } = deps;
+  const chatId = readNotifyChatId({ homeDir, readFile });
+  if (chatId === "") {
+    throw new Error("没配 notify.feishu_app_chat_id：在 ~/.allbot/dot/config.json 的 notify.feishu_app_chat_id 里填会话 id");
+  }
+  await submitOutboxEvent(
+    { kind: "notice", chatId, text },
+    { homeDir, readFile, fetchImpl, env },
+  );
+  return chatId;
+}
+
+export async function main({ push = false, fetchImpl = fetch, homeDir = homedir(), readFile = readFileSync, env = process.env } = {}) {
+  const rows = await fetchQuotes(fetchImpl);
+  const text = compose(rows);
+  console.log(text);
+  if (push) {
+    await sendViaBridge(text, { homeDir, readFile, fetchImpl, env });
+    console.log("\n[pushed via bridge v2]");
+  }
+  return text;
+}
+
+const isDirectRun = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isDirectRun) {
+  await main({ push: process.argv.includes("--push") }).catch((err) => {
+    console.error(`行情推送失败：${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  });
 }

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { createTask, migrate, openLedger, readTaskView, renderProgressCard } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, createBridgeService } from "./index.ts";
 import { createSayRewriter } from "../say/index.ts";
-import { makeFixture, startFakeBrain, startFakeDsBot } from "./test-fixtures.ts";
+import { makeFixture, startFakeBrain } from "./test-fixtures.ts";
 
 const TOKEN = "say-wiring-token-0123456789";
 const GATEWAY_TOKEN = "say-wiring-gateway-token";
@@ -131,14 +131,12 @@ test("/status：不注入 say 时 card 与账本模板卡逐字一致（开关�
 test("请示卡：只改写给人看的部分，brain_answer 指令逐字保留", async () => {
   const fx = makeFixture();
   const brain = await startFakeBrain();
-  const dsbot = await startFakeDsBot();
   const model = prefixedRewriter("说明：");
   const service = createBridgeService({
     port: 0,
     pathOptions: { dotDir: fx.dotDir },
     gatewayToken: GATEWAY_TOKEN,
     upstreamBaseUrl: brain.url,
-    dsBotBaseUrl: dsbot.url,
     say: model.say,
   });
   try {
@@ -156,11 +154,9 @@ test("请示卡：只改写给人看的部分，brain_answer 指令逐字保留"
     assert.ok(json.text.includes("brain_answer(approval_id="), "给总管的指令必须逐字保留");
     assert.equal(model.calls.length, 1);
     assert.ok(!model.calls[0]?.includes("brain_answer("), "模型只看得到给人看的部分");
-    const call = dsbot.calls[0];
-    assert.equal(String((call?.body as Record<string, any>).params.arguments.text), json.text);
+    assert.equal(json.sent, false, "通知壳不再发送：审批卡只走出口");
   } finally {
     await service.stop();
-    await dsbot.close();
     await brain.close();
     fx.cleanup();
   }

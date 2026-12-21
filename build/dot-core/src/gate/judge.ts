@@ -24,6 +24,7 @@
 import { isAbsolute, resolve, win32 } from "node:path";
 import { DEFAULT_EXEC_WHITELIST, classifySideEffect, isDeniedTool, isProtectedApp } from "./policy.ts";
 import { execArgVerdict, gitSubcommandOf } from "./exec.ts";
+import { isLowRiskReadOnlyCommand, lowRiskAllowLine } from "./low-risk.ts";
 import {
   DANGER,
   IDENTITY_MONEY,
@@ -730,6 +731,14 @@ export function judgeTier(input: GateInput): TierVerdict {
       ...v(4, "sensitive_data_class", `敏感数据类别 ${dataClass}：${readOnly ? "读" : "改写"}之前先批准`, "ask", "unknown", true),
       dataClass,
     };
+  }
+
+  // 2b) 只读低风险命令（纯计算/打印/读时间/列目录）：闸门本来判 4 档问人，
+  //     这里在档位处直接判 1 档放行，不建审批卡。必须排在 2a 敏感数据之后——
+  //     `ls ~/.ssh` 一类仍先被敏感数据规则拦住；排在 exec 分支之前才轮得到 python -c/date。
+  //     只认严格白名单，判不出的一律交回 4 档问人。
+  if (isExecTool && exec.tier === 4 && command !== undefined && isLowRiskReadOnlyCommand(command)) {
+    return v(1, "low_risk_readonly", lowRiskAllowLine(command), "allow", "safe", false, exec);
   }
 
   // 2) exec 的 git 子命令：5.6 档 2，必须排在不可逆关键词之前。

@@ -328,7 +328,7 @@ test("日报：CLI 请求了推送但推送失败返回 exitCode 1", async () =>
   try {
     const ctx = captureConsole();
     const fakeFetch = () => ({ ok: false, status: 500, text: async () => '{"code":500}' });
-    const result = await main(["--db", ledger.dbPath, "--json", "--push-feishu", "https://example.invalid/hook"], {
+    const result = await main(["--db", ledger.dbPath, "--json", "--webhook", "https://example.invalid/hook"], {
       env: {},
       homeDir: "/fake/home",
       processObj: { exitCode: 0 },
@@ -359,7 +359,7 @@ test("日报：未请求推送时不因缺 webhook 失败；成功推送 exitCod
 
     const okFetch = () => ({ ok: true, status: 200, text: async () => '{"code":0}' });
     const ctx2 = captureConsole();
-    const withPush = await main(["--db", ledger.dbPath, "--json", "--push-feishu", "https://example.invalid/hook"], {
+    const withPush = await main(["--db", ledger.dbPath, "--json", "--webhook", "https://example.invalid/hook"], {
       env: {},
       homeDir: "/fake/home",
       processObj: { exitCode: 0 },
@@ -437,7 +437,7 @@ test("日报：非 --json 模式仍输出 markdown 和人类可读的保存/推�
   try {
     const okFetch = () => ({ ok: true, status: 200, text: async () => '{"code":0}' });
     const ctx = captureConsole();
-    const result = await main(["--db", ledger.dbPath, "--save", "--push-feishu", "https://example.invalid/hook"], {
+    const result = await main(["--db", ledger.dbPath, "--save", "--webhook", "https://example.invalid/hook"], {
       env: {},
       homeDir: "/fake/home",
       processObj: { exitCode: 0 },
@@ -530,6 +530,47 @@ test("日报：默认调用（不带 --push-feishu）不发任何 HTTP 请求", 
     });
     assert.equal(result.exitCode, 0);
     assert.equal(fetchCalled, false, "默认调用不应触发 fetch");
+  } finally {
+    ledger.cleanup();
+  }
+});
+
+test("日报：--push-feishu 默认提交 notice 事件到 v2 事件端点", async () => {
+  const ledger = makeLedger();
+  try {
+    const calls = [];
+    const fakeFetch = async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const readFile = (path) => {
+      const p = String(path).replace(/\\/g, "/");
+      if (p.endsWith("/.allbot/dot/config.json")) return JSON.stringify({ notify: { feishu_app_chat_id: "oc_daily" } });
+      if (p.endsWith("/.allbot/allbot.json")) return JSON.stringify({ gateway: { auth: { token: "gw-tok" } } });
+      if (p.endsWith("/.allbot/dot/bridge-token")) return "bridge-tok\n";
+      throw new Error(`没准备这个文件：${p}`);
+    };
+    const ctx = captureConsole();
+    const result = await main(["--db", ledger.dbPath, "--json", "--push-feishu"], {
+      env: {},
+      homeDir: "/fake/home",
+      processObj: { exitCode: 0 },
+      consoleObj: ctx.consoleObj,
+      fetchImpl: fakeFetch,
+      readFileImpl: readFile,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:18789/dot/bridge/v2/outbox/events");
+    assert.equal(calls[0].init.headers.Authorization, "Bearer gw-tok");
+    const body = JSON.parse(calls[0].init.body);
+    assert.equal(body.kind, "notice");
+    assert.equal(body.chatId, "oc_daily");
+    assert.match(body.text, /alldot 日报/);
+    assert.match(ctx.errors.join("\n"), /飞书推送：已发/);
   } finally {
     ledger.cleanup();
   }

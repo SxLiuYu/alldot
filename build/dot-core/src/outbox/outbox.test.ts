@@ -1,0 +1,233 @@
+/**
+ * src/outbox/outbox.test.ts —— 出口模块的验收：只断言「提交什么事件 → 发出几条/什么/何时」。
+ * 假时钟（传 now 给 flush，不 sleep）+ 假 sender（同步记录调用）。
+ */
+
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { afterEach } from "node:test";
+
+import { createOutbox } from "./outbox.ts";
+import type { OutboxConfig, OutboxEvent, OutboxHandle, OutboxSender, OutboxStore } from "./types.ts";
+
+const T = 1_000_000;
+const ALL_ON: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
+const ALL_OFF: OutboxConfig = { merge: false, dedupe: false, approvalFold: false };
+
+interface Call {
+  chatId: string;
+  text: string;
+  batchId?: string;
+}
+
+function fakeSender(): { sender: OutboxSender; calls: Call[] } {
+  const calls: Call[] = [];
+  const sender: OutboxSender = {
+    async sendText(chatId, text, opts) {
+      calls.push({ chatId, text, batchId: opts?.batchId });
+    },
+  };
+  return { sender, calls };
+}
+
+function memoryStore(): OutboxStore & { data: Set<string> } {
+  const data = new Set<string>();
+  return {
+    data,
+    has: (k) => data.has(k),
+    add: (k) => {
+      data.add(k);
+    },
+    keys: () => [...data],
+  };
+}
+
+let h: OutboxHandle | undefined;
+afterEach(() => {
+  h?.dispose();
+  h = undefined;
+});
+
+function setup(config: OutboxConfig = ALL_ON) {
+  const fx = fakeSender();
+  const store = memoryStore();
+  let now = T;
+  h = createOutbox({ sender: fx.sender, config, clock: () => now, store });
+  return {
+    calls: fx.calls,
+    store,
+    at: (n: number) => {
+      now = n;
+    },
+    flush: (n: number) => h!.flush(n),
+  };
+}
+
+test("同任务 10 条进度在 20 秒窗口内只发 1 条，正文取最后一条、不重置计时", () => {
+  const f = setup();
+  for (let i = 0; i < 10; i += 1) {
+    f.at(T + i * 1000);
+    h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: `第 ${i} 步` });
+  }
+  f.flush(T + 19_999);
+  assert.equal(f.calls.length, 0);
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0]!.text, "第 9 步");
+});
+
+test("每 5 秒一条持续 60 秒发 3 条，不饿死", () => {
+  const f = setup();
+  for (let s = 0; s <= 60; s += 5) {
+    f.at(T + s * 1000);
+    if (s <= 55) h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: `步 ${s / 5}` });
+    f.flush(T + s * 1000);
+  }
+  assert.equal(f.calls.length, 3);
+});
+
+test("两个任务同时报进度不合并，各发各的", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "甲的第一步" });
+  h!.submit({ kind: "progress", chatId: "c2", taskId: "t2", text: "乙的第一步" });
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(
+    f.calls.map((c) => c.text).sort(),
+    ["甲的第一步", "乙的第一步"].sort(),
+  );
+});
+
+test("result 到达取消同任务窗口进度，只发一条且以 userQuote 开头", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "正在查" });
+  f.at(T + 5_000);
+  h!.submit({ kind: "result", chatId: "c1", taskId: "t1", text: "查完了，3 只", userQuote: "帮我查一下涨停" });
+  f.flush(T + 25_000);
+  assert.equal(f.calls.length, 1);
+  assert.ok(f.calls[0]!.text.startsWith("帮我查一下涨停"));
+  assert.ok(f.calls[0]!.text.includes("查完了"));
+});
+
+test("30 秒静默兜底只在任务在跑时发，主 agent 出 result 后不再出", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "第一步\n细节" });
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 1);
+  f.flush(T + 50_000);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1]!.text, "还在办：第一步");
+  f.at(T + 51_000);
+  h!.submit({ kind: "result", chatId: "c1", taskId: "t1", text: "好了", userQuote: "查一下" });
+  f.flush(T + 90_000);
+  assert.equal(f.calls.length, 3);
+});
+
+test("approval 同 key 只发一次；换 store 实例模拟重启（同一 seen 文件）仍只发一次", () => {
+  const dir = mkdtempSync(join(tmpdir(), "outbox-seen-"));
+  const seenPath = join(dir, "seen.json");
+  try {
+    const first = fakeSender();
+    h = createOutbox({ sender: first.sender, config: ALL_ON, clock: () => T, seenPath });
+    h.submit({ kind: "approval", chatId: "c1", key: "ap-1", text: "批一下" });
+    h.submit({ kind: "approval", chatId: "c1", key: "ap-1", text: "批一下" });
+    assert.equal(first.calls.length, 1);
+
+    h.dispose();
+    const second = fakeSender();
+    h = createOutbox({ sender: second.sender, config: ALL_ON, clock: () => T, seenPath });
+    h.submit({ kind: "approval", chatId: "c1", key: "ap-1", text: "批一下" });
+    assert.equal(second.calls.length, 0);
+    assert.equal(first.calls.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("approval_cleanup 三张失效卡折叠成一条，含「另有 2 张」", () => {
+  const f = setup();
+  f.at(T);
+  for (let i = 0; i < 3; i += 1) {
+    h!.submit({ kind: "approval_cleanup", chatId: "c1", key: "ask-1", text: `失效卡 ${i}` });
+  }
+  f.flush(T);
+  assert.equal(f.calls.length, 1);
+  assert.ok(f.calls[0]!.text.includes("另有 2 张"));
+});
+
+test("approval_cleanup 带 pending 的卡永不折叠", () => {
+  const f = setup();
+  f.at(T);
+  for (let i = 0; i < 3; i += 1) {
+    const e: OutboxEvent = {
+      kind: "approval_cleanup",
+      chatId: "c1",
+      key: `ask-${i}`,
+      text: `待决策卡 ${i}`,
+      pending: true,
+    };
+    h!.submit(e);
+  }
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 3);
+  assert.ok(f.calls.every((c) => !c.text.includes("另有")));
+});
+
+test("notice 同文 15 分钟内只发一次，超过 15 分钟重发；result 同文照样都发", () => {
+  const f = setup();
+  f.at(T);
+  const notice: OutboxEvent = { kind: "notice", chatId: "c1", text: "行情早报：三大指数齐涨" };
+  h!.submit(notice);
+  f.at(T + 5 * 60_000);
+  h!.submit({ ...notice });
+  assert.equal(f.calls.length, 1);
+  f.at(T + 16 * 60_000);
+  h!.submit({ ...notice });
+  assert.equal(f.calls.length, 2);
+  h!.submit({ kind: "result", chatId: "c1", taskId: "r1", text: "同样的话", userQuote: "问一句" });
+  h!.submit({ kind: "result", chatId: "c1", taskId: "r2", text: "同样的话", userQuote: "问一条" });
+  assert.equal(f.calls.length, 4);
+});
+
+test("9000 字正文按 8000 切 2 段，同事件共用 batchId，第 2 段带（续 2/2）", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "notice", chatId: "c1", text: "字".repeat(9000) });
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0]!.text.length, 8000);
+  assert.equal(f.calls[1]!.text.length, 1000 + "（续 2/2）".length);
+  assert.ok(f.calls[1]!.text.startsWith("（续 2/2）"));
+  assert.ok(f.calls[0]!.batchId);
+  assert.equal(f.calls[0]!.batchId, f.calls[1]!.batchId);
+});
+
+test("三开关全关时每条事件各发一条，不合并不去重不折叠", () => {
+  const f = setup(ALL_OFF);
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "进度" });
+  h!.submit({ kind: "result", chatId: "c1", taskId: "t1", text: "结果", userQuote: "问" });
+  h!.submit({ kind: "approval", chatId: "c1", key: "a1", text: "审批" });
+  h!.submit({ kind: "approval_cleanup", chatId: "c1", key: "a1", text: "失效" });
+  h!.submit({ kind: "notice", chatId: "c1", text: "通知" });
+  h!.submit({ kind: "notice", chatId: "c1", text: "通知" });
+  f.flush(T + 60_000);
+  assert.equal(f.calls.length, 6);
+  assert.ok(f.calls.every((c) => !c.text.includes("另有")));
+});
+
+test("进程内单例：起两份实例拿到同一个对象，只有第一份发出消息", () => {
+  const a = fakeSender();
+  const b = fakeSender();
+  const first = createOutbox({ sender: a.sender, config: ALL_ON, clock: () => T, store: memoryStore() });
+  h = first;
+  const second = createOutbox({ sender: b.sender, config: ALL_OFF, clock: () => T, store: memoryStore() });
+  assert.equal(second, first);
+  first.submit({ kind: "notice", chatId: "c1", text: "只有一份" });
+  assert.equal(a.calls.length, 1);
+  assert.equal(b.calls.length, 0);
+});

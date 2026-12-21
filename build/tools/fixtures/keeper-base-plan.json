@@ -8,7 +8,7 @@
     "windowsMcp": { "ok": true, "detail": "initialize HTTP 200" },
     "playwright": { "ok": true, "detail": "TCP 8931 通" },
     "gateVerify": { "ok": true, "ran": true, "detail": "exit=0 五道全过" },
-    "dsbot": { "running": true, "detail": "8797 在听" },
+    "dsbot": { "running": true, "detail": "已下线（不再探活）" },
     "balance": {
       "enabled": true,
       "cheap": { "level": "green", "note": "HTTP 200" },

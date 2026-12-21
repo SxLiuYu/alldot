@@ -5,14 +5,18 @@
   ESP32（charlie-esp32 固件）─wss─> Caddy /dot/* ─隧道─> dot-bridge 8799
     ─upgrade 透传─> 本进程 127.0.0.1:18801
   本进程负责：收 Opus 帧、VAD 断句、拼 WAV 调 /api/voice/transcript（本机 ASR）、
-  把识别文本发 /bridge/messages（alldot 大脑统一入口，channel=xiaozhi）、
+  把识别文本发大脑统一入口（默认 POST /dot/bridge/v2/messages，
+  DOT_BRIDGE_API=v1 回退到经 8799 的 POST /bridge/messages），
   用 edge-tts 在本进程内流式合成语音（失败才回落 /api/voice/speech），转 Opus 帧回给设备。
   所有业务判断都在大脑，本进程只是手和嘴的执行层。
 
 启动：python -I -u -X utf8 build/tools/xiaozhi_limb.py
 环境变量：
   XIAOZHI_LIMB_HOST/PORT  监听（默认 127.0.0.1:18801）
-  DOT_BRIDGE_BASE         本机桥地址（默认 http://127.0.0.1:8799）
+  DOT_BRIDGE_BASE         本机桥地址（默认 http://127.0.0.1:8799；v1 回退时用）
+  DOT_BRIDGE_API          桥版本：v2（默认，直连网关）/ v1（经 8799 转发）
+  DOT_GATEWAY_BASE        网关地址（默认 http://127.0.0.1:18789；v2 直连用）
+  DOT_ALLBOT_JSON         v2 取网关 token 的配置（默认 ~/.allbot/allbot.json）
   DOT_XZ_TOKEN_FILE       WS token 文件（默认 ~/.allbot/dot/xiaozhi-token）
   DOT_BRIDGE_TOKEN_FILE   桥 token 文件（默认 ~/.allbot/dot/bridge-token）
   DOT_FFMPEG              ffmpeg 可执行文件（默认 PATH 里的 ffmpeg）
@@ -67,6 +71,18 @@ from websockets.exceptions import ConnectionClosed
 
 HOME = Path.home()
 BRIDGE_BASE = os.environ.get("DOT_BRIDGE_BASE", "http://127.0.0.1:8799").rstrip("/")
+GATEWAY_BASE = os.environ.get("DOT_GATEWAY_BASE", "http://127.0.0.1:18789").rstrip("/")
+ALLBOT_JSON = Path(os.environ.get("DOT_ALLBOT_JSON", HOME / ".allbot/allbot.json"))
+
+
+def resolve_bridge_api(env=None) -> str:
+    """桥版本：显式 v1 才回退，空/写错都按 v2。"""
+    source = os.environ if env is None else env
+    raw = str(source.get("DOT_BRIDGE_API") or "").strip().lower()
+    return raw if raw in ("v1", "v2") else "v2"
+
+
+BRIDGE_API = resolve_bridge_api()
 XZ_TOKEN_FILE = Path(os.environ.get("DOT_XZ_TOKEN_FILE", HOME / ".allbot/dot/xiaozhi-token"))
 BRIDGE_TOKEN_FILE = Path(os.environ.get("DOT_BRIDGE_TOKEN_FILE", HOME / ".allbot/dot/bridge-token"))
 FFMPEG = os.environ.get("DOT_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
@@ -372,6 +388,33 @@ def _post_json(path: str, obj: dict, timeout: float) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+def _gateway_token() -> str:
+    """v2 直连网关要带 Bearer token（v1 经 8799 转发时由桥补这个头）。"""
+    try:
+        data = json.loads(ALLBOT_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    gateway = data.get("gateway")
+    auth = gateway.get("auth") if isinstance(gateway, dict) else None
+    token = auth.get("token") if isinstance(auth, dict) else None
+    return str(token) if token else ""
+
+
+def _bridge_api_post(path: str, obj: dict, timeout: float) -> dict:
+    """v2：直连网关 /dot/bridge/v2/*，两个 token 都要带。"""
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "authorization": f"Bearer {_gateway_token()}",
+        "x-dot-bridge-token": _read_token(BRIDGE_TOKEN_FILE),
+    }
+    req = urllib.request.Request(GATEWAY_BASE + "/dot/bridge/v2" + path, data=body, headers=headers, method="POST")
+    with _OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _pcm_rms(pcm: bytes) -> int:
     if len(pcm) < 2:
         return 0
@@ -508,17 +551,18 @@ def _asr_remote_wav(wav: bytes) -> str:
 
 
 def _brain_reply(text: str, device_key: str) -> str:
-    data = _post_json(
-        "/bridge/messages",
-        {
-            "channel": "xiaozhi",
-            "session_id": f"xiaozhi-{device_key}",
-            "user_id": "esp32",
-            "message_id": f"xz-{uuid.uuid4().hex}",
-            "text": text,
-        },
-        160,
-    )
+    body = {
+        "channel": "xiaozhi",
+        "session_id": f"xiaozhi-{device_key}",
+        "user_id": "esp32",
+        "message_id": f"xz-{uuid.uuid4().hex}",
+        "text": text,
+    }
+    # 两版请求体一样；只有地址/鉴权不同，回退开关只影响这一个客户端。
+    if BRIDGE_API == "v1":
+        data = _post_json("/bridge/messages", body, 160)
+    else:
+        data = _bridge_api_post("/messages", body, 160)
     reply = str(data.get("text") or "").strip()
     if not data.get("ok"):
         raise RuntimeError(str(data.get("message") or data.get("error") or "大脑没有回复"))
