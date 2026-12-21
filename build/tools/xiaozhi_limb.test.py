@@ -10,10 +10,14 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import opuslib
@@ -89,6 +93,14 @@ class TtsConfigTest(unittest.TestCase):
             self.assertEqual(limb.resolve_dot_config_file(env), cfg)
             self.assertEqual(limb.resolve_tts_voice_rate(env), ("zh-CN-XiaoyiNeural", "+10%"))
         self.assertEqual(limb.resolve_dot_config_file({}).parts[-3:], (".allbot", "dot", "config.json"))
+
+    def test_tts_volume_env_over_config(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._write(Path(d), {"voice": {"volume": "+30%"}})
+            self.assertEqual(limb.resolve_tts_volume({}, cfg), "+30%")
+            self.assertEqual(limb.resolve_tts_volume({"XIAOZHI_TTS_VOLUME": "+60%"}, cfg), "+60%")
+            self.assertEqual(limb.resolve_tts_volume({"XIAOZHI_TTS_VOLUME": "loud"}, cfg), "")
+            self.assertEqual(limb.resolve_tts_volume({}, self._write(Path(d), {"voice": {"volume": "bad"}})), "")
 
 
 class DeviceIdentityTest(unittest.TestCase):
@@ -262,15 +274,92 @@ class PlaybackInterruptTest(unittest.IsolatedAsyncioTestCase):
             await self._cleanup(task)
 
 
+class VadDefaultsTest(unittest.TestCase):
+    """VAD 常量默认值与环境变量解析（默认值改动要在测试里钉住）。"""
+
+    def test_default_silence_frames_is_600ms(self) -> None:
+        if os.environ.get("XIAOZHI_SILENCE_FRAMES"):
+            self.skipTest("XIAOZHI_SILENCE_FRAMES 已被环境变量覆盖")
+        self.assertEqual(limb.SILENCE_FRAMES, 10)
+        self.assertEqual(limb.SILENCE_FRAMES * limb.FRAME_MS, 600)
+
+    def test_default_pretranscribe_is_240ms(self) -> None:
+        if os.environ.get("XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES"):
+            self.skipTest("XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES 已被环境变量覆盖")
+        self.assertEqual(limb.PRETRANSCRIBE_SILENCE_FRAMES, 4)
+        self.assertEqual(limb.PRETRANSCRIBE_SILENCE_FRAMES * limb.FRAME_MS, 240)
+
+    def test_default_noise_floor_cap_is_300(self) -> None:
+        if os.environ.get("XIAOZHI_NOISE_FLOOR_MAX"):
+            self.skipTest("XIAOZHI_NOISE_FLOOR_MAX 已被环境变量覆盖")
+        self.assertEqual(limb.NOISE_FLOOR_MAX, 300.0)
+
+    def test_env_helpers_override_and_fallback(self) -> None:
+        with mock.patch.dict(os.environ, {"XIAOZHI_SILENCE_FRAMES": "12"}):
+            self.assertEqual(limb._env_int("XIAOZHI_SILENCE_FRAMES", 10, minimum=1), 12)
+        with mock.patch.dict(os.environ, {"XIAOZHI_SILENCE_FRAMES": "0"}):
+            self.assertEqual(limb._env_int("XIAOZHI_SILENCE_FRAMES", 10, minimum=1), 1)
+        with mock.patch.dict(os.environ, {"XIAOZHI_SILENCE_FRAMES": "abc"}):
+            self.assertEqual(limb._env_int("XIAOZHI_SILENCE_FRAMES", 10, minimum=1), 10)
+        with mock.patch.dict(os.environ, {"XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES": "0"}):
+            self.assertEqual(limb._env_int("XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES", 4, minimum=0), 0)
+        with mock.patch.dict(os.environ, {"XIAOZHI_NOISE_FLOOR_MAX": "450"}):
+            self.assertEqual(limb._env_float("XIAOZHI_NOISE_FLOOR_MAX", 300.0, minimum=1.0), 450.0)
+        with mock.patch.dict(os.environ, {"XIAOZHI_NOISE_FLOOR_MAX": "bad"}):
+            self.assertEqual(limb._env_float("XIAOZHI_NOISE_FLOOR_MAX", 300.0, minimum=1.0), 300.0)
+
+
+class NoiseFloorCapTest(unittest.IsolatedAsyncioTestCase):
+    """底噪估计硬上限（≤ NOISE_FLOOR_MAX），以及播放结束/打断后的复位。"""
+
+    def test_threshold_capped_even_if_floor_poisoned(self) -> None:
+        sess = limb.LimbSession(_FakeWs())
+        sess.noise_floor = 5000.0
+        self.assertEqual(sess._speech_threshold(), limb.NOISE_FLOOR_MAX * limb.SIG_RATIO)
+        self.assertLessEqual(sess._speech_threshold(), 300 * limb.SIG_RATIO)
+
+    async def test_noise_floor_update_respects_cap(self) -> None:
+        sess = limb.LimbSession(_FakeWs())
+        sess.noise_floor = limb.NOISE_FLOOR_MAX
+        # 解码 RMS≈536：低于 thr*0.8（600）会更新底噪，高于上限 300 会被截断
+        pkt = _tone_pkt(800)
+        for _ in range(15):
+            await sess.handle_frame(pkt)
+        self.assertFalse(sess.active)
+        self.assertLessEqual(sess.noise_floor, limb.NOISE_FLOOR_MAX)
+
+    async def test_cancel_reply_resets_noise_floor(self) -> None:
+        sess = limb.LimbSession(_FakeWs())
+        sess.noise_floor = 250.0
+
+        async def hang() -> None:
+            await asyncio.sleep(30)
+
+        task = asyncio.create_task(hang())
+        sess.reply_task = task
+        await sess.cancel_reply()
+        self.assertEqual(sess.noise_floor, 0.0)
+
+
 class UtteranceFramingTest(unittest.IsolatedAsyncioTestCase):
     """VAD 收尾静音帧数与最长句上限（改常量后的行为验收）。"""
+
+    def setUp(self) -> None:
+        # 预转写会在静音第 1 帧起后台任务；单测里桩掉 ASR，避免加载真模型拖慢/串扰
+        self._saved_asr = limb._asr_sense_pcm
+        limb._asr_sense_pcm = lambda pcm: "测试"
+
+    def tearDown(self) -> None:
+        limb._asr_sense_pcm = self._saved_asr
 
     async def _collect(self, pkts: list[bytes]) -> list[list[bytes]]:
         ws = _FakeWs()
         sess = limb.LimbSession(ws)
         started: list[list[bytes]] = []
 
-        async def fake_start(frames: list[bytes]) -> None:
+        async def fake_start(frames: list[bytes], pre_task=None, pre_frames=None) -> None:
+            if pre_task is not None:
+                pre_task.cancel()
             started.append(frames)
 
         sess.start_reply = fake_start  # type: ignore[method-assign]
@@ -300,10 +389,43 @@ class UtteranceFramingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(started[0]), limb.MAX_UTTERANCE_FRAMES)
 
     def test_framing_constants_within_budget(self) -> None:
-        # 收尾静音 ≤ 0.4s、最长句 ≤ 10s（60ms/帧）；防止有人再把上限调回 24s
-        self.assertLessEqual(limb.SILENCE_FRAMES * limb.FRAME_MS, 400)
+        # 收尾静音 0.6s（能量 VAD 单麦无 AEC，0.36s 会把句中停顿切碎）、最长句 ≤ 10s（60ms/帧）
+        self.assertLessEqual(limb.SILENCE_FRAMES * limb.FRAME_MS, 600)
+        self.assertGreaterEqual(limb.SILENCE_FRAMES * limb.FRAME_MS, 480)
         self.assertLessEqual(limb.MAX_UTTERANCE_FRAMES * limb.FRAME_MS, 10000)
         self.assertGreaterEqual(limb.MAX_UTTERANCE_FRAMES, 10 * 1000 // limb.FRAME_MS // 2)
+        # 噪声误触发（过起始阈值但有效语音帧不足 MIN_SPEECH_FRAMES）最多 2.4s 就丢弃，不能拖到 100 帧（6s）
+        self.assertLessEqual(limb.NOISE_DROP_FRAMES * limb.FRAME_MS, 2400)
+        self.assertGreater(limb.NOISE_DROP_FRAMES, limb.BARGE_IN_FRAMES + 2)
+        # 预转写触发点必须早于收尾静音帧数（否则没意义）
+        self.assertLess(limb.PRETRANSCRIBE_SILENCE_FRAMES, limb.SILENCE_FRAMES)
+
+    async def test_noise_only_utterance_drops_at_noise_drop_frames(self) -> None:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        started: list[list[bytes]] = []
+
+        async def fake_start(frames: list[bytes], pre_task=None, pre_frames=None) -> None:
+            if pre_task is not None:
+                pre_task.cancel()
+            started.append(frames)
+
+        sess.start_reply = fake_start  # type: ignore[method-assign]
+        pkts = _tone_stream([(8000, limb.BARGE_IN_FRAMES), (0, limb.NOISE_DROP_FRAMES)])
+        for pkt in pkts[: limb.NOISE_DROP_FRAMES - 1]:
+            await sess.handle_frame(pkt)
+        self.assertTrue(sess.active, "未到 NOISE_DROP_FRAMES 帧，不该提前丢弃")
+        with mock.patch.object(limb, "log") as logged:
+            await sess.handle_frame(pkts[limb.NOISE_DROP_FRAMES - 1])
+        self.assertFalse(sess.active, "纯噪声误触发应在 NOISE_DROP_FRAMES 帧丢弃并复位")
+        self.assertEqual(started, [])
+        # 丢弃要留一行日志，带帧数 / speech_count / rms 均值，便于量化漏检
+        drop_logs = [c.args[0] for c in logged.call_args_list if c.args and "noise drop" in str(c.args[0])]
+        self.assertEqual(len(drop_logs), 1, f"应有一行 noise drop 日志，实际: {logged.call_args_list}")
+        msg = str(drop_logs[0])
+        self.assertIn("frames=", msg)
+        self.assertIn("speech=", msg)
+        self.assertIn("rms=", msg)
 
 
 class FillerNoiseTest(unittest.IsolatedAsyncioTestCase):
@@ -344,6 +466,234 @@ class FillerNoiseTest(unittest.IsolatedAsyncioTestCase):
     async def test_normal_short_question_calls_brain(self) -> None:
         calls, _ = await self._run_process("现在几点了")
         self.assertEqual(calls, ["现在几点了"])
+
+
+class SenseVoiceEmptyTest(unittest.IsolatedAsyncioTestCase):
+    """SenseVoice 正常解码但没识别出字（噪声/静音）不是模型故障，不能回落远端 ASR（一次 5s+）。"""
+
+    class _EmptyStream:
+        def __init__(self) -> None:
+            self.result = SimpleNamespace(text="")
+
+        def accept_waveform(self, rate: int, samples) -> None:
+            pass
+
+    class _EmptyRecognizer:
+        def create_stream(self):
+            return SenseVoiceEmptyTest._EmptyStream()
+
+        def decode_stream(self, stream) -> None:
+            pass
+
+    async def _run(self, recognizer) -> tuple[list[bytes], list[str], list[object]]:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        remote_calls: list[bytes] = []
+        brain_calls: list[str] = []
+        saved = (
+            limb.STATE_FILE,
+            limb._decode_frames_to_pcm,
+            limb._get_sense_recognizer,
+            limb._asr_remote_wav,
+            limb._brain_reply,
+        )
+        with tempfile.TemporaryDirectory() as d:
+            limb.STATE_FILE = Path(d) / "state.json"
+            limb._decode_frames_to_pcm = lambda frames: b"\x00" * 400
+            limb._get_sense_recognizer = lambda: recognizer
+
+            def fake_remote(wav: bytes) -> str:
+                remote_calls.append(wav)
+                return "远端识别"
+
+            def fake_brain(text: str, device_key: str) -> str:
+                brain_calls.append(text)
+                return ""
+
+            limb._asr_remote_wav = fake_remote
+            limb._brain_reply = fake_brain
+            try:
+                await sess.process_utterance([b"x"])
+            finally:
+                (
+                    limb.STATE_FILE,
+                    limb._decode_frames_to_pcm,
+                    limb._get_sense_recognizer,
+                    limb._asr_remote_wav,
+                    limb._brain_reply,
+                ) = saved
+        return remote_calls, brain_calls, ws.sent
+
+    async def test_empty_recognition_does_not_fallback_to_remote_asr(self) -> None:
+        remote_calls, brain_calls, sent = await self._run(self._EmptyRecognizer())
+        self.assertEqual(remote_calls, [], "识别为空不该回落远端 ASR")
+        self.assertEqual(brain_calls, [])
+        self.assertTrue(any(isinstance(m, dict) and m.get("type") == "stt" and m.get("text") == "" for m in sent))
+
+    async def test_missing_model_still_falls_back_to_remote_asr(self) -> None:
+        remote_calls, brain_calls, _ = await self._run(None)
+        self.assertEqual(len(remote_calls), 1, "模型不可用仍应回落远端 ASR")
+        self.assertEqual(brain_calls, ["远端识别"])
+
+
+class PreTranscribeTest(unittest.IsolatedAsyncioTestCase):
+    """静音一开始就提前发 ASR（waihu 预转写经验）：commit 时转写已就绪，不重复识别。"""
+
+    @staticmethod
+    def _restore(saved) -> None:
+        limb.STATE_FILE, limb._decode_frames_to_pcm, limb._asr_sense_pcm, limb._brain_reply = saved
+
+    async def _make(self, asr_fn):
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        saved = (limb.STATE_FILE, limb._decode_frames_to_pcm, limb._asr_sense_pcm, limb._brain_reply)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(self._restore, saved)
+        limb.STATE_FILE = Path(tmp.name) / "state.json"
+        limb._decode_frames_to_pcm = lambda frames: b"\x00" * 400
+        limb._asr_sense_pcm = asr_fn
+        limb._brain_reply = lambda text, device_key: ""
+        return sess, ws
+
+    async def test_asr_starts_on_first_silence_and_is_reused_at_commit(self) -> None:
+        calls: list[bytes] = []
+        lock = threading.Lock()
+
+        def fake_asr(pcm: bytes) -> str:
+            with lock:
+                calls.append(pcm)
+            return "预转写"
+
+        sess, ws = await self._make(fake_asr)
+        speech_frames = limb.BARGE_IN_FRAMES + 4
+        hangover = 1
+        pkts = _tone_stream([(8000, speech_frames), (0, hangover + limb.SILENCE_FRAMES)])
+        for pkt in pkts[: speech_frames + hangover + limb.PRETRANSCRIBE_SILENCE_FRAMES]:
+            await sess.handle_frame(pkt)
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(calls), 1, f"静音第 {limb.PRETRANSCRIBE_SILENCE_FRAMES} 帧就该提前发 ASR")
+        self.assertIsNone(sess.reply_task, "还没到收尾静音帧数，不该开始回复")
+        for pkt in pkts[speech_frames + hangover + limb.PRETRANSCRIBE_SILENCE_FRAMES:]:
+            await sess.handle_frame(pkt)
+        self.assertIsNotNone(sess.reply_task)
+        await sess.reply_task
+        self.assertEqual(len(calls), 1, "commit 时应复用预转写结果，不能再识别一次")
+        stt = [m for m in ws.sent if isinstance(m, dict) and m.get("type") == "stt"]
+        self.assertEqual([m.get("text") for m in stt], ["预转写"])
+
+    async def test_speech_resume_cancels_stale_pretranscribe(self) -> None:
+        gate = threading.Event()
+        calls: list[int] = []
+        lock = threading.Lock()
+
+        def fake_asr(pcm: bytes) -> str:
+            with lock:
+                calls.append(1)
+                n = len(calls)
+            if n == 1:
+                gate.wait(timeout=2.0)
+                return "旧预转写"
+            return "新识别"
+
+        sess, ws = await self._make(fake_asr)
+        speech_frames = limb.BARGE_IN_FRAMES + 4
+        hangover = 1
+        for pkt in _tone_stream([(8000, speech_frames), (0, hangover + limb.PRETRANSCRIBE_SILENCE_FRAMES)]):
+            await sess.handle_frame(pkt)
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(calls), 1, f"静音第 {limb.PRETRANSCRIBE_SILENCE_FRAMES} 帧应已起预转写")
+        # 又开口说话：静音计数清零，旧预转写作废
+        for pkt in _tone_stream([(8000, 3)]):
+            await sess.handle_frame(pkt)
+        gate.set()
+        for pkt in _tone_stream([(0, hangover + limb.SILENCE_FRAMES)]):
+            await sess.handle_frame(pkt)
+        await asyncio.sleep(0.1)
+        self.assertIsNotNone(sess.reply_task)
+        await sess.reply_task
+        stt = [m for m in ws.sent if isinstance(m, dict) and m.get("type") == "stt"]
+        self.assertEqual([m.get("text") for m in stt], ["新识别"], "旧预转写不能当本句结果")
+        self.assertEqual(len(calls), 2)
+
+
+class PreTranscribeLockTest(unittest.IsolatedAsyncioTestCase):
+    """预转写作废后即使还在等 _sense_decode_lock，拿到锁也不再解码，不拖慢新解码。"""
+
+    async def test_cancelled_pre_returns_without_decoding(self) -> None:
+        decoded: list[int] = []
+
+        class _Rec:
+            def create_stream(self):
+                raise AssertionError("作废的预转写不该创建 stream / 占用模型")
+
+            def decode_stream(self, stream) -> None:
+                decoded.append(1)
+
+        saved = limb._get_sense_recognizer
+        limb._get_sense_recognizer = lambda: _Rec()
+        try:
+            evt = threading.Event()
+            evt.set()
+            text = await asyncio.to_thread(limb._asr_sense_pcm, b"\x00\x00" * 160, evt)
+            self.assertEqual(text, "")
+            self.assertEqual(decoded, [])
+        finally:
+            limb._get_sense_recognizer = saved
+
+
+class DownlinkAudioQualityTest(unittest.TestCase):
+    """下行 TTS 音质：AUDIO 模式 + 显式码率、尾帧补零、播放节拍无累积漂移。"""
+
+    def test_encoder_is_audio_mode_with_bitrate(self) -> None:
+        enc = limb._new_opus_encoder()
+        self.assertEqual(enc.application, opuslib.APPLICATION_AUDIO)
+        self.assertEqual(enc.bitrate, limb.OPUS_BITRATE)
+        self.assertGreaterEqual(limb.OPUS_BITRATE, 48000)
+
+    def test_audio_mode_snr_beats_voip(self) -> None:
+        # 合成多音信号：VOIP 默认 ~7dB，AUDIO 64k ~22dB；门槛设在 15dB
+        rate = limb.DOWNLINK_RATE
+        t = np.arange(limb.DOWNLINK_SAMPLES) / rate
+        one = (6000 * np.sin(2 * np.pi * 300 * t) + 3000 * np.sin(2 * np.pi * 3000 * t)
+               + 1500 * np.sin(2 * np.pi * 8000 * t)).astype("<i2").tobytes()
+        pcm = one * 20
+        pkts = limb._encode_pcm_frames(limb._new_opus_encoder(), pcm)
+        self.assertEqual(len(pkts), 20)
+        dec = opuslib.Decoder(rate, 1)
+        out = b"".join(dec.decode(p, frame_size=limb.DOWNLINK_SAMPLES) for p in pkts)
+        ref = np.frombuffer(pcm, "<i2").astype(np.float64)
+        test = np.frombuffer(out, "<i2").astype(np.float64)
+        best = -99.0
+        for lag in range(-100, 101, 2):
+            if lag >= 0:
+                rr, tt = ref[: len(ref) - lag], test[lag: lag + len(ref)]
+            else:
+                tt, rr = test[: len(test) + lag], ref[-lag: -lag + len(test)]
+            n = min(len(rr), len(tt))
+            rr, tt = rr[:n], tt[:n]
+            snr = 10 * np.log10(np.mean(rr ** 2) + 1e-9) - 10 * np.log10(np.mean((rr - tt) ** 2) + 1e-9)
+            best = max(best, snr)
+        self.assertGreater(best, 15.0, f"AUDIO 64k SNR 过低: {best:.1f}dB")
+
+    def test_short_tail_is_padded_not_dropped(self) -> None:
+        pcm = b"\x01\x00" * (limb.DOWNLINK_SAMPLES + 100)  # 1 帧 + 100 采样尾音
+        pkts = limb._encode_pcm_frames(limb._new_opus_encoder(), pcm)
+        self.assertEqual(len(pkts), 2, "不足一帧的尾音应补零编成一帧，不能丢")
+
+    async def test_play_chunk_pacing_has_no_cumulative_drift(self) -> None:
+        ws = _FakeWs()
+        sess = limb.LimbSession(ws)
+        stream = SimpleNamespace(queue=asyncio.Queue(), error=None, backend="edge", text="x")
+        for _ in range(20):
+            stream.queue.put_nowait(b"\x00" * 10)
+        stream.queue.put_nowait(None)
+        t0 = time.perf_counter()
+        sent = await sess.play_chunk(stream)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(sent, 20)
+        ideal = 20 * limb.FRAME_MS / 1000.0
+        self.assertLess(abs(elapsed - ideal), 0.08, f"20 帧应约 {ideal:.2f}s，实际 {elapsed:.3f}s")
 
 
 if __name__ == "__main__":

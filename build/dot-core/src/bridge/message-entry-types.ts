@@ -37,7 +37,8 @@ export interface UnifiedAttachment {
 
 /** 共享近期对话存储的入口侧可见面（src/conversation/index.ts 实现）。 */
 export interface ConversationContextStore {
-  context(userKey: string): string;
+  /** opts（可选）：按本次读取覆盖轮数/字数上限（语音通道用更小的值，省 prompt tokens）。 */
+  context(userKey: string, opts?: { turns?: number; maxChars?: number }): string;
   append(userKey: string, userText: string, replyText: string): boolean;
 }
 

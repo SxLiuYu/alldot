@@ -18,12 +18,14 @@ import assert from "node:assert/strict";
 
 import {
   buildReplySystemPrompt,
+  buildVoiceReplySystemPrompt,
   createReplyService,
   replyErrorMessage,
   CLAIMS_ALL_CLEAR_RE,
   REPLY_DEADLINE_MS,
   REPLY_FIRST_CALL_TIMEOUT_MS,
   REPLY_QUERY_TOOLS,
+  REPLY_DATA_HINT_RE,
   REPLY_RESERVE_MS,
   REPLY_TIMEOUT_MS,
   REPLY_SYSTEM_PROMPT,
@@ -32,7 +34,10 @@ import {
   truncateReplyText,
   toolSourceLabel,
   isToolFailureText,
+  VOICE_MEMORY_MAX_CHARS,
+  VOICE_MAX_CONTEXT_CHARS,
   VOICE_REPLY_HINT,
+  VOICE_REPLY_MAX_CHARS,
   VOICE_REPLY_MAX_TOKENS,
   VOICE_HANDOFF_CONFIRM,
   cleanVoiceReply,
@@ -2403,12 +2408,110 @@ test("reply_answered：预算用尽没执行工具的轮不算 tool_rounds，too
   assert.equal(payload.tool_calls, 1, "模型请求的工具调用数照实记");
 });
 
-test("语音提示词收紧：最多两句/120 字、工具失败直说、不复述规则或报错原文", () => {
+test("天气路由：挂了 query_weather 时提示词第 4.1 条教模型调它而不是 query_web/建任务；没挂不出现", () => {
+  const withWeather = buildReplySystemPrompt(["query_weather", "query_web"]);
+  const line = withWeather.split("\n").find((l) => l.startsWith("4.1) "));
+  assert.ok(line !== undefined, "挂上 query_weather 时提示词要有 4.1 天气路由");
+  assert.ok(line!.includes("query_weather"), line!);
+  assert.ok(line!.includes("不要调 query_web"), line!);
+  assert.ok(line!.includes("不要当成要办的事建任务"), line!);
+  assert.ok(withWeather.includes("query_weather（"), "第 4 条也要列天气工具的能力");
+  const without = buildReplySystemPrompt(["query_schedule"]);
+  assert.ok(!without.includes("4.1)"), "没挂天气工具时不多出 4.1 条");
+  // 天气句不算闲聊：仍交给模型调工具。
+  assert.ok(withWeather.includes("规矩："));
+  assert.ok(REPLY_DATA_HINT_RE.test("北京外边多少度"), "多少度要算数据查询，不能当闲聊");
+  assert.ok(REPLY_DATA_HINT_RE.test("明天会下雨吗"), "下雨要算数据查询");
+});
+
+test("语音提示词收紧：最多两句/80 字、工具失败直说、不复述规则或报错原文", () => {
   assert.ok(VOICE_REPLY_HINT.includes("最多两句"));
-  assert.ok(VOICE_REPLY_HINT.includes("一百二十"));
+  assert.ok(VOICE_REPLY_HINT.includes("80 字"));
   assert.ok(VOICE_REPLY_HINT.includes("没查成") || VOICE_REPLY_HINT.includes("没查到"));
   assert.ok(VOICE_REPLY_HINT.includes("报错原文"));
-  assert.ok(VOICE_REPLY_HINT.includes("不要复述"));
+  assert.ok(VOICE_REPLY_HINT.includes("不复述"));
+});
+
+test("语音通道短提示词（2026-12-20 提速）：比文字版明显更短，核心规则仍在；非语音不受影响", () => {
+  const names = REPLY_QUERY_TOOLS.map((t) => t.name);
+  const voice = buildVoiceReplySystemPrompt(names);
+  const text = buildReplySystemPrompt(names);
+  assert.ok(voice.length < text.length * 0.6, `语音提示词应明显更短：语音 ${voice.length}，文字 ${text.length}`);
+  assert.ok(voice.length <= 800, `语音提示词应压到 800 字以内，实际 ${voice.length}`);
+  assert.ok(voice.includes("【要办】"), "保留【要办】打回规则");
+  assert.ok(voice.includes("query_weather"), "保留天气走 query_weather 规则");
+  assert.ok(voice.includes("query_web"), "保留资料走 query_web 规则");
+  assert.ok(voice.includes("80 字"), "保留长度限制");
+  // 没挂天气/网页工具时不多出对应规则。
+  const noWeather = buildVoiceReplySystemPrompt(["query_schedule"]);
+  assert.ok(!noWeather.includes("query_weather"));
+  assert.ok(!noWeather.includes("query_web"));
+  // 非语音通道（buildReplySystemPrompt）逐字不变：仍有长版规矩。
+  assert.ok(text.includes("规矩："));
+  assert.ok(text.includes("4.1) "));
+  assert.ok(!text.includes(VOICE_REPLY_HINT), "文字通道不追加语音提示");
+});
+
+test("语音通道参数：80 字 / 512 tokens；非语音不传 maxTokens", () => {
+  assert.equal(VOICE_REPLY_MAX_CHARS, 80);
+  assert.equal(VOICE_REPLY_MAX_TOKENS, 512);
+});
+
+test("语音通道：系统提示词走短版；记忆截到 VOICE_MEMORY_MAX_CHARS；上文预算缩小；非语音不变", async () => {
+  const db = makeDb();
+  const cap = fakeComplete(async () => ({ text: "好。", toolCalls: [] }));
+  const memory = "\n\n## 用户档案（稳定信息）\n" + Array.from({ length: 20 }, (_, i) => `- 偏好${i}：${"很长的记忆内容".repeat(3)}`).join("\n");
+  const reply = createReplyService({ db, complete: cap.complete, memoryProvider: () => memory });
+  await reply({ intent: "问一句", context: "上".repeat(3000), maxChars: 500, via: "opensky" });
+  const sys = cap.calls[0]?.messages[0]?.content ?? "";
+  assert.ok(sys.includes("语音对话"), "语音通道用短版提示词");
+  assert.ok(!sys.includes("规矩："), "语音通道不再带长版规矩段");
+  assert.ok(sys.length <= 800 + VOICE_MEMORY_MAX_CHARS + 120, `语音系统提示词过长：${sys.length}`);
+  const memPart = sys.split("\n\n")[1] ?? "";
+  assert.ok(memPart.length <= VOICE_MEMORY_MAX_CHARS + 30, `语音记忆注入应截到 ${VOICE_MEMORY_MAX_CHARS} 字以内：${memPart.length}`);
+  const user = cap.calls[0]?.messages[1]?.content ?? "";
+  const after = user.split("上文：\n")[1] ?? "";
+  assert.ok(after.length <= VOICE_MAX_CONTEXT_CHARS, `语音上文不超 ${VOICE_MAX_CONTEXT_CHARS} 字：${after.length}`);
+
+  // 非语音（web）：长版提示词 + 记忆不截 + 4000 字上文预算。
+  const capText = fakeComplete(async () => ({ text: "好。", toolCalls: [] }));
+  const replyText = createReplyService({ db, complete: capText.complete, memoryProvider: () => memory });
+  await replyText({ intent: "问一句", context: "上".repeat(5000), maxChars: 500, via: "web" });
+  const sysText = capText.calls[0]?.messages[0]?.content ?? "";
+  assert.ok(sysText.includes("规矩："), "非语音通道仍用长版提示词");
+  assert.ok(!sysText.includes(VOICE_REPLY_HINT), "非语音不追加语音提示");
+  assert.ok(sysText.length > 800 + memory.length, "非语音记忆不截");
+  const userText = capText.calls[0]?.messages[1]?.content ?? "";
+  assert.equal((userText.split("上文：\n")[1] ?? "").length, 4000 - memory.trim().length, "非语音上文预算仍是 4000 - 记忆");
+});
+
+test("语音通道：闲聊不挂工具（你好 → tools 空），查询句（北京外边多少度）仍挂工具", async () => {
+  const db = makeDb();
+  const runner: ReplyToolRunner = {
+    tools: [{ type: "function", function: { name: "query_weather" } }, { type: "function", function: { name: "query_web" } }],
+    async run() { return "晴 5 度"; },
+  };
+  const seen: unknown[][] = [];
+  const complete: ModelComplete = async ({ tools }) => {
+    seen.push(tools);
+    return { text: "在的。", toolCalls: [], usage: { input_tokens: 1, output_tokens: 1 } };
+  };
+  const reply = createReplyService({ db, complete, toolRunner: runner });
+  await reply({ intent: "你好", maxChars: 500, via: "xiaozhi" });
+  assert.deepEqual(seen[0], [], "语音闲聊不挂工具");
+  await reply({ intent: "北京外边多少度", maxChars: 500, via: "xiaozhi" });
+  assert.equal((seen[1] ?? []).length, 2, "天气查询仍挂工具");
+});
+
+test("语音提示词允许【要办】打回：不禁止【要办】，只禁止念「好，我去办：」回执前缀；建任务判定与清洗仍生效", () => {
+  assert.ok(VOICE_REPLY_HINT.includes("【要办】"), "语音提示词要教模型用【要办】表达动手意图");
+  assert.ok(VOICE_REPLY_HINT.includes("最开头"), "要说明【要办】放在最开头");
+  assert.ok(!/不要念[^；。]*【要办】/.test(VOICE_REPLY_HINT), "不能再禁止【要办】标记");
+  assert.ok(VOICE_REPLY_HINT.includes("好，我去办："), "仍禁止念回执前缀");
+  assert.equal(isTaskHandoffReply("【要办】打开电视"), true);
+  assert.equal(cleanVoiceReply("【要办】打开电视。"), "打开电视。");
+  assert.equal(cleanVoiceReply("好的，我去办：打开电视。"), "打开电视。");
+  assert.equal(cleanVoiceReply("【要办】"), VOICE_HANDOFF_CONFIRM);
 });
 
 test("语音出口清洗：括号失败串换没查到/去重、去 emoji、超长句界截断", () => {

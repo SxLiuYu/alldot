@@ -224,6 +224,11 @@ export function buildReplySystemPrompt(
       : `4) 查数据先调挂给你的只读查询工具（只读不写；工具回「…取不到/…失败」就照实说取不到，不要编）：${mounted
           .map((t) => `${t.name}（${t.can}）`)
           .join("；")}。一次问几家就一次把几个工具都调上。工具回「取不到/失败」时要点名是哪一家没查成，不要笼统说没查到。`;
+  // 规则 4.1（2026-12-20）：天气必须走专门的 query_weather（query_web 实测会超时/模型不肯调）。
+  const hasWeather = mountedToolNames.includes("query_weather");
+  const weatherLine = hasWeather
+    ? "4.1) 用户问天气、温度、多少度、下雨/下雪/冷不冷，直接调 query_weather（city 传中文城市名，如北京）；不要调 query_web 去搜，也不要当成要办的事建任务。用户没说城市就用上下文里最近提到的城市，没提过就问一句在哪个城市。"
+    : "";
   const missingLine =
     `没挂的工具（按实际缺失：${missing.length === 0 ? "无" : missing.map((t) => t.name).join("、")}）` +
     "如实说查不了，不说成权限或故障，也不教用户去查后台配置。";
@@ -244,6 +249,7 @@ export function buildReplySystemPrompt(
     "2) 不知道就说不知道，不要编。",
     "3) 用人话短答，一两句能说清就别长篇。",
     rule4,
+    ...(weatherLine === "" ? [] : [weatherLine]),
     "5) 这句话不是查询、是需要动手办的事（操作电脑：开关蓝牙/装软件/改设置/重启服务；执行命令、改东西/发消息/建日程/整理文件等）：不要硬答也不要道歉，整条回复必须最开头就是【要办】，紧跟一句话说明要办什么；不要先解释「我这边看不到」「只能查数据」「得由系统另外建任务」。这都是同一个大脑、同一本账去办，不要说成第三方系统。",
     "5.1) 用户先表达情绪（累、焦虑、烦）再问数据：先用半句接住情绪，再查再答；纯情绪不查数据。",
     missingLine,
@@ -254,7 +260,40 @@ export function buildReplySystemPrompt(
 /** 语音通道（ESP32 的 xiaozhi 与桌面 OpenSky 共用同一套说人话口吻）。 */
 export const VOICE_VIA = new Set(["xiaozhi", "opensky"]);
 export const VOICE_REPLY_HINT =
-  "现在是语音对话，用户听到的是朗读你的回复：用口语短句，最多两句、一百二十个字以内；先给结论，不要写列表、编号、Markdown、代码、链接或表情符号；不要复述用户的问题或规则；要动手办的事直接说要办什么，不要念「好，我去办：」「【要办】」这类交接前缀或标记；工具没查成就直说“微信没查成”或“没查到”，不要念括号里的报错原文。";
+  "语音对话，你的回复会被朗读：口语短句，最多两句、80 字以内；先给结论，不写列表、编号、Markdown、链接或表情符号；不复述用户问题或规则；不知道就说不知道，不编。只有明确要你动手办事（操作电脑、开关设备、发消息、建日程、整理文件等）才在整条回复最开头写【要办】，紧跟一句要办什么，不要念「好，我去办：」这类交接前缀；解释、聊天、查询都不要带【要办】。工具没查成就直说「没查成」或「没查到」，不要念括号里的报错原文。";
+/** 语音通道记忆注入上限（字）：语音只念短句，记忆多了拖慢首字节又不一定念到。 */
+export const VOICE_MEMORY_MAX_CHARS = 300;
+/** 语音通道上文（近期对话等）总预算（字），非语音仍用 REPLY_MAX_CONTEXT_CHARS。 */
+export const VOICE_MAX_CONTEXT_CHARS = 1200;
+/** 语音通道读共享近期对话的轮数/字数上限（非语音用 conversation 默认值）。 */
+export const VOICE_CONVERSATION_TURNS = 3;
+export const VOICE_CONVERSATION_MAX_CHARS = 600;
+
+/**
+ * 语音通道专用短提示词（2026-12-20 提速）：只保留核心规矩——身份一句、可用工具名、
+ * 天气走 query_weather、资料走 query_web、说人话与【要办】打回；长示例和逐条规矩留给文字通道。
+ * 非语音通道仍用 buildReplySystemPrompt，逐字不变。
+ */
+export function buildVoiceReplySystemPrompt(
+  mountedToolNames: readonly string[],
+  persona?: PersonaSegments | null,
+  catalog: readonly HandCatalogEntry[] = HAND_CATALOG,
+): string {
+  const clipped = clipHands("reply", mountedToolNames, catalog);
+  const mounted = clipped.mountedReplyTools;
+  const hasWeather = mountedToolNames.includes("query_weather");
+  const hasWeb = mountedToolNames.includes("query_web");
+  const identityLines = identityInjection("reply", persona ?? null);
+  const toolLine =
+    mounted.length === 0
+      ? "现在没有查询工具：问数据就如实说查不了，不要编。"
+      : `可用的只读查询工具：${mounted.map((t) => t.name).join("、")}；查数据先调对应工具，工具回「取不到/失败」就照实说没查到，不编。`;
+  const weatherLine = hasWeather
+    ? "天气、温度、多少度、下雨下雪一律调 query_weather（city 传中文城市名；没说城市就按上文最近提到的，没有就问在哪个城市），不要用 query_web 搜天气，也不要当成要办的事。"
+    : "";
+  const webLine = hasWeb ? "新闻、资料、网页内容调 query_web。" : "";
+  return [...identityLines, toolLine, weatherLine, webLine, VOICE_REPLY_HINT].filter((l) => l !== "").join("\n");
+}
 
 export function withVoiceReplyHint(systemPrompt: string, via: string): string {
   return VOICE_VIA.has(via) ? `${systemPrompt}\n${VOICE_REPLY_HINT}` : systemPrompt;
@@ -268,7 +307,7 @@ export const REPLY_SYSTEM_PROMPT = buildReplySystemPrompt(REPLY_QUERY_TOOLS.map(
  * 只要带数据/办事线索就返回 false，仍然把工具交给模型判断，避免把查询误当闲聊。
  */
 export const REPLY_DATA_HINT_RE =
-  /(日程|日历|会议|安排|待办|todo|要做|没做|完成|邮件|邮箱|微信|企微|企业微信|飞书|消息|群|记录|查|看看|列|汇总|总结|报告|几点|什么时候|有没有|哪些|发我|帮我|提醒|通知|文件|工资|报销|审批|电脑|本机|蓝牙|局域网|网络|进程|磁盘|目录|设备|手机|小智|esp32|pc2|电量|状态|端口|服务|系统)/i;
+  /(日程|日历|会议|安排|待办|todo|要做|没做|完成|邮件|邮箱|微信|企微|企业微信|飞书|消息|群|记录|查|看看|列|汇总|总结|报告|几点|什么时候|有没有|哪些|发我|帮我|提醒|通知|文件|工资|报销|审批|电脑|本机|蓝牙|局域网|网络|进程|磁盘|目录|设备|手机|小智|esp32|pc2|电量|状态|端口|服务|系统|天气|多少度|下雨|下雪|气温|温度|冷不冷|热不热|刮风)/i;
 export const REPLY_SMALLTALK_RE =
   /(累(?!计|积)|焦虑|(?<!麻)烦|难受|开心|高兴|难过|郁闷|压力|崩溃|困(?!难|境)|无聊|辛苦|好忙|工作好多|心情|感觉|睡不着|不想上班|想哭|生气|委屈|孤独|迷茫|撑不住|你好|在吗|早上好|早安|晚安|谢谢|你是谁|你叫什么|聊聊|陪我|笑话)/;
 
@@ -338,8 +377,8 @@ export function isTaskHandoffReply(reply: string): boolean {
 
 // ── 语音出口清洗（xiaozhi / opensky）──
 
-export const VOICE_REPLY_MAX_CHARS = 180;
-/** 语音直答单次模型调用的输出上限：语音回复最多 120–180 字，512 足够且能挡住思考/长尾。 */
+export const VOICE_REPLY_MAX_CHARS = 80;
+/** 语音直答单次模型调用的输出上限：语音回复最多 80 字（约 120 token）；512 留足工具调用/收尾余量，仍能挡住长篇。 */
 export const VOICE_REPLY_MAX_TOKENS = 512;
 export const VOICE_TRUNCATE_TAIL = "先说到这。";
 /** 纯交接句（只有「我去办：」没有内容）在语音里给的短确认。 */
@@ -773,20 +812,29 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
     } catch (err) {
       log("warn", `直答记忆注入失败（降级为不注入）：${err instanceof Error ? err.message : String(err)}`);
     }
+    const voice = VOICE_VIA.has(input.via);
+    // 语音通道：记忆只注入前 VOICE_MEMORY_MAX_CHARS 字（按行截，尽量不切断条目），
+    // 系统提示词用短版 buildVoiceReplySystemPrompt；非语音保持原行为逐字不变。
+    if (voice && memory.length > VOICE_MEMORY_MAX_CHARS) {
+      const cut = memory.slice(0, VOICE_MEMORY_MAX_CHARS);
+      const lastNl = cut.lastIndexOf("\n");
+      memory = (lastNl > VOICE_MEMORY_MAX_CHARS / 2 ? cut.slice(0, lastNl) : cut).trim();
+    }
+    const promptBuilder = voice ? buildVoiceReplySystemPrompt : buildReplySystemPrompt;
     let systemPrompt: string;
     try {
       systemPrompt =
         memory === ""
-          ? buildReplySystemPrompt(mountedNames, persona)
-          : `${buildReplySystemPrompt(mountedNames, persona)}\n\n${memory}\n这些是你自己记下的用户信息；不确定就说不确定，不要编。`;
+          ? promptBuilder(mountedNames, persona)
+          : `${promptBuilder(mountedNames, persona)}\n\n${memory}\n这些是你自己记下的用户信息；不确定就说不确定，不要编。`;
     } catch (err) {
       // 坏 persona 理论上已被上面的形状校验挡住；这里再兜一层，保证提示词构造不抛。
       log("warn", `直答提示词构造失败（降级为默认提示词）：${err instanceof Error ? err.message : String(err)}`);
-      systemPrompt = buildReplySystemPrompt(mountedNames, null);
+      systemPrompt = promptBuilder(mountedNames, null);
     }
-    systemPrompt = withVoiceReplyHint(systemPrompt, input.via);
-    // 注入与 context 共用同一个上文预算：注入优先，context 超长截断。
-    const contextBudget = Math.max(0, REPLY_MAX_CONTEXT_CHARS - memory.length);
+    if (!voice) systemPrompt = withVoiceReplyHint(systemPrompt, input.via);
+    // 注入与 context 共用同一个上文预算：注入优先，context 超长截断。语音通道预算更小。
+    const contextBudget = Math.max(0, (voice ? VOICE_MAX_CONTEXT_CHARS : REPLY_MAX_CONTEXT_CHARS) - memory.length);
     const context =
       input.context !== undefined && input.context.length > contextBudget
         ? input.context.slice(0, contextBudget)
@@ -798,7 +846,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyFn {
       return left >= min ? left : null;
     };
     const messages = buildMessages(input.intent, context, systemPrompt);
-    const callMaxTokens = VOICE_VIA.has(input.via) ? voiceMaxTokens : undefined;
+    const callMaxTokens = voice ? voiceMaxTokens : undefined;
     const noTools = isSmallTalkNoTools(input.intent);
     if (noTools && messages[0] !== undefined) {
       messages[0].content = `${String(messages[0].content)}

@@ -9,6 +9,8 @@
 import {
   REPLY_MAX_INTENT_CHARS,
   REPLY_MAX_MAX_CHARS,
+  VOICE_CONVERSATION_MAX_CHARS,
+  VOICE_CONVERSATION_TURNS,
   VOICE_HANDOFF_CONFIRM,
   VOICE_VIA,
   cleanVoiceReply,
@@ -224,11 +226,16 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     }
     const primaryKey = keys[0] ?? channel;
     let readKey = primaryKey;
+    const voiceChannel = VOICE_VIA.has(channel);
     let recentConversation = "";
     if (deps.conversation !== undefined) {
+      // 语音通道（2026-12-20 提速）：只读最近 VOICE_CONVERSATION_TURNS 轮、总长上限更小，省 prompt tokens。
+      const convLimits = voiceChannel
+        ? { turns: VOICE_CONVERSATION_TURNS, maxChars: VOICE_CONVERSATION_MAX_CHARS }
+        : undefined;
       for (const key of keys.length > 0 ? keys : [primaryKey]) {
         try {
-          const ctx = deps.conversation.context(key);
+          const ctx = deps.conversation.context(key, convLimits);
           if (ctx !== "") {
             readKey = key;
             recentConversation = ctx;
@@ -354,7 +361,6 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     }
     const answerText = stripMarkdownForFeishu(replyText);
     // 语音通道（ESP32 / OpenSky）：不读表情/括号报错原文，超长按句界截断。
-    const voiceChannel = VOICE_VIA.has(channel);
     const spokenText = voiceChannel ? cleanVoiceReply(answerText) : answerText;
     // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
     if (deps.conversation !== undefined) {

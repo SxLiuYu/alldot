@@ -19,7 +19,9 @@
   XIAOZHI_IDLE_GOODBYE_S  回复后静默多久发 goodbye 让设备回唤醒态（默认 0 = 不断开，保持长连接，下次唤醒立即进入聆听）
   XIAOZHI_TTS_VOICE       音色（优先级：XIAOZHI_TTS_VOICE > ALLDOT_TTS_VOICE > config.json voice.voice > zh-CN-XiaoxiaoNeural）
   XIAOZHI_TTS_RATE        语速（优先级：XIAOZHI_TTS_RATE > config.json voice.rate > +35%；显式设空串为 edge 默认语速）
-  DOT_CONFIG_FILE         dot 配置路径（默认 ~/.allbot/dot/config.json；读 voice.voice/voice.rate）
+  XIAOZHI_TTS_VOLUME      音量（优先级：XIAOZHI_TTS_VOLUME > config.json voice.volume > 空 = edge 默认；如 "+50%"）
+  XIAOZHI_OPUS_BITRATE    下行 Opus 码率（默认 64000；AUDIO 模式 24k 单声道，实测 SNR 比 VOIP 默认高 13dB）
+  DOT_CONFIG_FILE         dot 配置路径（默认 ~/.allbot/dot/config.json；读 voice.voice/voice.rate/voice.volume）
   DOT_SENSE_VOICE_DIR     本地 SenseVoice 模型目录（默认 ~/.allbot/dot/models/sense-voice）
   XIAOZHI_ASR_THREADS     SenseVoice 推理线程数（默认 4）
   XIAOZHI_TTS_MAX_CHUNK_CHARS  单段最长字数（默认 60，短回复整句一次合成，长回复按句拆段并发预取）
@@ -30,8 +32,11 @@
   XIAOZHI_KOKORO_SPEED     Kokoro 语速（默认 1.15）
   XIAOZHI_KOKORO_THREADS   Kokoro ONNX 线程数（默认 2）
   XIAOZHI_STATE_FILE      只读状态文件（默认 ~/.allbot/dot/state/xiaozhi.json；供 query_esp32 查，不存语音原文）
-  XIAOZHI_SILENCE_FRAMES   句尾收尾静音帧数（默认 6，60ms/帧≈0.36s）
+  XIAOZHI_SILENCE_FRAMES   句尾收尾静音帧数（默认 10，60ms/帧≈0.6s；原 6=0.36s 会把句中停顿切碎）
   XIAOZHI_MAX_UTTERANCE_FRAMES  单句最长帧数（默认 160，≈9.6s）
+  XIAOZHI_NOISE_FLOOR_MAX  底噪估计硬上限（默认 300，防止回声/环境噪声把起始阈值抬高挡住正常说话）
+  （预转写：静音第 4 帧（约 0.24s）起提前发 ASR，commit 时复用结果，日志 stt 行尾带 "pre"；
+   XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES 设 0 可关闭）
   XIAOZHI_INTERRUPT_FRAMES / XIAOZHI_INTERRUPT_RMS_MIN / XIAOZHI_INTERRUPT_RMS_RATIO
                            播放中打断的连续帧数（默认 4）与 RMS 阈值（默认 max(起始阈值×4, 1200)）
 """
@@ -75,8 +80,41 @@ def _asr_threads_from_env(default: int = 4) -> int:
         return default
 
 
+def _opus_bitrate_from_env(default: int = 64000) -> int:
+    raw = (os.environ.get("XIAOZHI_OPUS_BITRATE") or str(default)).strip()
+    try:
+        return max(6000, int(raw))
+    except ValueError:
+        return default
+
+
 ASR_THREADS = _asr_threads_from_env()
+OPUS_BITRATE = _opus_bitrate_from_env()
+
+
+def _env_int(name: str, default: int, minimum: int | None = None) -> int:
+    """读整数环境变量：空/非法回落 default，低于 minimum 时夹到 minimum。"""
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    if minimum is not None and value < minimum:
+        value = minimum
+    return value
+
+
+def _env_float(name: str, default: float, minimum: float | None = None) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    if minimum is not None and value < minimum:
+        value = minimum
+    return value
 _sense_lock = threading.Lock()
+_sense_decode_lock = threading.Lock()  # SenseVoice 解码串行（取消的预转写线程仍在跑，不能并发抢模型）
 _sense_recognizer = None
 
 UPLINK_RATE = 16000
@@ -89,12 +127,17 @@ DOWNLINK_FRAME_BYTES = DOWNLINK_SAMPLES * 2
 # 端点的能量 VAD（对齐 Charlie xiaozhi_ws 的 RMS 参数；Silero 模型不在本机也不强求）
 HEAD_START_FRAMES = 4
 MIN_SPEECH_FRAMES = 5      # 约 0.30s 有效语音就收（“你好”这类短句实测只有 7 帧过阈值）
-SILENCE_FRAMES = max(1, int(os.environ.get("XIAOZHI_SILENCE_FRAMES", "6")))  # 约 0.36s 静音收尾（原 8=0.48s）
+SILENCE_FRAMES = _env_int("XIAOZHI_SILENCE_FRAMES", 10, minimum=1)  # 约 0.6s 静音收尾（原 6=0.36s，句中停顿会被切碎）
 MAX_UTTERANCE_FRAMES = max(
     SILENCE_FRAMES, int(os.environ.get("XIAOZHI_MAX_UTTERANCE_FRAMES", "160"))
 )  # 约 9.6s 硬上限（原 400=24s，避免长句拖尾）
 BARGE_IN_FRAMES = 3
-NOISE_DROP_FRAMES = 100
+NOISE_DROP_FRAMES = 40  # 过起始阈值但有效语音不足 MIN_SPEECH_FRAMES：约 2.4s 就丢弃（原 100=6s）
+# 预转写（waihu 经验）：静音第 PRETRANSCRIBE_SILENCE_FRAMES 帧起就提前发 ASR，commit 时转写已就绪，
+# 把 ASR 耗时藏进等收尾静音的窗口；语音恢复则作废重来。必须早于 SILENCE_FRAMES；0 = 关闭。
+PRETRANSCRIBE_SILENCE_FRAMES = _env_int("XIAOZHI_PRETRANSCRIBE_SILENCE_FRAMES", 4, minimum=0)  # 原 1=60ms 会反复触发
+# 底噪估计硬上限：回声/环境噪声可能把 noise_floor 抬到 1000+，起始阈值（floor×SIG_RATIO）随之过高挡住正常说话。
+NOISE_FLOOR_MAX = _env_float("XIAOZHI_NOISE_FLOOR_MAX", 300.0, minimum=1.0)
 # 播放中打断：连续 INTERRUPT_FRAMES 帧 RMS ≥ max(普通语音起始阈值 × INTERRUPT_RMS_RATIO, INTERRUPT_RMS_MIN) 才打断。
 # 阈值要高于自家 TTS 回声基线（回声一般远低于正常说话）；真机按实际回声调 XIAOZHI_INTERRUPT_RMS_MIN / XIAOZHI_INTERRUPT_RMS_RATIO / XIAOZHI_INTERRUPT_FRAMES。
 INTERRUPT_RMS_RATIO = float(os.environ.get("XIAOZHI_INTERRUPT_RMS_RATIO", "4"))
@@ -105,8 +148,10 @@ SIG_RATIO = 2.5
 IDLE_GOODBYE_S = float(os.environ.get("XIAOZHI_IDLE_GOODBYE_S", "0"))
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_TTS_RATE = "+35%"
+DEFAULT_TTS_VOLUME = ""
 _VOICE_RE = re.compile(r"^[0-9A-Za-z_.\-]+$")
 _RATE_RE = re.compile(r"^[+-]\d+%$")
+_VOLUME_RE = re.compile(r"^[+-]\d+%$")
 
 
 def resolve_dot_config_file(env=None) -> Path:
@@ -163,8 +208,29 @@ def resolve_tts_voice_rate(env=None, config_file: Path | None = None) -> tuple[s
     return voice, rate
 
 
+def resolve_tts_volume(env=None, config_file: Path | None = None) -> str:
+    """edge-tts 音量（如 "+50%"）：XIAOZHI_TTS_VOLUME > config.json voice.volume > ""（edge 默认）。"""
+    source = os.environ if env is None else env
+    raw_env = str(source.get("XIAOZHI_TTS_VOLUME") or "").strip()
+    if raw_env:
+        return raw_env if _VOLUME_RE.match(raw_env) else ""
+    path = config_file if config_file is not None else resolve_dot_config_file(source)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    section = data.get("voice") if isinstance(data, dict) else None
+    raw = section.get("volume") if isinstance(section, dict) else None
+    if isinstance(raw, str):
+        cand = raw.strip()
+        if _VOLUME_RE.match(cand):
+            return cand
+    return ""
+
+
 TTS_CONFIG_FILE = resolve_dot_config_file()
 TTS_VOICE, TTS_RATE = resolve_tts_voice_rate(os.environ, TTS_CONFIG_FILE)
+TTS_VOLUME = resolve_tts_volume(os.environ, TTS_CONFIG_FILE)
 TTS_MAX_CHUNK_CHARS = int(os.environ.get("XIAOZHI_TTS_MAX_CHUNK_CHARS", "60"))
 TTS_PREFETCH_CHUNKS = max(1, int(os.environ.get("XIAOZHI_TTS_PREFETCH_CHUNKS", "3")))
 TTS_BACKEND_RAW = (os.environ.get("XIAOZHI_TTS_BACKEND") or "edge").strip().lower()
@@ -325,6 +391,28 @@ def _pcm_to_wav(pcm: bytes, rate: int = UPLINK_RATE) -> bytes:
     return buf.getvalue()
 
 
+def _new_opus_encoder() -> opuslib.Encoder:
+    """下行 Opus 编码器：TTS 是宽带语音，用 AUDIO 模式 + 显式码率。
+    VOIP 模式默认参数会把 24k 语音压到 ~25kbps（实测 SNR 7dB）；AUDIO 64k 实测 ~58kbps、SNR 20dB。"""
+    enc = opuslib.Encoder(DOWNLINK_RATE, 1, opuslib.APPLICATION_AUDIO)
+    try:
+        enc.bitrate = OPUS_BITRATE
+    except Exception:
+        pass
+    return enc
+
+
+def _encode_pcm_frames(enc: opuslib.Encoder, pcm: bytes) -> list[bytes]:
+    """把 24k 单声道 s16le PCM 编成 60ms Opus 帧；最后一帧不足 60ms 补零，不能丢句尾。"""
+    packets: list[bytes] = []
+    for off in range(0, len(pcm), DOWNLINK_FRAME_BYTES):
+        chunk = pcm[off: off + DOWNLINK_FRAME_BYTES]
+        if len(chunk) < DOWNLINK_FRAME_BYTES:
+            chunk = chunk + b"\x00" * (DOWNLINK_FRAME_BYTES - len(chunk))
+        packets.append(enc.encode(chunk, DOWNLINK_SAMPLES))
+    return packets
+
+
 def _mp3_to_opus(mp3: bytes) -> list[bytes]:
     if len(mp3) < 10:
         return []
@@ -337,12 +425,7 @@ def _mp3_to_opus(mp3: bytes) -> list[bytes]:
     if proc.returncode != 0 or not proc.stdout:
         err = proc.stderr.decode("utf-8", "replace")[-200:]
         raise RuntimeError(f"ffmpeg mp3->pcm 失败 rc={proc.returncode}: {err}")
-    pcm = proc.stdout
-    enc = opuslib.Encoder(DOWNLINK_RATE, 1, opuslib.APPLICATION_VOIP)
-    packets: list[bytes] = []
-    for off in range(0, len(pcm) - DOWNLINK_FRAME_BYTES + 1, DOWNLINK_FRAME_BYTES):
-        packets.append(enc.encode(pcm[off: off + DOWNLINK_FRAME_BYTES], DOWNLINK_SAMPLES))
-    return packets
+    return _encode_pcm_frames(_new_opus_encoder(), proc.stdout)
 
 
 def _decode_frames_to_pcm(frames: list[bytes]) -> bytes:
@@ -391,18 +474,24 @@ def _get_sense_recognizer():
         return _sense_recognizer
 
 
-def _asr_sense_pcm(pcm: bytes) -> str:
+def _asr_sense_pcm(pcm: bytes, cancel_evt: threading.Event | None = None) -> str:
     rec = _get_sense_recognizer()
     if rec is None:
         raise RuntimeError("SenseVoice 不可用")
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-    stream = rec.create_stream()
-    stream.accept_waveform(UPLINK_RATE, samples)
-    rec.decode_stream(stream)
-    text = stream.result.text.strip()
-    if not text:
-        raise RuntimeError("SenseVoice 识别为空")
-    return text
+    with _sense_decode_lock:
+        # 预转写任务在等锁期间可能已作废：拿到锁后再查一次，作废就直接返回不占模型。
+        if cancel_evt is not None and cancel_evt.is_set():
+            return ""
+        stream = rec.create_stream()
+        stream.accept_waveform(UPLINK_RATE, samples)
+        rec.decode_stream(stream)
+    # 识别为空（噪声/静音误触发）是正常结果，不是模型故障：返回空串让上层安静结束，
+    # 不能抛异常触发远端 ASR 回落（一次 5s+）。
+    return stream.result.text.strip()
+
+
+_ORIGINAL_ASR_SENSE_PCM = _asr_sense_pcm  # 单测桩掉 _asr_sense_pcm 时按旧签名（单参数）调用
 
 
 def _asr_remote_wav(wav: bytes) -> str:
@@ -636,6 +725,8 @@ class _TtsChunkStream:
             if edge is None:
                 raise RuntimeError("edge_tts 不可用")
             kwargs = {"rate": TTS_RATE} if TTS_RATE else {}
+            if TTS_VOLUME:
+                kwargs["volume"] = TTS_VOLUME
             comm = edge.Communicate(self.text, TTS_VOICE, **kwargs)
             cmd = [
                 FFMPEG, "-hide_banner", "-loglevel", "error",
@@ -673,7 +764,7 @@ class _TtsChunkStream:
                         pass
 
             feeder = asyncio.create_task(feed())
-            enc = opuslib.Encoder(DOWNLINK_RATE, 1, opuslib.APPLICATION_VOIP)
+            enc = _new_opus_encoder()
             buf = bytearray()
             while True:
                 data = await proc.stdout.read(4096)
@@ -687,6 +778,12 @@ class _TtsChunkStream:
                         self.backend = "edge"
                     self.frames_queued += 1
                     await self.queue.put(enc.encode(pcm, DOWNLINK_SAMPLES))
+            if buf:
+                # 段尾不足 60ms 的尾音补零编成一帧，不能丢最后半帧
+                if self.backend is None:
+                    self.backend = "edge"
+                self.frames_queued += 1
+                await self.queue.put(enc.encode(bytes(buf) + b"\x00" * (DOWNLINK_FRAME_BYTES - len(buf)), DOWNLINK_SAMPLES))
             await feeder
             rc = await proc.wait()
             if feed_error:
@@ -712,14 +809,17 @@ class _TtsChunkStream:
             pcm = await asyncio.to_thread(_kokoro_synth_pcm, self.text)
             if not pcm:
                 raise RuntimeError("Kokoro 没有音频输出")
-            enc = opuslib.Encoder(DOWNLINK_RATE, 1, opuslib.APPLICATION_VOIP)
+            enc = _new_opus_encoder()
             frames = 0
-            for off in range(0, len(pcm) - DOWNLINK_FRAME_BYTES + 1, DOWNLINK_FRAME_BYTES):
+            for off in range(0, len(pcm), DOWNLINK_FRAME_BYTES):
+                chunk = pcm[off: off + DOWNLINK_FRAME_BYTES]
+                if len(chunk) < DOWNLINK_FRAME_BYTES:
+                    chunk = chunk + b"\x00" * (DOWNLINK_FRAME_BYTES - len(chunk))
                 if self.backend is None:
                     self.backend = "kokoro"
                 frames += 1
                 self.frames_queued += 1
-                await self.queue.put(enc.encode(pcm[off: off + DOWNLINK_FRAME_BYTES], DOWNLINK_SAMPLES))
+                await self.queue.put(enc.encode(chunk, DOWNLINK_SAMPLES))
             if frames == 0:
                 raise RuntimeError("Kokoro 音频不足一帧")
         except asyncio.CancelledError:
@@ -870,8 +970,12 @@ class LimbSession:
         self.idle_task: asyncio.Task | None = None
         self.closing = False
         self._reset_utterance()
+        self.pre_task: asyncio.Task | None = None
+        self.pre_frames: list[bytes] | None = None
 
-    def _reset_utterance(self) -> None:
+    def _reset_utterance(self, cancel_pre: bool = True) -> None:
+        if cancel_pre:
+            self._cancel_pre()
         self.tail: deque[bytes] = deque(maxlen=HEAD_START_FRAMES)
         self.frames: list[bytes] = []
         self.speech_count = 0
@@ -880,6 +984,55 @@ class LimbSession:
         self.hot = 0
         self.noise_floor = 0.0
         self.interrupt_hot = 0
+        self.rms_sum = 0.0
+        self.rms_n = 0
+
+    def _cancel_pre(self) -> None:
+        task = getattr(self, "pre_task", None)
+        evt = getattr(self, "pre_cancel", None)
+        if evt is not None:
+            evt.set()
+        if task is not None and not task.done():
+            task.cancel()
+        self.pre_task = None
+        self.pre_frames = None
+        self.pre_cancel = None
+
+    def _start_pre(self) -> None:
+        """当前语音快照提前送 ASR；结果只对同一段音频有效，音频变了就作废。"""
+        if self.pre_task is not None:
+            return
+        frames = list(self.frames)
+        evt = threading.Event()
+
+        def worker() -> tuple[str, Exception | None]:
+            pcm = _decode_frames_to_pcm(frames)
+            if evt.is_set():
+                return "", None  # 已作废：别去抢 ASR 锁拖慢新的预转写
+            try:
+                if _asr_sense_pcm is _ORIGINAL_ASR_SENSE_PCM:
+                    return _asr_sense_pcm(pcm, evt), None  # 拿锁后再查作废
+                return _asr_sense_pcm(pcm), None  # 单测桩函数：保持单参数签名
+            except Exception as exc:
+                return "", exc
+
+        self.pre_frames = frames
+        self.pre_cancel = evt
+        self.pre_task = asyncio.create_task(asyncio.to_thread(worker))
+
+    @staticmethod
+    def _pre_matches(pre_frames: list[bytes] | None, frames: list[bytes]) -> bool:
+        """预转写快照是 commit 音频的前缀即命中（多出来的只是尾部静音帧）。"""
+        if not pre_frames or len(pre_frames) > len(frames):
+            return False
+        return frames[: len(pre_frames)] == pre_frames
+
+    def _take_pre(self) -> tuple[asyncio.Task | None, list[bytes] | None]:
+        task, frames = self.pre_task, self.pre_frames
+        self.pre_task = None
+        self.pre_frames = None
+        self.pre_cancel = None
+        return task, frames
 
     async def send_json(self, obj: dict) -> None:
         if self.closing:
@@ -902,7 +1055,8 @@ class LimbSession:
     def _speech_threshold(self) -> float:
         if self.noise_floor <= 0:
             return float(SILENCE_RMS_DEFAULT)
-        return max(SILENCE_RMS_DEFAULT * 0.5, self.noise_floor * SIG_RATIO)
+        # 底噪估计再高也不能超过硬上限，否则回声把阈值抬高后正常说话都进不来。
+        return max(SILENCE_RMS_DEFAULT * 0.5, min(self.noise_floor, NOISE_FLOOR_MAX) * SIG_RATIO)
 
     def _is_speaking(self) -> bool:
         return self.reply_task is not None and not self.reply_task.done()
@@ -945,6 +1099,8 @@ class LimbSession:
             except (asyncio.CancelledError, Exception):
                 pass
         self.reply_task = None
+        # 播放刚结束/被打断：播放期间可能有回声混进来，底噪估计复位重新学
+        self.noise_floor = 0.0
         await self.send_json({"type": "tts", "state": "stop"})
 
     async def handle_frame(self, pkt: bytes) -> None:
@@ -981,6 +1137,8 @@ class LimbSession:
                     self.noise_floor = float(rms)
                 else:
                     self.noise_floor = 0.92 * self.noise_floor + 0.08 * rms
+                # 硬上限：回声/环境噪声不能把底噪估计抬到挡住正常说话
+                self.noise_floor = min(self.noise_floor, NOISE_FLOOR_MAX)
             if rms >= thr:
                 self.hot += 1
                 if self.hot >= BARGE_IN_FRAMES:
@@ -989,16 +1147,23 @@ class LimbSession:
                     self.speech_count = 1
                     self.silence_count = 0
                     self.hot = 0
+                    self.rms_sum = 0.0
+                    self.rms_n = 0
             else:
                 self.hot = 0
             return
 
         self.frames.append(pkt)
+        self.rms_sum += float(rms)
+        self.rms_n += 1
         if rms >= thr:
             self.speech_count += 1
             self.silence_count = 0
+            self._cancel_pre()  # 又开口了：旧预转写对应的音频已不是本句
         else:
             self.silence_count += 1
+            if PRETRANSCRIBE_SILENCE_FRAMES > 0 and self.silence_count == PRETRANSCRIBE_SILENCE_FRAMES:
+                self._start_pre()
         maxed = len(self.frames) >= MAX_UTTERANCE_FRAMES
         noise_drop = len(self.frames) >= NOISE_DROP_FRAMES and self.speech_count < MIN_SPEECH_FRAMES
         ended = (
@@ -1010,30 +1175,44 @@ class LimbSession:
             return
         had_speech = self.speech_count >= MIN_SPEECH_FRAMES
         frames = list(self.frames)
-        self._reset_utterance()
         if not had_speech:
+            # 静默丢弃也要留痕，便于以后量化 VAD 漏检了多少真实说话
+            if noise_drop:
+                mean_rms = self.rms_sum / self.rms_n if self.rms_n else 0.0
+                log(f"noise drop frames={len(frames)} speech={self.speech_count} "
+                    f"rms={mean_rms:.0f} session={self.session_id}")
+            self._reset_utterance()
             return
-        await self.start_reply(frames)
+        pre_task, pre_frames = self._take_pre()
+        self._reset_utterance(cancel_pre=False)
+        await self.start_reply(frames, pre_task, pre_frames)
 
     async def handle_listen_stop(self) -> None:
         if self.active and self.speech_count >= MIN_SPEECH_FRAMES:
             frames = list(self.frames)
-            self._reset_utterance()
-            await self.start_reply(frames)
+            pre_task, pre_frames = self._take_pre()
+            self._reset_utterance(cancel_pre=False)
+            await self.start_reply(frames, pre_task, pre_frames)
         else:
             self._reset_utterance()
 
-    async def start_reply(self, frames: list[bytes]) -> None:
+    async def start_reply(
+        self, frames: list[bytes], pre_task: asyncio.Task | None = None, pre_frames: list[bytes] | None = None
+    ) -> None:
         if self._is_speaking():
+            if pre_task is not None and not pre_task.done():
+                pre_task.cancel()
             return
         self._cancel_idle()
 
         async def runner() -> None:
             try:
-                await self.process_utterance(frames)
+                await self.process_utterance(frames, pre_task, pre_frames)
             except asyncio.CancelledError:
                 pass
             finally:
+                if pre_task is not None and not pre_task.done():
+                    pre_task.cancel()
                 self._reset_utterance()
                 if not self.closing:
                     self._arm_idle()
@@ -1042,6 +1221,9 @@ class LimbSession:
 
     async def play_chunk(self, stream: _TtsChunkStream, on_first=None) -> int:
         sent = 0
+        # 按绝对截止时间节拍发帧：Windows 上 asyncio.sleep(0.06) 实际 62–64ms，
+        # 逐帧 sleep 会累积 ~6% 漂移（40 帧漂 150ms），设备端 decode 队列（仅 2 个播放任务）见底就断音。
+        next_send = time.perf_counter()
         while True:
             pkt = await stream.queue.get()
             if pkt is None:
@@ -1052,7 +1234,13 @@ class LimbSession:
             sent += 1
             if sent == 1 and on_first is not None:
                 on_first()
-            await asyncio.sleep(FRAME_MS / 1000.0)
+            next_send += FRAME_MS / 1000.0
+            now = time.perf_counter()
+            if next_send < now - 0.2:  # 卡住太久（合成慢/网络慢）重新对齐，别补发一串
+                next_send = now
+            delay = next_send - now
+            if delay > 0:
+                await asyncio.sleep(delay)
         if sent == 0 and stream.error is not None and not self.closing:
             log(f"streaming tts failed ({type(stream.error).__name__}: {stream.error}), fallback to bridge TTS")
             try:
@@ -1061,6 +1249,7 @@ class LimbSession:
             except Exception as exc:
                 log(f"tts chunk failed: {exc}")
                 return 0
+            next_send = time.perf_counter()
             for pkt in packets:
                 if self.closing:
                     break
@@ -1070,10 +1259,18 @@ class LimbSession:
                 sent += 1
                 if sent == 1 and on_first is not None:
                     on_first()
-                await asyncio.sleep(FRAME_MS / 1000.0)
+                next_send += FRAME_MS / 1000.0
+                now = time.perf_counter()
+                if next_send < now - 0.2:
+                    next_send = now
+                delay = next_send - now
+                if delay > 0:
+                    await asyncio.sleep(delay)
         return sent
 
-    async def process_utterance(self, frames: list[bytes]) -> None:
+    async def process_utterance(
+        self, frames: list[bytes], pre_task: asyncio.Task | None = None, pre_frames: list[bytes] | None = None
+    ) -> None:
         t0 = time.monotonic()
         try:
             pcm = await asyncio.to_thread(_decode_frames_to_pcm, frames)
@@ -1081,17 +1278,36 @@ class LimbSession:
                 return
             t_asr = time.monotonic()
             engine = "sensevoice"
-            try:
-                text = _clean_asr(await asyncio.to_thread(_asr_sense_pcm, pcm))
-            except Exception as exc:
-                engine = "local-voice"
-                log(f"SenseVoice unavailable ({type(exc).__name__}: {exc}), fallback to bridge ASR")
-                text = _clean_asr(await asyncio.to_thread(_asr_remote_wav, _pcm_to_wav(pcm)))
+            text: str | None = None
+            pre_hit = False
+            if pre_task is not None and pre_frames is not None and self._pre_matches(pre_frames, frames):
+                # 预转写命中：commit 时转写已就绪（耗时已藏进等静音窗口）
+                try:
+                    pre_text, pre_err = await pre_task
+                except asyncio.CancelledError:
+                    pre_text, pre_err = "", None
+                if pre_err is None:
+                    text = _clean_asr(pre_text)
+                    pre_hit = True
+                elif isinstance(pre_err, Exception):
+                    log(f"SenseVoice unavailable ({type(pre_err).__name__}: {pre_err}), fallback to bridge ASR")
+                    engine = "local-voice"
+                    text = _clean_asr(await asyncio.to_thread(_asr_remote_wav, _pcm_to_wav(pcm)))
+            elif pre_task is not None and not pre_task.done():
+                pre_task.cancel()
+            if text is None:
+                try:
+                    text = _clean_asr(await asyncio.to_thread(_asr_sense_pcm, pcm))
+                except Exception as exc:
+                    engine = "local-voice"
+                    log(f"SenseVoice unavailable ({type(exc).__name__}: {exc}), fallback to bridge ASR")
+                    text = _clean_asr(await asyncio.to_thread(_asr_remote_wav, _pcm_to_wav(pcm)))
             asr_ms = (time.monotonic() - t_asr) * 1000
             if not text:
                 await self.send_json({"type": "stt", "text": ""})
                 return
-            log(f"stt {len(frames)} frames -> {text!r} ({engine} {asr_ms:.0f}ms)")
+            log(f"stt {len(frames)} frames -> {text!r} ({engine} {asr_ms:.0f}ms"
+                + (" pre" if pre_hit else "") + ")")
             update_state(last_stt_chars=len(text), last_stt_at=_iso_now())
             await self.send_json({"type": "stt", "text": text})
             if _is_filler_noise(text):
@@ -1203,6 +1419,7 @@ async def handler(ws) -> None:
                     },
                 })
                 sess._arm_idle()
+                sess.noise_floor = 0.0  # 新会话/重新握手：底噪重新学，别沿用上一轮的估计
                 state_session_device(sess.session_id, sess.device_key)
                 log(f"hello session={sess.session_id} device={sess.device_key}")
             elif mtype == "listen":

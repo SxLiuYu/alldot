@@ -369,6 +369,28 @@ test("统一消息入口：直答上下文带共享近期对话，跨轮续得�
   }
 });
 
+test("语音通道（2026-12-20 提速）：直答上下文只带最近 3 轮/600 字，非语音仍带更多", async () => {
+  const h = await startHarness(okReply("答"));
+  try {
+    for (let i = 0; i < 5; i += 1) {
+      await sendMessage(h, { message_id: `om_vc_${i}`, user_id: "user_v", session_id: "sess_v", text: `语音问题${i}` });
+    }
+    await sendMessage(h, { message_id: "om_vc_5", user_id: "user_v", session_id: "sess_v", channel: "xiaozhi", text: "语音问题5" });
+    const voiceCtx = h.replyCalls[h.replyCalls.length - 1]?.context ?? "";
+    assert.ok(voiceCtx.includes("问：语音问题4"), "语音上文含最近一轮");
+    assert.ok(!voiceCtx.includes("问：语音问题0"), "语音上文不带最早的轮次");
+    const convPart = voiceCtx.split("最近几轮对话（旧的在前）：\n")[1] ?? "";
+    assert.ok(convPart.length <= 600 + 80, `语音近期对话总长受限：${convPart.length}`);
+    assert.ok((convPart.match(/问：/g) ?? []).length <= 3, "语音只带最近 3 轮");
+
+    await sendMessage(h, { message_id: "om_vc_6", user_id: "user_v", session_id: "sess_v", channel: "web", text: "文字问题6" });
+    const textCtx = h.replyCalls[h.replyCalls.length - 1]?.context ?? "";
+    assert.ok(textCtx.includes("问：语音问题0"), "非语音上文仍含更早轮次");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("统一消息入口：旧飞书历史自动迁入并接到直答上下文；建任务带用户/会话来源", async () => {
   const h = await startHarness(okReply("【要办】我去办"), {
     feishuHistory: {
@@ -834,23 +856,57 @@ test("统一消息入口：语音通道建任务回执不念「好，我去办�
 });
 
 test("统一消息入口：语音直答带「好，我去办：」前缀时剥掉前缀、保留内容", async () => {
-  const h = await startHarness(okReply("好，我去办：打开电视。"));
+  const h = await startHarness(okReply("好，我去办：微信这边有三条新消息。"));
   try {
     const voice = await sendMessage(h, {
       message_id: "om_voice_prefix_1",
-      text: "打开电视",
+      text: "微信有什么消息",
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "answer");
     assert.ok(!voice.json.text.includes("我去办："), `不能念半截前缀：${voice.json.text}`);
-    assert.ok(voice.json.text.includes("打开电视"), "保留实质内容");
+    assert.ok(voice.json.text.includes("微信这边有三条新消息"), "保留实质内容");
 
     const feishu = await sendMessage(h, {
       message_id: "om_voice_prefix_2",
-      text: "打开电视",
+      text: "微信有什么消息",
       channel: "feishu",
     });
-    assert.equal(feishu.json.text, "好，我去办：打开电视。", "非语音通道原样保留");
+    assert.equal(feishu.json.text, "好，我去办：微信这边有三条新消息。", "非语音通道原样保留");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：语音说「打开电视」按动作词直接建任务并回短确认（不先浪费直答）", async () => {
+  const h = await startHarness(okReply("【要办】打开电视"));
+  try {
+    const voice = await sendMessage(h, {
+      message_id: "om_voice_action_1",
+      text: "打开电视",
+      channel: "xiaozhi",
+    });
+    assert.equal(voice.json.kind, "task");
+    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM, "语音建任务回执是短确认");
+    assert.equal(h.replyCalls.length, 0, "动作词直接建任务，不先调直答");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("统一消息入口：语音直答回【要办】也建任务并回短确认", async () => {
+  const h = await startHarness(okReply("【要办】打开电视"));
+  try {
+    const voice = await sendMessage(h, {
+      message_id: "om_voice_handoff_1",
+      text: "客厅那台电视开着有点吵",
+      channel: "xiaozhi",
+    });
+    assert.equal(voice.json.kind, "task");
+    assert.equal(voice.json.text, VOICE_HANDOFF_CONFIRM);
+    assert.equal(h.replyCalls.length, 1, "没命中动作词的句子走直答，直答回【要办】再建任务");
+    assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
   } finally {
     await h.cleanup();
   }
@@ -883,7 +939,7 @@ test("统一消息入口：语音出口清理括号报错原文并截断超长�
 
     replyText = "第一句话说完了。".repeat(30);
     const voiceLong = await sendMessage(h, { message_id: "om_voice_long", text: "微信有什么消息", channel: "xiaozhi" });
-    assert.ok(voiceLong.json.text.length <= 180, `截断后不超 180 字：${voiceLong.json.text.length}`);
+    assert.ok(voiceLong.json.text.length <= 80, `语音截断后不超 80 字：${voiceLong.json.text.length}`);
     assert.ok(voiceLong.json.text.endsWith("先说到这。"), `补一句收尾：${voiceLong.json.text.slice(-20)}`);
     assert.ok(voiceLong.json.text.startsWith("第一句话说完了。"), "从句子边界截断");
     assert.ok(!/[^。]{1}先说到这。$/.test(voiceLong.json.text), "不能切在词中");
