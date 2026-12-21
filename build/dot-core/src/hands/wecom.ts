@@ -107,8 +107,20 @@ function localWecomSelfIds(): string[] {
   return out;
 }
 
-/** 真机上「我」还有账号 vid 这一种 id（message_table.sender_id 用它），两个都算「我」。 */
-export const WECOM_SELF_IDS: readonly string[] = [WECOM_SELF_ID, "10000000000004", ...localWecomSelfIds()];
+/**
+ * alldot 自己往企微发消息用的**应用账号**（不是真人：user_table 1084 人里查不到它）。
+ * 它发的消息在库里同样是「别人发的」，2026-12-21 查出 alldot 的一条回话因此被当成
+ * 别人派的活落成待办（todo_1e884a5d4b0d7c73）。这是企业级应用 id，同企业内一致。
+ */
+export const WECOM_ASSISTANT_ID = "36131023332812341";
+
+/** 真机上「我」还有账号 vid 这一种 id（message_table.sender_id 用它），都算「我」。 */
+export const WECOM_SELF_IDS: readonly string[] = [
+  WECOM_SELF_ID,
+  "10000000000004",
+  WECOM_ASSISTANT_ID,
+  ...localWecomSelfIds(),
+];
 
 function isSelf(senderId: string): boolean {
   return WECOM_SELF_IDS.includes(senderId);

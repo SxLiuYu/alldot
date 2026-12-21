@@ -373,9 +373,20 @@ function isCompletionEvidenceText(text: string): boolean {
   return requestSignals(text) === null;
 }
 
-/** 归一化正文：去空白与标点、转小写、取前 80 字（去重与完成判定的唯一口径）。 */
+/**
+ * 引用回复的前缀：`“范久霜：…` / `"张三：…` / `「李四：…`。**只在带引号时才剥**，
+ * 避免把「主题：正文」这种正常写法也剥掉（2026-12-21 真账本：范久霜 18 分钟后引用原文
+ * 又发一遍，前缀让她那段跟原话 Jaccard 掉到 0.68，重复没合并）。
+ */
+const QUOTE_PREFIX_RE = /^[“"「『][^：:\n]{1,12}[：:]\s*/;
+/** @人 不参与指纹：同一件事换个 @ 名单还是同一件事（同上真账本的第二处差异）。 */
+const MENTION_RE = /@[^\s@]{1,20}/g;
+
+/** 归一化正文：剥引用前缀与 @人，去空白与标点、转小写、取前 80 字（去重与完成判定的唯一口径）。 */
 export function normalizeCore(text: string): string {
   return text
+    .replace(QUOTE_PREFIX_RE, "")
+    .replace(MENTION_RE, "")
     .replace(/[\s\p{P}\p{S}]/gu, "")
     .toLowerCase()
     .slice(0, 80);
@@ -600,8 +611,47 @@ function laterIso(a: string, b: string): string {
   return a > b ? a : b;
 }
 
+/** 包含关系判重的最小长度：太短的正文（「收到」「OK」这类）包含关系没有区分力。 */
+const CONTAINMENT_MIN_CHARS = 12;
 /**
- * 去重：同 sourceRef 视为同一条；跨来源/同来源不同引用按 dedupeKey 相同或 Jaccard ≥ 0.8 合并，
+ * 长的那段比短的多出多少字还算「同一件事加了一句」。
+ * 真账本那例只多 10 字（`Oa的也一下 郑家景`）；正文后面接一大段别的内容就不该并
+ * （合成诱饵「同前缀 + 64 位哈希」正是这种，并了会把两件事合成一件）。
+ */
+const CONTAINMENT_MAX_TAIL_CHARS = 20;
+
+/**
+ * 引用重发判重：短的那段归一化正文**整段出现**在长的那段里，就是同一件事。
+ * 2026-12-21 真账本：范久霜 18 分钟后引用原文又发一遍并追加 @人，Jaccard 只有 0.68，
+ * 按阈值 0.8 判不出，落成两条待办。包含关系对这种「原文 + 追加」天然成立。
+ */
+function containmentTarget(
+  bucket: DedupeBucket,
+  core: string,
+  coreOf: Map<TodoCandidate, string>,
+  seqOf: Map<TodoCandidate, number>,
+): TodoCandidate | undefined {
+  let best: TodoCandidate | undefined;
+  let bestSeq = Number.POSITIVE_INFINITY;
+  for (const o of bucket.items) {
+    const oc = coreOf.get(o);
+    if (oc === undefined) continue;
+    const [short, long] = core.length <= oc.length ? [core, oc] : [oc, core];
+    if (short.length < CONTAINMENT_MIN_CHARS) continue;
+    if (long.length - short.length > CONTAINMENT_MAX_TAIL_CHARS) continue;
+    if (!long.includes(short)) continue;
+    const oSeq = seqOf.get(o);
+    if (oSeq !== undefined && oSeq < bestSeq) {
+      best = o;
+      bestSeq = oSeq;
+    }
+  }
+  return best;
+}
+
+/**
+ * 去重：同 sourceRef 视为同一条；跨来源/同来源不同引用按 dedupeKey 相同、包含关系（引用重发）
+ * 或 Jaccard ≥ 0.8 合并，
  * 保留 occurredAt 最早的一条为主条目（display 用最早那次），latestOccurredAt 记最新一次
  * （L3：完成证据必须晚于最新一次请求，旧回执不能关掉后来重复提出的新待办）。
  * 归一化文本与 Jaccard 只算一次，精确指纹走 Map、近似走前 4 字分桶（PERF-1）。
@@ -616,6 +666,7 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
   const buckets = new Map<string, DedupeBucket>();
   // R2-PERF-1：归一化文本与 bigram 集合只算一次并跟着候选缓存，比较时不再重建。
   const gramsOf = new Map<TodoCandidate, Set<string>>();
+  const coreOf = new Map<TodoCandidate, string>();
   // 主条目选择用的插入序（01c R8：不给 TodoCandidate 加公共字段）。主条目被更早一条替换时
   // 不重排序号，保持首次插入序。
   const seqOf = new Map<TodoCandidate, number>();
@@ -629,7 +680,8 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
     let target = byKey.get(c.dedupeKey);
     if (target === undefined) {
       const bucket = buckets.get(bucketKeyOf(core));
-      if (bucket !== undefined) {
+      if (bucket !== undefined) target = containmentTarget(bucket, core, coreOf, seqOf);
+      if (target === undefined && bucket !== undefined) {
         const ordered = gramsByRarity(bucket.bIndex, grams);
         const a = grams.size;
         // 缺失上界（与 findDoneEvidence 同式）：候选的 gram 数至少是 bMin，A\B 至多 mBound 个。
@@ -660,6 +712,7 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
       out.push(created);
       byKey.set(created.dedupeKey, created);
       gramsOf.set(created, grams);
+      coreOf.set(created, core);
       seqOf.set(created, seq);
       seq += 1;
       addToBucket(buckets, core, created, grams);
@@ -676,6 +729,7 @@ export function dedupeCandidates(candidates: readonly TodoCandidate[]): TodoCand
       const newCore = normalizeCore(c.text);
       const newGrams = bigrams(newCore);
       gramsOf.set(target, newGrams);
+      coreOf.set(target, newCore);
       addToBucket(buckets, newCore, target, newGrams);
     }
   }
