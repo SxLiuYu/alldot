@@ -23,6 +23,9 @@ import numpy as np
 import opuslib
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in __import__("sys").path:
+    __import__("sys").path.append(str(HERE))
+import bridge_client
 SPEC = importlib.util.spec_from_file_location("xiaozhi_limb_under_test", HERE / "xiaozhi_limb.py")
 assert SPEC is not None and SPEC.loader is not None
 limb = importlib.util.module_from_spec(SPEC)
@@ -747,13 +750,13 @@ class BridgeApiTest(unittest.TestCase):
         return calls[0]
 
     def test_switch_defaults_to_v2_and_only_explicit_v1_falls_back(self) -> None:
-        self.assertEqual(limb.resolve_bridge_api({}), "v2")
-        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": ""}), "v2")
-        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": "v1"}), "v1")
-        self.assertEqual(limb.resolve_bridge_api({"DOT_BRIDGE_API": "typo"}), "v2")
+        self.assertEqual(bridge_client.resolve_api({}), "v2")
+        self.assertEqual(bridge_client.resolve_api({"DOT_BRIDGE_API": ""}), "v2")
+        self.assertEqual(bridge_client.resolve_api({"DOT_BRIDGE_API": "v1"}), "v1")
+        self.assertEqual(bridge_client.resolve_api({"DOT_BRIDGE_API": "typo"}), "v2")
 
     def test_default_v2_posts_to_gateway_with_contract_body(self) -> None:
-        call = self._run(limb.resolve_bridge_api({}))
+        call = self._run(bridge_client.resolve_api({}))
         self.assertEqual(call["url"], "http://gw.test:18789/dot/bridge/v2/messages")
         self.assertEqual(call["headers"].get("authorization"), "Bearer gw-token")
         self.assertEqual(call["headers"].get("x-dot-bridge-token"), "bridge-token")

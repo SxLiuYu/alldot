@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""tmall_webhook 自测：认证文件、健康检查、意图路由、鉴权、响应格式。
+"""tmall_webhook 自测：认证文件、健康检查、意图路由、鉴权、响应格式、桥端点/token/失败日志。
 
-跑法：python -I -m unittest build/tools/tmall_webhook.test.py
-（不真打 PC2/大脑：全部用注入的假 transport；服务只绑本机临时端口。）
+跑法：python -I build/tools/tmall_webhook.test.py
+（不真打 PC2/大脑：全部用注入的假 transport / 假 opener；服务只绑本机临时端口。）
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
+import logging
 import threading
 import unittest
 import urllib.error
@@ -17,6 +20,9 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in __import__("sys").path:
+    __import__("sys").path.append(str(HERE))
+import bridge_client
 SPEC = importlib.util.spec_from_file_location("tmall_webhook_under_test", HERE / "tmall_webhook.py")
 assert SPEC is not None and SPEC.loader is not None
 webhook = importlib.util.module_from_spec(SPEC)
@@ -38,6 +44,11 @@ def make_cfg(**overrides) -> dict:
         "brainPath": "/bridge/messages",
         "brainChannel": "tmall",
         "brainTimeoutS": 2.0,
+        "bridgeApi": "v2",
+        "allbotJson": "",
+        "bridgeTokenFile": "",
+        "bridgeToken": "test-bridge-token",
+        "gatewayToken": "test-gateway-token",
         "stateFile": "",
     }
     cfg.update(overrides)
@@ -337,6 +348,193 @@ class HttpServerTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int) -> None:
+        self._body = body
+        self.status = status
+        self.code = status
+        self.msg = "OK"
+
+    def read(self) -> bytes:
+        return self._body
+
+    def info(self) -> dict:
+        return {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class _RecordingHandler(urllib.request.BaseHandler):
+    """假 opener 的 http handler：不碰网络，按需返回 200 / 404 / 连接被拒。"""
+
+    handler_order = 100  # 抢在默认 HTTPHandler 之前，绝不落到真实网络
+
+    def __init__(self, mode: str = "ok", body: str = '{"ok": true, "text": "v2 答案"}') -> None:
+        self.mode = mode
+        self.body = body
+        self.requests = []
+
+    def http_open(self, req):
+        self.requests.append(req)
+        if self.mode == "refused":
+            raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+        if self.mode == "404":
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+        return _FakeResponse(self.body.encode("utf-8"), 200)
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+class BridgeEndpointTest(unittest.TestCase):
+    @staticmethod
+    def _headers(req) -> dict:
+        return {k.lower(): v for k, v in req.header_items()}
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _captured_logs():
+        cap = _LogCapture()
+        webhook.log.addHandler(cap)
+        webhook.log.setLevel(logging.WARNING)
+        try:
+            yield cap
+        finally:
+            webhook.log.removeHandler(cap)
+
+    def _cfg_with_token_files(self, env_extra=None) -> dict:
+        import tempfile
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        root = Path(d.name)
+        allbot = root / "allbot.json"
+        allbot.write_text(json.dumps({"gateway": {"auth": {"token": "gw-token-xyz"}}}), encoding="utf-8")
+        bridge = root / "bridge-token"
+        bridge.write_text("bridge-token-xyz\n", encoding="utf-8")
+        env = {
+            "TMALL_CONFIG": str(root / "no-such-config.json"),
+            "DOT_ALLBOT_JSON": str(allbot),
+            "DOT_BRIDGE_TOKEN_FILE": str(bridge),
+        }
+        env.update(env_extra or {})
+        return webhook.load_config(env=env)
+
+    @staticmethod
+    def _fake_transport(handler):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), handler)
+
+        def transport(method, url, body, headers, timeout):
+            return webhook.default_transport(method, url, body, headers, timeout, opener=opener)
+
+        return transport
+
+    def test_default_endpoint_is_v2_direct(self) -> None:
+        cfg = webhook.load_config(env={"TMALL_CONFIG": "C:/no-such-tmall-config.json"})
+        self.assertEqual(cfg["brainBase"], "http://127.0.0.1:18789")
+        self.assertEqual(cfg["brainPath"], "/dot/bridge/v2/messages")
+        self.assertEqual(cfg["bridgeApi"], "v2")
+
+    def test_env_override_beats_defaults(self) -> None:
+        cfg = webhook.load_config(env={
+            "TMALL_CONFIG": "C:/no-such-tmall-config.json",
+            "TMALL_BRAIN_BASE": "http://brain-custom:17777/",
+            "TMALL_BRAIN_PATH": "/custom/messages",
+        })
+        self.assertEqual(cfg["brainBase"], "http://brain-custom:17777")
+        self.assertEqual(cfg["brainPath"], "/custom/messages")
+
+    def test_v1_fallback_endpoint_and_override(self) -> None:
+        cfg = webhook.load_config(env={
+            "TMALL_CONFIG": "C:/no-such-tmall-config.json",
+            "DOT_BRIDGE_API": "v1",
+        })
+        self.assertEqual(cfg["brainBase"], "http://127.0.0.1:8799")
+        self.assertEqual(cfg["brainPath"], "/bridge/messages")
+        self.assertEqual(cfg["bridgeApi"], "v1")
+        cfg2 = webhook.load_config(env={
+            "TMALL_CONFIG": "C:/no-such-tmall-config.json",
+            "DOT_BRIDGE_API": "v1",
+            "TMALL_BRAIN_BASE": "http://x:1",
+            "TMALL_BRAIN_PATH": "/x",
+        })
+        self.assertEqual(cfg2["brainBase"], "http://x:1")
+        self.assertEqual(cfg2["brainPath"], "/x")
+
+    def test_gateway_base_override(self) -> None:
+        cfg = webhook.load_config(env={
+            "TMALL_CONFIG": "C:/no-such-tmall-config.json",
+            "DOT_GATEWAY_BASE": "http://gw:9999/",
+        })
+        self.assertEqual(cfg["brainBase"], "http://gw:9999")
+        self.assertEqual(cfg["brainPath"], "/dot/bridge/v2/messages")
+
+    def test_default_v2_sends_both_tokens(self) -> None:
+        cfg = self._cfg_with_token_files()
+        handler = _RecordingHandler(body='{"ok": true, "text": "v2 答案"}')
+        ok, text = webhook.call_brain(cfg, "今天几号", self._fake_transport(handler))
+        self.assertTrue(ok)
+        self.assertEqual(text, "v2 答案")
+        self.assertEqual(len(handler.requests), 1)
+        req = handler.requests[0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:18789/dot/bridge/v2/messages")
+        headers = self._headers(req)
+        self.assertEqual(headers["authorization"], "Bearer gw-token-xyz")
+        self.assertEqual(headers["x-dot-bridge-token"], "bridge-token-xyz")
+
+    def test_v1_sends_only_bridge_token(self) -> None:
+        cfg = self._cfg_with_token_files({"DOT_BRIDGE_API": "v1"})
+        handler = _RecordingHandler(body='{"ok": true, "text": "v1 答案"}')
+        ok, text = webhook.call_brain(cfg, "今天几号", self._fake_transport(handler))
+        self.assertTrue(ok)
+        self.assertEqual(text, "v1 答案")
+        req = handler.requests[0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:8799/bridge/messages")
+        headers = self._headers(req)
+        self.assertEqual(headers["x-dot-bridge-token"], "bridge-token-xyz")
+        self.assertNotIn("authorization", headers)
+
+    def test_bridge_token_missing_log(self) -> None:
+        cfg = self._cfg_with_token_files()
+        cfg["bridgeTokenFile"] = str(Path(cfg["bridgeTokenFile"]).parent / "missing-bridge-token")
+        with self._captured_logs() as cap:
+            ok, _ = webhook.call_brain(cfg, "今天几号", lambda *_a: self.fail("token 缺失时不应发请求"))
+        self.assertFalse(ok)
+        self.assertTrue(any("token 读不到" in m and "桥 token" in m for m in cap.messages), cap.messages)
+
+    def test_gateway_token_missing_log(self) -> None:
+        cfg = self._cfg_with_token_files()
+        cfg["allbotJson"] = str(Path(cfg["allbotJson"]).parent / "missing-allbot.json")
+        with self._captured_logs() as cap:
+            ok, _ = webhook.call_brain(cfg, "今天几号", lambda *_a: self.fail("token 缺失时不应发请求"))
+        self.assertFalse(ok)
+        self.assertTrue(any("token 读不到" in m and "网关" in m for m in cap.messages), cap.messages)
+
+    def test_connection_refused_log(self) -> None:
+        cfg = self._cfg_with_token_files()
+        with self._captured_logs() as cap:
+            ok, _ = webhook.call_brain(cfg, "今天几号", self._fake_transport(_RecordingHandler(mode="refused")))
+        self.assertFalse(ok)
+        self.assertTrue(any("网关没起（连接被拒）" in m for m in cap.messages), cap.messages)
+
+    def test_path_404_log(self) -> None:
+        cfg = self._cfg_with_token_files()
+        with self._captured_logs() as cap:
+            ok, _ = webhook.call_brain(cfg, "今天几号", self._fake_transport(_RecordingHandler(mode="404")))
+        self.assertFalse(ok)
+        self.assertTrue(any("路径 404" in m for m in cap.messages), cap.messages)
 
 
 if __name__ == "__main__":

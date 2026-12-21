@@ -47,6 +47,7 @@ import type {
   UnifiedAttachment,
   UnifiedMessageResult,
 } from "./message-entry-types.ts";
+import { VOICE_TASK_ACK_TEXT } from "./message-entry-types.ts";
 import type { ConversationContextStore } from "./message-entry-types.ts";
 import type { LedgerDb } from "../ledger/index.ts";
 import type { ReplyFn, ReplyOutcome } from "../reply/index.ts";
@@ -188,15 +189,17 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
-      // 受理回执整条删除：子 agent 的进度/结果由出口统一发，不再由这里同步回一条模板话。
-      // 主 agent 的第一条消息就是任务结果（带 userQuote），本层不再占用一个发言位。
+      // 受理回执按入口通道决定：飞书仍静默（结果由出口统一发）；
+      // 语音入口不轮询、不收出口消息，同步回一句短确认让用户知道被听见了。
+      const ack = VOICE_VIA.has(meta.channel)
+        ? { text: VOICE_TASK_ACK_TEXT }
+        : { text: "", silent: true as const };
       return {
         status: 200,
         body: {
           ok: true,
           kind: "task",
-          text: "",
-          silent: true,
+          ...ack,
           ...(taskId === undefined ? {} : { task_id: taskId }),
         },
       };

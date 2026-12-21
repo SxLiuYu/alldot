@@ -14,7 +14,19 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import type { OutboxConfig, OutboxEvent, OutboxHandle, OutboxOptions, OutboxStore } from "./types.ts";
+import {
+  DEFAULT_OUTBOX_CHANNEL,
+  OUTBOX_CHANNELS,
+  normalizeOutboxChannel,
+  type OutboxChannel,
+  type OutboxConfig,
+  type OutboxEvent,
+  type OutboxHandle,
+  type OutboxOptions,
+  type OutboxSendFn,
+  type OutboxSender,
+  type OutboxStore,
+} from "./types.ts";
 
 /** 固定 20 秒节流窗口，锚在任务首条进度上，不因窗口内新进度重置。 */
 const PROGRESS_WINDOW_MS = 20_000;
@@ -29,6 +41,23 @@ const OUTBOX_KEY = Symbol.for("dot-core.outbox");
 
 /** 默认开关，避免每次 createOutbox 都重新构造对象。 */
 const DEFAULT_CFG: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
+
+/**
+ * 把「通道 → 发送函数」的注册表收进一个浅发送器：事件只带 channel，出口/调用方都不查表。
+ * 没注册发送器的通道不丢消息，降级到飞书并在正文前加该通道的来源前缀。
+ */
+export function createChannelSender(senders: Partial<Record<OutboxChannel, OutboxSendFn>>): OutboxSender {
+  return {
+    send(channel, chatId, text, opts) {
+      const channelFn = senders[channel];
+      if (channelFn !== undefined) return channelFn(chatId, text, opts);
+      const fallback = senders[DEFAULT_OUTBOX_CHANNEL];
+      if (fallback === undefined) return Promise.resolve();
+      const prefix = OUTBOX_CHANNELS[channel]?.prefix ?? "";
+      return fallback(chatId, `${prefix}${text}`, opts);
+    },
+  };
+}
 
 interface OutboxSlot {
   instance: OutboxHandle | null;
@@ -117,6 +146,7 @@ function readKeys(path: string): string[] {
 /** 任务的进度窗口：firstAt 是锚，idx 是已结算到的窗口序号。 */
 interface ProgressWindow {
   chatId: string;
+  channel: OutboxChannel;
   firstAt: number;
   idx: number;
   text: string;
@@ -126,6 +156,7 @@ interface ProgressWindow {
 /** 待折叠的失效审批卡：同 key 一组，flush 到点合成一条。 */
 interface CleanupGroup {
   chatId: string;
+  channel: OutboxChannel;
   firstText: string;
   count: number;
   dueAt: number;
@@ -144,6 +175,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
 
   let latestProgressText = "";
   let latestProgressChatId = "";
+  let latestProgressChannel: OutboxChannel = DEFAULT_OUTBOX_CHANNEL;
   let lastActivityAt = clock();
   let batchCounter = 0;
   let disposed = false;
@@ -152,7 +184,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
    * 同步发出一段正文。sendText 是 Promise，但这里不 await：调用必须在 submit/flush
    * 的同步栈里发生，测试才能立刻断言；拒绝交给 catch 吞掉，不让出口挂掉。
    */
-  function send(chatId: string, text: string): void {
+  function send(chatId: string, text: string, channel: OutboxChannel = DEFAULT_OUTBOX_CHANNEL): void {
     const chars = Array.from(text);
     const count = Math.ceil(chars.length / SEGMENT_SIZE);
     const batchId = count > 1 ? `outbox-${++batchCounter}` : undefined;
@@ -161,7 +193,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       segment += 1;
       const chunk = chars.slice(i, i + SEGMENT_SIZE).join("");
       const body = batchId && segment > 1 ? `（续 ${segment}/${count}）${chunk}` : chunk;
-      const p = batchId ? sender.sendText(chatId, body, { batchId }) : sender.sendText(chatId, body);
+      const p = batchId ? sender.send(channel, chatId, body, { batchId }) : sender.send(channel, chatId, body);
       void Promise.resolve(p).catch(() => {
         /* 发送失败由 sender 自己记死信，出口不重试 */
       });
@@ -172,7 +204,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
   function settleWindow(w: ProgressWindow, at: number): void {
     if (!w.hasText) return;
     w.hasText = false;
-    send(w.chatId, w.text);
+    send(w.chatId, w.text, w.channel);
     lastActivityAt = at;
   }
 
@@ -192,13 +224,14 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       if (store.has(e.key)) return;
       store.add(e.key);
     }
-    send(e.chatId, e.text);
+    send(e.chatId, e.text, normalizeOutboxChannel(e.channel));
     lastActivityAt = at;
   }
 
   function submit(event: OutboxEvent): void {
     if (disposed) return;
     const at = clock();
+    const channel = normalizeOutboxChannel(event.channel);
     lastActivityAt = at;
 
     switch (event.kind) {
@@ -207,15 +240,17 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
           running.add(event.taskId);
           latestProgressText = event.text;
           latestProgressChatId = event.chatId;
+          latestProgressChannel = channel;
         }
         if (!config.merge || !event.taskId) {
-          send(event.chatId, event.text);
+          send(event.chatId, event.text, channel);
           break;
         }
         const w = progress.get(event.taskId);
         if (!w) {
           progress.set(event.taskId, {
             chatId: event.chatId,
+            channel,
             firstAt: at,
             idx: 0,
             text: event.text,
@@ -232,6 +267,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
           }
         }
         w.text = event.text;
+        w.channel = channel;
         w.hasText = true;
         break;
       }
@@ -242,7 +278,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
           progress.delete(event.taskId);
         }
         const body = event.userQuote ? `${event.userQuote}\n${event.text}` : event.text;
-        send(event.chatId, body);
+        send(event.chatId, body, channel);
         break;
       }
 
@@ -253,7 +289,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
 
       case "approval_cleanup": {
         if (!config.approvalFold) {
-          send(event.chatId, event.text);
+          send(event.chatId, event.text, channel);
           break;
         }
         // 待决策卡永不折叠：走 approval 的单卡通知路径。
@@ -265,8 +301,9 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
         const group = cleanups.get(key);
         if (group) {
           group.count += 1;
+          group.channel = channel;
         } else {
-          cleanups.set(key, { chatId: event.chatId, firstText: event.text, count: 1, dueAt: at });
+          cleanups.set(key, { chatId: event.chatId, channel, firstText: event.text, count: 1, dueAt: at });
         }
         break;
       }
@@ -278,7 +315,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
           if (prev !== undefined && at - prev < DEDUPE_WINDOW_MS) break;
           noticeSeen.set(h, at);
         }
-        send(event.chatId, event.text);
+        send(event.chatId, event.text, channel);
         break;
       }
     }
@@ -295,14 +332,14 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       if (now < group.dueAt) continue;
       cleanups.delete(key);
       const tail = group.count > 1 ? `\n另有 ${group.count - 1} 张已失效` : "";
-      send(group.chatId, group.firstText + tail);
+      send(group.chatId, group.firstText + tail, group.channel);
       lastActivityAt = now;
     }
 
     // 到期项三：静默兜底。主 agent 已出 result 的任务不在 running 里，自然不重复。
     if (config.merge && running.size > 0 && now - lastActivityAt >= SILENT_AFTER_MS) {
       const line = latestProgressText.split(/\r?\n/, 1)[0] ?? "";
-      send(latestProgressChatId, `还在办：${line}`);
+      send(latestProgressChatId, `还在办：${line}`, latestProgressChannel);
       lastActivityAt = now;
     }
   }

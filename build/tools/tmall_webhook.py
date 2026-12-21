@@ -3,7 +3,8 @@
 
 链路（官方合法路径，见 .scratch/tmall-borrow-research/REPORT.md）：
   天猫精灵说调用词 -> 阿里云端 ASR/NLU -> POST 意图+槽位到本服务 -> 路由到
-  PC2 电视控制 18901 或 主电脑 gateway /bridge/messages -> 返回文本，精灵念出来。
+  PC2 电视控制 18901 或 主电脑网关 /dot/bridge/v2/messages（v1 回退经 8799
+  的 /bridge/messages）-> 返回文本，精灵念出来。鉴权与言出一致：v2 双 token。
 
 端点：
   GET  /health                        健康检查
@@ -18,9 +19,14 @@
   TMALL_AUTH_FILE         认证文件路径
   TMALL_SHARED_SECRET     可选共享密钥；配了就要带 x-tmall-token 头或 ?token=
   TMALL_TV_BASE           PC2 电视控制基地址，默认 http://192.168.1.11:18901
-  TMALL_BRAIN_BASE        主电脑大脑基地址，默认 http://127.0.0.1:18789
-  TMALL_BRAIN_PATH        大脑消息入口路径，默认 /bridge/messages
+  TMALL_BRAIN_BASE        大脑基地址，优先级高于默认值（v2 默认网关、v1 默认桥）
+  TMALL_BRAIN_PATH        大脑消息入口路径，优先级高于默认值
   TMALL_BRAIN_CHANNEL     大脑 channel，默认 tmall
+  DOT_BRIDGE_API          桥版本：v2（默认，直连网关双 token）/ v1（经 8799 转发）
+  DOT_GATEWAY_BASE        网关地址，默认 http://127.0.0.1:18789（v2 默认基地址）
+  DOT_BRIDGE_BASE         桥地址，默认 http://127.0.0.1:8799（v1 回退用）
+  DOT_ALLBOT_JSON         网关 Bearer token 配置，默认 ~/.allbot/allbot.json
+  DOT_BRIDGE_TOKEN_FILE   桥 token 文件，默认 ~/.allbot/dot/bridge-token
   TMALL_STATE_FILE        状态文件（记录 openId/unionId/deviceId，供出口 hand 用）
 
 未实测项：阿里回调/响应字段以公开文档与第三方实测仓库为准，见 REPORT.md。
@@ -44,6 +50,12 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import sys
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.append(_TOOLS_DIR)
+import bridge_client
+
 VERSION = "0.1.0"
 
 DEFAULT_HOST = "127.0.0.1"
@@ -51,9 +63,13 @@ DEFAULT_PORT = 18903  # 18902 被 PC2 设备扩展（tv_ext.py）占用，这里
 DEFAULT_CONFIG_PATH = Path.home() / ".allbot" / "dot" / "tmall.json"
 DEFAULT_STATE_PATH = Path.home() / ".allbot" / "dot" / "tmall-state.json"
 DEFAULT_TV_BASE = "http://192.168.1.11:18901"
-DEFAULT_BRAIN_BASE = "http://127.0.0.1:18789"
-DEFAULT_BRAIN_PATH = "/bridge/messages"
+DEFAULT_GATEWAY_BASE = "http://127.0.0.1:18789"       # v2：直连网关
+DEFAULT_BRIDGE_BASE = "http://127.0.0.1:8799"         # v1：经旧的 dot-bridge 转发
+DEFAULT_BRAIN_PATH_V2 = "/dot/bridge/v2/messages"
+DEFAULT_BRAIN_PATH_V1 = "/bridge/messages"
 DEFAULT_BRAIN_CHANNEL = "tmall"
+DEFAULT_ALLBOT_JSON = Path.home() / ".allbot" / "allbot.json"
+DEFAULT_BRIDGE_TOKEN_FILE = Path.home() / ".allbot" / "dot" / "bridge-token"
 
 DEFAULT_TV_TIMEOUT_S = 8.0
 DEFAULT_BRAIN_TIMEOUT_S = 60.0
@@ -97,6 +113,13 @@ def load_config(env: dict | None = None, config_path: str | os.PathLike | None =
             return default
 
     auth_file = pick("authFile", "TMALL_AUTH_FILE", "")
+    api = bridge_client.resolve_api(source)
+    gateway_base = bridge_client.gateway_base(source)
+    bridge_base = bridge_client.bridge_base(source)
+    default_brain_base = bridge_base if api == "v1" else gateway_base
+    default_brain_path = DEFAULT_BRAIN_PATH_V1 if api == "v1" else DEFAULT_BRAIN_PATH_V2
+    allbot_json = source.get("DOT_ALLBOT_JSON") or DEFAULT_ALLBOT_JSON
+    bridge_token_file = source.get("DOT_BRIDGE_TOKEN_FILE") or DEFAULT_BRIDGE_TOKEN_FILE
     return {
         "configPath": str(path),
         "host": pick("host", "TMALL_WEBHOOK_HOST", DEFAULT_HOST),
@@ -107,10 +130,14 @@ def load_config(env: dict | None = None, config_path: str | os.PathLike | None =
         "sharedSecret": pick("sharedSecret", "TMALL_SHARED_SECRET", ""),
         "tvBase": pick("tvBase", "TMALL_TV_BASE", DEFAULT_TV_BASE).rstrip("/"),
         "tvTimeoutS": pick_float("tvTimeoutS", "TMALL_TV_TIMEOUT_S", DEFAULT_TV_TIMEOUT_S),
-        "brainBase": pick("brainBase", "TMALL_BRAIN_BASE", DEFAULT_BRAIN_BASE).rstrip("/"),
-        "brainPath": pick("brainPath", "TMALL_BRAIN_PATH", DEFAULT_BRAIN_PATH),
+        "brainBase": pick("brainBase", "TMALL_BRAIN_BASE", default_brain_base).rstrip("/"),
+        "brainPath": pick("brainPath", "TMALL_BRAIN_PATH", default_brain_path),
         "brainChannel": pick("brainChannel", "TMALL_BRAIN_CHANNEL", DEFAULT_BRAIN_CHANNEL),
         "brainTimeoutS": pick_float("brainTimeoutS", "TMALL_BRAIN_TIMEOUT_S", DEFAULT_BRAIN_TIMEOUT_S),
+        "bridgeApi": api,
+        "gatewayBase": gateway_base,
+        "allbotJson": str(Path(str(allbot_json)).expanduser()),
+        "bridgeTokenFile": str(Path(str(bridge_token_file)).expanduser()),
         "stateFile": str(Path(pick("stateFile", "TMALL_STATE_FILE", str(DEFAULT_STATE_PATH))).expanduser()),
     }
 
@@ -298,15 +325,19 @@ def route_request(parsed: dict) -> dict:
 
 # ── 出站调用（transport 可注入，测试不真打） ──────────────────────────────────
 
+# 本机 HTTP_PROXY=http://127.0.0.1:1081 是死的，所有出站都走这个无代理 opener。
+# 测试可替换 _OPENER 为假 opener，不打真实服务。
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def default_transport(method: str, url: str, body: bytes | None, headers: dict, timeout: float) -> tuple[int, str]:
-    """标准库直连（不走系统代理）。返回 (status, text)。"""
+
+def default_transport(method: str, url: str, body: bytes | None, headers: dict, timeout: float, opener=None) -> tuple[int, str]:
+    """标准库直连（不走系统代理）。返回 (status, text)；opener 可注入做假 HTTP 测试。"""
     req = urllib.request.Request(url, data=body, method=method)
     for k, v in headers.items():
         req.add_header(k, v)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    op = opener or _OPENER
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with op.open(req, timeout=timeout) as resp:
             raw = resp.read()
             return int(resp.status), raw.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
@@ -315,6 +346,39 @@ def default_transport(method: str, url: str, body: bytes | None, headers: dict, 
         except Exception:  # noqa: BLE001
             raw = ""
         return int(exc.code), raw
+
+
+def brain_headers(cfg: dict) -> dict | None:
+    """大脑请求头；token 读不到记日志并返回 None，不把空 token 静默发出去。
+
+    配置里直接给 bridgeToken/gatewayToken 可跳过读文件（测试用）；生产从文件读。
+    """
+    api = str(cfg.get("bridgeApi") or "v2")
+    bridge_token = str(cfg.get("bridgeToken") or "").strip() or bridge_client.read_bridge_token(
+        cfg.get("bridgeTokenFile") or DEFAULT_BRIDGE_TOKEN_FILE
+    )
+    if not bridge_token:
+        log.warning(
+            "调大脑失败：token 读不到（桥 token 文件 %s）",
+            cfg.get("bridgeTokenFile") or DEFAULT_BRIDGE_TOKEN_FILE,
+        )
+        return None
+    gateway_token_value = ""
+    if api != "v1":
+        gateway_token_value = str(cfg.get("gatewayToken") or "").strip() or bridge_client.read_gateway_token(
+            cfg.get("allbotJson") or DEFAULT_ALLBOT_JSON
+        )
+        if not gateway_token_value:
+            log.warning(
+                "调大脑失败：token 读不到（网关 Bearer token，allbot.json=%s）",
+                cfg.get("allbotJson") or DEFAULT_ALLBOT_JSON,
+            )
+            return None
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers.update(bridge_client.headers_for(
+        api, bridge_token=bridge_token, gateway_token=gateway_token_value
+    ))
+    return headers
 
 
 def _json_text(raw: str) -> dict:
@@ -366,14 +430,32 @@ def call_brain(cfg: dict, question: str, transport, session_id: str = "") -> tup
     if session_id:
         payload["session_id"] = session_id
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers = brain_headers(cfg)
+    if headers is None:
+        return False, "大脑没回话，等会儿再问。"
     try:
         status, raw = transport("POST", url, body, headers, cfg.get("brainTimeoutS", DEFAULT_BRAIN_TIMEOUT_S))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("调大脑失败：%s", type(exc).__name__)
+    except urllib.error.HTTPError as exc:
+        status, raw = int(exc.code), ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    except urllib.error.URLError as exc:
+        log.warning("调大脑失败：网关没起（连接被拒）：%s（url=%s）", getattr(exc, "reason", exc), url)
+        return False, "大脑没回话，等会儿再问。"
+    except ConnectionRefusedError as exc:
+        log.warning("调大脑失败：网关没起（连接被拒）：%s（url=%s）", exc, url)
+        return False, "大脑没回话，等会儿再问。"
+    except OSError as exc:
+        log.warning("调大脑失败：网关没起（连接失败）：%s（url=%s）", type(exc).__name__, url)
+        return False, "大脑没回话，等会儿再问。"
+
+    if status == 404:
+        log.warning("调大脑失败：路径 404（网关没挂该入口）：%s", url)
         return False, "大脑没回话，等会儿再问。"
     if not (200 <= status < 300):
-        log.warning("大脑入口返回异常：status=%s", status)
+        log.warning("调大脑失败：网关返回异常：status=%s url=%s", status, url)
         return False, "大脑没回话，等会儿再问。"
     text = _extract_brain_text(raw)
     if text == "":

@@ -8,9 +8,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { startPushLoop, type PushEvent, type PushSend } from "./push.ts";
+import { startPushLoop, pickPushEvents, type PushEvent, type PushSend } from "./push.ts";
 import { createOutbox } from "../outbox/outbox.ts";
 import type { OutboxConfig, OutboxEvent, OutboxStore } from "../outbox/types.ts";
+import { appendEvent, createTask, migrate } from "../ledger/index.ts";
+import { makeTempDb } from "../ledger/test-helpers.ts";
 import { judgeTier } from "../gate/judge.ts";
 
 const oneTick = () => new Promise((r) => setTimeout(r, 30));
@@ -85,7 +87,8 @@ test("审批卡只从出口提交：不出现 sender 调用，也不带卡片发
     await oneTick();
     assert.equal(submitted.length, 1);
     assert.equal(senderCalls, 0);
-    assert.deepEqual(Object.keys(submitted[0] ?? {}).sort(), ["chatId", "key", "kind", "text"]);
+    assert.deepEqual(Object.keys(submitted[0] ?? {}).sort(), ["channel", "chatId", "key", "kind", "text"]);
+    assert.equal(submitted[0]?.channel, "feishu");
   } finally {
     stop();
     rmSync(dir, { recursive: true, force: true });
@@ -96,7 +99,7 @@ test("三张失效卡折叠成一条：1 条含「另有 2 张」", async () => 
   const dir = mkdtempSync(join(tmpdir(), "dot-approval-fold-"));
   const got: string[] = [];
   const box = createOutbox({
-    sender: { sendText: async (_chatId, text) => { got.push(text); } },
+    sender: { send: async (_channel, _chatId, text) => { got.push(text); } },
     config: { merge: true, dedupe: true, approvalFold: true },
     store: memStore(),
     clock: () => 0,
@@ -132,7 +135,7 @@ test("待决策卡带 pending:true 永不折叠", async () => {
 
     const got: string[] = [];
     const box = createOutbox({
-      sender: { sendText: async (_chatId, text) => { got.push(text); } },
+      sender: { send: async (_channel, _chatId, text) => { got.push(text); } },
       config: { merge: true, dedupe: true, approvalFold: true },
       store: memStore(),
       clock: () => 0,
@@ -159,7 +162,7 @@ test("折叠开/关互斥：开时只走摘要，关时只走逐张", async () =
   }));
   const on: string[] = [];
   const boxOn = createOutbox({
-    sender: { sendText: async (_c, text) => { on.push(text); } },
+    sender: { send: async (_channel, _c, text) => { on.push(text); } },
     config, store: memStore(), clock: () => 0,
   });
   events.forEach((e) => boxOn.submit(e));
@@ -168,7 +171,7 @@ test("折叠开/关互斥：开时只走摘要，关时只走逐张", async () =
 
   const off: string[] = [];
   const boxOff = createOutbox({
-    sender: { sendText: async (_c, text) => { off.push(text); } },
+    sender: { send: async (_channel, _c, text) => { off.push(text); } },
     config: { ...config, approvalFold: false }, store: memStore(), clock: () => 0,
   });
   events.forEach((e) => boxOff.submit(e));
@@ -196,4 +199,52 @@ test("低危只读在档位处放行：不建卡，理由可列一行「已自�
   }
   const python = judgeTier({ tool: "exec", action: "exec", args: { command: "date" } });
   assert.match(python.reason, /^已自动放行：/);
+});
+
+test("push 挑事件时从任务来源定通道：言出归 voice，来源不明归 feishu", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const voice = createTask(t.db, {
+      intent: "言出发起的报表", declared: {}, source: "dsbot", state: "done",
+      source_ref: { via: "dot-bridge", channel: "xiaozhi" },
+    });
+    appendEvent(t.db, { task_id: voice.id, type: "worker_conclusion", payload: { text: "语音结果" } });
+    const plain = createTask(t.db, {
+      intent: "来源不明的报表", declared: {}, source: "dsbot", state: "done",
+    });
+    appendEvent(t.db, { task_id: plain.id, type: "worker_conclusion", payload: { text: "普通结果" } });
+    const picked = pickPushEvents(t.path, new Date(), undefined, 0).filter((e) => e.kind === "result");
+    assert.equal(picked.length, 2);
+    assert.equal(picked.find((e) => e.taskId === voice.id)?.channel, "voice");
+    assert.equal(picked.find((e) => e.taskId === plain.id)?.channel, "feishu");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("push 构造的出口事件带 channel，没给就是飞书", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-channel-"));
+  const submitted: OutboxEvent[] = [];
+  const events: PushEvent[] = [];
+  const stop = loopWith({
+    dir,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    events,
+    submit: (e) => submitted.push(e),
+  });
+  try {
+    await oneTick(); // 启动只登记；事件要在登记之后才出现
+    events.push(
+      { key: "progress:v", kind: "progress", text: "语音进度", taskId: "t1", channel: "voice" },
+      { key: "result:f", kind: "result", text: "飞书结果", taskId: "t2", userQuote: "问一句" },
+    );
+    await oneTick();
+    assert.equal(submitted.length, 2);
+    assert.equal(submitted[0]?.channel, "voice");
+    assert.equal(submitted[1]?.channel, "feishu");
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -392,6 +392,38 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
   }
 });
 
+test("pickPushEvents：来源通道按 source_ref.channel 归一，坏 JSON/缺失/认不出都回退飞书", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const cases: Array<{ name: string; sourceRef: string | null; expected: string }> = [
+      { name: "坏 JSON 回退 source", sourceRef: "{not-json", expected: "feishu" },
+      { name: "source_ref 缺失", sourceRef: null, expected: "feishu" },
+      { name: "channel 认不出", sourceRef: '{"channel":"weird"}', expected: "feishu" },
+      { name: "xiaozhi", sourceRef: '{"channel":"xiaozhi"}', expected: "voice" },
+      { name: "opensky", sourceRef: '{"channel":"opensky"}', expected: "voice" },
+      { name: "dsbot", sourceRef: '{"channel":"dsbot"}', expected: "feishu" },
+    ];
+    const ids: string[] = [];
+    for (const [i, c] of cases.entries()) {
+      const id = createTask(t.db, { intent: `通道测试${i}`, state: "done", source: "dsbot" });
+      t.db.prepare("UPDATE tasks SET source_ref = ? WHERE id = ?").run(c.sourceRef, id);
+      setTimestamps(t.db, id, isoAgo(600_000), isoAgo(300_000));
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: "办好了" } });
+      ids.push(id);
+    }
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.length, cases.length, `每条任务推一条：${JSON.stringify(out.map((e) => e.key))}`);
+    for (const [i, c] of cases.entries()) {
+      const hit = out.find((e) => e.key === `result:${ids[i]}`);
+      assert.ok(hit, `${c.name} 要进候选`);
+      assert.equal(hit?.channel, c.expected, c.name);
+    }
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("pickPushEvents：多条结论挑交付物那条，催写应答段（自辩）不作结论（2026-12-09 真机）", () => {
   const t = makeTempDb();
   try {

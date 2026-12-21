@@ -64,6 +64,12 @@ import wave
 from collections import deque
 from pathlib import Path
 
+import sys
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.append(_TOOLS_DIR)
+import bridge_client
+
 import numpy as np
 import opuslib
 from websockets.asyncio.server import serve
@@ -75,14 +81,7 @@ GATEWAY_BASE = os.environ.get("DOT_GATEWAY_BASE", "http://127.0.0.1:18789").rstr
 ALLBOT_JSON = Path(os.environ.get("DOT_ALLBOT_JSON", HOME / ".allbot/allbot.json"))
 
 
-def resolve_bridge_api(env=None) -> str:
-    """桥版本：显式 v1 才回退，空/写错都按 v2。"""
-    source = os.environ if env is None else env
-    raw = str(source.get("DOT_BRIDGE_API") or "").strip().lower()
-    return raw if raw in ("v1", "v2") else "v2"
-
-
-BRIDGE_API = resolve_bridge_api()
+BRIDGE_API = bridge_client.resolve_api()
 XZ_TOKEN_FILE = Path(os.environ.get("DOT_XZ_TOKEN_FILE", HOME / ".allbot/dot/xiaozhi-token"))
 BRIDGE_TOKEN_FILE = Path(os.environ.get("DOT_BRIDGE_TOKEN_FILE", HOME / ".allbot/dot/bridge-token"))
 FFMPEG = os.environ.get("DOT_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
@@ -363,15 +362,8 @@ def state_session_disconnected(session_id: str) -> None:
         _write_state_locked()
 
 
-def _read_token(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
 def _bridge_post(path: str, body: bytes, headers: dict[str, str], timeout: float) -> bytes:
-    token = _read_token(BRIDGE_TOKEN_FILE)
+    token = bridge_client.read_bridge_token(BRIDGE_TOKEN_FILE)
     req_headers = {"x-dot-bridge-token": token, **headers}
     req = urllib.request.Request(BRIDGE_BASE + path, data=body, headers=req_headers, method="POST")
     with _OPENER.open(req, timeout=timeout) as resp:
@@ -388,27 +380,16 @@ def _post_json(path: str, obj: dict, timeout: float) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
-def _gateway_token() -> str:
-    """v2 直连网关要带 Bearer token（v1 经 8799 转发时由桥补这个头）。"""
-    try:
-        data = json.loads(ALLBOT_JSON.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    gateway = data.get("gateway")
-    auth = gateway.get("auth") if isinstance(gateway, dict) else None
-    token = auth.get("token") if isinstance(auth, dict) else None
-    return str(token) if token else ""
-
-
 def _bridge_api_post(path: str, obj: dict, timeout: float) -> dict:
     """v2：直连网关 /dot/bridge/v2/*，两个 token 都要带。"""
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
-        "authorization": f"Bearer {_gateway_token()}",
-        "x-dot-bridge-token": _read_token(BRIDGE_TOKEN_FILE),
+        **bridge_client.headers_for(
+            "v2",
+            bridge_token=bridge_client.read_bridge_token(BRIDGE_TOKEN_FILE),
+            gateway_token=bridge_client.read_gateway_token(ALLBOT_JSON),
+        ),
     }
     req = urllib.request.Request(GATEWAY_BASE + "/dot/bridge/v2" + path, data=body, headers=headers, method="POST")
     with _OPENER.open(req, timeout=timeout) as resp:
@@ -560,7 +541,7 @@ def _brain_reply(text: str, device_key: str) -> str:
     }
     # 两版请求体一样；只有地址/鉴权不同，回退开关只影响这一个客户端。
     if BRIDGE_API == "v1":
-        data = _post_json("/bridge/messages", body, 160)
+        data = _post_json(bridge_client.versioned_path("/bridge/v2/messages", "v1"), body, 160)
     else:
         data = _bridge_api_post("/messages", body, 160)
     reply = str(data.get("text") or "").strip()
@@ -654,7 +635,7 @@ def _kokoro_synth_pcm(text: str) -> bytes:
 
 
 def _tts_mp3_http(text: str) -> bytes:
-    token = _read_token(BRIDGE_TOKEN_FILE)
+    token = bridge_client.read_bridge_token(BRIDGE_TOKEN_FILE)
     body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         BRIDGE_BASE + "/api/voice/speech",
@@ -1420,7 +1401,7 @@ class LimbSession:
 
 
 async def handler(ws) -> None:
-    token_expected = _read_token(XZ_TOKEN_FILE)
+    token_expected = bridge_client.read_bridge_token(XZ_TOKEN_FILE)
     path = _ws_path(ws)
     q = urllib.parse.urlparse(path).query
     token_got = urllib.parse.parse_qs(q).get("token", [""])[0]

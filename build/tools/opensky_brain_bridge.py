@@ -11,6 +11,8 @@ OpenAI chat.completion 回给 OpenSky。所有业务判断仍在大脑。
   OPENSKY_BRIDGE_HOST/PORT  监听（默认 127.0.0.1:18802）
   DOT_BRIDGE_BASE           dot-bridge 地址（默认 http://127.0.0.1:8799）
   DOT_BRIDGE_TOKEN_FILE     桥 token 文件（默认 ~/.allbot/dot/bridge-token）
+  DOT_BRIDGE_API            桥版本：v2（默认，经 8799 转发 /bridge/v2/messages）/
+                            v1（回退 /bridge/messages）；空值或写错按 v2
 """
 
 from __future__ import annotations
@@ -24,11 +26,27 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import sys
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.append(_TOOLS_DIR)
+import bridge_client
+
 HOME = Path.home()
 HOST = os.environ.get("OPENSKY_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OPENSKY_BRIDGE_PORT", "18802"))
 BRIDGE_BASE = os.environ.get("DOT_BRIDGE_BASE", "http://127.0.0.1:8799").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("DOT_BRIDGE_TOKEN_FILE", HOME / ".allbot/dot/bridge-token"))
+
+
+BRIDGE_API = bridge_client.resolve_api()
+
+
+def bridge_messages_path() -> str:
+    """默认 v2（经 8799 转发）；v1 回退路径由共享模块推导。"""
+    return bridge_client.versioned_path("/bridge/v2/messages", BRIDGE_API)
+
+
 SESSION_ID = os.environ.get("OPENSKY_SESSION_ID", "opensky-desktop")
 BRAIN_TIMEOUT_S = float(os.environ.get("OPENSKY_BRAIN_TIMEOUT_S", "85"))
 
@@ -37,13 +55,6 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def log(*parts: object) -> None:
     print(time.strftime("%Y-%m-%dT%H:%M:%S"), "[opensky-brain]", *parts, flush=True)
-
-
-def _read_token() -> str:
-    try:
-        return TOKEN_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
 
 
 # OpenSky 会在用户原话后面（或单独一段）追加屏幕观察提示；alldot 大脑不需要它。
@@ -104,12 +115,13 @@ def _ask_brain(text: str) -> tuple[str, str]:
         "message_id": f"osky-{uuid.uuid4().hex}",
         "text": text,
     }
+    messages_path = bridge_messages_path()
     req = urllib.request.Request(
-        BRIDGE_BASE + "/bridge/messages",
+        BRIDGE_BASE + messages_path,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "x-dot-bridge-token": _read_token(),
+            "x-dot-bridge-token": bridge_client.read_bridge_token(TOKEN_FILE),
         },
         method="POST",
     )
@@ -140,7 +152,7 @@ def _tts_mp3(text: str) -> bytes:
         data=json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "x-dot-bridge-token": _read_token(),
+            "x-dot-bridge-token": bridge_client.read_bridge_token(TOKEN_FILE),
         },
         method="POST",
     )
@@ -276,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    log(f"listening on http://{HOST}:{PORT} -> {BRIDGE_BASE}/bridge/messages")
+    log(f"listening on http://{HOST}:{PORT} -> {BRIDGE_BASE}{bridge_messages_path()}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

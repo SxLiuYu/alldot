@@ -761,7 +761,7 @@ test("端到端：桥 8799 → 18789 接收侧，Authorization 走网关 token�
     assert.equal(res.status, 200);
     const json = (await res.json()) as Record<string, any>;
     assert.equal(json.result.isError, undefined, JSON.stringify(json));
-    assert.ok(json.result.content[0].text.includes("好，我去办：端到端建任务"));
+    assert.ok(json.result.content[0].text.includes("已受理：端到端建任务"));
     const created = h.db
       .prepare("SELECT id, intent, restated FROM tasks WHERE intent = ?")
       .get("端到端建任务") as { id: string; intent: string; restated: string } | undefined;

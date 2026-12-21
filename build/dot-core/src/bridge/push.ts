@@ -25,7 +25,8 @@ import {
 } from "./feishu-transport.ts";
 import { formatProgressText, userQuoteText } from "./message-format.ts";
 import { submitToOutbox } from "./outbox-host.ts";
-import type { OutboxEvent } from "../outbox/types.ts";
+import type { OutboxChannel, OutboxEvent } from "../outbox/types.ts";
+import { normalizeOutboxChannel } from "../outbox/types.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
@@ -303,8 +304,21 @@ export interface PushEvent {
   taskId?: string;
   /** result 必填：用户原话前 30 字的引用，出口把它放在正文前面。 */
   userQuote?: string;
+  /** 出口通道：从任务来源判定，认不出来就是飞书。 */
+  channel?: OutboxChannel;
   /** approval_cleanup：这张卡还在等人决策，出口永不折叠（带 pending:true）。 */
   pending?: boolean;
+}
+
+/** 任务来源里的 channel（xiaozhi/opensky/...）归一到出口通道；读不到就飞书。 */
+function taskChannel(t: TaskRow): OutboxChannel {
+  try {
+    const ref = JSON.parse(t.source_ref ?? "") as { channel?: unknown } | null;
+    if (ref !== null && typeof ref === "object") return normalizeOutboxChannel(ref.channel ?? t.source);
+  } catch {
+    /* 来源不是 JSON 就退回 source 字段 */
+  }
+  return normalizeOutboxChannel(t.source);
 }
 
 /** PushEvent 的 key 形如 approval:<id> / orphan:<id> / approval_cleanup:<seq>；
@@ -317,10 +331,10 @@ function outboxKeyOf(key: string): string {
 /** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
  *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。
  *  2026-12-15：结果正文前不再加短号与「（i/n 段）」前缀——那是机器话，用户看不懂也不需要。 */
-function resultEvents(taskId: string, text: string, userQuote: string): PushEvent[] {
+function resultEvents(taskId: string, text: string, userQuote: string, channel?: OutboxChannel): PushEvent[] {
   const t = text.trim();
   if (t.length <= PUSH_MESSAGE_CHARS) {
-    return [{ key: `result:${taskId}`, kind: "result", text: t, taskId, userQuote }];
+    return [{ key: `result:${taskId}`, kind: "result", text: t, taskId, userQuote, ...(channel === undefined ? {} : { channel }) }];
   }
   const parts: string[] = [];
   let start = 0;
@@ -345,6 +359,7 @@ function resultEvents(taskId: string, text: string, userQuote: string): PushEven
     text: part,
     taskId,
     userQuote,
+    ...(channel === undefined ? {} : { channel }),
   }));
 }
 
@@ -459,11 +474,11 @@ function childResultEvents(t: TaskRow, parentId: string, conclusion: string): Pu
   const tag = `（父任务 ${parentId} 的子任务）`;
   const quote = userQuoteText(t.intent, t.source);
   if (t.state === "done" && body !== "") {
-    return resultEvents(`child:${t.id}`, `${tag}\n${body}`, quote);
+    return resultEvents(`child:${t.id}`, `${tag}\n${body}`, quote, taskChannel(t));
   }
   const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
   const tail = failureReason(t.intent, t.state_reason);
-  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`, quote);
+  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`, quote, taskChannel(t));
 }
 
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
@@ -552,6 +567,7 @@ export function pickPushEvents(
           out.push({
             key: `paused:${t.id}:${t.updated_at}`,
             kind: "paused",
+            channel: taskChannel(t),
             text: `#${short} 停住了：${reason}。回 #${short} 看详情`,
           });
         }
@@ -628,7 +644,7 @@ export function pickPushEvents(
       const quote = userQuoteText(t.intent, t.source);
       // 完成且有正文：正文本身就是结论，直接推正文；正文为空才退回标题式。
       if (done && body !== "") {
-        out.push(...resultEvents(t.id, withReview(body), quote));
+        out.push(...resultEvents(t.id, withReview(body), quote, taskChannel(t)));
         continue;
       }
       // 零步骤 done：工人没调工具、直接回的那句话就是答复，上面已经按正文推出去了；
@@ -643,13 +659,13 @@ export function pickPushEvents(
       if (!done && body !== "" && !isNoChangeConclusion(body) && !looksLikeFailureApology(body) &&
           (isSubstantialConclusion(body) || looksLikeShortConfirmation(body)) &&
           !hasRealFailureReason(t.state_reason)) {
-        out.push(...resultEvents(t.id, body, quote));
+        out.push(...resultEvents(t.id, body, quote, taskChannel(t)));
         continue;
       }
       const head = done ? `做完了：${brief(t.intent)}` : `没做成：${brief(t.intent)}`;
       const tail = failureReason(t.intent, t.state_reason);
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
-      out.push(...resultEvents(t.id, withReview(text), quote));
+      out.push(...resultEvents(t.id, withReview(text), quote, taskChannel(t)));
     }
     // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
     // 被截掉的记一行日志，不静默丢。L5：已经推过的子结果不占名额（按 seen 游标跳过），
@@ -692,6 +708,7 @@ export function pickPushEvents(
       out.push({
         key: `progress:${t.id}:${bucket}`,
         kind: "progress",
+        channel: taskChannel(t),
         // 文案只在 message-format.ts 拼装；push 这里只喂账本数据，不再自己写一份。
         text: formatProgressText({
           intent: t.intent,
@@ -1001,14 +1018,16 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       const attempt = (state?.attempts ?? 0) + 1;
       if (viaOutbox) {
         let event: OutboxEvent;
+        const channel = normalizeOutboxChannel(e.channel);
         if (isApproval) {
-          event = { kind: "approval", key: outboxKeyOf(e.key), chatId: "", text: e.text };
+          event = { kind: "approval", channel, key: outboxKeyOf(e.key), chatId: "", text: e.text };
         } else if (isCleanup) {
           event = {
             kind: "approval_cleanup",
             // 失效回收按批折叠：同一轮回收的卡共用一个 key，出口才合成一条「另有 N 张」。
             // 待决策卡例外：它不折叠，仍按审批 id 去重，免得一批里只发出第一张。
             key: e.pending === true ? outboxKeyOf(e.key) : "approval_cleanup_batch",
+            channel,
             chatId: "",
             text: e.text,
             ...(e.pending === true ? { pending: true } : {}),
@@ -1016,13 +1035,14 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
         } else if (e.kind === "progress" || e.kind === "result") {
           event = {
             kind: e.kind,
+            channel,
             chatId: "",
             text: e.text,
             ...(e.taskId === undefined ? {} : { taskId: e.taskId }),
             ...(e.userQuote === undefined ? {} : { userQuote: e.userQuote }),
           };
         } else {
-          event = { kind: "notice", chatId: "", text: e.text };
+          event = { kind: "notice", channel, chatId: "", text: e.text };
         }
         (o.submitEvent ?? submitToOutbox)(event);
         retries.delete(e.key);

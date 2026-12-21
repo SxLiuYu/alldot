@@ -3,11 +3,37 @@
  * 五种事件 + 两个端口（sender / store），不碰任何传输实现。
  */
 
+/**
+ * 出口通道注册表：通道清单、入口别名与降级前缀只在这里定义一次。
+ * 加通道就加一条；发送器注册表在 outbox-host.ts，按这里的键注册。
+ */
+export const OUTBOX_CHANNELS = {
+  feishu: { prefix: "", aliases: ["feishu"] },
+  voice: { prefix: "（来自言出）", aliases: ["voice", "xiaozhi", "opensky"] },
+  tmall: { prefix: "（来自天猫精灵）", aliases: ["tmall"] },
+  screen: { prefix: "（来自展示屏）", aliases: ["screen"] },
+} as const;
+
+export type OutboxChannel = keyof typeof OUTBOX_CHANNELS;
+export const DEFAULT_OUTBOX_CHANNEL: OutboxChannel = "feishu";
+
+/** 入口上报的来源（xiaozhi / opensky / ...）归一到出口通道；认不出来一律飞书。 */
+export function normalizeOutboxChannel(raw: unknown): OutboxChannel {
+  if (typeof raw !== "string") return DEFAULT_OUTBOX_CHANNEL;
+  const value = raw.trim().toLowerCase();
+  for (const channel of Object.keys(OUTBOX_CHANNELS) as OutboxChannel[]) {
+    if ((OUTBOX_CHANNELS[channel].aliases as readonly string[]).includes(value)) return channel;
+  }
+  return DEFAULT_OUTBOX_CHANNEL;
+}
+
 /** 出口事件种类；paused 归入 notice，orphan_approval 归入 approval_cleanup。 */
 export type OutboxEventKind = "progress" | "result" | "approval" | "approval_cleanup" | "notice";
 
 export interface OutboxEvent {
   kind: OutboxEventKind;
+  /** 出口通道；缺省走飞书。 */
+  channel?: OutboxChannel;
   /** 目标会话。出口不决定发给谁，调用方填好。 */
   chatId: string;
   /** 正文由主 agent 写好，出口不改写文案。 */
@@ -22,9 +48,12 @@ export interface OutboxEvent {
   pending?: boolean;
 }
 
-/** 发送端口，由调用方注入；出口自己不建任何 HTTP 连接。 */
+/** 单个通道的发送函数。出口不 await，Promise 拒绝由发送器自己记死信。 */
+export type OutboxSendFn = (chatId: string, text: string, opts?: { batchId?: string }) => Promise<void>;
+
+/** 发送端口，浅接口：调用方只传通道，不感知内部注册表。 */
 export interface OutboxSender {
-  sendText(chatId: string, text: string, opts?: { batchId?: string }): Promise<void>;
+  send(channel: OutboxChannel, chatId: string, text: string, opts?: { batchId?: string }): Promise<void>;
 }
 
 /** 三个开关，各自独立；全关等于回到「每条事件立刻发一条」的现状。 */

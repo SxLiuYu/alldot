@@ -1639,7 +1639,7 @@ function dotChatState() {
     }).join('');
   }
 
-  // 成本条：G3 的成本接口（网关 /dot/bridge/v1/cost/summary，桥上转发 /bridge/cost/summary；
+  // 成本条：G3 的成本接口（网关 /dot/bridge/v2/cost/summary，桥上转发 /bridge/v2/cost/summary；
   // 施工单里写的 /api/cost/summary 在代码里没有这个名字，以实际路由为准）。
   // daily.tokens 只含任务花费（task_id 带号的），纯问答（只回答）的花费不在这份数里，
   // 所以文案写「任务花费」，别让用户当成全部开销。
@@ -1901,12 +1901,26 @@ function taskDefaults() {
   };
 }
 
+/* dot:bridge-api (begin) */
+// 前端读不到环境变量：URL 参数 ?api=v1 才回退 v1，空/写错都按 v2。
+function bridgeApi(search) {
+  const src = typeof search === 'string' ? search : (typeof location !== 'undefined' ? location.search : '');
+  return new URLSearchParams(src).get('api') === 'v1' ? 'v1' : 'v2';
+}
+
+function bridgePath(path, search) {
+  // 调用点只写 v2；?api=v1 时去掉版本段回退老路径。
+  if (bridgeApi(search) !== 'v1' || path.indexOf('/bridge/v2/') !== 0) return path;
+  return path.replace('/v2/', '/');
+}
+
 function bridgeFetch(path, opts) {
   const o = opts || {};
   const headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
   if (bridgeToken) headers['x-dot-bridge-token'] = bridgeToken;
-  return fetch(BASE + path, Object.assign({ credentials: 'same-origin', headers: headers }, o));
+  return fetch(BASE + bridgePath(path), Object.assign({ credentials: 'same-origin', headers: headers }, o));
 }
+/* dot:bridge-api (end) */
 
 async function readJsonSafe(resp) {
   try { return await resp.json(); } catch (e) { return null; }
@@ -1927,25 +1941,25 @@ async function refreshSettings() {
   settingsData.memory = [];
   settingsData.patches = [];
   try {
-    const r = await bridgeFetch('/bridge/settings');
+    const r = await bridgeFetch('/bridge/v2/settings');
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) settingsData.autoTier = Number(b.auto_approve_max_tier) || 0;
     else errs.push('审批档位没读到');
   } catch (e) { errs.push('审批档位没读到'); }
   try {
-    const r = await bridgeFetch('/bridge/models');
+    const r = await bridgeFetch('/bridge/v2/models');
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) settingsData.models = b;
     else errs.push('模型清单没读到');
   } catch (e) { errs.push('模型清单没读到'); }
   try {
-    const r = await bridgeFetch('/bridge/memory');
+    const r = await bridgeFetch('/bridge/v2/memory');
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) settingsData.memory = Array.isArray(b.memories) ? b.memories : [];
     else errs.push('记忆没读到');
   } catch (e) { errs.push('记忆没读到'); }
   try {
-    const r = await bridgeFetch('/bridge/patches');
+    const r = await bridgeFetch('/bridge/v2/patches');
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) settingsData.patches = Array.isArray(b.patches) ? b.patches : [];
     else errs.push('待部署补丁没读到');
@@ -2067,7 +2081,7 @@ async function saveAutoTier(n) {
   if (settingsBusy) return;
   settingsBusy = true;
   try {
-    const r = await bridgeFetch('/bridge/settings', { method: 'POST', body: JSON.stringify({ auto_approve_max_tier: n }) });
+    const r = await bridgeFetch('/bridge/v2/settings', { method: 'POST', body: JSON.stringify({ auto_approve_max_tier: n }) });
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) { settingsData.autoTier = Number(b.auto_approve_max_tier); settingsErr = ''; }
     else settingsErr = '审批档位没保存：' + ((b && b.message) || ('HTTP ' + r.status));
@@ -2084,7 +2098,7 @@ async function saveTiers() {
   });
   settingsBusy = true;
   try {
-    const r = await bridgeFetch('/bridge/models', { method: 'POST', body: JSON.stringify({ tiers: tiers }) });
+    const r = await bridgeFetch('/bridge/v2/models', { method: 'POST', body: JSON.stringify({ tiers: tiers }) });
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) {
       settingsErr = '';
@@ -2101,7 +2115,7 @@ async function rollbackTiers() {
   if (settingsBusy) return;
   settingsBusy = true;
   try {
-    const r = await bridgeFetch('/bridge/models/rollback', { method: 'POST', body: '{}' });
+    const r = await bridgeFetch('/bridge/v2/models/rollback', { method: 'POST', body: '{}' });
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) {
       settingsErr = '';
@@ -2139,7 +2153,7 @@ async function deleteMemory(id) {
   if (typeof confirm === 'function' && !confirm('删除这条记忆？')) return;
   settingsBusy = true;
   try {
-    const r = await bridgeFetch('/bridge/memory/' + encodeURIComponent(id), { method: 'DELETE' });
+    const r = await bridgeFetch('/bridge/v2/memory/' + encodeURIComponent(id), { method: 'DELETE' });
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) {
       settingsErr = '';
@@ -2157,7 +2171,7 @@ async function deployPatch(id) {
   if (typeof confirm === 'function' && !confirm('部署补丁 ' + id + '？会备份→打补丁→跑全量测试，失败自动回滚。')) return;
   settingsBusy = true;
   try {
-    const r = await bridgeFetch('/bridge/deploy', { method: 'POST', body: JSON.stringify({ patch_id: id }) });
+    const r = await bridgeFetch('/bridge/v2/deploy', { method: 'POST', body: JSON.stringify({ patch_id: id }) });
     const b = await readJsonSafe(r);
     if (r.ok && b && b.ok !== false) {
       settingsErr = '';
@@ -2958,8 +2972,8 @@ async function loadTaskList() {
 /* ══ G4 主页：正在干的事 / 最近做完 / 成本账单 ═══════════════════
  * 数据源都是已有只读接口：
  *   在跑的卡  → /mcp brain_status（账本模板卡，取「到哪了」当当前步）
- *   成本/最近做完 → GET /bridge/cost/summary?days=7（G3 的只读成本账本，
- *     网关路由 /dot/bridge/v1/cost/summary；施工单里写的 /api/cost/summary
+ *   成本/最近做完 → GET /bridge/v2/cost/summary?days=7（G3 的只读成本账本，
+ *     网关路由 /dot/bridge/v2/cost/summary；施工单里写的 /api/cost/summary
  *     在代码里没有这个名字，以实际路由为准）。
  * 每块失败只写原因并靠轮询自动再试，不放「手动载入」按钮。
  * ============================================================ */
@@ -3032,7 +3046,7 @@ function renderCost() {
 
 async function refreshCost() {
   try {
-    const r = await bridgeFetch('/bridge/cost/summary?days=7');
+    const r = await bridgeFetch('/bridge/v2/cost/summary?days=7');
     const b = await readJsonSafe(r);
     if (r.status === 404 || r.status === 405) {
       // 成本接口还没上（G3 不在时的占位）：不硬编数字，说明欠着，轮询到了自动补。

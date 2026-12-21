@@ -29,6 +29,8 @@ export interface FeishuSendOptions {
   fetchImpl?: typeof fetch;
   /** 测试用：换 OpenAPI 根地址。 */
   base?: string;
+  /** 出口分段批次号；飞书原语不用，只为 opts 透传兼容。 */
+  batchId?: string;
 }
 
 export interface FeishuTokenOptions extends FeishuSendOptions {

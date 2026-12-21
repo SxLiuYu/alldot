@@ -20,6 +20,7 @@ import {
   type LedgerDb,
 } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
+import { VOICE_TASK_ACK_TEXT } from "./message-entry-types.ts";
 import { conversationContextForTask } from "../conversation/index.ts";
 import { type ReplyFn, type ReplyInput } from "../reply/index.ts";
 
@@ -820,7 +821,7 @@ test("统一消息入口：【要办】不在最开头：前置短说明兜底�
   }
 });
 
-test("统一消息入口：语音通道建任务也不产生受理回执；非语音同样没有", async () => {
+test("统一消息入口：语音通道建任务回一句短确认；飞书仍然一个字都不发", async () => {
   const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
   try {
     const voice = await sendMessage(h, {
@@ -829,9 +830,9 @@ test("统一消息入口：语音通道建任务也不产生受理回执；非�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.ok(!voice.json.text.includes("我去办"), `语音回执不能念交接前缀：${voice.json.text}`);
-    assert.ok(!voice.json.text.includes("【要办】"), "不能念【要办】标记");
-    assert.equal(voice.json.text, "", "受理回执整条删除，语音通道也不念");
+    assert.equal(voice.json.text, "收到，办完在飞书告诉你", "语音入口建任务回一句短确认");
+    assert.equal(voice.json.silent, undefined, "语音回执不能静默，否则什么也听不到");
+    assert.equal(voice.json.text.includes("【要办】"), false, "不能念【要办】标记");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1, "语音也照常建任务");
 
     const opensky = await sendMessage(h, {
@@ -840,7 +841,7 @@ test("统一消息入口：语音通道建任务也不产生受理回执；非�
       channel: "opensky",
     });
     assert.equal(opensky.json.kind, "task");
-    assert.equal(opensky.json.text, "", "动作类语音也不产生受理回执");
+    assert.equal(opensky.json.text, "收到，办完在飞书告诉你", "动作类语音也回同一句确认");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "动作类仍建任务");
 
     const feishu = await sendMessage(h, {
@@ -849,7 +850,8 @@ test("统一消息入口：语音通道建任务也不产生受理回执；非�
       channel: "feishu",
     });
     assert.equal(feishu.json.kind, "task");
-    assert.equal(feishu.json.text, "", "非语音同样没有受理回执");
+    assert.equal(feishu.json.text, "", "飞书入口仍然没有受理回执");
+    assert.equal(feishu.json.silent, true, "飞书适配器靠 silent 不说话");
   } finally {
     await h.cleanup();
   }
@@ -878,7 +880,7 @@ test("统一消息入口：语音直答带「好，我去办：」前缀时剥�
   }
 });
 
-test("统一消息入口：语音说「打开电视」按动作词直接建任务，不产生受理回执（不先浪费直答）", async () => {
+test("统一消息入口：语音说「打开电视」按动作词直接建任务，只回一句短确认（不先浪费直答）", async () => {
   const h = await startHarness(okReply("【要办】打开电视"));
   try {
     const voice = await sendMessage(h, {
@@ -887,7 +889,8 @@ test("统一消息入口：语音说「打开电视」按动作词直接建任�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, "", "受理回执整条删除");
+    assert.equal(voice.json.text, "收到，办完在飞书告诉你");
+    assert.equal(voice.json.silent, undefined);
     assert.equal(h.replyCalls.length, 0, "动作词直接建任务，不先调直答");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
   } finally {
@@ -895,7 +898,7 @@ test("统一消息入口：语音说「打开电视」按动作词直接建任�
   }
 });
 
-test("统一消息入口：语音直答回【要办】也建任务，不产生受理回执", async () => {
+test("统一消息入口：语音直答回【要办】也建任务，只回一句短确认", async () => {
   const h = await startHarness(okReply("【要办】打开电视"));
   try {
     const voice = await sendMessage(h, {
@@ -904,9 +907,66 @@ test("统一消息入口：语音直答回【要办】也建任务，不产生�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, "");
+    assert.equal(voice.json.text, "收到，办完在飞书告诉你");
+    assert.equal(voice.json.silent, undefined);
     assert.equal(h.replyCalls.length, 1, "没命中动作词的句子走直答，直答回【要办】再建任务");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("建任务返回形状按入口通道区分：飞书空文本带 silent，语音一句确认不带 silent", async () => {
+  const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
+  try {
+    const feishu = await sendMessage(h, {
+      message_id: "om_shape_feishu",
+      text: "帮我把桌面截图按月份归档",
+      channel: "feishu",
+    });
+    const voice = await sendMessage(h, {
+      message_id: "om_shape_voice",
+      text: "帮我把桌面截图按月份归档",
+      channel: "xiaozhi",
+    });
+    assert.equal(feishu.status, 200);
+    assert.equal(voice.status, 200);
+    for (const res of [feishu, voice]) {
+      assert.ok(typeof res.json.task_id === "string" && res.json.task_id.length > 0, "返回带任务号");
+    }
+    const feishuBody: Record<string, unknown> = { ...feishu.json };
+    const voiceBody: Record<string, unknown> = { ...voice.json };
+    delete feishuBody.task_id;
+    delete voiceBody.task_id;
+    assert.deepEqual(feishuBody, { ok: true, kind: "task", text: "", silent: true }, "飞书形状钉死");
+    assert.deepEqual(voiceBody, { ok: true, kind: "task", text: "收到，办完在飞书告诉你" }, "语音形状钉死");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("建任务受理回执按入口通道取值：语音等于 VOICE_TASK_ACK_TEXT 且不带 silent，飞书空文本带 silent", async () => {
+  const h = await startHarness(okReply("【要办】帮你把桌面截图归档"));
+  try {
+    for (const [i, channel] of ["xiaozhi", "opensky"].entries()) {
+      const res = await sendMessage(h, {
+        message_id: `om_ack_const_voice_${i}`,
+        text: "帮我把桌面截图按月份归档",
+        channel,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.kind, "task");
+      assert.equal(res.json.text, VOICE_TASK_ACK_TEXT, `${channel} 受理回执等于共享常量`);
+      assert.equal(res.json.silent, undefined, `${channel} 不能静默`);
+    }
+    const feishu = await sendMessage(h, {
+      message_id: "om_ack_const_feishu",
+      text: "帮我把桌面截图按月份归档",
+      channel: "feishu",
+    });
+    assert.equal(feishu.json.kind, "task");
+    assert.equal(feishu.json.text, "");
+    assert.equal(feishu.json.silent, true);
   } finally {
     await h.cleanup();
   }

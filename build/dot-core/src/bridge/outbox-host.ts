@@ -5,8 +5,8 @@
  * 没有任何任务在跑时不挂定时器（空闲零开销）。
  */
 
-import { createOutbox } from "../outbox/outbox.ts";
-import type { OutboxConfig, OutboxEvent, OutboxHandle } from "../outbox/types.ts";
+import { createChannelSender, createOutbox } from "../outbox/outbox.ts";
+import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSendFn } from "../outbox/types.ts";
 import { DEFAULT_OUTBOX_CONFIG } from "../outbox/types.ts";
 import { sendText } from "./feishu-transport.ts";
 
@@ -21,6 +21,17 @@ export interface OutboxHostOptions {
 
 /** 5 秒推进节拍：只在还有任务在跑时启用。 */
 const PUMP_MS = 5_000;
+
+/**
+ * 通道发送器注册表只在这里定义：目前只有飞书真发。
+ * 其他通道由 createChannelSender 降级到飞书并带来源前缀，不静默丢消息。
+ */
+const HOST_SENDERS: Partial<Record<OutboxChannel, OutboxSendFn>> = {
+  feishu: (chatId, text, opts) => sendText(chatId, text, opts),
+};
+
+// 进程内唯一发送器：构造一次，stateOf 与 configureOutboxHost 共用。
+const HOST_SENDER = createChannelSender(HOST_SENDERS);
 
 function readSwitch(config: unknown, key: keyof OutboxConfig): boolean {
   if (config === null || typeof config !== "object") return DEFAULT_OUTBOX_CONFIG[key];
@@ -53,7 +64,7 @@ function stateOf(): HostState {
   if (existing !== undefined) return existing;
 
   const state: HostState = {
-    outbox: createOutbox({ sender: { sendText: (chatId, text) => sendText(chatId, text) }, config: DEFAULT_OUTBOX_CONFIG }),
+    outbox: createOutbox({ sender: HOST_SENDER, config: DEFAULT_OUTBOX_CONFIG }),
     inflight: new Set<string>(),
     timer: null,
     defaultChatId: "",
@@ -79,7 +90,7 @@ export function configureOutboxHost(options: OutboxHostOptions = {}): void {
   state.defaultChatId = options.defaultChatId ?? state.defaultChatId;
   state.outbox.dispose();
   state.outbox = createOutbox({
-    sender: { sendText: (chatId, text) => sendText(chatId, text) },
+    sender: HOST_SENDER,
     config: readConfig(options.config),
     seenPath: options.seenPath,
   });

@@ -9,14 +9,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
 
-import { createOutbox } from "./outbox.ts";
-import type { OutboxConfig, OutboxEvent, OutboxHandle, OutboxSender, OutboxStore } from "./types.ts";
+import { createChannelSender, createOutbox } from "./outbox.ts";
+import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSender, OutboxStore } from "./types.ts";
+import { normalizeOutboxChannel } from "./types.ts";
 
 const T = 1_000_000;
 const ALL_ON: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
 const ALL_OFF: OutboxConfig = { merge: false, dedupe: false, approvalFold: false };
 
 interface Call {
+  channel: OutboxChannel;
   chatId: string;
   text: string;
   batchId?: string;
@@ -25,8 +27,8 @@ interface Call {
 function fakeSender(): { sender: OutboxSender; calls: Call[] } {
   const calls: Call[] = [];
   const sender: OutboxSender = {
-    async sendText(chatId, text, opts) {
-      calls.push({ chatId, text, batchId: opts?.batchId });
+    async send(channel, chatId, text, opts) {
+      calls.push({ channel, chatId, text, batchId: opts?.batchId });
     },
   };
   return { sender, calls };
@@ -230,4 +232,72 @@ test("进程内单例：起两份实例拿到同一个对象，只有第一份�
   first.submit({ kind: "notice", chatId: "c1", text: "只有一份" });
   assert.equal(a.calls.length, 1);
   assert.equal(b.calls.length, 0);
+});
+
+test("事件不带 channel 走飞书，正文逐字不变", () => {
+  const f = setup(ALL_OFF);
+  f.at(T);
+  const body = "原样正文 **不加修饰**";
+  h!.submit({ kind: "notice", chatId: "c1", text: body });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0]!.channel, "feishu");
+  assert.equal(f.calls[0]!.text, body);
+});
+
+test("事件带 channel 时按通道分派，进度窗口与静默兜底沿用同一通道", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "语音在办", channel: "voice" });
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0]!.channel, "voice");
+  assert.equal(f.calls[0]!.text, "语音在办");
+  f.flush(T + 50_000);
+  assert.equal(f.calls[1]!.channel, "voice");
+  assert.equal(f.calls[1]!.text, "还在办：语音在办");
+});
+
+test("通道注册表：已注册发送器收原文，未注册通道降级飞书并带来源前缀", async () => {
+  const got: Array<{ channel: string; text: string }> = [];
+  const sender = createChannelSender({
+    feishu: async (_chatId, text) => {
+      got.push({ channel: "feishu", text });
+    },
+    voice: async (_chatId, text) => {
+      got.push({ channel: "voice", text });
+    },
+  });
+  await sender.send("feishu", "c1", "飞书原文");
+  await sender.send("voice", "c1", "语音原文");
+  await sender.send("tmall", "c1", "天猫原文");
+  await sender.send("screen", "c1", "屏幕原文");
+  assert.deepEqual(got, [
+    { channel: "feishu", text: "飞书原文" },
+    { channel: "voice", text: "语音原文" },
+    { channel: "feishu", text: "（来自天猫精灵）天猫原文" },
+    { channel: "feishu", text: "（来自展示屏）屏幕原文" },
+  ]);
+});
+
+test("降级到飞书时前缀加在正文前，批次选项原样透传", async () => {
+  let got: { text: string; batchId?: string } | undefined;
+  const sender = createChannelSender({
+    feishu: async (_chatId, text, opts) => {
+      got = { text, batchId: opts?.batchId };
+    },
+  });
+  await sender.send("voice", "c1", "办完了", { batchId: "b1" });
+  assert.equal(got?.text, "（来自言出）办完了");
+  assert.equal(got?.batchId, "b1");
+});
+
+test("入口来源归一到出口通道：xiaozhi/opensky 归语音，认不出来归飞书", () => {
+  assert.equal(normalizeOutboxChannel("xiaozhi"), "voice");
+  assert.equal(normalizeOutboxChannel("opensky"), "voice");
+  assert.equal(normalizeOutboxChannel("voice"), "voice");
+  assert.equal(normalizeOutboxChannel("feishu"), "feishu");
+  assert.equal(normalizeOutboxChannel("tmall"), "tmall");
+  assert.equal(normalizeOutboxChannel("screen"), "screen");
+  assert.equal(normalizeOutboxChannel(undefined), "feishu");
+  assert.equal(normalizeOutboxChannel("web"), "feishu");
 });

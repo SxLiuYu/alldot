@@ -18,6 +18,10 @@ export interface InternalInvokeResult {
 export type InternalInvoke = (req: InternalInvokeRequest) => Promise<InternalInvokeResult>;
 
 export type UnifiedKind = "answer" | "task" | "command";
+
+/** 语音入口建任务的唯一受理确认文案；飞书入口保持静默，不念这句。 */
+export const VOICE_TASK_ACK_TEXT = "收到，办完在飞书告诉你";
+
 export interface UnifiedMessageBody {
   ok: boolean;
   kind?: UnifiedKind;

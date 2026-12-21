@@ -7,6 +7,8 @@
 - POST /api/send   {"text": "..."} -> 转给大脑统一消息入口，返回回复文本
 
 token 只从本机文件读，绝不发给前端。
+
+桥版本：默认 v2（relay 转发 /bridge/v2/*），DOT_BRIDGE_API=v1 回退 /bridge/*。
 """
 
 import json
@@ -20,6 +22,12 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import sys
+_TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.append(_TOOLS_DIR)
+import bridge_client
+
 BASE_DIR = Path(__file__).resolve().parent
 HOST = os.environ.get("SCREEN_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SCREEN_PORT", "8788"))
@@ -27,6 +35,14 @@ RELAY_BASE = os.environ.get("SCREEN_RELAY_BASE", "https://relay.sxliuyu.bond/dot
 TOKEN_FILE = Path(os.environ.get("SCREEN_TOKEN_FILE", r"C:\Users\alldot\.allbot\dot\bridge-token"))
 STATE_FILE = Path(os.environ.get("SCREEN_STATE_FILE", r"C:\ProgramData\alldot\xiaozhi-lan-proxy\state.json"))
 INDEX_FILE = BASE_DIR / "index.html"
+
+
+BRIDGE_API = bridge_client.resolve_api()
+
+
+def bridge_path(path):
+    """入参是 v2 路径；DOT_BRIDGE_API=v1 时按共享模块改写，非桥路径不动。"""
+    return bridge_client.versioned_path(path, BRIDGE_API)
 
 LOCAL_SERVICES = [
     ("ASR 8178", 8178),
@@ -42,13 +58,6 @@ _status_cache = {"at": 0.0, "data": None}
 
 def log(*parts):
     print(time.strftime("%Y-%m-%dT%H:%M:%S"), "[alldot-screen]", *parts, flush=True)
-
-
-def read_token():
-    try:
-        return TOKEN_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
 
 
 def tcp_open(port, timeout=1.5):
@@ -74,7 +83,7 @@ def read_esp32_state():
 
 
 def relay_request(path, method="GET", body=None, timeout=15):
-    token = read_token()
+    token = bridge_client.read_bridge_token(TOKEN_FILE)
     headers = {"x-dot-bridge-token": token}
     data = None
     if body is not None:
@@ -97,7 +106,7 @@ def collect_status():
     relay = {"ok": False, "open_tasks": None, "open_approvals": None, "error": ""}
     tasks = []
     try:
-        h = relay_request("/bridge/health", timeout=8)
+        h = relay_request(bridge_path("/bridge/v2/health"), timeout=8)
         relay["ok"] = bool(h.get("ok"))
         relay["open_tasks"] = h.get("open_tasks")
         relay["open_approvals"] = h.get("open_approvals")
@@ -106,7 +115,7 @@ def collect_status():
 
     if relay["ok"]:
         try:
-            st = relay_request("/bridge/status", timeout=10)
+            st = relay_request(bridge_path("/bridge/v2/status"), timeout=10)
             for t in (st.get("tasks") or [])[:5]:
                 if not isinstance(t, dict):
                     continue
@@ -143,7 +152,7 @@ def send_message(text):
         "text": text,
     }
     try:
-        data = relay_request("/bridge/messages", method="POST", body=body, timeout=120)
+        data = relay_request(bridge_path("/bridge/v2/messages"), method="POST", body=body, timeout=120)
     except urllib.error.HTTPError as e:
         try:
             detail = e.read().decode("utf-8", "replace")[:200]

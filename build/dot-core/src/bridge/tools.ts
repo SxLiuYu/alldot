@@ -312,7 +312,7 @@ async function runBrainTask(args: Record<string, unknown>, ctx: BridgeToolContex
   // 受理回执说人话（2026-12-11）：带上用户原话的意图；task 号不进这段文本——value 里已经有
   // （task_id/task.id），调用方要用号就从 value 拿，别从话里抠。
   const said = intent.replace(/[。．.!！?？;；、，,~～\s]+$/u, "");
-  const receipt = `好，我去办：${said}。办完在这里说一声。`;
+  const receipt = `已受理：${said}`;
   if (card !== null) return textResult(`${receipt}\n${card}`, value);
   return textResult(receipt, value);
 }
