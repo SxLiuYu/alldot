@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="format-detection" content="telephone=no">
+<title>alldot 大屏</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; color: #e6edf3;
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; overflow: hidden; }
+  #app { height: 100%; padding: 12px 16px; box-sizing: border-box; -webkit-box-sizing: border-box; }
+  #top { height: 110px; }
+  #clock { font-size: 56px; font-weight: bold; letter-spacing: 2px; color: #00d4aa; line-height: 1.05; }
+  #date { font-size: 20px; color: #8b98a5; margin-top: 2px; }
+  #right { float: right; text-align: right; margin-top: 14px; }
+  #title { font-size: 22px; color: #e6edf3; }
+  #subtitle { font-size: 14px; color: #6b7785; margin-top: 4px; }
+  #pills { margin-top: 8px; font-size: 0; }
+  .pill { display: inline-block; font-size: 16px; padding: 6px 12px; margin: 0 8px 8px 0;
+    border-radius: 14px; background: #161d26; color: #b7c4d1; border: 1px solid #263241; }
+  .pill .dot { display: inline-block; width: 10px; height: 10px; border-radius: 5px;
+    margin-right: 6px; vertical-align: middle; background: #6b7785; }
+  .pill.ok .dot { background: #00d4aa; }
+  .pill.bad .dot { background: #e5534b; }
+  .pill.ok { color: #d8fff6; }
+  .pill.bad { color: #ffd7d4; }
+  #main { position: absolute; top: 176px; bottom: 76px; left: 16px; right: 16px; }
+  #tasks { float: left; width: 42%; height: 100%; }
+  #chatwrap { float: right; width: 56%; height: 100%; }
+  .panel { background: #111821; border: 1px solid #1f2b38; border-radius: 10px; padding: 12px 14px;
+    box-sizing: border-box; -webkit-box-sizing: border-box; }
+  .panel h2 { margin: 0 0 8px 0; font-size: 16px; color: #8b98a5; font-weight: normal; }
+  #tasks .panel { height: 100%; overflow: hidden; }
+  #tasklist { list-style: none; margin: 0; padding: 0; font-size: 16px; }
+  #tasklist li { padding: 8px 0; border-bottom: 1px solid #1b2531; }
+  #tasklist li:last-child { border-bottom: none; }
+  #tasklist .intent { color: #e6edf3; display: block; word-wrap: break-word; white-space: normal; }
+  #tasklist .meta { color: #6b7785; font-size: 13px; margin-top: 3px; display: block; }
+  #tasklist .empty { color: #6b7785; font-size: 15px; }
+  #chatwrap .panel { height: 100%; }
+  #log { height: 100%; overflow-y: auto; padding-right: 6px; }
+  .msg { margin: 8px 0; font-size: 17px; line-height: 1.45; word-wrap: break-word; white-space: pre-wrap; }
+  .msg.user { color: #9ad7ff; }
+  .msg.bot { color: #d8fff6; }
+  .msg.err { color: #ff9b95; }
+  .msg .who { font-size: 12px; color: #6b7785; display: block; }
+  #form { position: absolute; left: 16px; right: 16px; bottom: 12px; height: 50px; }
+  #formrow { display: table; width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 8px 0; }
+  #inputcell { display: table-cell; }
+  #sendcell { display: table-cell; width: 110px; }
+  #input { width: 100%; height: 46px; font-size: 20px; padding: 0 12px; box-sizing: border-box;
+    -webkit-box-sizing: border-box; background: #0e141b; color: #e6edf3; border: 1px solid #263241;
+    border-radius: 8px; outline: none; }
+  #send { width: 100%; height: 46px; font-size: 20px;
+    background: #00d4aa; color: #06231d; border: none; border-radius: 8px; font-weight: bold; }
+  #send:active { background: #00a887; }
+  #hint { position: absolute; right: 18px; top: 8px; font-size: 12px; color: #4d5a68; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div id="right">
+      <div id="title">alldot 大屏</div>
+      <div id="subtitle">PC2 · 192.168.1.11</div>
+    </div>
+    <div id="clock">--:--:--</div>
+    <div id="date">----</div>
+  </div>
+
+  <div id="pills"></div>
+
+  <div id="main">
+    <div id="tasks">
+      <div class="panel">
+        <h2>最近任务</h2>
+        <ul id="tasklist"><li class="empty">加载中…</li></ul>
+      </div>
+    </div>
+    <div id="chatwrap">
+      <div class="panel">
+        <h2>和大伙说话</h2>
+        <div id="log"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="form">
+    <div id="formrow">
+      <div id="inputcell"><input id="input" type="text" placeholder="说点什么，回车发送…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+      <div id="sendcell"><button id="send" type="button">发送</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  function $(id) { return document.getElementById(id); }
+
+  function pad2(n) { return n < 10 ? "0" + n : "" + n; }
+
+  function tick() {
+    var d = new Date();
+    var wk = ["日", "一", "二", "三", "四", "五", "六"][d.getDay()];
+    $("clock").innerHTML = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+    $("date").innerHTML = d.getFullYear() + " 年 " + (d.getMonth() + 1) + " 月 " + d.getDate() + " 日 星期" + wk;
+  }
+
+  function xhr(method, url, body, cb) {
+    var x = new XMLHttpRequest();
+    x.open(method, url, true);
+    x.timeout = 130000;
+    if (body !== null) { x.setRequestHeader("Content-Type", "application/json"); }
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) { return; }
+      var data = null;
+      try { data = JSON.parse(x.responseText); } catch (e) { data = null; }
+      if (x.status >= 200 && x.status < 300 && data) { cb(null, data); }
+      else { cb(new Error("HTTP " + x.status)); }
+    };
+    x.ontimeout = function () { cb(new Error("超时")); };
+    x.onerror = function () { cb(new Error("网络错误")); };
+    x.send(body === null ? null : JSON.stringify(body));
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function renderPills(d) {
+    var html = "";
+    var i, s;
+    for (i = 0; i < d.services.length; i++) {
+      s = d.services[i];
+      html += '<span class="pill ' + (s.ok ? "ok" : "bad") + '"><span class="dot"></span>' + esc(s.name) + "</span>";
+    }
+    var r = d.relay || {};
+    html += '<span class="pill ' + (r.ok ? "ok" : "bad") + '"><span class="dot"></span>大脑 relay' +
+      (r.ok ? (" · 待办 " + r.open_tasks + " · 待批 " + r.open_approvals) : " 不通") + "</span>";
+    var e = d.esp32 || {};
+    html += '<span class="pill ' + (e.connected ? "ok" : "") + '"><span class="dot"></span>ESP32 ' +
+      (e.connected ? ("在线 · 客户端 " + e.active_clients) : "未连") + "</span>";
+    $("pills").innerHTML = html;
+  }
+
+  function renderTasks(d) {
+    var ul = $("tasklist");
+    var t = d.tasks || [];
+    if (!t.length) { ul.innerHTML = '<li class="empty">暂无进行中的任务</li>'; return; }
+    var html = "";
+    for (var i = 0; i < t.length; i++) {
+      var it = t[i];
+      var when = it.updatedAt ? it.updatedAt.replace("T", " ").substring(0, 16) : "";
+      html += "<li><span class=\"intent\">" + esc(it.intent) + "</span>" +
+        "<span class=\"meta\">" + esc(it.stateLabel || it.state) + (when ? (" · " + esc(when)) : "") + "</span></li>";
+    }
+    ul.innerHTML = html;
+  }
+
+  function refresh() {
+    xhr("GET", "/api/status", null, function (err, d) {
+      if (err || !d.ok) { return; }
+      renderPills(d);
+      renderTasks(d);
+    });
+  }
+
+  function addMsg(who, cls, text) {
+    var log = $("log");
+    var div = document.createElement("div");
+    div.className = "msg " + cls;
+    div.innerHTML = "<span class=\"who\">" + esc(who) + "</span>" + esc(text);
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  var busy = false;
+  function send() {
+    if (busy) { return; }
+    var inp = $("input");
+    var text = inp.value.replace(/^\s+|\s+$/g, "");
+    if (!text) { return; }
+    busy = true;
+    inp.value = "";
+    addMsg("我", "user", text);
+    addMsg("alldot", "bot", "思考中…");
+    var log = $("log");
+    var pending = log.lastChild;
+    xhr("POST", "/api/send", { text: text }, function (err, d) {
+      busy = false;
+      if (pending && pending.parentNode) { pending.parentNode.removeChild(pending); }
+      if (err) { addMsg("alldot", "err", "发送失败：" + err.message); return; }
+      if (!d.ok) { addMsg("alldot", "err", d.error || "大脑没有回复"); return; }
+      addMsg("alldot", "bot", d.text);
+    });
+  }
+
+  $("send").onclick = send;
+  $("input").onkeydown = function (ev) {
+    var e = ev || window.event;
+    if (e.keyCode === 13) { send(); return false; }
+  };
+
+  tick();
+  setInterval(tick, 1000);
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>
