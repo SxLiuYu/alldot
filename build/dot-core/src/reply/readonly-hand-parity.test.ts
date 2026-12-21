@@ -98,6 +98,8 @@ test("直答挂共享目录的只读手：企微查询拿到数据，写手/写�
       "phone_task",
       "localmcp",
       "todo_rules",
+      "tmall",
+      "devices",
     ]) {
       assert.ok(!names.includes(writeHand), `直答不能拿到写手/工人手名 ${writeHand}：${names.join(",")}`);
     }

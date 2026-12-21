@@ -96,6 +96,8 @@ export const DOT_HAND_TOOL_NAMES: readonly string[] = Object.freeze([
   "phone",
   "phone_task",
   "localmcp",
+  "tmall",
+  "devices",
   "feishu",
   "email",
   "exec",

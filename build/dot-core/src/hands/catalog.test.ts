@@ -127,8 +127,22 @@ test("目录派生的 reply 查询工具清单保持既有顺序与来源名；�
       "query_ledger",
       "query_computer",
       "query_esp32",
+      "query_web",
+      "query_weather",
     ],
   );
+  assert.equal(replyToolAllowed("query_weather", "current"), true);
+  assert.equal(replyToolAllowed("query_weather", "post"), false, "天气工具只读，不能提交");
+  const weatherEntry = HAND_CATALOG.find((e) => e.name === "weather");
+  assert.ok(weatherEntry, "目录里要有天气只读手");
+  assert.deepEqual(weatherEntry.replyTools.map((t) => t.name), ["query_weather"]);
+  assert.equal(replyToolAllowed("query_web", "search"), true);
+  assert.equal(replyToolAllowed("query_web", "fetch"), true);
+  assert.equal(replyToolAllowed("query_web", "post"), false, "联网工具只读，不能提交");
+  const webEntry = HAND_CATALOG.find((e) => e.name === "web");
+  assert.ok(webEntry, "目录里要有联网只读手");
+  assert.deepEqual(webEntry.replyTools.map((t) => t.name), ["query_web"]);
+  assert.ok(webEntry.replyTools.every((t) => t.actions.every((a) => ["search", "fetch"].includes(a))), "联网直答只放 search/fetch");
   assert.equal(replyToolAllowed("query_wecom", "chats"), true);
   assert.equal(replyToolAllowed("query_wecom", "send"), false);
   assert.equal(replyToolAllowed("query_wecom", "refresh"), false);

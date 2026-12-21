@@ -78,6 +78,8 @@ import {
   createPhoneHand,
   createPhoneTaskHand,
   createLocalMcpHand,
+  createTmallHand,
+  createDevicesHand,
   createTodoRulesHand,
   TODO_RULES_TOOL_NAME,
   TODO_RULES_TOOL_DESCRIPTION,
@@ -126,6 +128,12 @@ import {
   LOCALMCP_TOOL_DESCRIPTION,
   LOCALMCP_TOOL_NAME,
   LOCALMCP_TOOL_PARAMETERS,
+  TMALL_TOOL_DESCRIPTION,
+  TMALL_TOOL_NAME,
+  TMALL_TOOL_PARAMETERS,
+  DEVICES_TOOL_DESCRIPTION,
+  DEVICES_TOOL_NAME,
+  DEVICES_TOOL_PARAMETERS,
   FEISHU_TOOL_DESCRIPTION,
   FEISHU_TOOL_NAME,
   FEISHU_TOOL_PARAMETERS,
@@ -638,6 +646,31 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       name: LOCALMCP_TOOL_NAME,
       description: LOCALMCP_TOOL_DESCRIPTION,
       parameters: LOCALMCP_TOOL_PARAMETERS,
+      run: (req, overrides) => hand.run(req, overrides),
+    };
+  });
+
+  // 天猫精灵出口（2026-12-20）：主动播报 notify / 建提醒 remind，走 AliGenie IAP 1.0。
+  // 不依赖配置开关，始终挂上；凭据在 ~/.allbot/dot/tmall.json 或环境变量里现读，
+  // 缺凭据时 prepare 如实失败，不假装播报成功。
+  addHand(TMALL_TOOL_NAME, () => {
+    const hand = createTmallHand(handDeps);
+    return {
+      name: TMALL_TOOL_NAME,
+      description: TMALL_TOOL_DESCRIPTION,
+      parameters: TMALL_TOOL_PARAMETERS,
+      run: (req, overrides) => hand.run(req, overrides),
+    };
+  });
+
+  // 客厅设备（2026-12-20）：电视显示/播报、天猫精灵音箱播报，网关经 HTTP 调 PC2（18901 / 18902）。
+  // 不依赖配置开关，始终挂上；PC2 缺端点/不可达时 act 如实失败，不假装成功。
+  addHand(DEVICES_TOOL_NAME, () => {
+    const hand = createDevicesHand(handDeps);
+    return {
+      name: DEVICES_TOOL_NAME,
+      description: DEVICES_TOOL_DESCRIPTION,
+      parameters: DEVICES_TOOL_PARAMETERS,
       run: (req, overrides) => hand.run(req, overrides),
     };
   });

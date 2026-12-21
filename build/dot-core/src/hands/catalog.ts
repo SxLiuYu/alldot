@@ -36,6 +36,16 @@ import {
   ESP32_READONLY_ACTIONS,
   createEsp32QueryToolRunner,
 } from "../reply/esp32-query.ts";
+import {
+  WEB_QUERY_TOOL_NAME,
+  WEB_READONLY_ACTIONS,
+  createWebQueryToolRunner,
+} from "../reply/web-query.ts";
+import {
+  WEATHER_QUERY_TOOL_NAME,
+  WEATHER_READONLY_ACTIONS,
+  createWeatherQueryToolRunner,
+} from "../reply/weather.ts";
 import type { FeishuCreds } from "./feishu.ts";
 import { FEISHU_READONLY_ACTIONS } from "./feishu.ts";
 import { EMAIL_READONLY_ACTIONS } from "./email.ts";
@@ -44,6 +54,8 @@ import { WECHAT_READONLY_ACTIONS } from "./wechat.ts";
 import { PHONE_READONLY_ACTIONS } from "./phone.ts";
 import { PHONE_TASK_READONLY_ACTIONS } from "./phone-task.ts";
 import { LOCALMCP_READONLY_ACTIONS } from "./localmcp.ts";
+import { TMALL_READONLY_ACTIONS } from "./tmall.ts";
+import { DEVICES_READONLY_ACTIONS } from "./devices.ts";
 import { DESKTOP_READONLY_ACTIONS } from "./desktop.ts";
 import type { HandDeps } from "./hand.ts";
 import { PRACTICE_TOOL_NAME } from "./hand.ts";
@@ -55,6 +67,8 @@ import {
   FILES_TOOL_NAME,
   LOCALMCP_TOOL_NAME,
   LOGGED_BROWSER_TOOL_NAME,
+  TMALL_TOOL_NAME,
+  DEVICES_TOOL_NAME,
   PHONE_TASK_TOOL_NAME,
   PHONE_TOOL_NAME,
   WECHAT_TOOL_NAME,
@@ -308,6 +322,34 @@ export const HAND_CATALOG: readonly HandCatalogEntry[] = Object.freeze([
       createEsp32QueryToolRunner(env.dotDir === undefined ? {} : { dotDir: env.dotDir }),
     ],
   },
+  {
+    name: "web",
+    readOnlyActions: WEB_READONLY_ACTIONS,
+    replyTools: [
+      {
+        name: WEB_QUERY_TOOL_NAME,
+        can: "联网只读查询：网页搜索（返回标题和摘要）和读取公网网页正文摘要（不登录不提交）",
+        label: "联网",
+        actions: WEB_READONLY_ACTIONS,
+        order: 11,
+      },
+    ],
+    createReplyRunners: () => [createWebQueryToolRunner()],
+  },
+  {
+    name: "weather",
+    readOnlyActions: WEATHER_READONLY_ACTIONS,
+    replyTools: [
+      {
+        name: WEATHER_QUERY_TOOL_NAME,
+        can: "中文城市的当前天气和 1–3 天预报（温度、体感、天气现象、湿度、风；只读，免 key）",
+        label: "天气",
+        actions: WEATHER_READONLY_ACTIONS,
+        order: 12,
+      },
+    ],
+    createReplyRunners: () => [createWeatherQueryToolRunner()],
+  },
   // ── 下面的手可以读，但都有写动作或不在直答能力清单里：replyTools 为空 ──
   {
     name: PRACTICE_TOOL_NAME,
@@ -357,6 +399,16 @@ export const HAND_CATALOG: readonly HandCatalogEntry[] = Object.freeze([
   {
     name: TODO_RULES_TOOL_NAME,
     readOnlyActions: ["show"],
+    replyTools: [],
+  },
+  {
+    name: TMALL_TOOL_NAME,
+    readOnlyActions: TMALL_READONLY_ACTIONS,
+    replyTools: [],
+  },
+  {
+    name: DEVICES_TOOL_NAME,
+    readOnlyActions: DEVICES_READONLY_ACTIONS,
     replyTools: [],
   },
 ]);

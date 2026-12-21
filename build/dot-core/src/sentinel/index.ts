@@ -71,6 +71,10 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   dot_recall: { read: true, write: false, exec: false },
   skillbook: { read: true, write: false, exec: false },
   todo_rules: { read: true, write: true, exec: false },
+  // 2026-12-20：天猫精灵出口手（notify/remind 都是对外播报，算写）。
+  tmall: { read: true, write: true, exec: false },
+  // 2026-12-20：客厅设备手（电视显示/播报、天猫精灵音箱播报，都是对外写动作）。
+  devices: { read: true, write: true, exec: false },
 };
 
 // ── 动作分类映射 ──────────────────────────────────────────────────────────────

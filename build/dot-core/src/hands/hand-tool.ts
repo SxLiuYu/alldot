@@ -23,6 +23,8 @@ export const WECOM_TOOL_NAME = "wecom";
 export const PHONE_TOOL_NAME = "phone";
 export const PHONE_TASK_TOOL_NAME = "phone_task";
 export const LOCALMCP_TOOL_NAME = "localmcp";
+export const TMALL_TOOL_NAME = "tmall";
+export const DEVICES_TOOL_NAME = "devices";
 export const DESKTOP_TOOL_NAME = "desktop";
 export const LOGGED_BROWSER_TOOL_NAME = "logged_browser";
 export const CLEAN_BROWSER_TOOL_NAME = "clean_browser";
@@ -165,6 +167,30 @@ function parametersFor(
     },
   };
 }
+
+export const TMALL_TOOL_DESCRIPTION = [
+  "让天猫精灵主动播报或建提醒（阿里云 AliGenie IAP 1.0）：notify 主动播报（要 text，可选 openId）；",
+  "remind 建提醒（要 text、time——HH:MM 或 YYYY-MM-DDTHH:MM，可选 openId）。",
+  "需要 ~/.allbot/dot/tmall.json 里的 accessKeyId/accessKeySecret/skillId/templateId，以及用户 openId；",
+  "缺凭据会如实说取不到。两个动作都会先出请示卡等人同意。",
+].join("");
+
+export const TMALL_TOOL_PARAMETERS = parametersFor(
+  ["notify", "remind"],
+  "notify 主动播报（params.text 必填，可选 params.openId）；remind 建提醒（params.text 和 params.time 必填）",
+);
+
+export const DEVICES_TOOL_DESCRIPTION = [
+  "让客厅设备出声或显示（电视 + 天猫精灵音箱，网关经 HTTP 调 PC2）：",
+  "tv_show 电视显示：params.text（中文文本，PC2 渲染成图后显示）或 params.name/imagePath（PC2 媒体目录里的文件名）或 params.url（http/https 直链）；",
+  "tv_say 电视播报（params.text，PC2 TTS 合成后电视播）；genie_say 天猫精灵音箱播报（params.text，PC2 TTS 合成后本机播放，默认输出是方糖R）。",
+  "PC2 缺端点/不可达/渲染或播放器缺失时会如实说干不了，不假装成功。三个动作都会先出请示卡等人同意。",
+].join("");
+
+export const DEVICES_TOOL_PARAMETERS = parametersFor(
+  ["tv_show", "tv_say", "genie_say"],
+  "tv_show 电视显示（params.text 或 params.name 或 params.url 三选一）；tv_say/genie_say 播报（params.text 必填）",
+);
 
 export const FILES_TOOL_NAME = "files";
 
