@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { migrate, openLedger } from "../ledger/index.ts";
 import { createComputerQueryToolRunner } from "./computer-query.ts";
 import { createEsp32QueryToolRunner } from "./esp32-query.ts";
+import { createWebQueryToolRunner } from "./web-query.ts";
+import { createWeatherQueryToolRunner } from "./weather.ts";
 import { createPhoneQueryToolRunner } from "./phone-query.ts";
 import { createScheduleToolRunner } from "./feishu-schedule.ts";
 import { createFeishuImToolRunner } from "./feishu-im.ts";
@@ -73,6 +75,8 @@ function buildAllDefs(): ToolDef[] {
       ledger,
       createComputerQueryToolRunner(),
       createEsp32QueryToolRunner({ stateFile: join(dir, "xiaozhi.json") }),
+      createWebQueryToolRunner(),
+      createWeatherQueryToolRunner(),
     ];
     db.close();
     const defs: ToolDef[] = [];
@@ -86,11 +90,11 @@ function buildAllDefs(): ToolDef[] {
   }
 }
 
-test("10 个直答只读工具定义：总字符 ≤3550，动作枚举/必填参数/关键语义不丢", () => {
+test("12 个直答只读工具定义：总字符 ≤4500，动作枚举/必填参数/关键语义不丢", () => {
   const defs = buildAllDefs();
   const json = JSON.stringify(defs);
-  assert.equal(defs.length, 10, `应有 10 个工具定义：${defs.map((d) => d.function.name).join(",")}`);
-  assert.ok(json.length <= 3550, `10 个工具定义总字符应 ≤3550，实际 ${json.length}`);
+  assert.equal(defs.length, 12, `应有 12 个工具定义：${defs.map((d) => d.function.name).join(",")}`);
+  assert.ok(json.length <= 4500, `12 个工具定义总字符应 ≤4500，实际 ${json.length}`);
 
   const byName = new Map(defs.map((d) => [d.function.name, d]));
   const actions = (name: string): string[] => byName.get(name)?.function.parameters.properties["action"]?.enum ?? [];
@@ -102,6 +106,9 @@ test("10 个直答只读工具定义：总字符 ≤3550，动作枚举/必填�
   assert.deepEqual(actions("query_email"), ["accounts", "list", "read"]);
   assert.deepEqual(actions("query_feishu_im"), ["chats", "messages"]);
   assert.deepEqual(actions("query_ledger"), ["tasks", "task"]);
+  assert.deepEqual(actions("query_web"), ["search", "fetch"]);
+  assert.deepEqual(actions("query_weather"), [], "天气工具只查当前+预报，没有 action 参数");
+  assert.deepEqual(byName.get("query_weather")?.function.parameters.required, ["city"]);
   assert.deepEqual(byName.get("query_schedule")?.function.parameters.properties["day"]?.enum, ["today", "tomorrow"]);
   assert.deepEqual(actions("query_personal_todo"), []);
 
@@ -132,6 +139,8 @@ test("10 个直答只读工具定义：总字符 ≤3550，动作枚举/必填�
     query_email: ["只读", "accounts", "list", "read", "uid"],
     query_ledger: ["只读", "tasks", "task", "short"],
     query_personal_todo: ["只读", "待办"],
+    query_web: ["只读", "search", "fetch", "查不到"],
+    query_weather: ["只读", "city", "days", "查不到"],
   };
   for (const [name, words] of Object.entries(keywords)) {
     const desc = byName.get(name)?.function.description ?? "";
