@@ -19,8 +19,10 @@ import {
   evaluateAutoConsolidateTiming,
   extractWithModel,
   hasEligibleUserProse,
+  MEMORY_EXTRACT_SESSION_ID,
   parseMemoryCandidates,
 } from "./llm-extract.ts";
+import { buildPoolRequestHeaders } from "../dispatch/local-worker.ts";
 
 function tempStore(): { store: MemoryStore; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "dot-llm-memory-"));
@@ -41,6 +43,75 @@ test("提炼提示词：带已有记忆清单、任务上下文与 NOTHING_TO_SA
   assert.match(prompt, /NOTHING_TO_SAVE/);
   assert.match(prompt, /以后报告都用中文写/);
   assert.match(prompt, /quote.*用户原话/s, "提示词要模型给每条候选带原话 quote");
+});
+
+test("提炼提示词：稳定内容在前（已有记忆清单 → 规则 → 输出格式），易变内容在后", () => {
+  const prompt = buildMemoryExtractionPrompt({
+    existingMemories: [{ id: "m1", kind: "user", content: "用户偏好深色主题", scope: ["主题"], confidence: 0.9, source: "s", created_at: "" }],
+    messageCount: 6,
+    userMessages: ["以后报告都用中文写"],
+    taskIntent: "写周报",
+    resultSummary: "周报写好了",
+    success: true,
+  });
+  const existingIndex = prompt.indexOf("## 已有记忆");
+  const dialogueIndex = prompt.indexOf("用户在本次任务里说过的话");
+  const intentIndex = prompt.indexOf("任务意图：");
+  const rulesIndex = prompt.indexOf("规则：");
+  assert.ok(existingIndex >= 0, "已有记忆清单要在提示词里");
+  assert.ok(existingIndex < dialogueIndex, "已有记忆清单必须在对话之前（稳定前缀才吃得到缓存）");
+  assert.ok(existingIndex < intentIndex, "已有记忆清单必须在任务意图之前");
+  assert.ok(rulesIndex < dialogueIndex, "规则块也在易变部分之前");
+  // 文案没变：关键规则句仍在
+  assert.match(prompt, /已经在已有记忆清单里的不要再存/);
+  assert.match(prompt, /没有任何值得存的，只输出 NOTHING_TO_SAVE，不要解释/);
+  assert.match(prompt, /只用下面给出的内容做判断，不要试图去验证或进一步调查/);
+  // 对话段现在排在规则之后，规则里的方位词必须跟着改成「下面」，否则模型会找不到用户原话
+  assert.match(prompt, /从下面「用户说过的话」里逐字复制/);
+});
+
+test("提炼提示词：没有已有记忆时不留空段", () => {
+  const prompt = buildMemoryExtractionPrompt({
+    existingMemories: [],
+    messageCount: 2,
+    userMessages: ["以后报告都用中文写"],
+    taskIntent: "写周报",
+    success: true,
+  });
+  assert.ok(!prompt.includes("## 已有记忆"), "没有已有记忆就不出清单段");
+  assert.ok(!/\n\n\n/.test(prompt), "段与段之间只空一行，不留空段");
+});
+
+test("提炼请求：传给 complete 的入参带固定 sessionId（模型池账号粘性）", async () => {
+  const { store, cleanup } = tempStore();
+  try {
+    let captured: { sessionId?: string } | undefined;
+    const complete = async (input: { messages: unknown[]; tools: unknown[]; sessionId?: string }) => {
+      captured = { sessionId: input.sessionId };
+      return { text: "NOTHING_TO_SAVE" };
+    };
+    await extractWithModel(
+      store,
+      { userMessages: ["以后报告都用中文写"], taskIntent: "写周报", success: true, taskId: "task_sid" },
+      complete,
+      "test-model",
+    );
+    assert.equal(captured?.sessionId, MEMORY_EXTRACT_SESSION_ID, "提炼请求必须带固定 sessionId");
+    assert.equal(MEMORY_EXTRACT_SESSION_ID, "alldot-memory-extract");
+  } finally {
+    cleanup();
+  }
+});
+
+test("模型池请求头：传了 sessionId 才有 X-Session-Id，没传与旧请求头一致", () => {
+  const plain = buildPoolRequestHeaders("k");
+  assert.deepEqual(plain, { "content-type": "application/json", authorization: "Bearer k" });
+  assert.equal("X-Session-Id" in plain, false, "没传 sessionId 不能多出头");
+
+  const withSession = buildPoolRequestHeaders("k", MEMORY_EXTRACT_SESSION_ID);
+  assert.equal(withSession["X-Session-Id"], "alldot-memory-extract");
+  assert.equal(withSession["content-type"], "application/json");
+  assert.equal(withSession["authorization"], "Bearer k");
 });
 
 test("候选解析：fenced/plain 都认、非法条目丢弃、字段收敛", () => {

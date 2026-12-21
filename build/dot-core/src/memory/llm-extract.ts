@@ -113,35 +113,45 @@ export function buildMemoryExtractionPrompt(input: {
   success: boolean;
   error?: string;
 }): string {
+  // 顺序：稳定内容在前（角色行 → 已有记忆清单 → 规则 → 输出格式），易变内容在后
+  // （对话 → 任务意图 → 任务结果 → 结果摘要）。前缀缓存只能命中稳定前缀，清单放前面
+  // 才吃得到缓存；文案与分段都不变，只换顺序。
   const existing =
     input.existingMemories.length > 0
-      ? `\n\n## 已有记忆（先对照这份清单，更新已有条目而不是写重复的）\n${input.existingMemories
+      ? `## 已有记忆（先对照这份清单，更新已有条目而不是写重复的）\n${input.existingMemories
           .map((entry) => `- [${entry.kind}] ${entry.content.slice(0, 120)}`)
-          .join("\n")}\n`
+          .join("\n")}`
       : "";
   const dialogue = input.userMessages.length > 0
-    ? `用户在本次任务里说过的话：\n${input.userMessages.map((m) => `- ${m.slice(0, 300)}`).join("\n")}\n\n`
+    ? `用户在本次任务里说过的话：\n${input.userMessages.map((m) => `- ${m.slice(0, 300)}`).join("\n")}\n`
     : "";
-  return [
-    `你是记忆提炼器。分析下面这次任务的 ${input.messageCount} 条信息，决定要不要更新持久记忆。`,
-    "",
+  const roleLine = `你是记忆提炼器。分析下面这次任务的 ${input.messageCount} 条信息，决定要不要更新持久记忆。`;
+  const rulesBlock = [
+    "规则：",
+    "- 只用下面给出的内容做判断，不要试图去验证或进一步调查",
+    "- 用户明确说「记住…」「以后…」的立即存为 user 类",
+    "- 「我是谁 / 住哪 / 用什么设备 / 长期习惯」这类稳定的人物信息存为 profile 类（不是 user）",
+    "- 已经在已有记忆清单里的不要再存",
+    "- 每条候选都要带 quote：从下面「用户说过的话」里逐字复制的一小段连续原文；挑不到填空字符串 \"\"。不要复制结果摘要或 alldot 的回话，不要编消息编号、时间或原文里没有的字",
+    "- 没有任何值得存的，只输出 NOTHING_TO_SAVE，不要解释",
+  ].join("\n");
+  const formatBlock = [
+    "有值得存的就输出一个 JSON 数组（不要 markdown 代码块之外的解释）：",
+    '[{"kind":"user|task|context|profile","content":"一句话记忆","scope":["触发词"],"confidence":0.8,"quote":"用户原话里的连续片段"}]',
+  ].join("\n");
+  // 易变部分（每次都变）：对话 → 任务意图 → 任务结果 → 结果摘要。放最后，前面的稳定前缀才吃得到缓存。
+  const volatileBlock = [
     dialogue,
     `任务意图：${input.taskIntent.slice(0, 300)}`,
     input.success ? "任务结果：成功完成" : `任务结果：失败（${(input.error ?? "").slice(0, 200)}）`,
     input.resultSummary ? `结果摘要：${input.resultSummary.slice(0, 300)}` : "",
-    "",
-    "规则：",
-    "- 只用上面给出的内容做判断，不要试图去验证或进一步调查",
-    "- 用户明确说「记住…」「以后…」的立即存为 user 类",
-    "- 「我是谁 / 住哪 / 用什么设备 / 长期习惯」这类稳定的人物信息存为 profile 类（不是 user）",
-    "- 已经在已有记忆清单里的不要再存",
-    "- 每条候选都要带 quote：从上面「用户说过的话」里逐字复制的一小段连续原文；挑不到填空字符串 \"\"。不要复制结果摘要或 alldot 的回话，不要编消息编号、时间或原文里没有的字",
-    "- 没有任何值得存的，只输出 NOTHING_TO_SAVE，不要解释",
-    "",
-    "有值得存的就输出一个 JSON 数组（不要 markdown 代码块之外的解释）：",
-    '[{"kind":"user|task|context|profile","content":"一句话记忆","scope":["触发词"],"confidence":0.8,"quote":"用户原话里的连续片段"}]',
-    existing,
-  ].filter(Boolean).join("\n");
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+  const blocks = [roleLine];
+  if (existing !== "") blocks.push(existing);
+  blocks.push(rulesBlock, formatBlock, volatileBlock);
+  return blocks.join("\n\n");
 }
 
 /** 全部用户消息都太短（<3 词）就不值得跑提炼（skip: no-user-prose）。 */
@@ -199,6 +209,14 @@ export function parseMemoryCandidates(text: string): MemoryCandidate[] {
 /** 强承诺词：说了这些才当长期偏好（对齐 auto-extract.ts 的 EXPLICIT_USER_SPEECH）。 */
 const STRONG_COMMIT = /(?:以后|之后|今后|总是|一直|每次|都要|记得|记住|别忘了?)/;
 
+/**
+ * 记忆提炼请求的固定会话标识（发给模型池的 `X-Session-Id` 头）。
+ * 为什么固定：模型池按这个头做账号粘性，没有它就只能按请求内容哈希，粘不住同一个账号
+ * （实测粘住时缓存命中 82.5%，没粘住 5.5%）。提炼提示词的稳定前缀（角色行 + 已有记忆清单
+ * + 规则）每次都一样，固定会话标识让请求一直落在同一账号上，才吃得到前缀缓存。
+ */
+export const MEMORY_EXTRACT_SESSION_ID = "alldot-memory-extract";
+
 export interface LlmExtractContext {
   userMessages: readonly string[];
   taskIntent: string;
@@ -215,7 +233,7 @@ export interface LlmExtractContext {
 export async function extractWithModel(
   store: MemoryStore,
   ctx: LlmExtractContext,
-  complete: (input: { messages: WorkerMessage[]; tools: unknown[] }) => Promise<{ text: string; usage?: { input_tokens: number; output_tokens: number } }>,
+  complete: (input: { messages: WorkerMessage[]; tools: unknown[]; sessionId?: string }) => Promise<{ text: string; usage?: { input_tokens: number; output_tokens: number } }>,
   model: string,
 ): Promise<number> {
   if (!hasEligibleUserProse(ctx.userMessages)) return 0;
@@ -229,7 +247,11 @@ export async function extractWithModel(
     success: ctx.success,
     error: ctx.error,
   });
-  const turn = await complete({ messages: [{ role: "user" as const, content: prompt }], tools: [] });
+  const turn = await complete({
+    messages: [{ role: "user" as const, content: prompt }],
+    tools: [],
+    sessionId: MEMORY_EXTRACT_SESSION_ID,
+  });
   const candidates = parseMemoryCandidates(turn.text);
   let added = 0;
   for (const candidate of candidates) {

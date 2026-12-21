@@ -632,6 +632,11 @@ export type ModelComplete = (input: {
   timeoutMs?: number;
   /** 这一次调用的输出上限，覆盖池客户端构造时的基线（语音直答用短预算）。 */
   maxTokens?: number;
+  /**
+   * 可选的会话标识：传了就作为 `X-Session-Id` 头发给模型池，让池把请求粘到同一账号上
+   * （记忆提炼传固定常量，吃前缀缓存）。不传 = 请求头与以前逐字一致。
+   */
+  sessionId?: string;
 }) => Promise<ModelTurn>;
 
 /**
@@ -3723,6 +3728,19 @@ function serializePoolMessages(messages: WorkerMessage[]): Array<Record<string, 
 }
 
 /**
+ * 模型池请求头（纯函数，单测直接调）。
+ * `sessionId` 传了才加 `X-Session-Id`：模型池按这个头做账号粘性，没有它按请求内容哈希，
+ * 粘不住同一个账号。没传 = 与以前的请求头逐字一致，其它调用路径行为不变。
+ */
+export function buildPoolRequestHeaders(apiKey: string, sessionId?: string): Record<string, string> {
+  return {
+    "content-type": "application/json",
+    authorization: `Bearer ${apiKey}`,
+    ...(sessionId !== undefined && sessionId !== "" ? { "X-Session-Id": sessionId } : {}),
+  };
+}
+
+/**
  * 真实现：OpenAI 兼容的 chat/completions。
  * 第三个参数是地址/key 的取法，只为测试能注入（默认读 ~/.allbot/allbot.json 的 local 供应商）。
  */
@@ -3743,7 +3761,7 @@ export function createPoolModelComplete(
   // 这是构造基线；调用方可以按次覆盖（D1：直答通道每次调用都传自己的 per-call 预算，
   // 首次 55s、之后 min(剩余预算, 55s)）。池客户端不再把超时固化成「一次构造管到底」。
   const timeoutMs = opts.timeoutMs ?? 180000;
-  return async ({ messages, tools, timeoutMs: callTimeoutMs, maxTokens: callMaxTokens }) => {
+  return async ({ messages, tools, timeoutMs: callTimeoutMs, maxTokens: callMaxTokens, sessionId }) => {
     let baseUrl: string;
     let apiKey: string;
     try {
@@ -3771,7 +3789,7 @@ export function createPoolModelComplete(
         resp = await fetch(`${baseUrl}/chat/completions`, {
           method: "POST",
           signal: ac.signal,
-          headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+          headers: buildPoolRequestHeaders(apiKey, sessionId),
           body: JSON.stringify(body),
         });
       } catch (err) {
