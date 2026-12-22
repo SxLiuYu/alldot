@@ -6,7 +6,7 @@
  */
 
 import { createChannelSender, createOutbox } from "../outbox/outbox.ts";
-import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSendFn } from "../outbox/types.ts";
+import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSendFn, OutboxSender } from "../outbox/types.ts";
 import { DEFAULT_OUTBOX_CONFIG } from "../outbox/types.ts";
 import { sendText } from "./feishu-transport.ts";
 
@@ -17,6 +17,8 @@ export interface OutboxHostOptions {
   defaultChatId?: string;
   /** 覆盖默认 seen 文件路径（测试用）。 */
   seenPath?: string;
+  /** 覆盖发送器（独立桥进程用本进程的 notify 通道）。 */
+  sender?: OutboxSender;
 }
 
 /** 5 秒推进节拍：只在还有任务在跑时启用。 */
@@ -27,7 +29,18 @@ const PUMP_MS = 5_000;
  * 其他通道由 createChannelSender 降级到飞书并带来源前缀，不静默丢消息。
  */
 const HOST_SENDERS: Partial<Record<OutboxChannel, OutboxSendFn>> = {
-  feishu: (chatId, text, opts) => sendText(chatId, text, opts),
+  feishu: async (chatId, text, opts) => {
+    if (chatId.trim() === "") {
+      console.error("[outbox] 没发：没有会话 id（defaultChatId 未配置，事件也没带 chatId）");
+      return;
+    }
+    try {
+      await sendText(chatId, text, opts);
+    } catch (err) {
+      console.error(`[outbox] 飞书发送失败：${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  },
 };
 
 // 进程内唯一发送器：构造一次，stateOf 与 configureOutboxHost 共用。
@@ -90,7 +103,7 @@ export function configureOutboxHost(options: OutboxHostOptions = {}): void {
   state.defaultChatId = options.defaultChatId ?? state.defaultChatId;
   state.outbox.dispose();
   state.outbox = createOutbox({
-    sender: HOST_SENDER,
+    sender: options.sender ?? HOST_SENDER,
     config: readConfig(options.config),
     seenPath: options.seenPath,
   });

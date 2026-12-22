@@ -1047,8 +1047,8 @@ export function systemPrompt(
       : []),
     ...(has("phone_task")
       ? [
-          "   · 让手机去做事（打开应用、操作界面）、看/等/回答/取消手机任务 → phone_task：",
-          "     list/status/wait 只读直接做；run/answer/steer/cancel 会出请示卡；手机上付款、确认类步骤留在手机上，远程不能批准。",
+          "   · 让手机去做事（打开应用、操作界面）、看/等/回答/取消手机任务、调音量/亮度/自动亮度/声音模式/勿扰/热点/手电/息屏时间/媒体控制、设闹钟/定时 → phone_task：",
+          "     list/status/wait 只读直接做；run/answer/steer/cancel 先过模型审批员，安全且非不可逆就自动同意，不可逆/影响大或模型没结论、审批不可用时出请示卡；确定性写动作（set_volume/set_brightness/set_auto_brightness/set_sound_mode/set_dnd/set_hotspot/set_flashlight/set_screen_timeout/media_control/set_alarm/set_timer）一次调言出 MCP 做完并读回核验，也走同一套模型审批员；手机上付款、确认类步骤留在手机上，远程不能批准。",
           "     出卡后本轮就结束，不要重复调用；批准后系统会重排任务，届时直接重发同一次调用，不要换成 list 查一遍。",
         ]
       : []),

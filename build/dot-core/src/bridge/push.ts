@@ -1049,7 +1049,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
         seen.add(e.key);
         if (isApproval) approvalSent.add(e.key);
         appendSeen(o.seenPath, e.key);
-        o.log?.(`推送成功 ${e.key}（出口）`);
+        o.log?.(`已提交出口 ${e.key}`);
         continue;
       }
       const r = await o.sender(e.text, e.card);

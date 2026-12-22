@@ -203,16 +203,39 @@ test("sentinel：手机两只手在默认策略里（漏了会被当未知服务
   try {
     // phone 只读：读动作放行，写动作不归它。
     assert.equal(f.sentinel.check("phone", "status").allowed, true);
+    assert.equal(f.sentinel.check("phone", "device_status").allowed, true);
     assert.equal(f.sentinel.check("phone", "screen").allowed, true);
     assert.equal(f.sentinel.check("phone", "apps").allowed, true);
     assert.equal(f.sentinel.check("phone", "notifications").allowed, true);
     assert.equal(f.sentinel.check("phone", "calls").allowed, true);
-    // phone_task：看任务/等任务放行，下发/回答/补充/取消算写（放行，真正的审批在闸门里）。
+    // phone_task：看任务/等任务放行，下发/回答/补充/取消及确定性写动作算写（放行，真正的审批在闸门里）。
     assert.equal(f.sentinel.check("phone_task", "list").allowed, true);
     assert.equal(f.sentinel.check("phone_task", "status").allowed, true);
     assert.equal(f.sentinel.check("phone_task", "wait").allowed, true);
-    assert.equal(f.sentinel.check("phone_task", "run").allowed, true);
-    assert.equal(f.sentinel.check("phone_task", "cancel").allowed, true);
+    for (const action of ["run", "answer", "steer", "cancel"]) {
+      const v = f.sentinel.check("phone_task", action);
+      assert.equal(v.allowed, true, action);
+      assert.equal(v.category, "write", action);
+    }
+    for (const action of [
+      "set_volume",
+      "set_brightness",
+      "set_auto_brightness",
+      "set_sound_mode",
+      "set_dnd",
+      "set_hotspot",
+      "set_flashlight",
+      "set_screen_timeout",
+      "media_control",
+      "set_alarm",
+      "set_timer",
+    ]) {
+      const v = f.sentinel.check("phone_task", action);
+      assert.equal(v.allowed, true, action);
+      assert.equal(v.category, "write", action);
+      // phone 手仍是只读，新增写动作不能从 phone 漏出去
+      assert.equal(f.sentinel.check("phone", action).allowed, false, action);
+    }
     assert.equal(f.sentinel.check("phone_task", "exec").allowed, false);
   } finally {
     f.cleanup();

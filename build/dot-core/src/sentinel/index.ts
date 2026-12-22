@@ -53,7 +53,7 @@ export const DEFAULT_SENTINEL_POLICY: SentinelPolicy = {
   feishu: { read: true, write: true, exec: false },
   email: { read: true, write: true, exec: false },
   // 2026-12-17：手机两只手。phone 只读；phone_task 的 run/answer/steer/cancel 在
-  // Sentinel 这一层算写（真正的每次出卡在闸门与审批策略里）。漏在默认策略里时
+  // Sentinel 这一层算写（真正的审批在闸门、模型审批员与审批策略里）。漏在默认策略里时
   // Sentinel 会按「未知服务」直接拒——线上派单实测过。
   phone: { read: true, write: false, exec: false },
   phone_task: { read: true, write: true, exec: false },
@@ -88,11 +88,11 @@ const READ_ACTIONS = new Set([
 const EXEC_TOOLS = new Set(["exec", "terminal", "shell", "command", "bash"]);
 
 /**
- * 手机两只手的只读动作。screen / apps / notifications / calls / wait 不在通用读词表里，
- * 不单列会被当成写动作，phone（write=false）的只读查询就被 Sentinel 误拒。
+ * 手机两只手的只读动作。screen / apps / notifications / calls / device_status / wait
+ * 不在通用读词表里，不单列会被当成写动作，phone（write=false）的只读查询就被 Sentinel 误拒。
  */
 const PHONE_READ_ACTIONS = new Set([
-  "status", "screen", "apps", "notifications", "calls", "list", "wait",
+  "status", "device_status", "screen", "apps", "notifications", "calls", "list", "wait",
 ]);
 
 /** 本机 LocalMCP 的只读动作（agents/result 不在通用读词表里，不单列会被误判成写）。 */

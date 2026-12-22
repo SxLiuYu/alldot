@@ -1,7 +1,7 @@
 /**
  * src/reply/phone-query.test.ts —— 直答通道 query_phone 只读工具的验收。
  *
- * 不连真手机：MCP 用假 transport。钉住：五个动作映射到正确的言出工具、
+ * 不连真手机：MCP 用假 transport。钉住：六个动作映射到正确的言出工具、
  * 摘要中文可读、缺 token/手机报错折成「手机查询失败：…」且不泄露 token、
  * 未知动作被拒、只读工具没有写动作。
  */
@@ -59,6 +59,31 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
     credential_configured: true,
     device: { interactive: true, device_locked: false, helper_available: true, user_unlocked: true, ready: true },
   },
+  mika_phone_device_status: {
+    ok: true,
+    captured_at_ms: 1_700_000_000_000,
+    battery: { level: 64, charging: false },
+    memory: { total_mb: 8192, available_mb: 3072 },
+    storage: { total_mb: 256000, available_mb: 128000 },
+    network: { type: "cellular", connected: true, wifi_enabled: false, airplane_mode: false },
+    display: { brightness: 80, auto_brightness: true, auto_rotate: false, rotation: 0, screen_off_timeout_ms: 30000 },
+    audio: {
+      ringer_mode: "vibrate",
+      dnd_enabled: true,
+      volumes: {
+        voice_call: { current: 4, max: 7 },
+        system: { current: 7, max: 15 },
+        ring: { current: 3, max: 15 },
+        music: { current: 9, max: 15 },
+        alarm: { current: 12, max: 15 },
+        notification: { current: 0, max: 15 },
+      },
+    },
+    hotspot_enabled: false,
+    flashlight_enabled: true,
+    foreground: { package: "com.android.settings", app: "设置" },
+    unknown_fields: [],
+  },
   mika_phone_screen: {
     ok: true,
     package: "com.tencent.mm",
@@ -91,7 +116,7 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
   },
 };
 
-test("query_phone：五个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
+test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
   const { transport, calls } = makeTransport((name) => PAYLOADS[name] ?? { ok: true });
   const runner = createPhoneQueryToolRunner({
     enabled: true,
@@ -105,7 +130,7 @@ test("query_phone：五个只读动作映射到言出 MCP，返回中文摘要�
   assert.equal(fn.function.name, PHONE_QUERY_TOOL_NAME);
   assert.deepEqual(
     (fn.function.parameters.properties["action"] as { enum: string[] }).enum,
-    ["status", "screen", "apps", "notifications", "calls"],
+    ["status", "device_status", "screen", "apps", "notifications", "calls"],
   );
 
   const run = (args: Record<string, unknown>) => runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify(args));
@@ -113,6 +138,16 @@ test("query_phone：五个只读动作映射到言出 MCP，返回中文摘要�
   assert.match(status, /手机状态：ready/);
   assert.match(status, /已解锁/);
   assert.match(status, /可正常读取/);
+  const device = await run({ action: "device_status" });
+  assert.match(device, /手机设备状态：/);
+  assert.match(device, /电量：64%（未充电）/);
+  assert.match(device, /内存：可用 3072 MB \/ 共 8192 MB/);
+  assert.match(device, /网络：cellular（已连接）/);
+  assert.match(device, /声音：响铃模式 震动；勿扰 开/);
+  assert.match(device, /手电 开/);
+  assert.match(device, /前台应用：设置（com.android.settings）/);
+  const deviceAlias = await run({ action: "设备状态" });
+  assert.match(deviceAlias, /手机设备状态：/);
   const screen = await run({ action: "screen" });
   assert.match(screen, /手机当前屏幕：微信（com.tencent.mm）/);
   assert.match(screen, /张三：明天见/);
@@ -128,17 +163,56 @@ test("query_phone：五个只读动作映射到言出 MCP，返回中文摘要�
 
   assert.deepEqual(calls.map((c) => c.name), [
     "mika_device_state",
+    "mika_phone_device_status",
+    "mika_phone_device_status",
     "mika_phone_screen",
     "mika_phone_apps",
     "mika_phone_notifications",
     "mika_call_state",
   ]);
-  assert.deepEqual(calls[1]?.args, { ocr: true, elements: false, max_chars: 8000 });
-  assert.deepEqual(calls[2]?.args, { limit: 5, query: "微" });
+  assert.deepEqual(calls[1]?.args, {});
+  assert.deepEqual(calls[2]?.args, {});
+  assert.deepEqual(calls[3]?.args, { ocr: true, elements: false, max_chars: 8000 });
+  assert.deepEqual(calls[4]?.args, { limit: 5, query: "微" });
   assert.ok(calls.every((c) => c.auth === `Bearer ${TOKEN}`));
-  for (const text of [status, screen, apps, notifications, callsOut]) {
+  for (const text of [status, device, deviceAlias, screen, apps, notifications, callsOut]) {
     assert.equal(text.includes(TOKEN), false, "摘要里不许出现 token");
   }
+});
+
+test("query_phone：device_status 未知字段显式标未知，失败保留错误码", async () => {
+  let first = true;
+  const { transport } = makeTransport((name) => {
+    if (name !== "mika_phone_device_status") return { ok: true };
+    if (!first) return { __error: "shell_unavailable: 内置助手未连接" };
+    first = false;
+    return {
+      ok: true,
+      battery: { level: null, charging: null },
+      memory: { total_mb: null, available_mb: 2048 },
+      display: { brightness: null, auto_brightness: null, auto_rotate: null, rotation: null, screen_off_timeout_ms: null },
+      audio: { ringer_mode: null, dnd_enabled: null, volumes: { music: { current: null, max: null } } },
+      hotspot_enabled: null,
+      flashlight_enabled: null,
+      foreground: { package: null, app: null },
+      unknown_fields: ["battery.level", "foreground.package"],
+    };
+  });
+  const runner = createPhoneQueryToolRunner({
+    enabled: true,
+    mcpUrl: "http://127.0.0.1:8765/mcp",
+    token: TOKEN,
+    transport,
+  });
+  assert.ok(runner);
+  const ok = await runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "device_status" }));
+  assert.match(ok, /电量：未知（未知）/);
+  assert.match(ok, /媒体 未知/);
+  assert.match(ok, /热点 未知/);
+  assert.match(ok, /前台应用：未知/);
+  assert.match(ok, /读不到的字段：battery\.level、foreground\.package/);
+  const failed = await runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify({ action: "device_status" }));
+  assert.match(failed, /^手机查询失败：shell_unavailable/);
 });
 
 test("query_phone：真机 status 里 enabled/credential_configured 为 false 不误报成「助手未启用、没连上」", async () => {

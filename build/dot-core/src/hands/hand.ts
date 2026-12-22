@@ -423,6 +423,15 @@ export interface HandSpec<C = unknown> {
    */
   approvalPolicy?(action: string, req: HandRequest, ctx: C): ApprovalPolicy;
   /**
+   * 这个动作必须由模型审批员判断（用户口径 2026-12-22：手机写动作全部走模型审批员）。
+   * 返回 true 时：
+   * - 即使 approvalPolicy 声明了 "always"（不接受按档位自动同意与同类免卡），仍送模型审批；
+   * - 模型同意才执行（账本落 model_judge_approved）；模型判要用户批准、标了不可逆/高影响、
+   *   超时、出错或没结论，以及模型审批开关关着/没接上，一律出请示卡，不退回按档位自动同意；
+   * - 四类敏感数据、调用方点名必须人批的动作仍不送模型，按原规则直接出卡。
+   */
+  requiresModelJudge?(action: string, req: HandRequest, ctx: C): boolean;
+  /**
    * 同任务同动作键 pending 去重时用的动作键，缺省 = 动作名。
    * 需要把「轮次」算进动作身份的手（例如桌面人接管后要重新问）覆盖它。
    */
@@ -659,14 +668,16 @@ function acquireApproval<C>(
   // 只在手声明 approvalPolicy 时启用（见 HandSpec.approvalPolicy 注释：别的手维持
   // B.9 一次性消耗，email/feishu 的防绕过口径钉在测试里，动作名粒度会把它们豁免掉）。
   // 恒「每次出卡」不吃这条：调用方 forceManualApproval / 既有 forceManualApproval
-  // （企微 send）/ 四类敏感数据（dataClass）/ 手声明 "always"（浏览器 handle_dialog）。
+  // （企微 send）/ 四类敏感数据（dataClass）/ 必须走模型审批员的动作（requiresModelJudge：
+  // 模型没同意时只能请人批，不能靠「人工批过同类」跳过）/ 手声明 "always"（浏览器 handle_dialog）。
   // 跨任务不豁免（findAskOnceApproval 只查本 task_id）；自动同意（decided_by='system'）
   // 不算「批过」；最近一次人工决定是拒绝/撤销就重新出卡（人说了不，就再问）。
   const policy = spec.approvalPolicy?.(action, req, ctx) ?? null;
   const forcedAlways =
     req.forceManualApproval === true ||
     spec.forceManualApproval?.(action, req, ctx) === true ||
-    verdict.dataClass !== undefined;
+    verdict.dataClass !== undefined ||
+    spec.requiresModelJudge?.(action, req, ctx) === true;
   const policyMode = forcedAlways ? "always" : policy?.mode ?? "auto";
   // 同类键带工具名：logged_browser 与 clean_browser 的 evaluate 不互相豁免。
   // 没声明 approvalPolicy 的手用 pendingActionKey（缺省动作名）只做 pending 去重。
@@ -921,14 +932,18 @@ export function collectScriptExcerpts(paramsText: string, workspaceRoot: string 
  *   2) 规则按关键词直接拒或交还人手的 dangerous / identity_money；
  *   3) exec / bash 要跑代码但拍不了快照的（第 2 档）；
  *   4) 工作区外的只读命令（闸门第 1 档放行）碰到用户个人目录的（2026-12-16 方案 P1-4）。
- * 不送给模型判断的：四类敏感数据、调用方点名必须人批、手自己声明了审批策略的动作（ask_once / always），
- * 这几类照旧请用户批准；只会发给用户本人的动作（deliversToUserOnly）照旧按档位自动同意。
+ * 不送给模型判断的：四类敏感数据、调用方点名必须人批、手自己声明了审批策略的动作（ask_once / always，
+ * requiresModelJudge 声明的动作除外），这几类照旧请用户批准；只会发给用户本人的动作
+ * （deliversToUserOnly）照旧按档位自动同意。
+ * requiresModelJudge 声明的动作（手机写动作）：模型审批开关关着/没接上时也返回「要用户批准」并落
+ * model_judge_unavailable，不退回按档位自动同意。
  *
  * 给模型的参数材料由 buildModelJudgePrompt 头尾截断并标「参数已截断」；代码兜底和缓存键用完整参数。
  * 参数引用到的工作区脚本会一起读给模型看，兜底也扫脚本内容（2026-12-16 评估补洞）。
  *
  * 结论：
  *   · approve    → 放行。原本就是「先快照再放行」的保持原样；原本要问人或被拒的按放行处理。
+ *                  但模型同时标了不可逆或高影响时以风险为准，改请用户批准。
  *   · ask_user   → 请用户批准，并且不再按档位自动同意。
  *   · 没有结论   → 请用户批准（不替用户放行）。
  */
@@ -953,9 +968,6 @@ async function applyModelJudge<C>({
   ctx,
   log,
 }: ModelJudgeCall<C>): Promise<TierVerdict | null> {
-  const judgeApproval = deps.judgeApproval;
-  if (judgeApproval === undefined) return null;
-
   // 只会把结果交给用户本人的动作（发到用户自己的飞书）不送审，按上线前的做法处理。
   if (spec.deliversToUserOnly?.(action, req, ctx) === true) return null;
 
@@ -965,8 +977,14 @@ async function applyModelJudge<C>({
     verdict.dataClass !== undefined;
   // 手自己声明了审批策略的动作保持「第一回必须人批」，不交给模型：浏览器里会改动网页的脚本
   // （ask_once）、弹窗确认（always）、改待办口径（always）。这些是用户 2026-12-10 定的规则。
+  // 例外：requiresModelJudge 声明的动作（手机写动作）必须送模型判断，不受 "always" 拦截；
+  // 强制人批与四类敏感数据仍按上面的 forcedAlways 直接出卡。
   const policyMode = spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto";
-  if (forcedAlways || policyMode !== "auto") return null;
+  const requiresJudge = spec.requiresModelJudge?.(action, req, ctx) === true;
+  if (forcedAlways || (!requiresJudge && policyMode !== "auto")) return null;
+  // 没接模型审批员时，普通手保持原行为（返回 null 按原规则走）；
+  // requiresModelJudge 的动作继续往下走，落 model_judge_unavailable 后出卡。
+  if (deps.judgeApproval === undefined && !requiresJudge) return null;
 
   if (verdict.handling === "ask" && ALWAYS_USER_RULES.has(verdict.rule)) {
     return { ...verdict, modelJudge: "required" };
@@ -986,6 +1004,22 @@ async function applyModelJudge<C>({
     (isCodeExec && verdict.handling === "snapshot") ||
     personalReadOnly;
   if (!needsJudge) return null;
+
+  const eventBase = {
+    tool: spec.toolName,
+    action,
+    rule: verdict.rule,
+    tier: verdict.tier,
+    args: argsText.slice(0, 300),
+  };
+  const judgeApproval = deps.judgeApproval;
+  if (judgeApproval === undefined) {
+    if (!requiresJudge) return null;
+    // 模型审批开关关着/没接上：必须走模型审批的动作不退回按档位自动同意，一律出请示卡。
+    appendJudgeEvent(deps.db, task.id, "model_judge_unavailable", { ...eventBase, reason: "模型审批未启用" });
+    log("info", `${spec.toolName}/${action} 模型审批不可用（开关没开或没接上），改请用户批准`);
+    return { ...verdict, tier: 4, handling: "ask", sideEffect: "unknown", judgeNeeded: true, modelJudge: "unavailable" };
+  }
 
   // 命令引用到的工作区脚本：读出来给模型看，兜底也会扫它（2026-12-16 方案 P0-2）。
   const scripts = isCodeExec ? collectScriptExcerpts(argsText, workspaceRootOf(task)) : [];
@@ -1011,13 +1045,15 @@ async function applyModelJudge<C>({
     decision = null;
   }
 
-  const eventBase = {
-    tool: spec.toolName,
-    action,
-    rule: verdict.rule,
-    tier: verdict.tier,
-    args: argsText.slice(0, 300),
-  };
+  // 模型说 approve 却标了不可逆或高影响：以风险为准，改请用户批准（与 parseModelJudgeReply 同口径）。
+  if (decision !== null && decision.decision === "approve" && (decision.irreversible || decision.impact === "high")) {
+    decision = {
+      decision: "ask_user",
+      impact: decision.impact,
+      irreversible: decision.irreversible,
+      reason: `模型标了不可逆或高影响，改交用户：${decision.reason}`,
+    };
+  }
   // 代码兜底：命令本身或它会运行的脚本明显是在对外发送、发布或改系统时，模型放行也不算，改请用户批准
   // （真实模型对「发邮件」这类命令的判断不稳定，见 model-judge.ts 的说明；这里扫完整参数和脚本全文）。
   const backstopText = scripts.length > 0 ? `${argsText}\n${scripts.map((s) => s.text).join("\n")}` : argsText;
@@ -1184,6 +1220,7 @@ export async function runHandShell<C>(
     req.forceManualApproval === true ||
     spec.forceManualApproval?.(action, req, ctx) === true ||
     verdict.dataClass !== undefined ||
+    spec.requiresModelJudge?.(action, req, ctx) === true ||
     (spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto") === "always";
   if (
     verdict.tier === 4 &&

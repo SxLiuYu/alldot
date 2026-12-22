@@ -104,6 +104,7 @@ export const WECOM_TOOL_DESCRIPTION = [
 export const PHONE_TOOL_DESCRIPTION = [
   "读手机上的数据（只读，走言出 APK 的 MCP，不操作手机）：",
   "status 设备状态（亮屏/锁屏/已解锁/助手是否可用）；",
+  "device_status 设备详情（电量与充电、内存、存储、网络、亮度、音量与勿扰、热点、手电、前台应用）；",
   "screen 当前屏幕文字（可带 ocr=true 走 OCR，elements=true 取界面元素，max_chars 200..20000 默认 8000）；",
   "apps 已装应用（可带 query 过滤，limit 1..500 默认 200）；",
   "notifications 最近通知（limit 1..50 默认 20，可带 since_ms）；calls 通话状态。",
@@ -118,14 +119,42 @@ export const PHONE_TASK_TOOL_DESCRIPTION = [
   "run 下发任务（要 goal，一句话说清做什么；可选 conversation 接着之前的对话）；",
   "answer 回答它在任务里的提问（要 task_id、text）；steer 给运行中的任务补要求（要 task_id、text）；",
   "cancel 取消任务（要 task_id）。",
-  "list/status/wait 只读，直接做；run/answer/steer/cancel 每次都会先出请示卡等人同意。",
+  "确定性写动作一次调言出 MCP 做完并读回核验：set_volume（value 0..100 百分比，可选 stream music/ring/notification/alarm/voice_call/system）；",
+  "set_brightness（value 0..10000）；set_auto_brightness（true/false）；set_sound_mode（normal/vibrate/silent）；set_dnd（true/false）；",
+  "set_hotspot（true/false）；set_flashlight（true/false）；set_screen_timeout（毫秒 5000..3600000）；",
+  "media_control（play/pause/play_pause/next/previous/stop）；set_alarm（hour 0..23、minute 0..59，可选 label/days/vibrate）；",
+  "set_timer（seconds 1..86400，可选 label）。",
+  "list/status/wait 只读，直接做；run/answer/steer/cancel 先过模型审批员：安全且非不可逆就自动同意并记账，",
+  "不可逆、影响大、模型没结论或审批不可用时出请示卡等人同意；确定性写动作走同一套模型审批员。",
   "手机上付款、确认、交接本人的步骤永远留在手机上（状态 waiting_on_phone），远程不能批准；如实转述，不要假装同意。",
-  "只读手机数据（屏幕/应用/通知/通话）用 phone 手，不要用这只手。",
+  "只读手机数据（屏幕/应用/通知/通话/设备状态）用 phone 手，不要用这只手。",
 ].join("");
 
 export const PHONE_TASK_TOOL_PARAMETERS = parametersFor(
-  ["list", "status", "wait", "run", "answer", "steer", "cancel"],
-  "list/status/wait 只读；run 要 goal（可选 conversation）；answer/steer 要 task_id 和 text；cancel 要 task_id（写动作每次都要人点）",
+  [
+    "list",
+    "status",
+    "wait",
+    "run",
+    "answer",
+    "steer",
+    "cancel",
+    "set_volume",
+    "set_brightness",
+    "set_auto_brightness",
+    "set_sound_mode",
+    "set_dnd",
+    "set_hotspot",
+    "set_flashlight",
+    "set_screen_timeout",
+    "media_control",
+    "set_alarm",
+    "set_timer",
+  ],
+  "list/status/wait 只读；run 要 goal（可选 conversation）；answer/steer 要 task_id 和 text；cancel 要 task_id；" +
+    "确定性写动作在 params 里给 target 值或对应字段（set_volume/set_brightness/set_auto_brightness/set_sound_mode/set_dnd/" +
+    "set_hotspot/set_flashlight/set_screen_timeout 用 value，可带 stream；media_control 用 value；set_alarm 用 hour/minute，" +
+    "可选 label/days/vibrate；set_timer 用 seconds，可选 label）；写动作先过模型审批员，不可逆/影响大或没结论时出请示卡",
 );
 
 export const LOCALMCP_TOOL_DESCRIPTION = [
@@ -240,8 +269,8 @@ export const WECOM_TOOL_PARAMETERS = parametersFor(
   "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
 );
 export const PHONE_TOOL_PARAMETERS = parametersFor(
-  ["status", "screen", "apps", "notifications", "calls"],
-  "全部只读：status 设备状态；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
+  ["status", "device_status", "screen", "apps", "notifications", "calls"],
+  "全部只读：status 设备状态；device_status 设备详情（无参数）；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
   ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"],

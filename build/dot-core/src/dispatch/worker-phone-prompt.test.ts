@@ -24,7 +24,12 @@ test("手机两只手：有 phone/phone_task 才注入指引，没有就不提",
     const withPhone = systemPrompt(tmp.db, task, ["practice", "phone", "phone_task"]);
     assert.match(withPhone, /读手机上的屏幕文字/);
     assert.match(withPhone, /让手机去做事/);
-    assert.match(withPhone, /run\/answer\/steer\/cancel 会出请示卡/);
+    assert.match(withPhone, /run\/answer\/steer\/cancel 先过模型审批员/);
+    assert.match(withPhone, /不可逆\/影响大或模型没结论、审批不可用时出请示卡/);
+    assert.doesNotMatch(withPhone, /run\/answer\/steer\/cancel 会出请示卡/);
+    assert.match(withPhone, /手机上付款、确认类步骤留在手机上，远程不能批准/);
+    assert.match(withPhone, /确定性写动作（set_volume\/set_brightness/);
+    assert.match(withPhone, /一次调言出 MCP 做完并读回核验/);
     assert.match(withPhone, /说手机就调 phone/);
 
     const without = systemPrompt(tmp.db, task, ["practice", "files"]);

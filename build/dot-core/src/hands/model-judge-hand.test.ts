@@ -296,6 +296,110 @@ test("手自己声明了审批策略的（发消息这类 ask_once）：不交�
   }
 });
 
+test("requiresModelJudge（手机写动作）：模型同意才自动放行；判要人批/没结论/没接模型都出卡，不吃档位自动同意", async () => {
+  const writeHand = () => {
+    const hand = withVerdict("phone_task", verdictOf({ tier: 4, rule: "phone_task_write", handling: "ask" }));
+    hand.spec.approvalPolicy = () => ({ mode: "always" });
+    hand.spec.requiresModelJudge = () => true;
+    return hand;
+  };
+
+  // 模型同意：自动执行，不建审批单，落 model_judge_approved（auto_approve_max_tier=0 也成立）。
+  const ok = fixture(0);
+  try {
+    const taskId = newTask(ok, "让手机打开设置");
+    const hand = writeHand();
+    const { out, calls } = await run(ok, hand, taskId, APPROVE);
+    assert.equal(out.ok, true, out.text);
+    assert.equal(calls, 1);
+    assert.equal(hand.acted(), 1);
+    assert.equal(listApprovals(ok.db).length, 0, "模型同意的手机写动作不出卡");
+    assert.ok(eventTypes(ok.db, taskId).includes("model_judge_approved"));
+  } finally {
+    ok.cleanup();
+  }
+
+  // 模型判要人批 / 没结论 / 抛错：即使自动同意开到 4 档也出卡。
+  for (const reply of [ASK_USER, null, "throw"] as const) {
+    const f = fixture(4);
+    try {
+      const taskId = newTask(f, "让手机付款");
+      const hand = writeHand();
+      const { out, calls } = await run(f, hand, taskId, reply);
+      assert.equal(out.code, "awaiting_approval", String(reply));
+      assert.equal(calls, 1, String(reply));
+      assert.equal(hand.acted(), 0);
+      assert.equal(listApprovals(f.db)[0]?.status, "pending");
+      const types = eventTypes(f.db, taskId);
+      assert.ok(
+        types.includes(reply === ASK_USER ? "model_judge_ask_user" : "model_judge_unavailable"),
+        `${String(reply)} 应留对应事件：${types.join(",")}`,
+      );
+    } finally {
+      f.cleanup();
+    }
+  }
+
+  // 模型审批开关关着（没接 judgeApproval）：不退回按档位自动同意，直接出卡并落事件。
+  const off = fixture(4);
+  try {
+    const taskId = newTask(off, "让手机打开设置");
+    const hand = writeHand();
+    const { out } = await run(off, hand, taskId);
+    assert.equal(out.code, "awaiting_approval");
+    assert.equal(hand.acted(), 0);
+    assert.equal(listApprovals(off.db)[0]?.status, "pending");
+    assert.ok(eventTypes(off.db, taskId).includes("model_judge_unavailable"));
+  } finally {
+    off.cleanup();
+  }
+
+  // 强制人批：不送模型，直接出卡。
+  const forced = fixture(4);
+  try {
+    const taskId = newTask(forced, "让手机打开设置");
+    const hand = writeHand();
+    let calls = 0;
+    const out = await runHandShell(
+      {
+        db: forced.db,
+        config: forced.config,
+        judge: () => hand.verdict,
+        judgeApproval: async () => {
+          calls += 1;
+          return APPROVE;
+        },
+      },
+      { taskId, action: "run", forceManualApproval: true },
+      hand.spec,
+    );
+    assert.equal(out.code, "awaiting_approval");
+    assert.equal(calls, 0, "强制人批不送模型");
+    assert.equal(hand.acted(), 0);
+    assert.equal(listApprovals(forced.db)[0]?.status, "pending");
+  } finally {
+    forced.cleanup();
+  }
+
+  // 四类敏感数据：不送模型，直接出卡。
+  const sensitive = fixture(4);
+  try {
+    const taskId = newTask(sensitive, "让手机打开设置");
+    const hand = withVerdict(
+      "phone_task",
+      verdictOf({ tier: 4, rule: "sensitive_data_class", handling: "ask", dataClass: "credential" }),
+    );
+    hand.spec.approvalPolicy = () => ({ mode: "always" });
+    hand.spec.requiresModelJudge = () => true;
+    const { out, calls } = await run(sensitive, hand, taskId, APPROVE);
+    assert.equal(out.code, "awaiting_approval");
+    assert.equal(calls, 0, "敏感数据不送模型");
+    assert.equal(listApprovals(sensitive.db)[0]?.status, "pending");
+  } finally {
+    sensitive.cleanup();
+  }
+});
+
 test("代码兜底：命令明显是在对外发送时，模型放行也不算，改请用户批准", async () => {
   const f = fixture(4);
   try {

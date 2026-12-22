@@ -14,9 +14,12 @@
  *   list → mika_list_tasks（limit 1..50，默认 10）
  *
  * 闸门口径：list/status/wait 是只读，压到 1 档直接做；run/answer/steer/cancel
- * 抬到 4 档并声明审批策略 "always"——每次都出请示卡，不吃 auto_approve_max_tier
- * 自动同意，也不吃「同类只问一次」。手机上付款/确认/交接本人的步骤永远留在手机上
- * （手机回 waiting_on_phone），alldot 只如实转述，不替用户批准。
+ * 抬到 4 档并声明审批策略 "always" + requiresModelJudge——全部手机写动作统一走模型审批员：
+ * 模型判安全且非不可逆时自动同意并落 model_judge_approved 账本事件；不可逆、高影响、
+ * 模型超时/出错/没结论、模型审批开关关闭或不可用时一律出请示卡（不吃 auto_approve_max_tier
+ * 自动同意，也不吃「同类只问一次」）；强制人批与四类敏感数据仍直接出卡。
+ * 手机上付款/确认/交接本人的步骤永远留在手机上（手机回 waiting_on_phone），alldot 只如实转述，
+ * 不替用户批准。
  */
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
@@ -42,10 +45,44 @@ import { runHandShell } from "./hand.ts";
 
 export const PHONE_TASK_TOOL_NAME = "phone_task";
 
-export const PHONE_TASK_ACTIONS = ["list", "status", "wait", "run", "answer", "steer", "cancel"] as const;
+export const PHONE_TASK_ACTIONS = [
+  "list",
+  "status",
+  "wait",
+  "run",
+  "answer",
+  "steer",
+  "cancel",
+  "set_volume",
+  "set_brightness",
+  "set_auto_brightness",
+  "set_sound_mode",
+  "set_dnd",
+  "set_hotspot",
+  "set_flashlight",
+  "set_screen_timeout",
+  "media_control",
+  "set_alarm",
+  "set_timer",
+] as const;
 export type PhoneTaskAction = (typeof PHONE_TASK_ACTIONS)[number];
 
-/** 只读：看任务、等任务。写手机的动作只有四个。 */
+/** 一次调言出 MCP 就做完并读回的确定性写动作（不建手机任务）。 */
+export const PHONE_TASK_DETERMINISTIC_ACTIONS: readonly PhoneTaskAction[] = Object.freeze([
+  "set_volume",
+  "set_brightness",
+  "set_auto_brightness",
+  "set_sound_mode",
+  "set_dnd",
+  "set_hotspot",
+  "set_flashlight",
+  "set_screen_timeout",
+  "media_control",
+  "set_alarm",
+  "set_timer",
+]);
+
+/** 只读：看任务、等任务。写手机的动作有原有四个加十一个确定性写动作。 */
 export const PHONE_TASK_READONLY_ACTIONS: readonly PhoneTaskAction[] = Object.freeze([
   "list",
   "status",
@@ -56,6 +93,7 @@ export const PHONE_TASK_WRITE_ACTIONS: readonly PhoneTaskAction[] = Object.freez
   "answer",
   "steer",
   "cancel",
+  ...PHONE_TASK_DETERMINISTIC_ACTIONS,
 ]);
 
 /** alldot 动作 → 言出 MCP 工具名。 */
@@ -67,6 +105,17 @@ export const PHONE_TASK_TOOL_MAP: Readonly<Record<PhoneTaskAction, string>> = Ob
   answer: "mika_answer",
   steer: "mika_steer_task",
   cancel: "mika_cancel_task",
+  set_volume: "mika_phone_device_control",
+  set_brightness: "mika_phone_device_control",
+  set_auto_brightness: "mika_phone_device_control",
+  set_sound_mode: "mika_phone_device_control",
+  set_dnd: "mika_phone_device_control",
+  set_hotspot: "mika_phone_device_control",
+  set_flashlight: "mika_phone_device_control",
+  set_screen_timeout: "mika_phone_device_control",
+  media_control: "mika_phone_device_control",
+  set_alarm: "mika_phone_set_alarm",
+  set_timer: "mika_phone_set_timer",
 });
 
 /** 与手机侧 RemoteTaskService 的常量对齐。 */
@@ -75,6 +124,18 @@ export const PHONE_TASK_ANSWER_MAX = 2_000;
 export const PHONE_TASK_STEER_MAX = 4_000;
 export const PHONE_TASK_LIST_DEFAULT = 10;
 export const PHONE_TASK_LIST_MAX = 50;
+/** 确定性写动作与言出 PhoneDeviceControlRules / McpPhoneDataTools 对齐的上限。 */
+export const PHONE_TASK_VOLUME_STREAMS = ["music", "ring", "notification", "alarm", "voice_call", "system"] as const;
+export const PHONE_TASK_SOUND_MODES = ["normal", "vibrate", "silent"] as const;
+export const PHONE_TASK_MEDIA_ACTIONS = ["play", "pause", "play_pause", "next", "previous", "stop"] as const;
+export const PHONE_TASK_ALARM_DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"] as const;
+export const PHONE_TASK_BRIGHTNESS_MIN = 0;
+export const PHONE_TASK_BRIGHTNESS_MAX = 10_000;
+export const PHONE_TASK_SCREEN_TIMEOUT_MIN_MS = 5_000;
+export const PHONE_TASK_SCREEN_TIMEOUT_MAX_MS = 3_600_000;
+export const PHONE_TASK_ALARM_LABEL_MAX = 100;
+export const PHONE_TASK_TIMER_MIN_SECONDS = 1;
+export const PHONE_TASK_TIMER_MAX_SECONDS = 86_400;
 /**
  * 手机侧 wait 上限 50 秒；这里只同步等 8 秒：2026-12-19 账本实测 wait 长尾最大 45.4s，
  * 会把语音/飞书请求和派发 tick 卡住。改成短等：没变化就返回当前状态，让工人先回话、稍后再查；
@@ -90,7 +151,14 @@ export const PHONE_TASK_ACTION_HELP =
   "status（一个任务的状态，要 task_id）/ wait（等它变化，要 task_id，可带 timeout_s 1..8 默认 8，最多等 8 秒；没变化就先回话，稍后再查）/ " +
   "run（把事交给手机上的言出做，要 goal，可选 conversation）/ " +
   "answer（回答任务里的提问，要 task_id、text）/ steer（给运行中的任务补要求，要 task_id、text）/ " +
-  "cancel（取消任务，要 task_id）。list/status/wait 直接做；run/answer/steer/cancel 每次都要人点同意。";
+  "cancel（取消任务，要 task_id）/ " +
+  "确定性写动作一次调言出 MCP 做完并读回核验：set_volume（value 0..100，可选 stream music/ring/notification/alarm/voice_call/system）/ " +
+  "set_brightness（value 0..10000）/ set_auto_brightness（value true/false）/ set_sound_mode（normal/vibrate/silent）/ " +
+  "set_dnd（true/false）/ set_hotspot（true/false）/ set_flashlight（true/false）/ set_screen_timeout（毫秒 5000..3600000）/ " +
+  "media_control（play/pause/play_pause/next/previous/stop）/ set_alarm（hour 0..23、minute 0..59，可选 label/days/vibrate）/ " +
+  "set_timer（seconds 1..86400，可选 label）。" +
+  "list/status/wait 直接做；run/answer/steer/cancel 先过模型审批员；确定性写动作也走同一套模型审批员：" +
+  "安全且非不可逆就自动同意并记账，不可逆、影响大、模型没结论或审批不可用时出请示卡等人同意。";
 
 export function normalizePhoneTaskAction(action: unknown): PhoneTaskAction | null {
   const a = typeof action === "string" ? action.trim().toLowerCase() : "";
@@ -119,8 +187,67 @@ export function normalizePhoneTaskAction(action: unknown): PhoneTaskAction | nul
     cancel: "cancel",
     stop: "cancel",
     "取消": "cancel",
+    set_volume: "set_volume",
+    volume: "set_volume",
+    "音量": "set_volume",
+    "调音量": "set_volume",
+    "设置音量": "set_volume",
+    set_brightness: "set_brightness",
+    brightness: "set_brightness",
+    "亮度": "set_brightness",
+    "调亮度": "set_brightness",
+    "设置亮度": "set_brightness",
+    set_auto_brightness: "set_auto_brightness",
+    auto_brightness: "set_auto_brightness",
+    "自动亮度": "set_auto_brightness",
+    set_sound_mode: "set_sound_mode",
+    sound_mode: "set_sound_mode",
+    ringer_mode: "set_sound_mode",
+    set_ringer_mode: "set_sound_mode",
+    "声音模式": "set_sound_mode",
+    "响铃模式": "set_sound_mode",
+    set_dnd: "set_dnd",
+    dnd: "set_dnd",
+    "勿扰": "set_dnd",
+    "免打扰": "set_dnd",
+    "勿扰模式": "set_dnd",
+    set_hotspot: "set_hotspot",
+    hotspot: "set_hotspot",
+    "热点": "set_hotspot",
+    "个人热点": "set_hotspot",
+    set_flashlight: "set_flashlight",
+    flashlight: "set_flashlight",
+    torch: "set_flashlight",
+    "手电": "set_flashlight",
+    "手电筒": "set_flashlight",
+    set_screen_timeout: "set_screen_timeout",
+    screen_timeout: "set_screen_timeout",
+    "息屏": "set_screen_timeout",
+    "息屏时间": "set_screen_timeout",
+    "息屏超时": "set_screen_timeout",
+    media_control: "media_control",
+    media: "media_control",
+    "媒体控制": "media_control",
+    "媒体": "media_control",
+    set_alarm: "set_alarm",
+    alarm: "set_alarm",
+    "闹钟": "set_alarm",
+    "设闹钟": "set_alarm",
+    "设置闹钟": "set_alarm",
+    set_timer: "set_timer",
+    timer: "set_timer",
+    "定时": "set_timer",
+    "定时器": "set_timer",
+    "计时器": "set_timer",
+    "设计时器": "set_timer",
+    "设置定时": "set_timer",
   };
   return alias[a] ?? null;
+}
+
+export function isPhoneTaskDeterministic(action: string | undefined): boolean {
+  if (action === undefined) return false;
+  return (PHONE_TASK_DETERMINISTIC_ACTIONS as readonly string[]).includes(action);
 }
 
 export function isPhoneTaskReadOnly(action: string | undefined): boolean {
@@ -142,6 +269,58 @@ function cut(text: string, max: number): string {
   return chars.length <= max ? text : chars.slice(0, max).join("");
 }
 
+function intOrUndefined(value: unknown): number | undefined {
+  const n = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^-?\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  return Number.isFinite(n) ? Math.trunc(n) : undefined;
+}
+
+function clampIntOrUndefined(value: unknown, min: number, max: number): number | undefined {
+  const n = intOrUndefined(value);
+  return n === undefined ? undefined : Math.min(max, Math.max(min, n));
+}
+
+function boolOf(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "true" || v === "1" || v === "on" || v === "yes") return true;
+    if (v === "false" || v === "0" || v === "off" || v === "no") return false;
+  }
+  return undefined;
+}
+
+function enumOf(
+  value: unknown,
+  map: Record<string, string>,
+  allowed: readonly string[],
+): string | undefined {
+  const raw = textOf(value)?.toLowerCase();
+  if (raw === undefined) return undefined;
+  const mapped = map[raw] ?? raw;
+  return allowed.includes(mapped) ? mapped : undefined;
+}
+
+const SOUND_MODE_ALIASES: Record<string, string> = {
+  ring: "normal",
+  ringing: "normal",
+  vibration: "vibrate",
+  vibrating: "vibrate",
+  silence: "silent",
+  mute: "silent",
+  muted: "silent",
+};
+
+const MEDIA_ACTION_ALIASES: Record<string, string> = {
+  "play-pause": "play_pause",
+  playpause: "play_pause",
+  toggle: "play_pause",
+  prev: "previous",
+};
+
 /** 按言出 MCP 的工具契约裁剪参数，默认值与它对上，多余键一律不递。 */
 export function filterPhoneTaskParams(
   action: PhoneTaskAction,
@@ -150,6 +329,10 @@ export function filterPhoneTaskParams(
   const p = raw ?? {};
   const taskId = textOf(p["task_id"]) ?? textOf(p["taskId"]) ?? "";
   const text = textOf(p["text"]) ?? textOf(p["goal"]) ?? "";
+  const boolTarget = (target: string): Record<string, unknown> => {
+    const value = boolOf(p["value"]);
+    return { target, ...(value === undefined ? {} : { value }) };
+  };
   switch (action) {
     case "list":
       return { limit: intIn(p["limit"], PHONE_TASK_LIST_DEFAULT, 1, PHONE_TASK_LIST_MAX) };
@@ -171,6 +354,73 @@ export function filterPhoneTaskParams(
       return { ...(taskId === "" ? {} : { task_id: taskId }), text: cut(text, PHONE_TASK_ANSWER_MAX) };
     case "steer":
       return { ...(taskId === "" ? {} : { task_id: taskId }), text: cut(text, PHONE_TASK_STEER_MAX) };
+    case "set_volume": {
+      const out: Record<string, unknown> = { target: "volume" };
+      const value = clampIntOrUndefined(p["value"] ?? p["percent"] ?? p["level"], 0, 100);
+      if (value !== undefined) out["value"] = value;
+      const stream = enumOf(p["stream"], { media: "music" }, PHONE_TASK_VOLUME_STREAMS);
+      if (stream !== undefined) out["stream"] = stream;
+      return out;
+    }
+    case "set_brightness": {
+      const value = clampIntOrUndefined(p["value"], PHONE_TASK_BRIGHTNESS_MIN, PHONE_TASK_BRIGHTNESS_MAX);
+      return { target: "brightness", ...(value === undefined ? {} : { value }) };
+    }
+    case "set_auto_brightness":
+      return boolTarget("auto_brightness");
+    case "set_sound_mode": {
+      const value = enumOf(p["value"], SOUND_MODE_ALIASES, PHONE_TASK_SOUND_MODES);
+      return { target: "sound_mode", ...(value === undefined ? {} : { value }) };
+    }
+    case "set_dnd":
+      return boolTarget("dnd");
+    case "set_hotspot":
+      return boolTarget("hotspot");
+    case "set_flashlight":
+      return boolTarget("flashlight");
+    case "set_screen_timeout": {
+      const value = clampIntOrUndefined(
+        p["value"] ?? p["ms"],
+        PHONE_TASK_SCREEN_TIMEOUT_MIN_MS,
+        PHONE_TASK_SCREEN_TIMEOUT_MAX_MS,
+      );
+      return { target: "screen_timeout", ...(value === undefined ? {} : { value }) };
+    }
+    case "media_control": {
+      const value = enumOf(p["value"], MEDIA_ACTION_ALIASES, PHONE_TASK_MEDIA_ACTIONS);
+      return { target: "media", ...(value === undefined ? {} : { value }) };
+    }
+    case "set_alarm": {
+      const out: Record<string, unknown> = {};
+      const hour = clampIntOrUndefined(p["hour"], 0, 23);
+      const minute = clampIntOrUndefined(p["minute"], 0, 59);
+      if (hour !== undefined) out["hour"] = hour;
+      if (minute !== undefined) out["minute"] = minute;
+      const label = textOf(p["label"]) ?? textOf(p["text"]);
+      if (label !== undefined) out["label"] = cut(label, PHONE_TASK_ALARM_LABEL_MAX);
+      const rawDays = p["days"];
+      if (Array.isArray(rawDays)) {
+        const days = rawDays
+          .filter((d): d is string => typeof d === "string" && d.trim() !== "")
+          .map((d) => d.trim().toUpperCase().slice(0, 3));
+        if (days.length > 0) out["days"] = [...new Set(days)].slice(0, 7);
+      }
+      const vibrate = boolOf(p["vibrate"]);
+      if (vibrate !== undefined) out["vibrate"] = vibrate;
+      return out;
+    }
+    case "set_timer": {
+      const out: Record<string, unknown> = {};
+      const seconds = clampIntOrUndefined(
+        p["seconds"] ?? p["value"],
+        PHONE_TASK_TIMER_MIN_SECONDS,
+        PHONE_TASK_TIMER_MAX_SECONDS,
+      );
+      if (seconds !== undefined) out["seconds"] = seconds;
+      const label = textOf(p["label"]) ?? textOf(p["text"]);
+      if (label !== undefined) out["label"] = cut(label, PHONE_TASK_ALARM_LABEL_MAX);
+      return out;
+    }
     default:
       return {};
   }
@@ -182,7 +432,7 @@ export function validatePhoneTaskRequest(
   params: Record<string, unknown>,
 ): string | null {
   const taskId = textOf(params["task_id"]);
-  if (action !== "list" && action !== "run" && taskId === undefined) {
+  if (!isPhoneTaskDeterministic(action) && action !== "list" && action !== "run" && taskId === undefined) {
     return `phone_task ${action} 要 task_id（先用 list 或 run 拿任务号）。`;
   }
   switch (action) {
@@ -200,6 +450,109 @@ export function validatePhoneTaskRequest(
       return textOf(params["text"]) === undefined
         ? `phone_task ${action} 要 text。`
         : null;
+    case "set_volume": {
+      const value = params["value"];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 100) {
+        return "phone_task set_volume 要 value（0..100 的音量百分比）。";
+      }
+      const stream = params["stream"];
+      if (
+        stream !== undefined &&
+        (typeof stream !== "string" || !(PHONE_TASK_VOLUME_STREAMS as readonly string[]).includes(stream))
+      ) {
+        return `phone_task set_volume 的 stream 只能是 ${PHONE_TASK_VOLUME_STREAMS.join("/")}。`;
+      }
+      return null;
+    }
+    case "set_brightness": {
+      const value = params["value"];
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < PHONE_TASK_BRIGHTNESS_MIN ||
+        value > PHONE_TASK_BRIGHTNESS_MAX
+      ) {
+        return `phone_task set_brightness 要 value（${PHONE_TASK_BRIGHTNESS_MIN}..${PHONE_TASK_BRIGHTNESS_MAX} 的亮度刻度）。`;
+      }
+      return null;
+    }
+    case "set_auto_brightness":
+    case "set_dnd":
+    case "set_hotspot":
+    case "set_flashlight":
+      return typeof params["value"] !== "boolean"
+        ? `phone_task ${action} 要 value（true 或 false）。`
+        : null;
+    case "set_sound_mode": {
+      const value = params["value"];
+      return typeof value === "string" && (PHONE_TASK_SOUND_MODES as readonly string[]).includes(value)
+        ? null
+        : `phone_task set_sound_mode 的 value 只能是 ${PHONE_TASK_SOUND_MODES.join("/")}。`;
+    }
+    case "set_screen_timeout": {
+      const value = params["value"];
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < PHONE_TASK_SCREEN_TIMEOUT_MIN_MS ||
+        value > PHONE_TASK_SCREEN_TIMEOUT_MAX_MS
+      ) {
+        return `phone_task set_screen_timeout 要 value（${PHONE_TASK_SCREEN_TIMEOUT_MIN_MS}..${PHONE_TASK_SCREEN_TIMEOUT_MAX_MS} 毫秒）。`;
+      }
+      return null;
+    }
+    case "media_control": {
+      const value = params["value"];
+      return typeof value === "string" && (PHONE_TASK_MEDIA_ACTIONS as readonly string[]).includes(value)
+        ? null
+        : `phone_task media_control 的 value 只能是 ${PHONE_TASK_MEDIA_ACTIONS.join("/")}。`;
+    }
+    case "set_alarm": {
+      const hour = params["hour"];
+      const minute = params["minute"];
+      if (typeof hour !== "number" || !Number.isInteger(hour) || hour < 0 || hour > 23) {
+        return "phone_task set_alarm 要 hour（0..23）。";
+      }
+      if (typeof minute !== "number" || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+        return "phone_task set_alarm 要 minute（0..59）。";
+      }
+      const label = params["label"];
+      if (label !== undefined && (typeof label !== "string" || Array.from(label).length > PHONE_TASK_ALARM_LABEL_MAX)) {
+        return `phone_task set_alarm 的 label 最多 ${PHONE_TASK_ALARM_LABEL_MAX} 个字符。`;
+      }
+      const days = params["days"];
+      if (days !== undefined) {
+        if (!Array.isArray(days) || days.length === 0 || days.length > 7) {
+          return "phone_task set_alarm 的 days 最多 7 个星期几。";
+        }
+        for (const d of days) {
+          if (typeof d !== "string" || !(PHONE_TASK_ALARM_DAYS as readonly string[]).includes(d)) {
+            return `phone_task set_alarm 的 days 只能是 ${PHONE_TASK_ALARM_DAYS.join("/")}。`;
+          }
+        }
+      }
+      const vibrate = params["vibrate"];
+      if (vibrate !== undefined && typeof vibrate !== "boolean") {
+        return "phone_task set_alarm 的 vibrate 必须是 true 或 false。";
+      }
+      return null;
+    }
+    case "set_timer": {
+      const seconds = params["seconds"];
+      if (
+        typeof seconds !== "number" ||
+        !Number.isInteger(seconds) ||
+        seconds < PHONE_TASK_TIMER_MIN_SECONDS ||
+        seconds > PHONE_TASK_TIMER_MAX_SECONDS
+      ) {
+        return `phone_task set_timer 要 seconds（${PHONE_TASK_TIMER_MIN_SECONDS}..${PHONE_TASK_TIMER_MAX_SECONDS} 秒）。`;
+      }
+      const label = params["label"];
+      if (label !== undefined && (typeof label !== "string" || Array.from(label).length > PHONE_TASK_ALARM_LABEL_MAX)) {
+        return `phone_task set_timer 的 label 最多 ${PHONE_TASK_ALARM_LABEL_MAX} 个字符。`;
+      }
+      return null;
+    }
     default:
       return null;
   }
@@ -223,8 +576,10 @@ function isUncertainOutcome(code: string): boolean {
 export function adjustPhoneTaskVerdict(verdict: TierVerdict, action: string | undefined): TierVerdict {
   if (action === undefined) return verdict;
   if (verdict.handling === "deny" || verdict.handling === "human") return verdict;
+  // 四类敏感数据保持原判：不把 write 改写成 phone_task_write 而丢掉 dataClass，
+  // 否则模型审批员会拿到并可能放行敏感数据动作。
+  if (verdict.dataClass !== undefined) return verdict;
   if (isPhoneTaskReadOnly(action)) {
-    if (verdict.dataClass !== undefined) return verdict;
     return {
       tier: 1,
       rule: "phone_task_readonly",
@@ -238,10 +593,10 @@ export function adjustPhoneTaskVerdict(verdict: TierVerdict, action: string | un
   return {
     tier: (Math.max(4, verdict.tier) as TierVerdict["tier"]),
     rule: "phone_task_write",
-    reason: `把事交给手机执行（${action}）：每次都要人点头`,
+    reason: `手机写动作（${action}）：先交模型审批员判断，不安全或没结论时出请示卡`,
     handling: "ask",
     sideEffect: "unknown",
-    judgeNeeded: false,
+    judgeNeeded: true,
   };
 }
 
@@ -290,6 +645,108 @@ const STATUS_LABELS: Readonly<Record<string, string>> = Object.freeze({
 
 export function phoneTaskStatusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status;
+}
+
+const DEVICE_TARGET_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  volume: "音量",
+  brightness: "亮度",
+  auto_brightness: "自动亮度",
+  sound_mode: "声音模式",
+  dnd: "勿扰",
+  hotspot: "热点",
+  flashlight: "手电",
+  screen_timeout: "息屏时间",
+  media: "媒体",
+});
+
+const SOUND_MODE_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  normal: "响铃",
+  vibrate: "振动",
+  silent: "静音",
+});
+
+const MEDIA_ACTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  play: "播放",
+  pause: "暂停",
+  play_pause: "播放或暂停",
+  next: "下一首",
+  previous: "上一首",
+  stop: "停止",
+});
+
+const ALARM_CHECK_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  verified: "系统已确认是下一个闹钟",
+  earlier_alarm_first: "有一个更早的闹钟，看不到这个",
+  not_seen: "系统没报出它",
+  unknown: "读不到系统的下一个闹钟",
+});
+
+function fmtClock(hour: unknown, minute: unknown): string {
+  const h = typeof hour === "number" ? String(Math.trunc(hour)).padStart(2, "0") : "??";
+  const m = typeof minute === "number" ? String(Math.trunc(minute)).padStart(2, "0") : "??";
+  return `${h}:${m}`;
+}
+
+/** 确定性写动作的中文描述，审批卡与摘要共用。 */
+function describeDeterministic(action: PhoneTaskAction, params: Record<string, unknown>): { short: string; what: string } {
+  const value = params["value"];
+  switch (action) {
+    case "set_volume": {
+      const stream = textOf(params["stream"]) ?? "music";
+      const percent = typeof value === "number" ? value : "?";
+      return { short: `音量 ${percent}%`, what: `把手机音量调到 ${percent}%（${stream} 流）` };
+    }
+    case "set_brightness":
+      return { short: `亮度 ${String(value ?? "?")}`, what: `把手机亮度调到 ${String(value ?? "?")}` };
+    case "set_auto_brightness": {
+      const on = value === true;
+      return { short: `自动亮度 ${on ? "开" : "关"}`, what: `${on ? "打开" : "关闭"}手机自动亮度` };
+    }
+    case "set_sound_mode": {
+      const mode = String(value ?? "");
+      const label = SOUND_MODE_LABELS[mode] ?? mode;
+      return { short: `声音模式 ${label}`, what: `把手机声音模式设为${label}（${mode}）` };
+    }
+    case "set_dnd": {
+      const on = value === true;
+      return { short: `勿扰 ${on ? "开" : "关"}`, what: `${on ? "打开" : "关闭"}手机勿扰模式` };
+    }
+    case "set_hotspot": {
+      const on = value === true;
+      return { short: `热点 ${on ? "开" : "关"}`, what: `${on ? "打开" : "关闭"}手机热点` };
+    }
+    case "set_flashlight": {
+      const on = value === true;
+      return { short: `手电 ${on ? "开" : "关"}`, what: `${on ? "打开" : "关闭"}手机手电` };
+    }
+    case "set_screen_timeout": {
+      const ms = typeof value === "number" ? value : "?";
+      return { short: `息屏 ${ms} ms`, what: `把手机息屏时间设为 ${ms} 毫秒` };
+    }
+    case "media_control": {
+      const media = String(value ?? "");
+      const label = MEDIA_ACTION_LABELS[media] ?? media;
+      return { short: `媒体 ${label}`, what: `让手机媒体控制执行「${label}」（${media}）` };
+    }
+    case "set_alarm": {
+      const time = fmtClock(params["hour"], params["minute"]);
+      const label = textOf(params["label"]);
+      const days = Array.isArray(params["days"]) ? params["days"].filter((d): d is string => typeof d === "string") : [];
+      const tail = [
+        label === undefined ? "" : `，标签「${label}」`,
+        days.length === 0 ? "" : `，每周 ${days.join("/")}`,
+      ].join("");
+      return { short: `闹钟 ${time}`, what: `在手机上设 ${time} 的闹钟${tail}` };
+    }
+    case "set_timer": {
+      const seconds = params["seconds"];
+      const label = textOf(params["label"]);
+      const tail = label === undefined ? "" : `，标签「${label}」`;
+      return { short: `计时器 ${String(seconds ?? "?")} 秒`, what: `在手机上设 ${String(seconds ?? "?")} 秒的计时器${tail}` };
+    }
+    default:
+      return { short: action, what: cut(JSON.stringify(params), 300) };
+  }
 }
 
 /** 一个任务此刻的样子：状态、进度、问题、结果、继续用的 conversation。 */
@@ -387,6 +844,40 @@ export function formatPhoneTaskSummary(action: PhoneTaskAction, obj: Record<stri
       const status = textOf(obj["status"]);
       return `已请求取消手机任务 ${taskId}（${obj["cancelled"] === true ? "已接受" : "没接受"}${status === undefined ? "" : `，当前 ${phoneTaskStatusLabel(status)}`}）。`;
     }
+    case "set_volume":
+    case "set_brightness":
+    case "set_auto_brightness":
+    case "set_sound_mode":
+    case "set_dnd":
+    case "set_hotspot":
+    case "set_flashlight":
+    case "set_screen_timeout":
+    case "media_control": {
+      const target = textOf(obj["target"]) ?? action;
+      const label = DEVICE_TARGET_LABELS[target] ?? target;
+      const value = textOf(obj["value"]);
+      const readback = textOf(obj["readback"]);
+      const extra = asRecord(obj["extra"]);
+      const stream = textOf(extra["stream"]);
+      const verified = obj["verified"] === true ? "已读回核验" : obj["verified"] === false ? "未核验" : "已执行";
+      const head = `已改手机${label}${value === undefined ? "" : `=${value}`}（${verified}）`;
+      const tail = [
+        readback === undefined ? "手机没返回读回值" : `读回：${readback}`,
+        stream === undefined ? "" : `（流 ${stream}）`,
+      ].join("");
+      return `${head}：${tail}。`;
+    }
+    case "set_alarm": {
+      const by = textOf(obj["handled_by"]) ?? "手机时钟";
+      const check = textOf(obj["check"]);
+      const checkText = check === undefined ? "" : `；核验：${ALARM_CHECK_LABELS[check] ?? check}`;
+      const next = typeof obj["next_alarm_at_ms"] === "number" ? `；系统下一个闹钟：${fmtMs(obj["next_alarm_at_ms"])}` : "";
+      return `已把闹钟交给 ${by}${checkText}${next}。`;
+    }
+    case "set_timer": {
+      const by = textOf(obj["handled_by"]) ?? "手机时钟";
+      return `已把计时器交给 ${by}${obj["showing"] === true ? "（手机上打开了时钟界面）" : ""}。`;
+    }
     default:
       return `手机返回：${JSON.stringify(obj).slice(0, 4000)}`;
   }
@@ -397,6 +888,21 @@ function render(action: PhoneTaskAction, obj: Record<string, unknown>): HandActR
 }
 
 function approvalCardOf(action: PhoneTaskAction, params: Record<string, unknown>): HandApprovalCard {
+  if (isPhoneTaskDeterministic(action)) {
+    const described = describeDeterministic(action, params);
+    // 飞书审批卡只显示 title 和 detail.question（detail.detail 不会上卡）：
+    // 标题带动作简称，正文带完整动作，用户点同意前就能看清要手机做什么。
+    return {
+      args: { action, ...params },
+      title: `手机任务需要你同意：${cut(described.short, 30)}`,
+      detail: {
+        question: `允许${described.what}吗？`,
+        options: ["同意", "拒绝"],
+        detail: described.what,
+        note: "手机上付款、确认、交接本人的步骤会留在手机上等你操作，远程不会替你批准。",
+      },
+    };
+  }
   const goal = textOf(params["goal"]);
   const text = textOf(params["text"]);
   const taskId = textOf(params["task_id"]) ?? "?";
@@ -501,7 +1007,12 @@ export function createPhoneTaskHand(deps: HandDeps, opts: PhoneTaskHandOptions =
     },
 
     approvalPolicy(action) {
+      // 写动作的最终放行只认模型审批员（或人工批卡）：不接受按档位自动同意与同类免卡。
       return isPhoneTaskWrite(action) ? { mode: "always" } : { mode: "auto" };
+    },
+
+    requiresModelJudge(action) {
+      return isPhoneTaskWrite(action);
     },
 
     approvalCard(action, _req, ctx) {
@@ -530,10 +1041,10 @@ export function createPhoneTaskHand(deps: HandDeps, opts: PhoneTaskHandOptions =
         // 先把「可能已经发出」说清楚，让模型先查 list/status 再决定。
         if (isUncertainOutcome(out.code)) {
           if (isPhoneTaskWrite(typed)) {
-            throw new PhoneTaskHandError(
-              out.code,
-              `${detail}；这次是写动作，手机可能已经收到并还在执行，不要直接重发：先用 phone_task list 或 status 确认有没有收到，没收到再重试。`,
-            );
+            const followUp = isPhoneTaskDeterministic(typed)
+              ? "这次是写动作，手机可能已经执行，不要直接重发：先用 phone 的只读查询看当前值确认后再决定"
+              : "这次是写动作，手机可能已经收到并还在执行，不要直接重发：先用 phone_task list 或 status 确认有没有收到，没收到再重试";
+            throw new PhoneTaskHandError(out.code, `${detail}；${followUp}。`);
           }
           if (typed === "wait") {
             throw new PhoneTaskHandError(

@@ -99,7 +99,7 @@ test("12 个直答只读工具定义：总字符 ≤4500，动作枚举/必填�
   const byName = new Map(defs.map((d) => [d.function.name, d]));
   const actions = (name: string): string[] => byName.get(name)?.function.parameters.properties["action"]?.enum ?? [];
   assert.deepEqual(actions("query_computer"), ["status", "bluetooth", "lan", "processes", "dir"]);
-  assert.deepEqual(actions("query_phone"), ["status", "screen", "apps", "notifications", "calls"]);
+  assert.deepEqual(actions("query_phone"), ["status", "device_status", "screen", "apps", "notifications", "calls"]);
   assert.deepEqual(actions("query_esp32"), ["status"]);
   assert.deepEqual(actions("query_wecom"), ["status", "chats", "read", "history", "search"]);
   assert.deepEqual(actions("query_wechat"), ["chats", "history"]);
@@ -130,7 +130,7 @@ test("12 个直答只读工具定义：总字符 ≤4500，动作枚举/必填�
   // 关键语义：每个工具都写明只读；关键动作/参数名留在 description 里。
   const keywords: Record<string, string[]> = {
     query_computer: ["只读", "pc2", "status", "bluetooth", "lan", "processes", "dir", "path", "查不到"],
-    query_phone: ["只读", "status", "screen", "apps", "notifications", "calls", "查不到"],
+    query_phone: ["只读", "status", "device_status", "screen", "apps", "notifications", "calls", "查不到"],
     query_esp32: ["只读", "status", "查不到"],
     query_schedule: ["只读", "today", "tomorrow"],
     query_feishu_im: ["只读", "chats", "messages", "chat_id"],

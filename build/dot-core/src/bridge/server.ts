@@ -71,6 +71,8 @@ import {
 } from "./mcp.ts";
 import { buildApprovalNotice, joinApprovalText, splitApprovalText, type ApprovalNotice } from "./approval-notice.ts";
 import { createFeishuAppBotSender, createFeishuWebhookSender, createWechatSender, shortTaskId, startPushLoop, type PushSend } from "./push.ts";
+import { configureOutboxHost } from "./outbox-host.ts";
+import { createChannelSender } from "../outbox/outbox.ts";
 import { approvalLinkQuery, approvalResultHtml, verifyApprovalLink } from "./approval-link.ts";
 import {
   buildXiaozhiOtaResponse,
@@ -1990,6 +1992,20 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
                   ? createWechatSender(nc.wechat_python, nc.wechat_script, nc.wechat_marker)
                   : null;
           if (nc.enabled && pushSender !== null) {
+            // 8799 是独立进程，网关那处的 configureOutboxHost 管不到这里；
+            // 推送循环的 progress/result/审批事件都走 submitToOutbox（push.ts），
+            // 必须先给出口宿主接上本进程选好的 notify 通道，否则默认 chatId 为空、失败还被吞。
+            const notifySender = pushSender;
+            configureOutboxHost({
+              config: dotCfg,
+              defaultChatId: nc.feishu_app_chat_id,
+              sender: createChannelSender({
+                feishu: async (_chatId, text) => {
+                  const r = await notifySender(text);
+                  if (!r.ok) throw new Error(r.detail);
+                },
+              }),
+            });
             const linkBase = nc.approval_link_base.trim();
             const loop = startPushLoop({
               ledgerPath: paths.ledgerPath,

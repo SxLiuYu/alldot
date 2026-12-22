@@ -3,7 +3,7 @@
  *
  * 钉住：
  * 1. 动作别名、参数裁剪与默认值（screen/apps/notifications 的限幅）；
- * 2. 五个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
+ * 2. 六个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
  *    中文摘要带数据、artifact 保留原 JSON，且产物里不出现 token；
  * 3. token 每次现读：文件换了 token 就重建 client（Authorization 跟着换）；
  * 4. 缺 token / 开关关闭：prepare 失败、不落步骤也不出审批；
@@ -27,8 +27,11 @@ import {
   adjustPhoneVerdict,
   createPhoneHand,
   filterPhoneParams,
+  formatPhoneSummary,
   isPhoneReadOnly,
   normalizePhoneAction,
+  PHONE_ACTIONS,
+  PHONE_READONLY_ACTIONS,
   PHONE_TOOL_MAP,
 } from "./phone.ts";
 
@@ -119,6 +122,31 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
       ready: true,
     },
   },
+  mika_phone_device_status: {
+    ok: true,
+    captured_at_ms: 1_700_000_000_000,
+    battery: { level: 85, charging: true },
+    memory: { total_mb: 4096, available_mb: 2048 },
+    storage: { total_mb: 102400, available_mb: 51200 },
+    network: { type: "wifi", connected: true, wifi_enabled: true, airplane_mode: false },
+    display: { brightness: 120, auto_brightness: false, auto_rotate: true, rotation: 0, screen_off_timeout_ms: 60000 },
+    audio: {
+      ringer_mode: "normal",
+      dnd_enabled: false,
+      volumes: {
+        voice_call: { current: 5, max: 7 },
+        system: { current: 8, max: 15 },
+        ring: { current: 10, max: 15 },
+        music: { current: 12, max: 15 },
+        alarm: { current: 14, max: 15 },
+        notification: { current: 9, max: 15 },
+      },
+    },
+    hotspot_enabled: true,
+    flashlight_enabled: false,
+    foreground: { package: "com.tencent.mm", app: "微信" },
+    unknown_fields: [],
+  },
   mika_phone_screen: {
     ok: true,
     package: "com.tencent.mm",
@@ -168,6 +196,10 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
 test("动作别名与参数裁剪：默认值、限幅、多余键不递", () => {
   assert.equal(normalizePhoneAction("state"), "status");
   assert.equal(normalizePhoneAction("设备"), "status");
+  assert.equal(normalizePhoneAction("device"), "status", "旧别名 device 仍走旧 status");
+  assert.equal(normalizePhoneAction("device_status"), "device_status");
+  assert.equal(normalizePhoneAction("device-status"), "device_status");
+  assert.equal(normalizePhoneAction("设备状态"), "device_status");
   assert.equal(normalizePhoneAction("read_screen"), "screen");
   assert.equal(normalizePhoneAction("当前屏幕"), "screen");
   assert.equal(normalizePhoneAction("list_apps"), "apps");
@@ -178,6 +210,7 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
   assert.equal(normalizePhoneAction(""), null);
 
   assert.deepEqual(filterPhoneParams("status", { evil: 1 }), {});
+  assert.deepEqual(filterPhoneParams("device_status", { evil: 1 }), {});
   assert.deepEqual(filterPhoneParams("calls", { evil: 1 }), {});
   assert.deepEqual(filterPhoneParams("screen", { evil: 1 }), {
     ocr: true,
@@ -214,13 +247,65 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
     since_ms: 1700000000000,
   });
   assert.deepEqual(filterPhoneParams("notifications", { limit: "12" }), { limit: 12 });
-  for (const action of ["status", "screen", "apps", "notifications", "calls"] as const) {
+  assert.deepEqual([...PHONE_ACTIONS], ["status", "device_status", "screen", "apps", "notifications", "calls"]);
+  assert.deepEqual([...PHONE_READONLY_ACTIONS], [...PHONE_ACTIONS]);
+  assert.equal(PHONE_TOOL_MAP["status"], "mika_device_state", "旧 status 仍映射旧工具");
+  assert.equal(PHONE_TOOL_MAP["device_status"], "mika_phone_device_status");
+  for (const action of ["status", "device_status", "screen", "apps", "notifications", "calls"] as const) {
     assert.equal(isPhoneReadOnly(action), true, action);
   }
   assert.equal(isPhoneReadOnly(undefined), false);
 });
 
-test("端到端：五个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
+test("device_status 摘要：全字段中文可读，缺失或 null 字段显式标未知", () => {
+  const full = formatPhoneSummary("device_status", PAYLOADS["mika_phone_device_status"]!);
+  for (const needle of [
+    "手机设备状态：",
+    "电量：85%（充电中）",
+    "内存：可用 2048 MB / 共 4096 MB",
+    "存储：可用 51200 MB / 共 102400 MB",
+    "网络：wifi（已连接）",
+    "Wi-Fi 开",
+    "飞行模式 关",
+    "亮度 120",
+    "自动亮度 关",
+    "自动旋转 开",
+    "息屏等待 60000 ms",
+    "响铃模式 响铃",
+    "勿扰 关",
+    "媒体 12/15",
+    "通话 5/7",
+    "热点 开",
+    "手电 关",
+    "前台应用：微信（com.tencent.mm）",
+  ]) {
+    assert.ok(full.includes(needle), `摘要缺「${needle}」：${full}`);
+  }
+  assert.equal(full.includes("读不到的字段"), false, full);
+
+  const sparse = formatPhoneSummary("device_status", {
+    ok: true,
+    battery: { level: null, charging: null },
+    audio: { ringer_mode: null, dnd_enabled: null, volumes: { music: { current: null, max: null } } },
+    hotspot_enabled: null,
+    flashlight_enabled: null,
+    foreground: { package: null, app: null },
+    unknown_fields: ["battery.level", "audio.volumes.music.current", "foreground.package"],
+  });
+  assert.ok(sparse.includes("电量：未知（未知）"), sparse);
+  assert.ok(sparse.includes("媒体 未知"), sparse);
+  assert.ok(sparse.includes("热点 未知"), sparse);
+  assert.ok(sparse.includes("手电 未知"), sparse);
+  assert.ok(sparse.includes("前台应用：未知"), sparse);
+  assert.ok(sparse.includes("读不到的字段：battery.level、audio.volumes.music.current、foreground.package"), sparse);
+
+  const empty = formatPhoneSummary("device_status", {});
+  assert.ok(empty.includes("电量：未知"), empty);
+  assert.ok(empty.includes("网络：未知"), empty);
+  assert.ok(empty.includes("热点 未知"), empty);
+});
+
+test("端到端：六个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "看看手机状态、屏幕、应用和通知" });
@@ -229,6 +314,7 @@ test("端到端：五个动作落 succeeded、不走审批、工具名与参数�
 
     const cases: Array<[string, string, string[]]> = [
       ["status", "mika_device_state", ["手机状态", "已解锁", "助手可用"]],
+      ["device_status", "mika_phone_device_status", ["手机设备状态", "电量：85%（充电中）", "网络：wifi（已连接）", "前台应用：微信（com.tencent.mm）"]],
       ["screen", "mika_phone_screen", ["手机当前屏幕", "微信（com.tencent.mm）", "张三：明天见", "OCR"]],
       ["apps", "mika_phone_apps", ["手机已装应用 120 个（显示 2 个）", "· 微信（com.tencent.mm）", "Chrome"]],
       ["notifications", "mika_phone_notifications", ["手机最近通知 1 条", "com.tencent.mm", "张三", "明天见"]],
@@ -258,6 +344,7 @@ test("端到端：五个动作落 succeeded、不走审批、工具名与参数�
     );
     assert.deepEqual(calls.map((c) => c.args), [
       {},
+      {},
       { ocr: true, elements: false, max_chars: 8000 },
       { limit: 200 },
       { limit: 20 },
@@ -266,9 +353,30 @@ test("端到端：五个动作落 succeeded、不走审批、工具名与参数�
     assert.ok(calls.every((c) => c.authorization === `Bearer ${TOKEN}`), "每次调用都带 Bearer token");
 
     const steps = listSteps(f.deps.db, taskId);
-    assert.equal(steps.length, 5);
+    assert.equal(steps.length, 6);
     assert.ok(steps.every((s) => s.tool === "phone" && s.status === "succeeded"));
     assert.equal(listApprovals(f.deps.db).length, 0, "只读动作不走审批");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("device_status MCP 报失败：保留错误码，落 failed 步骤，不出审批", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看手机设备详情" });
+    const { transport } = makePhoneTransport(() =>
+      jsonResult({ ok: false, error: "shell_unavailable", message: "内置助手未连接，无法读取设备状态" }),
+    );
+    const hand = createPhoneHand(f.deps, { tokenFile: f.tokenFile, transport });
+
+    const out = await hand.run({ taskId, action: "device_status", params: {} });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "failed");
+    assert.equal(out.errorCode, "shell_unavailable");
+    assert.ok(out.text.includes("内置助手未连接"), out.text);
+    assert.equal(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"), true);
+    assert.equal(listApprovals(f.deps.db).length, 0);
   } finally {
     f.cleanup();
   }

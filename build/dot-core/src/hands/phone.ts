@@ -7,7 +7,8 @@
  * 文件不在或是空文件就如实回「干不了」，不抛未捕获异常，也不把 token 写进
  * 结果、artifact、日志或模型看得见的正文。
  *
- * 五个动作全是只读：status 设备状态 / screen 当前屏幕文字（可选 OCR）/
+ * 六个动作全是只读：status 设备状态 / device_status 设备详情（电量、内存、存储、
+ * 网络、显示、声音、热点、手电、前台应用）/ screen 当前屏幕文字（可选 OCR）/
  * apps 已装应用 / notifications 最近通知 / calls 通话状态。闸门侧统一压到 1 档，
  * 不进审批；data 留 MCP 原始 JSON，summary 给模型看中文。
  */
@@ -39,15 +40,16 @@ export { expandHome, PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE };
 
 export const PHONE_TOOL_NAME = "phone";
 
-export const PHONE_ACTIONS = ["status", "screen", "apps", "notifications", "calls"] as const;
+export const PHONE_ACTIONS = ["status", "device_status", "screen", "apps", "notifications", "calls"] as const;
 export type PhoneAction = (typeof PHONE_ACTIONS)[number];
 
 /** 全部只读：没有写手机的动作，所以这张表与 PHONE_ACTIONS 一致。 */
 export const PHONE_READONLY_ACTIONS: readonly PhoneAction[] = Object.freeze([...PHONE_ACTIONS]);
 
-/** alldot 动作 → 言出 MCP 工具名。 */
+/** alldot 动作 → 言出 MCP 工具名。旧 status 保持兼容，新详情走 device_status。 */
 export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.freeze({
   status: "mika_device_state",
+  device_status: "mika_phone_device_status",
   screen: "mika_phone_screen",
   apps: "mika_phone_apps",
   notifications: "mika_phone_notifications",
@@ -56,6 +58,7 @@ export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.free
 
 export const PHONE_ACTION_HELP =
   "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/无障碍助手是否可用/电量与是否充电/远程唤醒解锁许可，辅助你判断能不能读屏幕）/ " +
+  "device_status（设备详情：电量与充电、内存、存储、网络、亮度与自动亮度/旋转/息屏、音量与响铃模式/勿扰、热点、手电、前台应用；读不到的字段会标未知）/ " +
   "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000；息屏或锁屏时可能读不到应用和文字）/ " +
   "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
   "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
@@ -70,6 +73,11 @@ export function normalizePhoneAction(action: unknown): PhoneAction | null {
     device: "status",
     "状态": "status",
     "设备": "status",
+    device_status: "device_status",
+    "device-status": "device_status",
+    devicestatus: "device_status",
+    "设备状态": "device_status",
+    "手机设备状态": "device_status",
     screen: "screen",
     current: "screen",
     read_screen: "screen",
@@ -116,6 +124,7 @@ export function filterPhoneParams(
   const p = raw ?? {};
   switch (action) {
     case "status":
+    case "device_status":
     case "calls":
       return {};
     case "screen":
@@ -239,6 +248,83 @@ function renderStatus(obj: Record<string, unknown>): string {
   return `${parts.join("；")}。（${note}）`;
 }
 
+function fmtBoolText(value: unknown, yes: string, no: string): string {
+  return value === true ? yes : value === false ? no : "未知";
+}
+
+function fmtIntText(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(Math.round(value)) : "未知";
+}
+
+function fmtMbText(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value)} MB` : "未知";
+}
+
+function renderDeviceStatus(obj: Record<string, unknown>): string {
+  const battery = asRecord(obj["battery"]);
+  const memory = asRecord(obj["memory"]);
+  const storage = asRecord(obj["storage"]);
+  const network = asRecord(obj["network"]);
+  const display = asRecord(obj["display"]);
+  const audio = asRecord(obj["audio"]);
+  const foreground = asRecord(obj["foreground"]);
+
+  const level = battery["level"];
+  const levelText =
+    typeof level === "number" && Number.isFinite(level) && level >= 0 && level <= 100
+      ? `${Math.round(level)}%`
+      : "未知";
+  const timeout = display["screen_off_timeout_ms"];
+  const timeoutText =
+    typeof timeout === "number" && Number.isFinite(timeout) ? `${Math.round(timeout)} ms` : "未知";
+
+  const ringerRaw = textOf(audio["ringer_mode"]);
+  const ringerLabels: Record<string, string> = { normal: "响铃", vibrate: "震动", silent: "静音" };
+  const ringerText =
+    ringerRaw === undefined ? "未知" : (ringerLabels[ringerRaw.toLowerCase()] ?? ringerRaw);
+  const volumes = asRecord(audio["volumes"]);
+  const volumeLabels: Array<[string, string]> = [
+    ["music", "媒体"],
+    ["ring", "铃声"],
+    ["notification", "通知"],
+    ["voice_call", "通话"],
+    ["system", "系统"],
+    ["alarm", "闹钟"],
+  ];
+  const volumeText = volumeLabels
+    .map(([key, label]) => {
+      const volume = asRecord(volumes[key]);
+      const current = fmtIntText(volume["current"]);
+      const max = fmtIntText(volume["max"]);
+      return current === "未知" && max === "未知" ? `${label} 未知` : `${label} ${current}/${max}`;
+    })
+    .join("、");
+
+  const fgPackage = textOf(foreground["package"]);
+  const fgApp = textOf(foreground["app"]);
+  const fgText =
+    fgPackage === undefined && fgApp === undefined
+      ? "未知"
+      : `${fgApp ?? "未知应用"}（${fgPackage ?? "未知包名"}）`;
+
+  const parts = [
+    `电量：${levelText}（${fmtBoolText(battery["charging"], "充电中", "未充电")}）`,
+    `内存：可用 ${fmtMbText(memory["available_mb"])} / 共 ${fmtMbText(memory["total_mb"])}`,
+    `存储：可用 ${fmtMbText(storage["available_mb"])} / 共 ${fmtMbText(storage["total_mb"])}`,
+    `网络：${textOf(network["type"]) ?? "未知"}（${fmtBoolText(network["connected"], "已连接", "未连接")}）；Wi-Fi ${fmtBoolText(network["wifi_enabled"], "开", "关")}；飞行模式 ${fmtBoolText(network["airplane_mode"], "开", "关")}`,
+    `屏幕：亮度 ${fmtIntText(display["brightness"])}；自动亮度 ${fmtBoolText(display["auto_brightness"], "开", "关")}；自动旋转 ${fmtBoolText(display["auto_rotate"], "开", "关")}；旋转 ${fmtIntText(display["rotation"])}；息屏等待 ${timeoutText}`,
+    `声音：响铃模式 ${ringerText}；勿扰 ${fmtBoolText(audio["dnd_enabled"], "开", "关")}；音量 ${volumeText}`,
+    `热点 ${fmtBoolText(obj["hotspot_enabled"], "开", "关")}`,
+    `手电 ${fmtBoolText(obj["flashlight_enabled"], "开", "关")}`,
+    `前台应用：${fgText}`,
+  ];
+  const unknown = Array.isArray(obj["unknown_fields"])
+    ? obj["unknown_fields"].filter((field): field is string => typeof field === "string" && field.trim() !== "")
+    : [];
+  if (unknown.length > 0) parts.push(`读不到的字段：${unknown.join("、")}`);
+  return `手机设备状态：${parts.join("；")}。`;
+}
+
 function renderScreen(obj: Record<string, unknown>): string {
   const app = textOf(obj["app"]) ?? "未知应用";
   const pkg = textOf(obj["package"]) ?? "未知包名";
@@ -310,6 +396,8 @@ export function formatPhoneSummary(action: PhoneAction, obj: Record<string, unkn
   switch (action) {
     case "status":
       return renderStatus(obj);
+    case "device_status":
+      return renderDeviceStatus(obj);
     case "screen":
       return renderScreen(obj);
     case "apps":

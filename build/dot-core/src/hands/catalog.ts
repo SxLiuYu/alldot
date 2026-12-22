@@ -264,7 +264,7 @@ export const HAND_CATALOG: readonly HandCatalogEntry[] = Object.freeze([
     replyTools: [
       {
         name: "query_phone",
-        can: "手机上的状态、当前屏幕文字、已装应用、最近通知和通话状态（通过言出 APK，只读）",
+        can: "手机上的状态与设备详情（电量/内存/存储/网络/显示/声音/热点/手电/前台）、当前屏幕文字、已装应用、最近通知和通话状态（通过言出 APK，只读）",
         label: "手机",
         actions: PHONE_READONLY_ACTIONS,
         order: 7,
