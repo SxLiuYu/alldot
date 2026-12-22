@@ -15,6 +15,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkArchitecture } from "./check-architecture.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
@@ -134,7 +135,11 @@ export function checkDocs() {
     );
   }
 
-  return { ok: errors.length === 0, adrs, errors, warnings, moduleDirs: mod };
+  const arch = checkArchitecture();
+  for (const e of arch.errors) errors.push(`架构图：${e}`);
+  for (const w of arch.warnings) warnings.push(`架构图：${w}`);
+
+  return { ok: errors.length === 0, adrs, errors, warnings, moduleDirs: mod, architecture: arch };
 }
 
 export function main() {
@@ -146,7 +151,11 @@ export function main() {
     for (const a of r.adrs) console.log(`ADR   ${a.num}  ${a.status ?? "缺 Status"}  ${a.file}`);
     for (const w of r.warnings) console.log(`REPORT ${w}`);
     for (const e of r.errors) console.log(`ERROR  ${e}`);
-    console.log(r.ok ? `检查通过：${r.adrs.length} 条 ADR，索引完整` : `检查失败：${r.errors.length} 个错误`);
+    console.log(
+      r.ok
+        ? `检查通过：${r.adrs.length} 条 ADR，索引完整；架构图覆盖 ${r.architecture.covered}/${r.architecture.actual.length} 个模块`
+        : `检查失败：${r.errors.length} 个错误`,
+    );
   }
   process.exitCode = r.ok ? 0 : 1;
 }
