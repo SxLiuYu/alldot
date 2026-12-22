@@ -29,17 +29,60 @@ function Log([string]$msg) {
   Add-Content -Path $logFile -Value $line -Encoding UTF8
 }
 
-function Test-Port([int]$port) {
-  $client = New-Object System.Net.Sockets.TcpClient
+# 健康探针必须穿过隧道取到远端 HTTP 响应；只判断本地端口 LISTENING 会把僵死 ssh 当成健康。
+function Test-TunnelPort([int]$port) {
+  $url = "http://127.0.0.1:${port}/"
+  $req = $null
+  $resp = $null
   try {
-    $task = $client.ConnectAsync("127.0.0.1", $port)
-    if ($task.Wait(1200)) { return $client.Connected }
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = "GET"
+    $req.Timeout = 2500
+    $req.ReadWriteTimeout = 2500
+    $req.Proxy = $null
+    $req.AllowAutoRedirect = $false
+    $req.KeepAlive = $false
+    $resp = $req.GetResponse()
+    $code = [int]$resp.StatusCode
+    return ($code -ge 100 -and $code -lt 600)
+  } catch [System.Net.WebException] {
+    if ($null -ne $_.Exception.Response) {
+      $code = [int]$_.Exception.Response.StatusCode
+      return ($code -ge 100 -and $code -lt 600)
+    }
     return $false
-  } catch { return $false } finally { $client.Close() }
+  } catch { return $false } finally {
+    if ($null -ne $resp) { $resp.Close() }
+  }
 }
 
 function Missing-Ports {
-  return @($Ports | Where-Object { -not (Test-Port $_) })
+  return @($Ports | Where-Object { -not (Test-TunnelPort $_) })
+}
+
+function Stop-StaleTunnelSsh {
+  $killed = @()
+  $sshList = Get-CimInstance Win32_Process -Filter "Name = 'ssh.exe'" -ErrorAction SilentlyContinue
+  foreach ($proc in $sshList) {
+    $cl = $proc.CommandLine
+    if ([string]::IsNullOrEmpty($cl)) { continue }
+    $hasN = $cl -match '(^|\s)-N(\s|$)'
+    $hasForward = $false
+    foreach ($p in $Ports) {
+      if ($cl.Contains("-L 127.0.0.1:${p}:")) { $hasForward = $true; break }
+    }
+    $hasHost = ($cl -split '\s+') -contains $SshHost
+    if ($hasN -and $hasForward -and $hasHost) {
+      try {
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop
+        $killed += $proc.ProcessId
+      } catch {
+        Log ("清理僵死 ssh 失败 pid=" + $proc.ProcessId + "：" + $_.Exception.Message)
+      }
+    }
+  }
+  if ($killed.Count -gt 0) { Log ("已清理本脚本 ssh pid=" + ($killed -join ",")) }
+  return $killed.Count
 }
 
 function Start-Tunnel {
@@ -60,7 +103,9 @@ $tries = 0
 while ($true) {
   $missing = Missing-Ports
   if ($missing.Count -gt 0) {
-    Log ("缺端口 " + ($missing -join ",") + "，重连")
+    Log ("隧道探针失败 " + ($missing -join ",") + "，清理僵死 ssh 并重连")
+    $cleaned = Stop-StaleTunnelSsh
+    if ($cleaned -gt 0) { Start-Sleep -Milliseconds 500 }
     Start-Tunnel
     Start-Sleep -Seconds 3
     $still = Missing-Ports
