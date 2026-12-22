@@ -7,12 +7,15 @@
  */
 
 import {
+  appendEvent,
   computeSubjectKey,
   createApproval as ledgerCreateApproval,
   decideApproval as ledgerDecideApproval,
   expireDueApprovals as ledgerExpireDueApprovals,
+  findAskOnceApproval,
   findOpenApprovalBySubjectKey,
   getApproval,
+  markApprovalExecuting as ledgerMarkApprovalExecuting,
   type ApprovalRow,
   type CreateApprovalInput,
   type DecidedBy,
@@ -111,4 +114,31 @@ export function sweepExpired(db: LedgerDb, now: Date = new Date()): number {
 /** 供桥/状态页取单。 */
 export function readApproval(db: LedgerDb, id: string): ApprovalRow | null {
   return getApproval(db, id);
+}
+
+// ── 审批深模块（src/gate/decide.ts）内部用的落账细节，不从 gate/index.ts 对外导出 ──
+
+/** 按 subject_key 找活动单（pending/approved/executing）。 */
+export function findOpenApproval(db: LedgerDb, subjectKey: string): ApprovalRow | null {
+  return findOpenApprovalBySubjectKey(db, subjectKey);
+}
+
+/** 规则 3「同任务同类只问一次」取卡。 */
+export function findAskOnce(db: LedgerDb, taskId: string, askOnceKey: string): ApprovalRow | null {
+  return findAskOnceApproval(db, taskId, askOnceKey);
+}
+
+/** approved → executing（放行前吃掉这张单）。 */
+export function markApprovalExecuting(db: LedgerDb, id: string): boolean {
+  return ledgerMarkApprovalExecuting(db, id);
+}
+
+/** 审批链事件（auto_approved / ask_once_reused）。 */
+export function appendApprovalEvent(
+  db: LedgerDb,
+  taskId: string,
+  type: string,
+  payload: Record<string, unknown>,
+): void {
+  appendEvent(db, { type, task_id: taskId, payload });
 }
