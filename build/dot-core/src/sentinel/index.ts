@@ -92,7 +92,7 @@ const EXEC_TOOLS = new Set(["exec", "terminal", "shell", "command", "bash"]);
  * 不在通用读词表里，不单列会被当成写动作，phone（write=false）的只读查询就被 Sentinel 误拒。
  */
 const PHONE_READ_ACTIONS = new Set([
-  "status", "device_status", "screen", "apps", "notifications", "calls", "list", "wait",
+  "status", "device_status", "files", "screen", "apps", "notifications", "calls", "list", "wait",
 ]);
 
 /** 本机 LocalMCP 的只读动作（agents/result 不在通用读词表里，不单列会被误判成写）。 */

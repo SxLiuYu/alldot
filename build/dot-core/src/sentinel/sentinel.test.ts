@@ -204,6 +204,7 @@ test("sentinel：手机两只手在默认策略里（漏了会被当未知服务
     // phone 只读：读动作放行，写动作不归它。
     assert.equal(f.sentinel.check("phone", "status").allowed, true);
     assert.equal(f.sentinel.check("phone", "device_status").allowed, true);
+    assert.equal(f.sentinel.check("phone", "files").allowed, true);
     assert.equal(f.sentinel.check("phone", "screen").allowed, true);
     assert.equal(f.sentinel.check("phone", "apps").allowed, true);
     assert.equal(f.sentinel.check("phone", "notifications").allowed, true);

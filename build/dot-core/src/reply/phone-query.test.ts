@@ -1,7 +1,7 @@
 /**
  * src/reply/phone-query.test.ts —— 直答通道 query_phone 只读工具的验收。
  *
- * 不连真手机：MCP 用假 transport。钉住：六个动作映射到正确的言出工具、
+ * 不连真手机：MCP 用假 transport。钉住：七个动作映射到正确的言出工具、
  * 摘要中文可读、缺 token/手机报错折成「手机查询失败：…」且不泄露 token、
  * 未知动作被拒、只读工具没有写动作。
  */
@@ -84,6 +84,16 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
     foreground: { package: "com.android.settings", app: "设置" },
     unknown_fields: [],
   },
+  mika_phone_files: {
+    ok: true,
+    path: "/storage/emulated/0/Download",
+    entries: [
+      { name: "笔记.txt", path: "/storage/emulated/0/Download/笔记.txt", type: "file", size_bytes: 128, modified_ms: 1_700_000_000_000 },
+      { name: "子目录", path: "/storage/emulated/0/Download/子目录", type: "dir", size_bytes: 0, modified_ms: 1_700_000_000_000 },
+    ],
+    count: 2,
+    truncated: true,
+  },
   mika_phone_screen: {
     ok: true,
     package: "com.tencent.mm",
@@ -116,7 +126,7 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
   },
 };
 
-test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
+test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
   const { transport, calls } = makeTransport((name) => PAYLOADS[name] ?? { ok: true });
   const runner = createPhoneQueryToolRunner({
     enabled: true,
@@ -130,7 +140,7 @@ test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要�
   assert.equal(fn.function.name, PHONE_QUERY_TOOL_NAME);
   assert.deepEqual(
     (fn.function.parameters.properties["action"] as { enum: string[] }).enum,
-    ["status", "device_status", "screen", "apps", "notifications", "calls"],
+    ["status", "device_status", "files", "screen", "apps", "notifications", "calls"],
   );
 
   const run = (args: Record<string, unknown>) => runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify(args));
@@ -148,6 +158,10 @@ test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要�
   assert.match(device, /前台应用：设置（com.android.settings）/);
   const deviceAlias = await run({ action: "设备状态" });
   assert.match(deviceAlias, /手机设备状态：/);
+  const filesOut = await run({ action: "files", path: "/sdcard/Download", limit: 2 });
+  assert.match(filesOut, /手机文件列表 \/storage\/emulated\/0\/Download（2 项，已截断）/);
+  assert.match(filesOut, /· \[文件\] 笔记\.txt（128 字节）/);
+  assert.match(filesOut, /· \[目录\] 子目录/);
   const screen = await run({ action: "screen" });
   assert.match(screen, /手机当前屏幕：微信（com.tencent.mm）/);
   assert.match(screen, /张三：明天见/);
@@ -165,6 +179,7 @@ test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要�
     "mika_device_state",
     "mika_phone_device_status",
     "mika_phone_device_status",
+    "mika_phone_files",
     "mika_phone_screen",
     "mika_phone_apps",
     "mika_phone_notifications",
@@ -172,10 +187,11 @@ test("query_phone：六个只读动作映射到言出 MCP，返回中文摘要�
   ]);
   assert.deepEqual(calls[1]?.args, {});
   assert.deepEqual(calls[2]?.args, {});
-  assert.deepEqual(calls[3]?.args, { ocr: true, elements: false, max_chars: 8000 });
-  assert.deepEqual(calls[4]?.args, { limit: 5, query: "微" });
+  assert.deepEqual(calls[3]?.args, { limit: 2, path: "/sdcard/Download" });
+  assert.deepEqual(calls[4]?.args, { ocr: true, elements: false, max_chars: 8000 });
+  assert.deepEqual(calls[5]?.args, { limit: 5, query: "微" });
   assert.ok(calls.every((c) => c.auth === `Bearer ${TOKEN}`));
-  for (const text of [status, device, deviceAlias, screen, apps, notifications, callsOut]) {
+  for (const text of [status, device, deviceAlias, filesOut, screen, apps, notifications, callsOut]) {
     assert.equal(text.includes(TOKEN), false, "摘要里不许出现 token");
   }
 });

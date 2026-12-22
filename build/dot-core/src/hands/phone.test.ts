@@ -3,7 +3,7 @@
  *
  * 钉住：
  * 1. 动作别名、参数裁剪与默认值（screen/apps/notifications 的限幅）；
- * 2. 六个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
+ * 2. 七个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
  *    中文摘要带数据、artifact 保留原 JSON，且产物里不出现 token；
  * 3. token 每次现读：文件换了 token 就重建 client（Authorization 跟着换）；
  * 4. 缺 token / 开关关闭：prepare 失败、不落步骤也不出审批；
@@ -147,6 +147,16 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
     foreground: { package: "com.tencent.mm", app: "微信" },
     unknown_fields: [],
   },
+  mika_phone_files: {
+    ok: true,
+    path: "/storage/emulated/0/Download",
+    entries: [
+      { name: "笔记.txt", path: "/storage/emulated/0/Download/笔记.txt", type: "file", size_bytes: 128, modified_ms: 1_700_000_000_000 },
+      { name: "子目录", path: "/storage/emulated/0/Download/子目录", type: "dir", size_bytes: 0, modified_ms: 1_700_000_000_000 },
+    ],
+    count: 2,
+    truncated: false,
+  },
   mika_phone_screen: {
     ok: true,
     package: "com.tencent.mm",
@@ -200,6 +210,9 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
   assert.equal(normalizePhoneAction("device_status"), "device_status");
   assert.equal(normalizePhoneAction("device-status"), "device_status");
   assert.equal(normalizePhoneAction("设备状态"), "device_status");
+  assert.equal(normalizePhoneAction("files"), "files");
+  assert.equal(normalizePhoneAction("list_files"), "files");
+  assert.equal(normalizePhoneAction("文件列表"), "files");
   assert.equal(normalizePhoneAction("read_screen"), "screen");
   assert.equal(normalizePhoneAction("当前屏幕"), "screen");
   assert.equal(normalizePhoneAction("list_apps"), "apps");
@@ -212,6 +225,15 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
   assert.deepEqual(filterPhoneParams("status", { evil: 1 }), {});
   assert.deepEqual(filterPhoneParams("device_status", { evil: 1 }), {});
   assert.deepEqual(filterPhoneParams("calls", { evil: 1 }), {});
+  assert.deepEqual(filterPhoneParams("files", { evil: 1 }), { limit: 100 });
+  assert.deepEqual(filterPhoneParams("files", { path: "/storage/emulated/0/Download", limit: 999, evil: 1 }), {
+    limit: 200,
+    path: "/storage/emulated/0/Download",
+  });
+  assert.deepEqual(filterPhoneParams("files", { path: "/x".repeat(600), limit: 0 }), {
+    limit: 1,
+    path: ("/x".repeat(600)).slice(0, 512),
+  });
   assert.deepEqual(filterPhoneParams("screen", { evil: 1 }), {
     ocr: true,
     elements: false,
@@ -247,14 +269,35 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
     since_ms: 1700000000000,
   });
   assert.deepEqual(filterPhoneParams("notifications", { limit: "12" }), { limit: 12 });
-  assert.deepEqual([...PHONE_ACTIONS], ["status", "device_status", "screen", "apps", "notifications", "calls"]);
+  assert.deepEqual([...PHONE_ACTIONS], ["status", "device_status", "files", "screen", "apps", "notifications", "calls"]);
   assert.deepEqual([...PHONE_READONLY_ACTIONS], [...PHONE_ACTIONS]);
   assert.equal(PHONE_TOOL_MAP["status"], "mika_device_state", "旧 status 仍映射旧工具");
   assert.equal(PHONE_TOOL_MAP["device_status"], "mika_phone_device_status");
-  for (const action of ["status", "device_status", "screen", "apps", "notifications", "calls"] as const) {
+  assert.equal(PHONE_TOOL_MAP["files"], "mika_phone_files");
+  for (const action of ["status", "device_status", "files", "screen", "apps", "notifications", "calls"] as const) {
     assert.equal(isPhoneReadOnly(action), true, action);
   }
   assert.equal(isPhoneReadOnly(undefined), false);
+});
+
+test("files 摘要：列出路径、类型与大小，空目录也明确说", () => {
+  const full = formatPhoneSummary("files", PAYLOADS["mika_phone_files"]!);
+  for (const needle of [
+    "手机文件列表 /storage/emulated/0/Download（2 项）：",
+    "· [文件] 笔记.txt（128 字节）",
+    "· [目录] 子目录",
+  ]) {
+    assert.ok(full.includes(needle), `摘要缺「${needle}」：${full}`);
+  }
+  const truncated = formatPhoneSummary("files", {
+    ok: true,
+    path: "/storage/emulated/0/Download",
+    entries: [],
+    count: 0,
+    truncated: true,
+  });
+  assert.ok(truncated.includes("（0 项，已截断）"), truncated);
+  assert.ok(truncated.includes("（空目录）"), truncated);
 });
 
 test("device_status 摘要：全字段中文可读，缺失或 null 字段显式标未知", () => {
@@ -305,7 +348,7 @@ test("device_status 摘要：全字段中文可读，缺失或 null 字段显式
   assert.ok(empty.includes("热点 未知"), empty);
 });
 
-test("端到端：六个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
+test("端到端：七个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "看看手机状态、屏幕、应用和通知" });
@@ -315,13 +358,15 @@ test("端到端：六个动作落 succeeded、不走审批、工具名与参数�
     const cases: Array<[string, string, string[]]> = [
       ["status", "mika_device_state", ["手机状态", "已解锁", "助手可用"]],
       ["device_status", "mika_phone_device_status", ["手机设备状态", "电量：85%（充电中）", "网络：wifi（已连接）", "前台应用：微信（com.tencent.mm）"]],
+      ["files", "mika_phone_files", ["手机文件列表 /storage/emulated/0/Download（2 项）", "笔记.txt", "子目录"]],
       ["screen", "mika_phone_screen", ["手机当前屏幕", "微信（com.tencent.mm）", "张三：明天见", "OCR"]],
       ["apps", "mika_phone_apps", ["手机已装应用 120 个（显示 2 个）", "· 微信（com.tencent.mm）", "Chrome"]],
       ["notifications", "mika_phone_notifications", ["手机最近通知 1 条", "com.tencent.mm", "张三", "明天见"]],
       ["calls", "mika_call_state", ["手机通话状态：idle", "助手已连接", "SIM：中国移动（默认）"]],
     ];
     for (const [action, tool, needles] of cases) {
-      const out = await hand.run({ taskId, action, params: {} });
+      const params = action === "files" ? { path: "/sdcard/Download" } : {};
+      const out = await hand.run({ taskId, action, params });
       assert.equal(out.ok, true, `${action}: ${out.code} ${out.text}`);
       for (const needle of needles) assert.ok(out.text.includes(needle), `${action} 摘要缺「${needle}」：${out.text}`);
       assert.equal(out.text.includes(TOKEN), false, out.text);
@@ -345,6 +390,7 @@ test("端到端：六个动作落 succeeded、不走审批、工具名与参数�
     assert.deepEqual(calls.map((c) => c.args), [
       {},
       {},
+      { limit: 100, path: "/sdcard/Download" },
       { ocr: true, elements: false, max_chars: 8000 },
       { limit: 200 },
       { limit: 20 },
@@ -353,7 +399,7 @@ test("端到端：六个动作落 succeeded、不走审批、工具名与参数�
     assert.ok(calls.every((c) => c.authorization === `Bearer ${TOKEN}`), "每次调用都带 Bearer token");
 
     const steps = listSteps(f.deps.db, taskId);
-    assert.equal(steps.length, 6);
+    assert.equal(steps.length, 7);
     assert.ok(steps.every((s) => s.tool === "phone" && s.status === "succeeded"));
     assert.equal(listApprovals(f.deps.db).length, 0, "只读动作不走审批");
   } finally {

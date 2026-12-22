@@ -148,6 +148,7 @@ test("目录派生的 reply 查询工具清单保持既有顺序与来源名；�
   assert.equal(replyToolAllowed("query_wecom", "refresh"), false);
   assert.equal(replyToolAllowed("query_phone", "status"), true);
   assert.equal(replyToolAllowed("query_phone", "device_status"), true);
+  assert.equal(replyToolAllowed("query_phone", "files"), true);
   assert.equal(replyToolAllowed("query_phone", "delete"), false);
   assert.equal(replyToolAllowed("query_email", "list"), true);
   assert.equal(replyToolAllowed("query_email", "send"), false);

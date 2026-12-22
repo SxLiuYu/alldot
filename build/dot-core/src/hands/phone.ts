@@ -7,8 +7,8 @@
  * 文件不在或是空文件就如实回「干不了」，不抛未捕获异常，也不把 token 写进
  * 结果、artifact、日志或模型看得见的正文。
  *
- * 六个动作全是只读：status 设备状态 / device_status 设备详情（电量、内存、存储、
- * 网络、显示、声音、热点、手电、前台应用）/ screen 当前屏幕文字（可选 OCR）/
+ * 七个动作全是只读：status 设备状态 / device_status 设备详情（电量、内存、存储、
+ * 网络、显示、声音、热点、手电、前台应用）/ files 共享目录文件列表 / screen 当前屏幕文字（可选 OCR）/
  * apps 已装应用 / notifications 最近通知 / calls 通话状态。闸门侧统一压到 1 档，
  * 不进审批；data 留 MCP 原始 JSON，summary 给模型看中文。
  */
@@ -40,16 +40,17 @@ export { expandHome, PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE };
 
 export const PHONE_TOOL_NAME = "phone";
 
-export const PHONE_ACTIONS = ["status", "device_status", "screen", "apps", "notifications", "calls"] as const;
+export const PHONE_ACTIONS = ["status", "device_status", "files", "screen", "apps", "notifications", "calls"] as const;
 export type PhoneAction = (typeof PHONE_ACTIONS)[number];
 
 /** 全部只读：没有写手机的动作，所以这张表与 PHONE_ACTIONS 一致。 */
 export const PHONE_READONLY_ACTIONS: readonly PhoneAction[] = Object.freeze([...PHONE_ACTIONS]);
 
-/** alldot 动作 → 言出 MCP 工具名。旧 status 保持兼容，新详情走 device_status。 */
+/** alldot 动作 → 言出 MCP 工具名。旧 status 保持兼容，新详情走 device_status，文件列表走 files。 */
 export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.freeze({
   status: "mika_device_state",
   device_status: "mika_phone_device_status",
+  files: "mika_phone_files",
   screen: "mika_phone_screen",
   apps: "mika_phone_apps",
   notifications: "mika_phone_notifications",
@@ -59,6 +60,7 @@ export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.free
 export const PHONE_ACTION_HELP =
   "手机只认这些动作：status（设备状态：亮屏/锁屏/解锁/无障碍助手是否可用/电量与是否充电/远程唤醒解锁许可，辅助你判断能不能读屏幕）/ " +
   "device_status（设备详情：电量与充电、内存、存储、网络、亮度与自动亮度/旋转/息屏、音量与响铃模式/勿扰、热点、手电、前台应用；读不到的字段会标未知）/ " +
+  "files（共享目录文件列表：需要 path，如 /storage/emulated/0/Download；limit 1..200 默认 100；只列允许目录里的文件与子目录）/ " +
   "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000；息屏或锁屏时可能读不到应用和文字）/ " +
   "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
   "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
@@ -78,6 +80,13 @@ export function normalizePhoneAction(action: unknown): PhoneAction | null {
     devicestatus: "device_status",
     "设备状态": "device_status",
     "手机设备状态": "device_status",
+    files: "files",
+    file: "files",
+    file_list: "files",
+    list_files: "files",
+    "文件": "files",
+    "文件列表": "files",
+    "手机文件": "files",
     screen: "screen",
     current: "screen",
     read_screen: "screen",
@@ -127,6 +136,13 @@ export function filterPhoneParams(
     case "device_status":
     case "calls":
       return {};
+    case "files": {
+      const out: Record<string, unknown> = { limit: intIn(p["limit"], 100, 1, 200) };
+      const path = textOf(p["path"]);
+      // 言出侧 path 上限 512 字符；按码点截，避免把代理对劈开。
+      if (path !== undefined) out["path"] = Array.from(path).slice(0, 512).join("");
+      return out;
+    }
     case "screen":
       return {
         ocr: boolIn(p["ocr"], true),
@@ -325,6 +341,26 @@ function renderDeviceStatus(obj: Record<string, unknown>): string {
   return `手机设备状态：${parts.join("；")}。`;
 }
 
+function renderFiles(obj: Record<string, unknown>): string {
+  const path = textOf(obj["path"]) ?? "未知路径";
+  const entries = Array.isArray(obj["entries"]) ? obj["entries"] : [];
+  const count = intIn(obj["count"], entries.length, 0, Number.MAX_SAFE_INTEGER);
+  const truncated = obj["truncated"] === true;
+  const lines = entries.map((item) => {
+    const e = asRecord(item);
+    const name = textOf(e["name"]) ?? "未知名称";
+    const type = textOf(e["type"]) ?? "other";
+    const typeLabel =
+      type === "dir" ? "目录" : type === "file" ? "文件" : type === "link" ? "链接" : type === "other" ? "其他" : type;
+    const size = e["size_bytes"];
+    const sizeText =
+      type === "file" && typeof size === "number" && Number.isFinite(size) ? `（${Math.round(size)} 字节）` : "";
+    return `· [${typeLabel}] ${name}${sizeText}`;
+  });
+  const header = `手机文件列表 ${path}（${count} 项${truncated ? "，已截断" : ""}）：`;
+  return [header, ...(lines.length > 0 ? lines : ["（空目录）"])].join("\n");
+}
+
 function renderScreen(obj: Record<string, unknown>): string {
   const app = textOf(obj["app"]) ?? "未知应用";
   const pkg = textOf(obj["package"]) ?? "未知包名";
@@ -398,6 +434,8 @@ export function formatPhoneSummary(action: PhoneAction, obj: Record<string, unkn
       return renderStatus(obj);
     case "device_status":
       return renderDeviceStatus(obj);
+    case "files":
+      return renderFiles(obj);
     case "screen":
       return renderScreen(obj);
     case "apps":

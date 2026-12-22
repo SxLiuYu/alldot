@@ -105,6 +105,7 @@ export const PHONE_TOOL_DESCRIPTION = [
   "读手机上的数据（只读，走言出 APK 的 MCP，不操作手机）：",
   "status 设备状态（亮屏/锁屏/已解锁/助手是否可用）；",
   "device_status 设备详情（电量与充电、内存、存储、网络、亮度、音量与勿扰、热点、手电、前台应用）；",
+  "files 共享目录文件列表（必填 path，如 /storage/emulated/0/Download；可选 limit 1..200 默认 100）；",
   "screen 当前屏幕文字（可带 ocr=true 走 OCR，elements=true 取界面元素，max_chars 200..20000 默认 8000）；",
   "apps 已装应用（可带 query 过滤，limit 1..500 默认 200）；",
   "notifications 最近通知（limit 1..50 默认 20，可带 since_ms）；calls 通话状态。",
@@ -269,8 +270,8 @@ export const WECOM_TOOL_PARAMETERS = parametersFor(
   "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
 );
 export const PHONE_TOOL_PARAMETERS = parametersFor(
-  ["status", "device_status", "screen", "apps", "notifications", "calls"],
-  "全部只读：status 设备状态；device_status 设备详情（无参数）；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
+  ["status", "device_status", "files", "screen", "apps", "notifications", "calls"],
+  "全部只读：status 设备状态；device_status 设备详情（无参数）；files 共享目录文件列表（path/limit）；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
   ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"],
