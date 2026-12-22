@@ -208,6 +208,12 @@ test("sentinel：手机两只手在默认策略里（漏了会被当未知服务
     assert.equal(f.sentinel.check("phone", "screen").allowed, true);
     assert.equal(f.sentinel.check("phone", "apps").allowed, true);
     assert.equal(f.sentinel.check("phone", "notifications").allowed, true);
+    const history = f.sentinel.check("phone", "notification_history");
+    assert.equal(history.allowed, true);
+    assert.equal(history.category, "read");
+    const usage = f.sentinel.check("phone", "app_usage");
+    assert.equal(usage.allowed, true);
+    assert.equal(usage.category, "read");
     assert.equal(f.sentinel.check("phone", "calls").allowed, true);
     // phone_task：看任务/等任务放行，下发/回答/补充/取消及确定性写动作算写（放行，真正的审批在闸门里）。
     assert.equal(f.sentinel.check("phone_task", "list").allowed, true);

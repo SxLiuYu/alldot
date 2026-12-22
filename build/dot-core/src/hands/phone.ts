@@ -7,9 +7,10 @@
  * 文件不在或是空文件就如实回「干不了」，不抛未捕获异常，也不把 token 写进
  * 结果、artifact、日志或模型看得见的正文。
  *
- * 七个动作全是只读：status 设备状态 / device_status 设备详情（电量、内存、存储、
+ * 九个动作全是只读：status 设备状态 / device_status 设备详情（电量、内存、存储、
  * 网络、显示、声音、热点、手电、前台应用）/ files 共享目录文件列表 / screen 当前屏幕文字（可选 OCR）/
- * apps 已装应用 / notifications 最近通知 / calls 通话状态。闸门侧统一压到 1 档，
+ * apps 已装应用 / notifications 最近通知 / notification_history 本机通知历史（时间窗、App、关键词、分页与裁剪）/
+ * app_usage 应用使用记录（时间范围、App 过滤与裁剪）/ calls 通话状态。闸门侧统一压到 1 档，
  * 不进审批；data 留 MCP 原始 JSON，summary 给模型看中文。
  */
 
@@ -40,7 +41,7 @@ export { expandHome, PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE };
 
 export const PHONE_TOOL_NAME = "phone";
 
-export const PHONE_ACTIONS = ["status", "device_status", "files", "screen", "apps", "notifications", "calls"] as const;
+export const PHONE_ACTIONS = ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"] as const;
 export type PhoneAction = (typeof PHONE_ACTIONS)[number];
 
 /** 全部只读：没有写手机的动作，所以这张表与 PHONE_ACTIONS 一致。 */
@@ -54,6 +55,8 @@ export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.free
   screen: "mika_phone_screen",
   apps: "mika_phone_apps",
   notifications: "mika_phone_notifications",
+  notification_history: "mika_phone_notification_history",
+  app_usage: "mika_phone_app_usage",
   calls: "mika_call_state",
 });
 
@@ -63,7 +66,9 @@ export const PHONE_ACTION_HELP =
   "files（共享目录文件列表：需要 path，如 /storage/emulated/0/Download；limit 1..200 默认 100；只列允许目录里的文件与子目录）/ " +
   "screen（当前屏幕文字，可带 ocr=true 走 OCR；elements=true 取界面元素；max_chars 200..20000 默认 8000；息屏或锁屏时可能读不到应用和文字）/ " +
   "apps（已装应用，可带 query 过滤、limit 1..500 默认 200）/ " +
-  "notifications（最近通知，limit 1..50 默认 20，可带 since_ms）/ " +
+  "notifications（最近通知，内存里最多 50 条，limit 1..50 默认 20，可带 since_ms）/ " +
+  "notification_history（本机保存的通知历史，最新在前：可按 since_ms/until_ms 时间窗、package 精确包名、keyword 关键词过滤，limit 1..50 默认 20，offset 0..1000 分页；结果已裁剪；手机未开通知使用权会报 permission_required 并给系统授权页指引）/ " +
+  "app_usage（应用使用记录：可按 since_ms/until_ms 时间窗过滤，默认最近 24 小时、最长 31 天；package 精确包名；limit 1..50 默认 20；返回各应用前台时长与最近使用时刻、最近前台活动，结果已裁剪；手机未开使用情况访问权限会报 permission_required 并给系统授权页指引）/ " +
   "calls（通话状态）。全部只读，直接做，不用审批；远程唤醒/解锁许可和锁屏凭据未开启不影响这些只读查询。";
 
 export function normalizePhoneAction(action: unknown): PhoneAction | null {
@@ -101,6 +106,22 @@ export function normalizePhoneAction(action: unknown): PhoneAction | null {
     notification: "notifications",
     notices: "notifications",
     "通知": "notifications",
+    notification_history: "notification_history",
+    "notification-history": "notification_history",
+    notif_history: "notification_history",
+    notice_history: "notification_history",
+    "通知历史": "notification_history",
+    "通知记录": "notification_history",
+    "消息历史": "notification_history",
+    app_usage: "app_usage",
+    "app-usage": "app_usage",
+    appusage: "app_usage",
+    usage: "app_usage",
+    usage_stats: "app_usage",
+    "使用情况": "app_usage",
+    "应用使用": "app_usage",
+    "使用记录": "app_usage",
+    "应用使用记录": "app_usage",
     calls: "calls",
     call: "calls",
     "通话": "calls",
@@ -160,6 +181,33 @@ export function filterPhoneParams(
       const out: Record<string, unknown> = { limit: intIn(p["limit"], 20, 1, 50) };
       const since = intIn(p["since_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
       if (since >= 0) out["since_ms"] = since;
+      return out;
+    }
+    case "notification_history": {
+      const out: Record<string, unknown> = {
+        limit: intIn(p["limit"], 20, 1, 50),
+        offset: intIn(p["offset"], 0, 0, 1000),
+      };
+      const since = intIn(p["since_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
+      if (since >= 0) out["since_ms"] = since;
+      const until = intIn(p["until_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
+      if (until >= 0) out["until_ms"] = until;
+      const pkg = textOf(p["package"]) ?? textOf(p["package_name"]);
+      // 言出侧 package 上限 200 字符；按码点截，避免把代理对劈开。
+      if (pkg !== undefined) out["package"] = Array.from(pkg).slice(0, 200).join("");
+      const keyword = textOf(p["keyword"]) ?? textOf(p["query"]);
+      if (keyword !== undefined) out["keyword"] = Array.from(keyword).slice(0, 80).join("");
+      return out;
+    }
+    case "app_usage": {
+      const out: Record<string, unknown> = { limit: intIn(p["limit"], 20, 1, 50) };
+      const since = intIn(p["since_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
+      if (since >= 0) out["since_ms"] = since;
+      const until = intIn(p["until_ms"], -1, 0, Number.MAX_SAFE_INTEGER);
+      if (until >= 0) out["until_ms"] = until;
+      const pkg = textOf(p["package"]) ?? textOf(p["package_name"]);
+      // 言出侧 package 上限 200 字符；按码点截，避免把代理对劈开。
+      if (pkg !== undefined) out["package"] = Array.from(pkg).slice(0, 200).join("");
       return out;
     }
     default:
@@ -397,6 +445,79 @@ function renderNotifications(obj: Record<string, unknown>): string {
   return [`手机最近通知 ${count} 条：`, ...lines].join("\n");
 }
 
+function renderNotificationHistory(obj: Record<string, unknown>): string {
+  const items = Array.isArray(obj["notifications"]) ? obj["notifications"] : [];
+  const count = intIn(obj["count"], items.length, 0, Number.MAX_SAFE_INTEGER);
+  const total = intIn(obj["total"], count, 0, Number.MAX_SAFE_INTEGER);
+  const offset = intIn(obj["offset"], 0, 0, Number.MAX_SAFE_INTEGER);
+  const hasMore = obj["has_more"] === true;
+  const truncated = obj["truncated"] === true;
+  const lines = items.map((item) => {
+    const n = asRecord(item);
+    const pkg = textOf(n["package"]) ?? "未知应用";
+    const app = textOf(n["app"]);
+    const name = app === undefined || app === pkg ? pkg : `${app}（${pkg}）`;
+    const title = textOf(n["title"]) ?? "无标题";
+    const body = typeof n["text"] === "string" ? n["text"] : "";
+    const cut = n["title_truncated"] === true || n["text_truncated"] === true ? "…" : "";
+    return `[${fmtMs(n["at_ms"])}] ${name}：${title} - ${body}${cut}`;
+  });
+  const notes = [`显示 ${items.length} 条`, `偏移 ${offset}`];
+  if (hasMore) notes.push("还有更多");
+  if (truncated) notes.push("内容已裁剪");
+  const header = `手机通知历史 ${total} 条（${notes.join("，")}）：`;
+  return [header, ...(lines.length > 0 ? lines : ["（没有符合条件的通知）"])].join("\n");
+}
+
+function fmtDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+  if (minutes > 0) return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
+  return `${seconds} 秒`;
+}
+
+function renderAppUsage(obj: Record<string, unknown>): string {
+  const apps = Array.isArray(obj["apps"]) ? obj["apps"] : [];
+  const count = intIn(obj["count"], apps.length, 0, Number.MAX_SAFE_INTEGER);
+  const total = intIn(obj["total"], count, 0, Number.MAX_SAFE_INTEGER);
+  const totalUsage =
+    typeof obj["total_usage_ms"] === "number" && Number.isFinite(obj["total_usage_ms"])
+      ? Math.max(0, obj["total_usage_ms"])
+      : 0;
+  const lines = apps.map((item) => {
+    const app = asRecord(item);
+    const pkg = textOf(app["package"]) ?? "未知包名";
+    const name = textOf(app["app"]);
+    const label = name === undefined || name === pkg ? pkg : `${name}（${pkg}）`;
+    const usage = typeof app["usage_ms"] === "number" && Number.isFinite(app["usage_ms"]) ? app["usage_ms"] : 0;
+    const last = typeof app["last_used_ms"] === "number" && app["last_used_ms"] > 0 ? fmtMs(app["last_used_ms"]) : "未知";
+    const cut = app["app_truncated"] === true ? "…" : "";
+    return `· ${label}${cut}：前台 ${fmtDuration(usage)}，最近使用 ${last}`;
+  });
+  const recentItems = Array.isArray(obj["recent"]) ? obj["recent"] : [];
+  const recentLines = recentItems.map((item) => {
+    const event = asRecord(item);
+    const pkg = textOf(event["package"]) ?? "未知包名";
+    const name = textOf(event["app"]);
+    const label = name === undefined || name === pkg ? pkg : `${name}（${pkg}）`;
+    return `· [${fmtMs(event["at_ms"])}] ${label}`;
+  });
+  const notes = [`显示 ${apps.length} 条`, `共 ${total} 个应用`, `前台合计 ${fmtDuration(totalUsage)}`];
+  const pkgFilter = textOf(obj["package"]);
+  if (pkgFilter !== undefined) notes.push(`筛选 ${pkgFilter}`);
+  if (obj["truncated"] === true) notes.push("应用列表已裁剪");
+  const header = `手机应用使用 ${fmtMs(obj["since_ms"])} ~ ${fmtMs(obj["until_ms"])}（${notes.join("，")}）：`;
+  const sections = [header, ...(lines.length > 0 ? lines : ["（没有应用使用记录）"])];
+  if (recentLines.length > 0) {
+    const cut = obj["recent_truncated"] === true ? "（已裁剪）" : "";
+    sections.push(`最近前台活动 ${recentLines.length} 条${cut}：`, ...recentLines);
+  }
+  return sections.join("\n");
+}
+
 function renderCalls(obj: Record<string, unknown>): string {
   const parts = [`手机通话状态：${fmtScalar(obj["phase"])}`];
   const direction = textOf(obj["direction"]);
@@ -442,6 +563,10 @@ export function formatPhoneSummary(action: PhoneAction, obj: Record<string, unkn
       return renderApps(obj);
     case "notifications":
       return renderNotifications(obj);
+    case "notification_history":
+      return renderNotificationHistory(obj);
+    case "app_usage":
+      return renderAppUsage(obj);
     case "calls":
       return renderCalls(obj);
     default:

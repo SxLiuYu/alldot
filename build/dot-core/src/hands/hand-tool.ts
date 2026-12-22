@@ -108,7 +108,9 @@ export const PHONE_TOOL_DESCRIPTION = [
   "files 共享目录文件列表（必填 path，如 /storage/emulated/0/Download；可选 limit 1..200 默认 100）；",
   "screen 当前屏幕文字（可带 ocr=true 走 OCR，elements=true 取界面元素，max_chars 200..20000 默认 8000）；",
   "apps 已装应用（可带 query 过滤，limit 1..500 默认 200）；",
-  "notifications 最近通知（limit 1..50 默认 20，可带 since_ms）；calls 通话状态。",
+  "notifications 最近通知（内存里最多 50 条，limit 1..50 默认 20，可带 since_ms）；",
+  "notification_history 本机通知历史（最新在前；可按 since_ms/until_ms 时间窗、package 精确包名、keyword 关键词过滤，limit 1..50 默认 20，offset 0..1000 分页；结果已裁剪；手机需开启通知使用权，否则报 permission_required 并给系统授权页指引）；",
+  "app_usage 应用使用记录（按 since_ms/until_ms 时间窗、package 精确包名过滤，limit 1..50 默认 20；返回各应用前台时长与最近使用时刻、最近前台活动，结果已裁剪；手机需开启使用情况访问权限，否则报 permission_required 并给系统授权页指引）；calls 通话状态。",
   "全部只读，直接做，不用审批。需要把言出 USB 连接信息里的 token 写到 ~/.allbot/dot/phone-mcp-token；",
   "没连上言出 APK、没配 token 或 MCP 报错时会如实说干不了，不假装读到手机数据，也不会把 token 回给你。",
 ].join("");
@@ -128,7 +130,7 @@ export const PHONE_TASK_TOOL_DESCRIPTION = [
   "list/status/wait 只读，直接做；run/answer/steer/cancel 先过模型审批员：安全且非不可逆就自动同意并记账，",
   "不可逆、影响大、模型没结论或审批不可用时出请示卡等人同意；确定性写动作走同一套模型审批员。",
   "手机上付款、确认、交接本人的步骤永远留在手机上（状态 waiting_on_phone），远程不能批准；如实转述，不要假装同意。",
-  "只读手机数据（屏幕/应用/通知/通话/设备状态）用 phone 手，不要用这只手。",
+  "只读手机数据（屏幕/应用/通知/应用使用记录/通话/设备状态）用 phone 手，不要用这只手。",
 ].join("");
 
 export const PHONE_TASK_TOOL_PARAMETERS = parametersFor(
@@ -270,8 +272,8 @@ export const WECOM_TOOL_PARAMETERS = parametersFor(
   "status/chats/read/history/search 全是只读；read/history 要 name 或 conversation_id；search 要 keyword（可选 days/limit）",
 );
 export const PHONE_TOOL_PARAMETERS = parametersFor(
-  ["status", "device_status", "files", "screen", "apps", "notifications", "calls"],
-  "全部只读：status 设备状态；device_status 设备详情（无参数）；files 共享目录文件列表（path/limit）；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；calls 通话状态",
+  ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"],
+  "全部只读：status 设备状态；device_status 设备详情（无参数）；files 共享目录文件列表（path/limit）；screen 当前屏幕文字（ocr/elements/max_chars）；apps 已装应用（query/limit）；notifications 最近通知（limit/since_ms）；notification_history 通知历史（package/keyword/since_ms/until_ms/limit/offset，需通知使用权）；app_usage 应用使用记录（package/since_ms/until_ms/limit，需使用情况访问权限）；calls 通话状态",
 );
 export const FEISHU_TOOL_PARAMETERS = parametersFor(
   ["calendars", "events", "chats", "messages", "create", "cancel", "send_image", "send_file"],

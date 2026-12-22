@@ -2,8 +2,8 @@
  * src/hands/phone.test.ts —— 手机只读手的验收（言出 MCP 用假 transport）。
  *
  * 钉住：
- * 1. 动作别名、参数裁剪与默认值（screen/apps/notifications 的限幅）；
- * 2. 七个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
+ * 1. 动作别名、参数裁剪与默认值（screen/apps/notifications/notification_history/app_usage 的限幅）；
+ * 2. 九个动作端到端：落一步 succeeded、不走审批、MCP 工具名与参数正确、
  *    中文摘要带数据、artifact 保留原 JSON，且产物里不出现 token；
  * 3. token 每次现读：文件换了 token 就重建 client（Authorization 跟着换）；
  * 4. 缺 token / 开关关闭：prepare 失败、不落步骤也不出审批；
@@ -186,6 +186,71 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
     ],
     count: 1,
   },
+  mika_phone_notification_history: {
+    ok: true,
+    notifications: [
+      {
+        at_ms: 1_700_000_100_000,
+        package: "com.tencent.mm",
+        app: "微信",
+        title: "会议",
+        text: "下午三点",
+        title_truncated: false,
+        text_truncated: true,
+      },
+      {
+        at_ms: 1_700_000_000_000,
+        package: "com.android.settings",
+        app: "设置",
+        title: "电量不足",
+        text: null,
+        title_truncated: false,
+        text_truncated: false,
+      },
+    ],
+    count: 2,
+    total: 5,
+    offset: 1,
+    limit: 2,
+    has_more: true,
+    truncated: true,
+    next_offset: 3,
+    retention_days: 7,
+    privacy: "通知历史只保存在本机，按保留策略自动清理；查询结果按需裁剪，不要整表导出或写入长期记忆。",
+  },
+  mika_phone_app_usage: {
+    ok: true,
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_008_640_000,
+    package: null,
+    apps: [
+      {
+        package: "com.tencent.mm",
+        app: "微信",
+        usage_ms: 5_400_000,
+        last_used_ms: 1_700_008_000_000,
+        app_truncated: false,
+      },
+      {
+        package: "com.android.settings",
+        app: "设置",
+        usage_ms: 1_800_000,
+        last_used_ms: 1_700_007_000_000,
+        app_truncated: false,
+      },
+    ],
+    count: 2,
+    total: 3,
+    total_usage_ms: 7_800_000,
+    truncated: true,
+    recent: [
+      { at_ms: 1_700_008_000_000, package: "com.tencent.mm", app: "微信", app_truncated: false },
+      { at_ms: 1_700_007_000_000, package: "com.android.settings", app: "设置", app_truncated: false },
+    ],
+    recent_count: 2,
+    recent_truncated: false,
+    privacy: "使用记录只在本机汇总返回，按时间范围与条数裁剪，不整表导出，也不要写入长期记忆或账本。",
+  },
   mika_call_state: {
     enabled: true,
     prepared: true,
@@ -218,6 +283,15 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
   assert.equal(normalizePhoneAction("list_apps"), "apps");
   assert.equal(normalizePhoneAction("已装应用"), "apps");
   assert.equal(normalizePhoneAction("notices"), "notifications");
+  assert.equal(normalizePhoneAction("notification_history"), "notification_history");
+  assert.equal(normalizePhoneAction("notification-history"), "notification_history");
+  assert.equal(normalizePhoneAction("通知历史"), "notification_history");
+  assert.equal(normalizePhoneAction("通知记录"), "notification_history");
+  assert.equal(normalizePhoneAction("app_usage"), "app_usage");
+  assert.equal(normalizePhoneAction("app-usage"), "app_usage");
+  assert.equal(normalizePhoneAction("usage"), "app_usage");
+  assert.equal(normalizePhoneAction("使用情况"), "app_usage");
+  assert.equal(normalizePhoneAction("应用使用记录"), "app_usage");
   assert.equal(normalizePhoneAction("电话"), "calls");
   assert.equal(normalizePhoneAction("delete"), null);
   assert.equal(normalizePhoneAction(""), null);
@@ -269,12 +343,77 @@ test("动作别名与参数裁剪：默认值、限幅、多余键不递", () =>
     since_ms: 1700000000000,
   });
   assert.deepEqual(filterPhoneParams("notifications", { limit: "12" }), { limit: 12 });
-  assert.deepEqual([...PHONE_ACTIONS], ["status", "device_status", "files", "screen", "apps", "notifications", "calls"]);
+  assert.deepEqual(filterPhoneParams("notification_history", { evil: 1 }), { limit: 20, offset: 0 });
+  assert.deepEqual(
+    filterPhoneParams("notification_history", {
+      limit: 999,
+      offset: 9999,
+      since_ms: 1700000000000,
+      until_ms: 1700000100000,
+      package: "com.tencent.mm",
+      keyword: "会议",
+      evil: 1,
+    }),
+    {
+      limit: 50,
+      offset: 1000,
+      since_ms: 1700000000000,
+      until_ms: 1700000100000,
+      package: "com.tencent.mm",
+      keyword: "会议",
+    },
+  );
+  assert.deepEqual(
+    filterPhoneParams("notification_history", {
+      limit: "5",
+      offset: -1,
+      since_ms: -1,
+      package_name: "com.example.app",
+      query: "关键",
+    }),
+    { limit: 5, offset: 0, since_ms: 0, package: "com.example.app", keyword: "关键" },
+  );
+  assert.deepEqual(
+    filterPhoneParams("notification_history", { package: "x".repeat(300), keyword: "应".repeat(120) }),
+    { limit: 20, offset: 0, package: "x".repeat(200), keyword: "应".repeat(80) },
+  );
+  assert.deepEqual(filterPhoneParams("app_usage", { evil: 1, keyword: "忽略" }), { limit: 20 });
+  assert.deepEqual(
+    filterPhoneParams("app_usage", {
+      limit: 999,
+      since_ms: 1700000000000,
+      until_ms: 1700008640000,
+      package: "com.tencent.mm",
+      evil: 1,
+    }),
+    { limit: 50, since_ms: 1700000000000, until_ms: 1700008640000, package: "com.tencent.mm" },
+  );
+  assert.deepEqual(
+    filterPhoneParams("app_usage", { limit: "5", since_ms: -1, until_ms: -1, package_name: "com.example.app" }),
+    { limit: 5, since_ms: 0, until_ms: 0, package: "com.example.app" },
+  );
+  assert.deepEqual(
+    filterPhoneParams("app_usage", { package: "x".repeat(300) }),
+    { limit: 20, package: "x".repeat(200) },
+  );
+  assert.deepEqual([...PHONE_ACTIONS], [
+    "status",
+    "device_status",
+    "files",
+    "screen",
+    "apps",
+    "notifications",
+    "notification_history",
+    "app_usage",
+    "calls",
+  ]);
   assert.deepEqual([...PHONE_READONLY_ACTIONS], [...PHONE_ACTIONS]);
   assert.equal(PHONE_TOOL_MAP["status"], "mika_device_state", "旧 status 仍映射旧工具");
   assert.equal(PHONE_TOOL_MAP["device_status"], "mika_phone_device_status");
   assert.equal(PHONE_TOOL_MAP["files"], "mika_phone_files");
-  for (const action of ["status", "device_status", "files", "screen", "apps", "notifications", "calls"] as const) {
+  assert.equal(PHONE_TOOL_MAP["notification_history"], "mika_phone_notification_history");
+  assert.equal(PHONE_TOOL_MAP["app_usage"], "mika_phone_app_usage");
+  for (const action of ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"] as const) {
     assert.equal(isPhoneReadOnly(action), true, action);
   }
   assert.equal(isPhoneReadOnly(undefined), false);
@@ -298,6 +437,63 @@ test("files 摘要：列出路径、类型与大小，空目录也明确说", ()
   });
   assert.ok(truncated.includes("（0 项，已截断）"), truncated);
   assert.ok(truncated.includes("（空目录）"), truncated);
+});
+
+test("notification_history 摘要：分页、裁剪与空结果都写清楚", () => {
+  const full = formatPhoneSummary("notification_history", PAYLOADS["mika_phone_notification_history"]!);
+  for (const needle of [
+    "手机通知历史 5 条（显示 2 条，偏移 1，还有更多，内容已裁剪）：",
+    "微信（com.tencent.mm）：会议 - 下午三点…",
+    "设置（com.android.settings）：电量不足 - ",
+  ]) {
+    assert.ok(full.includes(needle), `摘要缺「${needle}」：${full}`);
+  }
+  const empty = formatPhoneSummary("notification_history", {
+    ok: true,
+    notifications: [],
+    count: 0,
+    total: 0,
+    offset: 0,
+    has_more: false,
+    truncated: false,
+    next_offset: null,
+  });
+  assert.ok(empty.includes("手机通知历史 0 条（显示 0 条，偏移 0）："), empty);
+  assert.ok(empty.includes("（没有符合条件的通知）"), empty);
+});
+
+test("app_usage 摘要：用量、时间范围、裁剪与空结果都写清楚", () => {
+  const full = formatPhoneSummary("app_usage", PAYLOADS["mika_phone_app_usage"]!);
+  for (const needle of [
+    "手机应用使用 ",
+    "（显示 2 条，共 3 个应用，前台合计 2 小时 10 分钟，应用列表已裁剪）：",
+    "· 微信（com.tencent.mm）：前台 1 小时 30 分钟，最近使用 ",
+    "· 设置（com.android.settings）：前台 30 分钟，最近使用 ",
+    "最近前台活动 2 条：",
+    "微信（com.tencent.mm）",
+  ]) {
+    assert.ok(full.includes(needle), `摘要缺「${needle}」：${full}`);
+  }
+  assert.equal(full.includes("最近前台活动 2 条（已裁剪）"), false, full);
+
+  const empty = formatPhoneSummary("app_usage", {
+    ok: true,
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_008_640_000,
+    package: "com.example.app",
+    apps: [],
+    count: 0,
+    total: 0,
+    total_usage_ms: 0,
+    truncated: false,
+    recent: [],
+    recent_count: 0,
+    recent_truncated: false,
+  });
+  assert.ok(empty.includes("显示 0 条，共 0 个应用，前台合计 0 秒"), empty);
+  assert.ok(empty.includes("筛选 com.example.app"), empty);
+  assert.ok(empty.includes("（没有应用使用记录）"), empty);
+  assert.equal(empty.includes("最近前台活动"), false, empty);
 });
 
 test("device_status 摘要：全字段中文可读，缺失或 null 字段显式标未知", () => {
@@ -348,7 +544,7 @@ test("device_status 摘要：全字段中文可读，缺失或 null 字段显式
   assert.ok(empty.includes("热点 未知"), empty);
 });
 
-test("端到端：七个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
+test("端到端：九个动作落 succeeded、不走审批、工具名与参数正确、摘要带数据、artifact 与正文无 token", async () => {
   const f = makeFixture();
   try {
     const taskId = createTask(f.deps.db, { intent: "看看手机状态、屏幕、应用和通知" });
@@ -362,10 +558,44 @@ test("端到端：七个动作落 succeeded、不走审批、工具名与参数�
       ["screen", "mika_phone_screen", ["手机当前屏幕", "微信（com.tencent.mm）", "张三：明天见", "OCR"]],
       ["apps", "mika_phone_apps", ["手机已装应用 120 个（显示 2 个）", "· 微信（com.tencent.mm）", "Chrome"]],
       ["notifications", "mika_phone_notifications", ["手机最近通知 1 条", "com.tencent.mm", "张三", "明天见"]],
+      [
+        "notification_history",
+        "mika_phone_notification_history",
+        ["手机通知历史 5 条（显示 2 条，偏移 1，还有更多，内容已裁剪）", "微信（com.tencent.mm）：会议 - 下午三点…", "电量不足"],
+      ],
+      [
+        "app_usage",
+        "mika_phone_app_usage",
+        [
+          "手机应用使用 ",
+          "显示 2 条，共 3 个应用，前台合计 2 小时 10 分钟，应用列表已裁剪",
+          "· 微信（com.tencent.mm）：前台 1 小时 30 分钟",
+          "最近前台活动 2 条",
+        ],
+      ],
       ["calls", "mika_call_state", ["手机通话状态：idle", "助手已连接", "SIM：中国移动（默认）"]],
     ];
     for (const [action, tool, needles] of cases) {
-      const params = action === "files" ? { path: "/sdcard/Download" } : {};
+      const params =
+        action === "files"
+          ? { path: "/sdcard/Download" }
+          : action === "notification_history"
+            ? {
+                limit: 2,
+                offset: 1,
+                since_ms: 1700000000000,
+                until_ms: 1700000100000,
+                package: "com.tencent.mm",
+                keyword: "会议",
+              }
+            : action === "app_usage"
+              ? {
+                  limit: 2,
+                  since_ms: 1700000000000,
+                  until_ms: 1700008640000,
+                  package: "com.tencent.mm",
+                }
+              : {};
       const out = await hand.run({ taskId, action, params });
       assert.equal(out.ok, true, `${action}: ${out.code} ${out.text}`);
       for (const needle of needles) assert.ok(out.text.includes(needle), `${action} 摘要缺「${needle}」：${out.text}`);
@@ -394,12 +624,14 @@ test("端到端：七个动作落 succeeded、不走审批、工具名与参数�
       { ocr: true, elements: false, max_chars: 8000 },
       { limit: 200 },
       { limit: 20 },
+      { limit: 2, offset: 1, since_ms: 1700000000000, until_ms: 1700000100000, package: "com.tencent.mm", keyword: "会议" },
+      { limit: 2, since_ms: 1700000000000, until_ms: 1700008640000, package: "com.tencent.mm" },
       {},
     ]);
     assert.ok(calls.every((c) => c.authorization === `Bearer ${TOKEN}`), "每次调用都带 Bearer token");
 
     const steps = listSteps(f.deps.db, taskId);
-    assert.equal(steps.length, 7);
+    assert.equal(steps.length, 9);
     assert.ok(steps.every((s) => s.tool === "phone" && s.status === "succeeded"));
     assert.equal(listApprovals(f.deps.db).length, 0, "只读动作不走审批");
   } finally {
@@ -421,6 +653,52 @@ test("device_status MCP 报失败：保留错误码，落 failed 步骤，不出
     assert.equal(out.code, "failed");
     assert.equal(out.errorCode, "shell_unavailable");
     assert.ok(out.text.includes("内置助手未连接"), out.text);
+    assert.equal(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"), true);
+    assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("notification_history 缺权限：保留 permission_required 与系统授权页指引，不出审批", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看手机通知历史" });
+    const { transport } = makePhoneTransport(() => ({
+      __errorText:
+        "permission_required: 需要开启「通知使用权」：打开 系统设置 → 通知使用权，找到「言出」并打开；系统授权页：android.settings.NOTIFICATION_LISTENER_SETTINGS",
+    }));
+    const hand = createPhoneHand(f.deps, { tokenFile: f.tokenFile, transport });
+
+    const out = await hand.run({ taskId, action: "notification_history", params: {} });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "failed");
+    assert.equal(out.errorCode, "permission_required");
+    assert.ok(out.text.includes("通知使用权"), out.text);
+    assert.ok(out.text.includes("android.settings.NOTIFICATION_LISTENER_SETTINGS"), out.text);
+    assert.equal(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"), true);
+    assert.equal(listApprovals(f.deps.db).length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("app_usage 缺权限：保留 permission_required 与系统授权页指引，不出审批", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "看手机应用使用记录" });
+    const { transport } = makePhoneTransport(() => ({
+      __errorText:
+        "permission_required: 需要开启「使用情况访问权限」：打开 系统设置 → 应用 → 特殊应用权限 → 使用情况访问权限，找到「言出」并打开；系统授权页：android.settings.USAGE_ACCESS_SETTINGS",
+    }));
+    const hand = createPhoneHand(f.deps, { tokenFile: f.tokenFile, transport });
+
+    const out = await hand.run({ taskId, action: "app_usage", params: {} });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "failed");
+    assert.equal(out.errorCode, "permission_required");
+    assert.ok(out.text.includes("使用情况访问权限"), out.text);
+    assert.ok(out.text.includes("android.settings.USAGE_ACCESS_SETTINGS"), out.text);
     assert.equal(listSteps(f.deps.db, taskId).some((s) => s.status === "failed"), true);
     assert.equal(listApprovals(f.deps.db).length, 0);
   } finally {

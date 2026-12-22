@@ -23,6 +23,7 @@ test("手机两只手：有 phone/phone_task 才注入指引，没有就不提",
 
     const withPhone = systemPrompt(tmp.db, task, ["practice", "phone", "phone_task"]);
     assert.match(withPhone, /读手机上的屏幕文字/);
+    assert.match(withPhone, /最近通知\/通知历史/);
     assert.match(withPhone, /让手机去做事/);
     assert.match(withPhone, /run\/answer\/steer\/cancel 先过模型审批员/);
     assert.match(withPhone, /不可逆\/影响大或模型没结论、审批不可用时出请示卡/);

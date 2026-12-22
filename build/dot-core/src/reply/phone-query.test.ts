@@ -1,7 +1,7 @@
 /**
  * src/reply/phone-query.test.ts —— 直答通道 query_phone 只读工具的验收。
  *
- * 不连真手机：MCP 用假 transport。钉住：七个动作映射到正确的言出工具、
+ * 不连真手机：MCP 用假 transport。钉住：九个动作映射到正确的言出工具、
  * 摘要中文可读、缺 token/手机报错折成「手机查询失败：…」且不泄露 token、
  * 未知动作被拒、只读工具没有写动作。
  */
@@ -115,6 +115,50 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
     notifications: [{ at_ms: 1_700_000_000_000, package: "com.tencent.mm", title: "张三", text: "明天见" }],
     count: 1,
   },
+  mika_phone_notification_history: {
+    ok: true,
+    notifications: [
+      {
+        at_ms: 1_700_000_100_000,
+        package: "com.tencent.mm",
+        app: "微信",
+        title: "会议",
+        text: "下午三点",
+        title_truncated: false,
+        text_truncated: true,
+      },
+    ],
+    count: 1,
+    total: 3,
+    offset: 1,
+    limit: 1,
+    has_more: true,
+    truncated: true,
+    next_offset: 2,
+    retention_days: 7,
+    privacy: "通知历史只保存在本机，按保留策略自动清理；查询结果按需裁剪，不要整表导出或写入长期记忆。",
+  },
+  mika_phone_app_usage: {
+    ok: true,
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_008_640_000,
+    package: null,
+    apps: [
+      { package: "com.tencent.mm", app: "微信", usage_ms: 5_400_000, last_used_ms: 1_700_008_000_000, app_truncated: false },
+      { package: "com.android.settings", app: "设置", usage_ms: 1_800_000, last_used_ms: 1_700_007_000_000, app_truncated: false },
+    ],
+    count: 2,
+    total: 3,
+    total_usage_ms: 7_800_000,
+    truncated: true,
+    recent: [
+      { at_ms: 1_700_008_000_000, package: "com.tencent.mm", app: "微信", app_truncated: false },
+      { at_ms: 1_700_007_000_000, package: "com.android.settings", app: "设置", app_truncated: false },
+    ],
+    recent_count: 2,
+    recent_truncated: false,
+    privacy: "使用记录只在本机汇总返回，按时间范围与条数裁剪，不整表导出，也不要写入长期记忆或账本。",
+  },
   mika_call_state: {
     enabled: true,
     helper_connected: true,
@@ -126,7 +170,7 @@ const PAYLOADS: Record<string, Record<string, unknown>> = {
   },
 };
 
-test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
+test("query_phone：九个只读动作映射到言出 MCP，返回中文摘要且带 Bearer token", async () => {
   const { transport, calls } = makeTransport((name) => PAYLOADS[name] ?? { ok: true });
   const runner = createPhoneQueryToolRunner({
     enabled: true,
@@ -140,7 +184,7 @@ test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要�
   assert.equal(fn.function.name, PHONE_QUERY_TOOL_NAME);
   assert.deepEqual(
     (fn.function.parameters.properties["action"] as { enum: string[] }).enum,
-    ["status", "device_status", "files", "screen", "apps", "notifications", "calls"],
+    ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"],
   );
 
   const run = (args: Record<string, unknown>) => runner.run(PHONE_QUERY_TOOL_NAME, JSON.stringify(args));
@@ -171,6 +215,28 @@ test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要�
   const notifications = await run({ action: "notifications" });
   assert.match(notifications, /手机最近通知 1 条/);
   assert.match(notifications, /张三 - 明天见/);
+  const history = await run({
+    action: "notification_history",
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_000_200_000,
+    package: "com.tencent.mm",
+    keyword: "会议",
+    limit: 1,
+    offset: 1,
+  });
+  assert.match(history, /手机通知历史 3 条（显示 1 条，偏移 1，还有更多，内容已裁剪）/);
+  assert.match(history, /微信（com\.tencent\.mm）：会议 - 下午三点…/);
+  const usage = await run({
+    action: "app_usage",
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_008_640_000,
+    package: "com.tencent.mm",
+    limit: 5,
+  });
+  assert.match(usage, /手机应用使用 /);
+  assert.match(usage, /显示 2 条，共 3 个应用，前台合计 2 小时 10 分钟，应用列表已裁剪/);
+  assert.match(usage, /· 微信（com\.tencent\.mm）：前台 1 小时 30 分钟，最近使用 /);
+  assert.match(usage, /最近前台活动 2 条：/);
   const callsOut = await run({ action: "calls" });
   assert.match(callsOut, /手机通话状态：idle/);
   assert.match(callsOut, /SIM：中国移动/);
@@ -183,6 +249,8 @@ test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要�
     "mika_phone_screen",
     "mika_phone_apps",
     "mika_phone_notifications",
+    "mika_phone_notification_history",
+    "mika_phone_app_usage",
     "mika_call_state",
   ]);
   assert.deepEqual(calls[1]?.args, {});
@@ -190,8 +258,23 @@ test("query_phone：七个只读动作映射到言出 MCP，返回中文摘要�
   assert.deepEqual(calls[3]?.args, { limit: 2, path: "/sdcard/Download" });
   assert.deepEqual(calls[4]?.args, { ocr: true, elements: false, max_chars: 8000 });
   assert.deepEqual(calls[5]?.args, { limit: 5, query: "微" });
+  assert.deepEqual(calls[6]?.args, { limit: 20 });
+  assert.deepEqual(calls[7]?.args, {
+    limit: 1,
+    offset: 1,
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_000_200_000,
+    package: "com.tencent.mm",
+    keyword: "会议",
+  });
+  assert.deepEqual(calls[8]?.args, {
+    limit: 5,
+    since_ms: 1_700_000_000_000,
+    until_ms: 1_700_008_640_000,
+    package: "com.tencent.mm",
+  });
   assert.ok(calls.every((c) => c.auth === `Bearer ${TOKEN}`));
-  for (const text of [status, device, deviceAlias, filesOut, screen, apps, notifications, callsOut]) {
+  for (const text of [status, device, deviceAlias, filesOut, screen, apps, notifications, history, usage, callsOut]) {
     assert.equal(text.includes(TOKEN), false, "摘要里不许出现 token");
   }
 });
@@ -365,7 +448,17 @@ test("query_phone：MCP 报错、JSON ok=false、未知动作都折成中文失�
       ? { __error: `boom ${TOKEN}` }
       : name === "mika_phone_apps"
         ? { ok: false, error: "app_blocked" }
-        : PAYLOADS[name] ?? { ok: true },
+        : name === "mika_phone_notification_history"
+          ? {
+              __error:
+                "permission_required: 需要开启「通知使用权」：打开 系统设置 → 通知使用权，找到「言出」并打开；系统授权页：android.settings.NOTIFICATION_LISTENER_SETTINGS",
+            }
+          : name === "mika_phone_app_usage"
+            ? {
+                __error:
+                  "permission_required: 需要开启「使用情况访问权限」：打开 系统设置 → 应用 → 特殊应用权限 → 使用情况访问权限，找到「言出」并打开；系统授权页：android.settings.USAGE_ACCESS_SETTINGS",
+              }
+            : PAYLOADS[name] ?? { ok: true },
   );
   const runner = createPhoneQueryToolRunner({
     enabled: true,
@@ -379,6 +472,12 @@ test("query_phone：MCP 报错、JSON ok=false、未知动作都折成中文失�
   assert.match(err, /^手机查询失败：/);
   assert.equal(err.includes(TOKEN), false, "MCP 回显的 token 要被抹掉");
   assert.match(await run({ action: "apps" }), /^手机查询失败：app_blocked/);
+  const denied = await run({ action: "notification_history" });
+  assert.match(denied, /^手机查询失败：permission_required：需要开启「通知使用权」/);
+  assert.match(denied, /android\.settings\.NOTIFICATION_LISTENER_SETTINGS/);
+  const usageDenied = await run({ action: "app_usage" });
+  assert.match(usageDenied, /^手机查询失败：permission_required：需要开启「使用情况访问权限」/);
+  assert.match(usageDenied, /android\.settings\.USAGE_ACCESS_SETTINGS/);
   assert.match(await run({ action: "delete" }), /^手机查询失败：query_phone 只读/);
   assert.match(await runner.run(PHONE_QUERY_TOOL_NAME, "not-json"), /^手机查询失败：参数不是合法 JSON/);
   assert.match(await runner.run("query_other", "{}"), /^没有这个工具：query_other/);
