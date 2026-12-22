@@ -53,7 +53,7 @@ import { diskAdmission, readKeepState } from "./keep.ts";
 import { redactDiagnostics } from "./diagnostics.ts";
 import { lastConclusion } from "./push.ts";
 import { submitToOutbox } from "./outbox-host.ts";
-import type { OutboxEvent, OutboxEventKind } from "../outbox/types.ts";
+import { OUTBOX_EVENT_KINDS, type OutboxEvent } from "../outbox/types.ts";
 import { createUnifiedMessageEntry, type InternalInvoke } from "./messages.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
@@ -215,9 +215,7 @@ function matchV2Path(path: string): V2PathMatch | null {
   return null;
 }
 
-const OUTBOX_EVENT_KINDS: readonly OutboxEventKind[] = [
-  "progress", "result", "approval", "approval_cleanup", "notice",
-];
+/* OUTBOX_EVENT_KINDS 单源在 ../outbox/types.ts，这里不再维护第二份。 */
 
 /** 成本汇总的硬边界：明细最多 200 行，窗口最多 90 天，intent 摘要最多 80 字，结论最多 260 字。
  *  结论给全部返回行算：events 已有 (task_id, type) 索引，200 行回查实测 48ms（10 万事件），

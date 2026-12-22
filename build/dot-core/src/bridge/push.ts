@@ -25,7 +25,7 @@ import {
 } from "./feishu-transport.ts";
 import { formatProgressText, userQuoteText } from "./message-format.ts";
 import { submitToOutbox } from "./outbox-host.ts";
-import type { OutboxChannel, OutboxEvent } from "../outbox/types.ts";
+import type { OutboxChannel, OutboxEvent, OutboxEventKind } from "../outbox/types.ts";
 import { normalizeOutboxChannel } from "../outbox/types.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
@@ -292,23 +292,17 @@ function isQuietConclusion(source: string | null | undefined, conclusion: string
   return t.length <= 120 && /不推送|非交易时段|非交易日|非提醒时段/.test(t);
 }
 
-/** 一条要推给用户的事。key 是去重键，形如 approval:apv_x / result:task_x / progress:task_x:<桶号>。 */
-export interface PushEvent {
+/**
+ * 一条要推给用户的事：出口事件的生产者视图（④-1 只统一类型，映射/发送逻辑不变）。
+ * 与 OutboxEvent 共用全部字段定义，差异只有两处：
+ * - key 在 push 侧必填（生产者的 seen 去重键，形如 approval:apv_x / result:task_x）；
+ * - 多一个生产者 kind orphan_approval，提交出口时映射成 approval_cleanup。
+ * 不带 chatId：提交出口时由出口宿主补。
+ */
+export type PushEvent = Omit<OutboxEvent, "kind" | "chatId" | "key"> & {
   key: string;
-  kind: "approval" | "result" | "progress" | "orphan_approval" | "paused";
-  text: string;
-  /** 审批专用的飞书 interactive 卡片（同意/拒绝按钮走 card.action.trigger 回调）。
-   *  只有应用机器人通道发卡片；webhook 兜底和微信仍发 text，text 里保留一键链接。 */
-  card?: FeishuCard;
-  /** progress / result 走出口时带任务号；出口按它节流/抢占。 */
-  taskId?: string;
-  /** result 必填：用户原话前 30 字的引用，出口把它放在正文前面。 */
-  userQuote?: string;
-  /** 出口通道：从任务来源判定，认不出来就是飞书。 */
-  channel?: OutboxChannel;
-  /** approval_cleanup：这张卡还在等人决策，出口永不折叠（带 pending:true）。 */
-  pending?: boolean;
-}
+  kind: OutboxEventKind | "orphan_approval";
+};
 
 /** 任务来源里的 channel（xiaozhi/opensky/...）归一到出口通道；读不到就飞书。 */
 function taskChannel(t: TaskRow): OutboxChannel {

@@ -1,7 +1,9 @@
 /**
  * src/outbox/types.ts —— 出口模块的公共类型。
- * 五种事件 + 两个端口（sender / store），不碰任何传输实现。
+ * 事件 + 两个端口（sender / store），不碰任何传输实现。
  */
+
+import type { FeishuCard } from "../bridge/feishu-card.ts";
 
 /**
  * 出口通道注册表：通道清单、入口别名与降级前缀只在这里定义一次。
@@ -27,8 +29,21 @@ export function normalizeOutboxChannel(raw: unknown): OutboxChannel {
   return DEFAULT_OUTBOX_CHANNEL;
 }
 
-/** 出口事件种类；paused 归入 notice，orphan_approval 归入 approval_cleanup。 */
-export type OutboxEventKind = "progress" | "result" | "approval" | "approval_cleanup" | "notice";
+/**
+ * 出口事件种类（单源）：类型、HTTP 入口校验、调用方都从这一份派生。
+ * - orphan_approval 是 push 侧的生产者 kind，进出口前映射成 approval_cleanup；
+ * - paused 已进类型（④-1），发送侧 ④-2 才接，现在提交进来不产生消息。
+ */
+export const OUTBOX_EVENT_KINDS = [
+  "progress",
+  "result",
+  "approval",
+  "approval_cleanup",
+  "notice",
+  "paused",
+] as const;
+
+export type OutboxEventKind = (typeof OUTBOX_EVENT_KINDS)[number];
 
 export interface OutboxEvent {
   kind: OutboxEventKind;
@@ -40,12 +55,16 @@ export interface OutboxEvent {
   text: string;
   /** progress / result 用：同一任务固定 20 秒节流、结果抢占进度。 */
   taskId?: string;
-  /** approval id / ask_once_key。approval 去重、approval_cleanup 折叠都按它分组。 */
+  /** 统一去重键（与 push 侧 seen 键同口径，如 approval:apv_x / progress:<id>:<桶号> / paused:<id>:<ts>）。
+   *  approval 去重、approval_cleanup 折叠按它分组。 */
   key?: string;
   /** result 必填：用户原话前 30 字，结果消息以它开头。 */
   userQuote?: string;
   /** approval_cleanup：待决策卡永不折叠，true 时走 approval 逻辑。 */
   pending?: boolean;
+  /** 审批卡的飞书 interactive JSON（结构同 bridge/feishu-card.ts 的 FeishuCard）。
+   *  ④-1 只进类型，发送端口还不消费；不认卡片的通道回落 text。 */
+  card?: FeishuCard;
 }
 
 /** 单个通道的发送函数。出口不 await，Promise 拒绝由发送器自己记死信。 */
