@@ -1,5 +1,7 @@
 # OpenHuman 评估与对照施工单（2026-12-10）
 
+> ⚠️ 本条已由 [ADR-0006](adr/0006-openhuman-gaps-abandoned-20261222.md) 替代，正文保留作历史。
+
 结论：**OpenHuman 是同路人，不是可复用的部件。alldot 已经把它的主机制做了七成，真缺口只有 4 条，都小。**
 GPL-3.0 + Rust/Tauri，代码不能进 alldot，只抄做法。
 

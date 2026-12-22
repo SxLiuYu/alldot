@@ -1,3 +1,21 @@
+# 文档索引
+
+> L0 入口：先看这页，再进对应权威文件。下面第 3 节起的 66 条是 L2 历史附录，不再逐条维护。
+
+- 架构图：[ARCHITECTURE.md](ARCHITECTURE.md)（C4 L2 容器图，29 个模块）
+- 权威入口表：[README.md](README.md)（冲突以此表为准）
+- 决策档案：[ADR 索引](adr/README.md)（ADR-0001 起）
+- 术语表：[GLOSSARY.md](../GLOSSARY.md)
+- 校验：`node build/tools/check-docs.mjs`（ADR 状态 + 架构图覆盖）
+
+## 3 条最常用路径
+
+1. 读一条飞书消息：`bridge/routes.ts` → 统一消息入口 `bridge/messages.ts` → 直答 `reply/index.ts` 或建任务 `ledger/` → 派发 `dispatch/scheduler.ts`
+2. 加一只手工具：`hands/hand.ts`（`HandSpec`）→ 实现 `hands/*.ts` → 注册进 `hands/catalog.ts`（`HAND_CATALOG`）
+3. 排任务卡住：账本 `ledger/` 查任务与事件 → `dispatch/scheduler.ts`（`Dispatcher`）→ `progress/index.ts` 判进度 → `rollback/` 回滚或 `longtask/` 续跑
+
+## 历史文档附录（L2）
+
 alldot-features.md | # alldot 产品功能文档
 alldot-优化方案-借言出优势.md | # alldot 优化方案：借言出（Mika）已经跑通的机制
 muse-features.md | # Meta Muse 产品功能分析
@@ -63,3 +81,4 @@ email-连接与代理.md | # 邮箱连接、代理与卡住诊断（默认代理
 记录-四项优化落地-20261219.md | # 记录：四项优化的落地情况（2026-12-19，模型池 4 项已生效、alldot 指纹门已实现未上线、记忆索引 102,590→17,333 字节、压缩窗口已改 300000 且热加载生效、晨报换成脚本版并跑通）
 评估-优化落地后的现状与下一步-20261219.md | # 评估：优化落地后的现状与下一步（2026-12-19，总账、已见效的五项、未命中与输出的来源、alldot 记忆提炼、剩余机会排序 8 条）
 记录-晨报质量改进与派单规则-20261219.md | # 记录：晨报质量改进（脚本 v2：来源过滤、中文源、30 小时新闻 + 96 小时论文、跨日去重、论文分类；模板按类挑）与 AGENTS.md 派单规则四条（2026-12-19 晚）
+评估-移植DeftHand工具到言出-20261222.md | # 评估：移植 DeftHand 工具到 alldot 言出（2026-12-22，72 工具/8 级盘点、言出现状、真缺口、D 混合路径、GPL 红线、P0/P1/P2 与工单）
