@@ -34,16 +34,13 @@ import {
   endStep,
   getTask,
   markApprovalExecuted,
-  markApprovalExecuting,
   parseBlockedOn,
   putArtifact,
   setTaskState,
-  findOpenApprovalBySubjectKey,
-  getApproval,
   type LedgerDb,
   type TaskRow,
 } from "../ledger/index.ts";
-import { createApproval, judgeTier } from "../gate/index.ts";
+import { gateDecide, judgeTier } from "../gate/index.ts";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { DotCoreConfig } from "../config.ts";
 import { workspaceFromDeclared } from "../context/anchor.ts";
@@ -266,49 +263,49 @@ export function createBuiltinGovernor(deps: BuiltinHookDeps): BuiltinGovernor {
       let approvalId: string | null = null;
 
       if (verdict.handling === "ask") {
-        const existing = findOpenApprovalBySubjectKey(deps.db, subjectKey);
-        if (existing !== null && existing.status === "approved" && markApprovalExecuting(deps.db, existing.id)) {
-          approvalId = existing.id;
-          resumeIfWaiting(task.id, approvalId);
-        } else if (existing !== null) {
-          markAwaiting(task.id, existing.id);
-          return {
-            block: true,
-            blockReason: `等批准 #${existing.id}（${existing.status}），请结束本轮；批准后重新调用同一动作。`,
-          };
-        } else {
-          const created = createApproval(deps.db, {
-            taskId: task.id,
-            tool: toolName,
+        const decided = gateDecide({
+          db: deps.db,
+          taskId: task.id,
+          intent: task.intent,
+          tool: toolName,
+          action: toolName,
+          verdict,
+          subjectKey,
+          card: {
             args: params,
-            tier: verdict.tier,
             title: `内置工具需要批准：${toolName}`,
             detail: {
               question: `允许这一步吗：${verdict.reason}`,
               options: ["同意", "拒绝"],
               detail: `${task.intent}\n工具：${toolName}\n参数：${JSON.stringify(params).slice(0, 800)}`,
             },
-            ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
-            subjectKey,
-          });
-          const row = getApproval(deps.db, created.approval.id) ?? created.approval;
-          if (row.status === "approved" && markApprovalExecuting(deps.db, row.id)) {
-            approvalId = row.id;
-            resumeIfWaiting(task.id, approvalId);
-          } else {
-            markAwaiting(task.id, row.id);
-            if (created && deps.notify !== undefined) {
-              try {
-                const sent = await deps.notify(row.id);
-                log(sent.ok ? "info" : "warn", `请示卡 #${row.id} 转发：${sent.detail}`);
-              } catch (err) {
-                log("warn", `请示卡 #${row.id} 转发失败：${(err as Error).message}`);
-              }
-            } else if (created) {
-              log("warn", `没有配通知通道：请示卡 #${row.id} 只在账本里`);
+          },
+          // 内置工具维持原口径：不吃规则 3、不按档位自动同意（"always" 同时关掉两条）。
+          policy: { mode: "always" },
+          ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
+        });
+        const id = decided.approvalId;
+        if (id === null) {
+          log("warn", `内置工具 ${toolName} 审批处置 ${decided.outcome} 不可执行：${verdict.reason}`);
+          return { block: true, blockReason: `闸门处置 ${decided.outcome} 不可执行：${verdict.reason}` };
+        }
+        if (decided.outcome === "approved" || decided.outcome === "exempt") {
+          approvalId = id;
+          resumeIfWaiting(task.id, approvalId);
+        } else {
+          markAwaiting(task.id, id);
+          const status = decided.created ? "" : `（${decided.approval?.status ?? "pending"}）`;
+          if (decided.created && deps.notify !== undefined) {
+            try {
+              const sent = await deps.notify(id);
+              log(sent.ok ? "info" : "warn", `请示卡 #${id} 转发：${sent.detail}`);
+            } catch (err) {
+              log("warn", `请示卡 #${id} 转发失败：${(err as Error).message}`);
             }
-            return { block: true, blockReason: `等批准 #${row.id}，请结束本轮；批准后重新调用同一动作。` };
+          } else if (decided.created) {
+            log("warn", `没有配通知通道：请示卡 #${id} 只在账本里`);
           }
+          return { block: true, blockReason: `等批准 #${id}${status}，请结束本轮；批准后重新调用同一动作。` };
         }
       }
 

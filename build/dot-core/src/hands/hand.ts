@@ -35,15 +35,11 @@ import {
   StaleWriterError,
   appendEvent,
   endStep,
-  findAskOnceApproval,
-  findOpenApprovalBySubjectKey,
   findSucceededStepBySubjectKey,
-  getApproval,
   getArtifact,
   getTask,
   listSteps,
   markApprovalExecuted,
-  markApprovalExecuting,
   parseBlockedOn,
   putArtifact,
   setTaskState,
@@ -51,7 +47,7 @@ import {
   type LedgerDb,
   type TaskRow,
 } from "../ledger/index.ts";
-import { createApproval, decideApproval, judgeTier } from "../gate/index.ts";
+import { gateDecide, judgeTier } from "../gate/index.ts";
 import type { GateInput, Handling, TierVerdict } from "../gate/types.ts";
 import { looksLikeOutboundOrSystem, HINT_LIMIT, INTENT_LIMIT, SCRIPT_EXCERPT_LIMIT } from "../gate/model-judge.ts";
 import type { ApprovalJudge, MaterialExcerpt, ModelJudgeVerdict, ScriptExcerpt } from "../gate/model-judge.ts";
@@ -627,6 +623,36 @@ function resumeTaskIfWaiting(db: LedgerDb, taskId: string, approvalId: string): 
   setTaskState(db, taskId, "running", { blocked_on: null, reason: "审批通过，继续执行" });
 }
 
+/** 审批策略事实：一次算好，模型审批、低风险放行与 gateDecide 共用同一份（别各算各的）。 */
+interface ApprovalFacts {
+  policy: ApprovalPolicy | null;
+  forceManualApproval: boolean;
+  requiresModelJudge: boolean;
+  /** 恒「每次出卡」（不含 approvalPolicy 自己声明的 mode）。 */
+  forcedAlways: boolean;
+  pendingActionKey: string;
+}
+
+function approvalFactsOf<C>(
+  req: HandRequest,
+  spec: HandSpec<C>,
+  verdict: TierVerdict,
+  action: string,
+  ctx: C,
+): ApprovalFacts {
+  const policy = spec.approvalPolicy?.(action, req, ctx) ?? null;
+  const forceManualApproval =
+    req.forceManualApproval === true || spec.forceManualApproval?.(action, req, ctx) === true;
+  const requiresModelJudge = spec.requiresModelJudge?.(action, req, ctx) === true;
+  return {
+    policy,
+    forceManualApproval,
+    requiresModelJudge,
+    forcedAlways: forceManualApproval || verdict.dataClass !== undefined || requiresModelJudge,
+    pendingActionKey: spec.pendingActionKey?.(action, req, ctx) ?? action,
+  };
+}
+
 interface ApprovalAcquisition {
   mode: "execute" | "wait";
   approvalId: string;
@@ -636,8 +662,8 @@ interface ApprovalAcquisition {
 }
 
 /**
- * 第 4 步的完整状态机：pending → 等；approved → 抢占成 executing 后放行；
- * 没有活动单 → 建单。同一 subject_key 的幂等由账本的部分唯一索引兜底。
+ * 第 4 步的状态机收口到 gate/decide.ts 的 gateDecide（判档→自动同意/规则 3→出卡→落账）。
+ * 这里只负责把手的差异面（策略、卡、TTL、自动同意上限）翻译进入参并映射回执行/等待。
  */
 function acquireApproval<C>(
   deps: HandDeps,
@@ -648,134 +674,38 @@ function acquireApproval<C>(
   req: HandRequest,
   spec: HandSpec<C>,
   ctx: C,
+  approval: ApprovalFacts,
 ): ApprovalAcquisition {
-  const existing = findOpenApprovalBySubjectKey(deps.db, subjectKey);
-
-  if (existing !== null && existing.status === "approved") {
-    if (markApprovalExecuting(deps.db, existing.id)) {
-      return { mode: "execute", approvalId: existing.id, created: false, row: existing };
-    }
-    const after = getApproval(deps.db, existing.id);
-    return { mode: "wait", approvalId: existing.id, created: false, row: after ?? existing };
-  }
-  if (existing !== null) {
-    return { mode: "wait", approvalId: existing.id, created: false, row: existing };
-  }
-
-  // ── 规则 3：同任务同类只问一次（2026-12-10 用户拍板三条规则）────────────────
-  // 同一任务里同一「同类键」只问一次：还有 pending 的同类卡就等它（不重复出卡）；
-  // 人工批过一次（approved/executing/executed）后续同类免卡直接放行。
-  // 只在手声明 approvalPolicy 时启用（见 HandSpec.approvalPolicy 注释：别的手维持
-  // B.9 一次性消耗，email/feishu 的防绕过口径钉在测试里，动作名粒度会把它们豁免掉）。
-  // 恒「每次出卡」不吃这条：调用方 forceManualApproval / 既有 forceManualApproval
-  // （企微 send）/ 四类敏感数据（dataClass）/ 必须走模型审批员的动作（requiresModelJudge：
-  // 模型没同意时只能请人批，不能靠「人工批过同类」跳过）/ 手声明 "always"（浏览器 handle_dialog）。
-  // 跨任务不豁免（findAskOnceApproval 只查本 task_id）；自动同意（decided_by='system'）
-  // 不算「批过」；最近一次人工决定是拒绝/撤销就重新出卡（人说了不，就再问）。
-  const policy = spec.approvalPolicy?.(action, req, ctx) ?? null;
-  const forcedAlways =
-    req.forceManualApproval === true ||
-    spec.forceManualApproval?.(action, req, ctx) === true ||
-    verdict.dataClass !== undefined ||
-    spec.requiresModelJudge?.(action, req, ctx) === true;
-  const policyMode = forcedAlways ? "always" : policy?.mode ?? "auto";
-  // 同类键带工具名：logged_browser 与 clean_browser 的 evaluate 不互相豁免。
-  // 没声明 approvalPolicy 的手用 pendingActionKey（缺省动作名）只做 pending 去重。
-  const actionKey = spec.pendingActionKey?.(action, req, ctx) ?? action;
-  const onceKey = `${spec.toolName}#${policy?.onceKey ?? actionKey}`;
-  if (policy !== null && policyMode !== "always") {
-    const seen = findAskOnceApproval(deps.db, task.id, onceKey);
-    if (seen !== null && seen.status === "pending") {
-      return { mode: "wait", approvalId: seen.id, created: false, row: seen };
-    }
-    if (seen !== null) {
-      // 走到这里只剩「人工批过」的锚点（findAskOnceApproval 的口径）。
-      if (seen.status === "approved" && !markApprovalExecuting(deps.db, seen.id)) {
-        const after = getApproval(deps.db, seen.id);
-        return { mode: "wait", approvalId: seen.id, created: false, row: after ?? seen };
-      }
-      appendEvent(deps.db, {
-        type: "approval_ask_once_reused",
-        task_id: task.id,
-        payload: { approval_id: seen.id, tool: spec.toolName, action, once_key: onceKey },
-      });
-      deps.logger?.("info", `${spec.toolName}/${action} 同任务同类免卡（规则 3）：#${seen.id} 已批过，直接放行`);
-      return { mode: "execute", approvalId: seen.id, created: false, row: seen };
-    }
-  }
-
-  const card: HandApprovalCard = spec.approvalCard?.(action, req, ctx, task, verdict) ?? {
-    args: { action },
-    title: `${spec.toolName} 动作需要批准：${action}`,
-    detail: {
-      question: `允许这一步吗：${verdict.reason}`,
-      options: ["同意", "拒绝"],
-      detail: `${task.intent}\n工具：${spec.toolName}/${action}`,
-    },
-  };
-
-  const created = createApproval(deps.db, {
+  const card = spec.approvalCard?.(action, req, ctx, task, verdict);
+  const decided = gateDecide({
+    db: deps.db,
     taskId: task.id,
+    intent: task.intent,
     tool: spec.toolName,
-    args: card.args,
-    tier: verdict.tier,
-    title: card.title,
-    detail: card.detail,
-    ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
+    action,
+    verdict,
     subjectKey,
-    // 同任务同动作键的 pending 卡只出一张（所有非 always 的手都带 ask_once_key）：
-    // 声明了 approvalPolicy 的手还用它做「人工批过免卡」；没声明的手（email/feishu…）
-    // 只会被建单入口用来复用 pending，已批单不复用（B.9 防绕过口径不变）。
-    ...(policyMode !== "always" ? { askOnceKey: onceKey } : {}),
+    ...(card === undefined ? {} : { card }),
+    policy: approval.policy,
+    pendingActionKey: approval.pendingActionKey,
+    forceManualApproval: approval.forceManualApproval,
+    requiresModelJudge: approval.requiresModelJudge,
+    autoApproveMaxTier:
+      deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier,
+    ttlMs: deps.config.approvals.ttl_hours * 3600 * 1000,
+    ...(deps.logger === undefined ? {} : { log: deps.logger }),
   });
-
-  const row = getApproval(deps.db, created.approval.id) ?? created.approval;
-
-  // 自动同意（config.approvals.auto_approve_max_tier）：0 = 关。
-  // 这是一件**安全开关**，所以边界写死在代码里：
-  //   · 上限最多到 4 档（配置里写 9 也只当 4）；
-  //   · 5 档（身份/钱）与 6 档（危险/直接拒）永远不自动 —— 那两档本来就是「交还人手」；
-  //   · 四类敏感数据即使自动同意开到 4 档也必须出卡（verdict.dataClass 是 A2 打的标记）；
-  //   · "always"/"ask_once" 策略不自动同意（见 approvalPolicy）：写类脚本、弹窗确认、
-  //     企微 send 这些要人点头的，auto_approve_max_tier 压不住；
-  //   · 每一次自动同意都落一条 approval_auto_approved 事件，账本里查得到是谁放的。
-  // 模型审批员判定「要交人」、模型没给出结论、或规则已写明不可逆时，不走按档位的自动同意
-  // （用户口径 2026-12-16：只有不可逆、影响大的才由用户审批，这些正是要交人的那几类）。
-  const modelSaysAsk = verdict.modelJudge !== undefined && verdict.modelJudge !== "approved";
-  const autoMax =
-    policyMode === "auto" && !modelSaysAsk
-      ? Math.min(
-          4,
-          Math.max(0, deps.liveSettings?.autoApproveMaxTier() ?? deps.config.approvals.auto_approve_max_tier),
-        )
-      : 0;
-  if (autoMax > 0 && row.status === "pending" && verdict.tier <= autoMax) {
-    try {
-      decideApproval(deps.db, row.id, {
-        decision: "approved",
-        decidedBy: "system",
-        note: `自动同意（${verdict.tier} 档 ≤ 上限 ${autoMax}）`,
-      });
-      appendEvent(deps.db, {
-        type: "approval_auto_approved",
-        task_id: task.id,
-        payload: { approval_id: row.id, tier: verdict.tier, tool: spec.toolName, action, max_tier: autoMax },
-      });
-      deps.logger?.("info", `自动同意 ${spec.toolName}/${action}（${verdict.tier} 档 ≤ 上限 ${autoMax}）`);
-      const afterAuto = getApproval(deps.db, row.id) ?? row;
-      if (afterAuto.status === "approved" && markApprovalExecuting(deps.db, afterAuto.id)) {
-        return { mode: "execute", approvalId: afterAuto.id, created: true, row: afterAuto };
-      }
-    } catch (err) {
-      // 自动同意失败不是致命错误：退回「等人点」，别把这一步直接判死。
-      deps.logger?.("warn", `自动同意失败，改回等人点：${(err as Error).message}`);
-    }
+  const row = decided.approval;
+  if (row === null) {
+    // 只对 handling === "ask" 调用 gateDecide，正常给不出单；给不出就当拒绝，不硬放行。
+    throw new Error(`gateDecide 未给出审批单：${spec.toolName}/${action}（${decided.outcome}）`);
   }
-
-  if (row.status === "approved" && markApprovalExecuting(deps.db, row.id)) {
-    return { mode: "execute", approvalId: row.id, created: true, row };
-  }
-  return { mode: "wait", approvalId: row.id, created: true, row };
+  return {
+    mode: decided.outcome === "approved" || decided.outcome === "exempt" ? "execute" : "wait",
+    approvalId: decided.approvalId ?? row.id,
+    created: decided.created,
+    row,
+  };
 }
 
 /**
@@ -956,6 +886,7 @@ interface ModelJudgeCall<C> {
   req: HandRequest;
   ctx: C;
   log: (level: "info" | "warn" | "error", message: string) => void;
+  approval: ApprovalFacts;
 }
 
 async function applyModelJudge<C>({
@@ -967,20 +898,18 @@ async function applyModelJudge<C>({
   req,
   ctx,
   log,
+  approval,
 }: ModelJudgeCall<C>): Promise<TierVerdict | null> {
   // 只会把结果交给用户本人的动作（发到用户自己的飞书）不送审，按上线前的做法处理。
   if (spec.deliversToUserOnly?.(action, req, ctx) === true) return null;
 
-  const forcedAlways =
-    req.forceManualApproval === true ||
-    spec.forceManualApproval?.(action, req, ctx) === true ||
-    verdict.dataClass !== undefined;
+  const forcedAlways = approval.forceManualApproval || verdict.dataClass !== undefined;
   // 手自己声明了审批策略的动作保持「第一回必须人批」，不交给模型：浏览器里会改动网页的脚本
   // （ask_once）、弹窗确认（always）、改待办口径（always）。这些是用户 2026-12-10 定的规则。
   // 例外：requiresModelJudge 声明的动作（手机写动作）必须送模型判断，不受 "always" 拦截；
   // 强制人批与四类敏感数据仍按上面的 forcedAlways 直接出卡。
-  const policyMode = spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto";
-  const requiresJudge = spec.requiresModelJudge?.(action, req, ctx) === true;
+  const policyMode = approval.policy?.mode ?? "auto";
+  const requiresJudge = approval.requiresModelJudge;
   if (forcedAlways || (!requiresJudge && policyMode !== "auto")) return null;
   // 没接模型审批员时，普通手保持原行为（返回 null 按原规则走）；
   // requiresModelJudge 的动作继续往下走，落 model_judge_unavailable 后出卡。
@@ -1216,12 +1145,8 @@ export async function runHandShell<C>(
     }
     return "";
   })();
-  const forcedAlwaysPolicy =
-    req.forceManualApproval === true ||
-    spec.forceManualApproval?.(action, req, ctx) === true ||
-    verdict.dataClass !== undefined ||
-    spec.requiresModelJudge?.(action, req, ctx) === true ||
-    (spec.approvalPolicy?.(action, req, ctx)?.mode ?? "auto") === "always";
+  const approval = approvalFactsOf(req, spec, verdict, action, ctx);
+  const forcedAlwaysPolicy = approval.forcedAlways || (approval.policy?.mode ?? "auto") === "always";
   if (
     verdict.tier === 4 &&
     verdict.handling === "ask" &&
@@ -1242,7 +1167,7 @@ export async function runHandShell<C>(
   // ── 3.2) 模型审批 ─────────────────────────────────────────────────────────
   // 规则判不清、要问人、会被直接拒的，以及跑代码但拍不了快照的 exec/bash，
   // 先交给模型判断是不是不可逆或影响很大（开关关着时这里什么也不做）。
-  const judged = await applyModelJudge({ deps, task, spec, verdict, action, req, ctx, log });
+  const judged = await applyModelJudge({ deps, task, spec, verdict, action, req, ctx, log, approval });
   if (judged !== null) verdict = judged;
   const base = { taskId: task.id, tier: verdict.tier, rule: verdict.rule, sideEffect: verdict.sideEffect };
 
@@ -1334,7 +1259,7 @@ export async function runHandShell<C>(
   // ── 4) 审批（第 4 档）────────────────────────────────────────────────────
   let approvalId: string | null = null;
   if (verdict.handling === "ask") {
-    const acquired = acquireApproval(deps, task, verdict, subjectKey, action, req, spec, ctx);
+    const acquired = acquireApproval(deps, task, verdict, subjectKey, action, req, spec, ctx, approval);
 
     if (acquired.mode === "wait") {
       markTaskAwaiting(deps.db, task.id, acquired.approvalId, `等审批 #${acquired.approvalId}`);
