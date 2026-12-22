@@ -16,6 +16,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkArchitecture } from "./check-architecture.mjs";
+import { checkBoundaries } from "./check-boundaries.mjs";
+import { checkComplexity } from "./check-complexity.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
@@ -139,7 +141,24 @@ export function checkDocs() {
   for (const e of arch.errors) errors.push(`架构图：${e}`);
   for (const w of arch.warnings) warnings.push(`架构图：${w}`);
 
-  return { ok: errors.length === 0, adrs, errors, warnings, moduleDirs: mod, architecture: arch };
+  const boundaries = checkBoundaries();
+  for (const e of boundaries.errors) errors.push(e);
+  for (const w of boundaries.warnings) warnings.push(`边界：${w}`);
+
+  const complexity = checkComplexity();
+  for (const e of complexity.errors) errors.push(e);
+  for (const w of complexity.warnings) warnings.push(`复杂度：${w}`);
+
+  return {
+    ok: errors.length === 0,
+    adrs,
+    errors,
+    warnings,
+    moduleDirs: mod,
+    architecture: arch,
+    boundaries,
+    complexity,
+  };
 }
 
 export function main() {
@@ -151,9 +170,11 @@ export function main() {
     for (const a of r.adrs) console.log(`ADR   ${a.num}  ${a.status ?? "缺 Status"}  ${a.file}`);
     for (const w of r.warnings) console.log(`REPORT ${w}`);
     for (const e of r.errors) console.log(`ERROR  ${e}`);
+    const boundaryTotal = Object.values(r.boundaries?.totals ?? {}).reduce((a, b) => a + b, 0);
     console.log(
       r.ok
-        ? `检查通过：${r.adrs.length} 条 ADR，索引完整；架构图覆盖 ${r.architecture.covered}/${r.architecture.actual.length} 个模块`
+        ? `检查通过：${r.adrs.length} 条 ADR，索引完整；架构图覆盖 ${r.architecture.covered}/${r.architecture.actual.length} 个模块；` +
+            `边界存量 ${boundaryTotal} 条已冻结；复杂度 ${r.complexity?.functionCount ?? 0} 个函数已基线化`
         : `检查失败：${r.errors.length} 个错误`,
     );
   }
