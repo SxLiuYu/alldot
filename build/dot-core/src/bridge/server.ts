@@ -2000,8 +2000,8 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
               config: dotCfg,
               defaultChatId: nc.feishu_app_chat_id,
               sender: createChannelSender({
-                feishu: async (_chatId, text) => {
-                  const r = await notifySender(text);
+                feishu: async (_chatId, text, opts) => {
+                  const r = await notifySender(text, opts?.card);
                   if (!r.ok) throw new Error(r.detail);
                 },
               }),

@@ -46,9 +46,9 @@ function eventSource(): { pick: () => PushEvent[]; set: (events: PushEvent[]) =>
   };
 }
 
-/** 通用时序测试用的事件：paused 仍走 sender（审批卡已改走出口，不能再用来测退避）。 */
+/** 通用时序测试用的事件：notice 仍走 sender（审批卡/paused 已改走出口，不能再用来测退避）。 */
 function ev(i: number): PushEvent {
-  return { key: `paused:test_${i}`, kind: "paused", text: `停住了 ${i}` };
+  return { key: `notice:test_${i}`, kind: "notice", text: `停住了 ${i}` };
 }
 
 /** 2026-12-15：结果正文不再前置 8 位短号；断言旧文案时直接取正文，并确认没有旧前缀。 */
@@ -622,7 +622,7 @@ test("startPushLoop：启动只登记不发；同一 key 失败后不会每个 t
     calls++;
     return { ok: false, detail: "暂时发不出去" };
   };
-  // 启动 tick(false) 在 startPushLoop 返回前就同步跑完，paused 事件会在登记阶段落 seen；
+  // 启动 tick(false) 在 startPushLoop 返回前就同步跑完，notice 事件会在登记阶段落 seen；
   // 所以事件要在启动后才放出来，测的才是真正的 announce/重试路径。
   const stop = startPushLoop({
     ledgerPath: join(dir, "unused.db"),
@@ -774,7 +774,7 @@ test("startPushLoop：达到上限写死信、加入 seen、停止重试，且�
     assert.ok(existsSync(deadPath), "写了死信文件");
     const dead = lines(deadPath);
     assert.equal(dead.length, 1, "只写一条死信");
-    assert.match(dead[0] ?? "", /"key":"paused:test_1"/);
+    assert.match(dead[0] ?? "", /"key":"notice:test_1"/);
     assert.match(dead[0] ?? "", /"attempts":5/);
     assert.equal(lines(seenPath).length, 1, "加入 seen");
     assert.equal(logs.filter((l) => l.includes("放弃推送")).length, 1, "只记一次放弃推送");
@@ -1264,9 +1264,9 @@ test("paused 推送：稳定期内不推；过了稳定期推一次，后续轮�
   const t = makeTempDb();
   const clock = fakeClock("2026-12-03T12:00:00.000Z");
   const sent: string[] = [];
-  const sender: PushSend = async (text) => {
-    sent.push(text);
-    return { ok: true, detail: "已发" };
+  const submitted: OutboxEvent[] = [];
+  const sender: PushSend = async () => {
+    assert.fail("paused 只走出口，不许直发 sender");
   };
   try {
     migrate(t.db);
@@ -1278,6 +1278,10 @@ test("paused 推送：稳定期内不推；过了稳定期推一次，后续轮�
       tickMs: 10,
       log: () => {},
       now: clock.now,
+      submitEvent: (e) => {
+        submitted.push(e);
+        sent.push(e.text);
+      },
     });
     try {
       await oneTick(); // 启动登记时还没有暂停任务
@@ -1292,6 +1296,7 @@ test("paused 推送：稳定期内不推；过了稳定期推一次，后续轮�
       setTimestamps(t.db, paused, isoAgo(600_000), isoAgo(95_000));
       await new Promise((r) => setTimeout(r, 120));
       assert.equal(sent.length, 1, "过了稳定期推一次");
+      assert.equal(submitted[0]?.kind, "paused");
       assert.match(sent[0] ?? "", new RegExp(`^#${shortTaskId(paused)} 停住了：`));
       await oneTick();
       await oneTick();

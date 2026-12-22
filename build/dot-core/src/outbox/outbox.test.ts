@@ -22,13 +22,14 @@ interface Call {
   chatId: string;
   text: string;
   batchId?: string;
+  card?: unknown;
 }
 
 function fakeSender(): { sender: OutboxSender; calls: Call[] } {
   const calls: Call[] = [];
   const sender: OutboxSender = {
     async send(channel, chatId, text, opts) {
-      calls.push({ channel, chatId, text, batchId: opts?.batchId });
+      calls.push({ channel, chatId, text, batchId: opts?.batchId, card: opts?.card });
     },
   };
   return { sender, calls };
@@ -255,6 +256,47 @@ test("事件带 channel 时按通道分派，进度窗口与静默兜底沿用�
   f.flush(T + 50_000);
   assert.equal(f.calls[1]!.channel, "voice");
   assert.equal(f.calls[1]!.text, "还在办：语音在办");
+});
+
+test("带 card 的事件按卡片发一条（不按 8000 字拆段），text 留给回落通道", () => {
+  const f = setup(ALL_OFF);
+  f.at(T);
+  const card = { header: { title: { content: "卡" } } };
+  h!.submit({ kind: "approval", chatId: "c1", key: "ap-card", text: "字".repeat(9000), card });
+  assert.equal(f.calls.length, 1, "卡片只发一条");
+  assert.equal(f.calls[0]!.card, card);
+  assert.equal(f.calls[0]!.text.length, 9000, "text 原样留着，给不认卡片的通道回落");
+  assert.equal(f.calls[0]!.batchId, undefined);
+});
+
+test("paused 走出口：同 key 只发一次，不同 key 同文案 15 分钟内照发", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "paused", chatId: "c1", key: "paused:t1:a", text: "停住了" });
+  assert.equal(f.calls.length, 1);
+  h!.submit({ kind: "paused", chatId: "c1", key: "paused:t1:a", text: "停住了" });
+  assert.equal(f.calls.length, 1, "同 key 去重");
+  f.at(T + 60_000);
+  h!.submit({ kind: "paused", chatId: "c1", key: "paused:t1:b", text: "停住了" });
+  assert.equal(f.calls.length, 2, "新暂停时刻（新 key）同文案不被 notice 去重吞");
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 2, "flush 不重发");
+});
+
+test("卡片只透传给已注册通道；降级通道回落 text（丢 card、带前缀）", async () => {
+  const got: Array<{ text: string; card?: unknown }> = [];
+  const sender = createChannelSender({
+    feishu: async (_chatId, text, opts) => {
+      got.push({ text, card: opts?.card });
+    },
+  });
+  const card = { header: { title: { content: "卡" } } };
+  await sender.send("feishu", "c1", "审批正文", { card });
+  await sender.send("voice", "c1", "审批正文", { card });
+  assert.deepEqual(got, [
+    { text: "审批正文", card },
+    { text: "（来自言出）审批正文", card: undefined },
+  ]);
 });
 
 test("通道注册表：已注册发送器收原文，未注册通道降级飞书并带来源前缀", async () => {

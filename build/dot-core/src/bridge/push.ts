@@ -754,6 +754,47 @@ export function pickPushEvents(
   return out;
 }
 
+/** 推送事件 → 出口事件（kind 映射与字段搬运收在一处，不把分支堆进轮询主循环）。 */
+function outboxEventOf(e: PushEvent): OutboxEvent {
+  const channel = normalizeOutboxChannel(e.channel);
+  if (e.kind === "approval") {
+    return {
+      kind: "approval",
+      channel,
+      key: outboxKeyOf(e.key),
+      chatId: "",
+      text: e.text,
+      ...(e.card === undefined ? {} : { card: e.card }),
+    };
+  }
+  if (e.kind === "paused") {
+    return { kind: "paused", channel, chatId: "", key: e.key, text: e.text };
+  }
+  if (e.kind === "orphan_approval") {
+    return {
+      kind: "approval_cleanup",
+      // 失效回收按批折叠：同一轮回收的卡共用一个 key，出口才合成一条「另有 N 张」。
+      // 待决策卡例外：它不折叠，仍按审批 id 去重，免得一批里只发出第一张。
+      key: e.pending === true ? outboxKeyOf(e.key) : "approval_cleanup_batch",
+      channel,
+      chatId: "",
+      text: e.text,
+      ...(e.pending === true ? { pending: true } : {}),
+    };
+  }
+  if (e.kind === "progress" || e.kind === "result") {
+    return {
+      kind: e.kind,
+      channel,
+      chatId: "",
+      text: e.text,
+      ...(e.taskId === undefined ? {} : { taskId: e.taskId }),
+      ...(e.userQuote === undefined ? {} : { userQuote: e.userQuote }),
+    };
+  }
+  return { kind: "notice", channel, chatId: "", text: e.text };
+}
+
 /** 飞书应用机器人（charlie）发送：统一走 feishu-transport 的直连 HTTP 原语。
  *  审批带 card 时发 interactive 真卡片（按钮走 card.action.trigger 回调），
  *  其余仍发 text。凭据由 server 从 allbot.json 读出后传进来，不在这里另建 SDK Client。 */
@@ -998,8 +1039,8 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       if (stopped) return;
       const isApproval = e.kind === "approval";
       const isCleanup = e.kind === "orphan_approval";
-      // 审批卡与失效回收只走出口；paused 没有出口事件种类，仍走 sender。
-      const viaOutbox = e.kind === "progress" || e.kind === "result" || isApproval || isCleanup;
+      // 审批卡、失效回收与 paused 全走出口；其余 kind（如 notice）仍走 sender。
+      const viaOutbox = e.kind === "progress" || e.kind === "result" || isApproval || isCleanup || e.kind === "paused";
       // 审批/失效卡也吃落盘 seen：同一 id 只发一次，跨重启不再重推。
       if (seen.has(e.key)) continue;
       if (!announce) {
@@ -1011,34 +1052,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       if (state !== undefined && now().getTime() < state.nextAt) continue;
       const attempt = (state?.attempts ?? 0) + 1;
       if (viaOutbox) {
-        let event: OutboxEvent;
-        const channel = normalizeOutboxChannel(e.channel);
-        if (isApproval) {
-          event = { kind: "approval", channel, key: outboxKeyOf(e.key), chatId: "", text: e.text };
-        } else if (isCleanup) {
-          event = {
-            kind: "approval_cleanup",
-            // 失效回收按批折叠：同一轮回收的卡共用一个 key，出口才合成一条「另有 N 张」。
-            // 待决策卡例外：它不折叠，仍按审批 id 去重，免得一批里只发出第一张。
-            key: e.pending === true ? outboxKeyOf(e.key) : "approval_cleanup_batch",
-            channel,
-            chatId: "",
-            text: e.text,
-            ...(e.pending === true ? { pending: true } : {}),
-          };
-        } else if (e.kind === "progress" || e.kind === "result") {
-          event = {
-            kind: e.kind,
-            channel,
-            chatId: "",
-            text: e.text,
-            ...(e.taskId === undefined ? {} : { taskId: e.taskId }),
-            ...(e.userQuote === undefined ? {} : { userQuote: e.userQuote }),
-          };
-        } else {
-          event = { kind: "notice", channel, chatId: "", text: e.text };
-        }
-        (o.submitEvent ?? submitToOutbox)(event);
+        (o.submitEvent ?? submitToOutbox)(outboxEventOf(e));
         retries.delete(e.key);
         seen.add(e.key);
         if (isApproval) approvalSent.add(e.key);

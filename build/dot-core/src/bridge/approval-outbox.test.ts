@@ -72,14 +72,15 @@ test("审批卡同 id 只发一次：两个 seen 实例跨重启也不重发，s
   }
 });
 
-test("审批卡只从出口提交：不出现 sender 调用，也不带卡片发送", async () => {
+test("审批卡只从出口提交：不出现 sender 调用，卡片随事件进提交口", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dot-approval-path-"));
   const submitted: OutboxEvent[] = [];
   let senderCalls = 0;
+  const card = { header: { title: { content: "卡" } } };
   const stop = loopWith({
     dir,
     seenPath: join(dir, "state", "push-seen.jsonl"),
-    events: [{ key: "approval:apv_path", kind: "approval", text: "批一下", card: { header: { title: { content: "卡" } } } }],
+    events: [{ key: "approval:apv_path", kind: "approval", text: "批一下", card }],
     submit: (e) => submitted.push(e),
     sender: async () => { senderCalls += 1; return { ok: true, detail: "已发" }; },
   });
@@ -87,8 +88,80 @@ test("审批卡只从出口提交：不出现 sender 调用，也不带卡片发
     await oneTick();
     assert.equal(submitted.length, 1);
     assert.equal(senderCalls, 0);
-    assert.deepEqual(Object.keys(submitted[0] ?? {}).sort(), ["channel", "chatId", "key", "kind", "text"]);
+    assert.deepEqual(Object.keys(submitted[0] ?? {}).sort(), ["card", "channel", "chatId", "key", "kind", "text"]);
     assert.equal(submitted[0]?.channel, "feishu");
+    assert.equal(submitted[0]?.card, card);
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("审批卡经出口发送：发送端口收到 card，按卡片发而不是纯文本", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-card-out-"));
+  const calls: Array<{ text: string; card?: unknown }> = [];
+  const box = createOutbox({
+    sender: { send: async (_channel, _chatId, text, opts) => { calls.push({ text, card: opts?.card }); } },
+    config: { merge: true, dedupe: true, approvalFold: true },
+    store: memStore(),
+    clock: () => 0,
+  });
+  const card = { header: { title: { content: "卡" } } };
+  const stop = loopWith({
+    dir,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    events: [{ key: "approval:apv_card", kind: "approval", text: "批一下", card }],
+    submit: (e) => box.submit(e),
+  });
+  try {
+    await oneTick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.card, card);
+    assert.equal(calls[0]?.text, "批一下");
+  } finally {
+    stop();
+    box.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("paused 走出口：push 把 paused 事件提交进出口，出口发出消息", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-paused-outbox-"));
+  const submitted: OutboxEvent[] = [];
+  let senderCalls = 0;
+  const events: PushEvent[] = [];
+  const stop = loopWith({
+    dir,
+    seenPath: join(dir, "state", "push-seen.jsonl"),
+    events,
+    submit: (e) => submitted.push(e),
+    sender: async () => { senderCalls += 1; return { ok: true, detail: "已发" }; },
+  });
+  try {
+    await oneTick(); // 启动只登记；事件要在登记之后才出现
+    events.push({ key: "paused:task_x:2026-12-23T10:00:00Z", kind: "paused", channel: "voice", text: "停住了" });
+    await oneTick();
+    assert.equal(senderCalls, 0, "paused 不再直发 sender");
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0]?.kind, "paused");
+    assert.equal(submitted[0]?.key, "paused:task_x:2026-12-23T10:00:00Z");
+    assert.equal(submitted[0]?.channel, "voice");
+    assert.equal(submitted[0]?.text, "停住了");
+
+    const got: string[] = [];
+    const box = createOutbox({
+      sender: { send: async (_channel, _chatId, text) => { got.push(text); } },
+      config: { merge: true, dedupe: true, approvalFold: true },
+      store: memStore(),
+      clock: () => 0,
+    });
+    try {
+      const e = submitted[0]!;
+      box.submit({ ...e, chatId: "c1" });
+      assert.deepEqual(got, ["停住了"]);
+    } finally {
+      box.dispose();
+    }
   } finally {
     stop();
     rmSync(dir, { recursive: true, force: true });

@@ -68,12 +68,12 @@ test("OutboxEvent 带 card/key/paused：类型可表达", () => {
   assert.ok([...OUTBOX_EVENT_KINDS].includes(paused.kind));
 });
 
-test("④-1 行为不变：approval 带 card/key 进出口仍只发 text，同 key 只发一次", () => {
-  const calls: Array<{ channel: OutboxChannel; chatId: string; text: string }> = [];
+test("④-2 卡片过出口：approval 带 card/key 进出口按卡片发送，同 key 只发一次", () => {
+  const calls: Array<{ channel: OutboxChannel; chatId: string; text: string; card?: unknown }> = [];
   const box = createOutbox({
     sender: {
-      send: async (channel, chatId, text) => {
-        calls.push({ channel, chatId, text });
+      send: async (channel, chatId, text, opts) => {
+        calls.push({ channel, chatId, text, card: opts?.card });
       },
     },
     config: { merge: true, dedupe: true, approvalFold: true },
@@ -81,24 +81,25 @@ test("④-1 行为不变：approval 带 card/key 进出口仍只发 text，同 k
     clock: () => 0,
   });
   try {
+    const card = { header: { title: { content: "卡" } } };
     const event: OutboxEvent = {
       kind: "approval",
       chatId: "c1",
       key: "apv_same",
       text: "批一下",
-      card: { header: { title: { content: "卡" } } },
+      card,
     };
     box.submit(event);
     box.submit(event);
     assert.equal(calls.length, 1, "同 key 只发一次");
-    assert.deepEqual(Object.keys(calls[0] ?? {}).sort(), ["channel", "chatId", "text"], "card 不进发送端口");
-    assert.equal(calls[0]?.text, "批一下");
+    assert.equal(calls[0]?.card, card, "卡片随事件送进发送端口");
+    assert.equal(calls[0]?.text, "批一下", "text 保留给不认卡片的回落通道");
   } finally {
     box.dispose();
   }
 });
 
-test("④-1 行为不变：paused 只进类型，提交进出口不产生消息（④-2 才接发送）", () => {
+test("④-2 paused 走出口：提交进出口产生消息，同 key 只发一次，不同时刻同文案不被 15 分钟去重吞", () => {
   const calls: string[] = [];
   const box = createOutbox({
     sender: {
@@ -111,10 +112,16 @@ test("④-1 行为不变：paused 只进类型，提交进出口不产生消息�
     clock: () => 0,
   });
   try {
-    box.submit({ kind: "paused", chatId: "c1", key: "paused:task_x:2026-12-23", text: "停住了" });
+    const first: OutboxEvent = { kind: "paused", chatId: "c1", key: "paused:task_x:2026-12-23T10:00:00Z", text: "停住了" };
+    box.submit(first);
+    assert.equal(calls.length, 1, "paused 提交进出口立刻产生消息");
+    box.submit({ ...first });
+    assert.equal(calls.length, 1, "同 key 只发一次");
     box.flush(0);
     box.flush(60_000);
-    assert.equal(calls.length, 0);
+    assert.equal(calls.length, 1, "flush 不重复发");
+    box.submit({ kind: "paused", chatId: "c1", key: "paused:task_x:2026-12-23T10:05:00Z", text: "停住了" });
+    assert.equal(calls.length, 2, "不同时刻的同文案照发，不被 notice 的 15 分钟去重吞");
   } finally {
     box.dispose();
   }

@@ -6,9 +6,9 @@
  */
 
 import { createChannelSender, createOutbox } from "../outbox/outbox.ts";
-import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSendFn, OutboxSender } from "../outbox/types.ts";
+import type { OutboxChannel, OutboxConfig, OutboxEvent, OutboxHandle, OutboxSendFn, OutboxSendOptions, OutboxSender } from "../outbox/types.ts";
 import { DEFAULT_OUTBOX_CONFIG } from "../outbox/types.ts";
-import { sendText } from "./feishu-transport.ts";
+import { sendCard, sendText } from "./feishu-transport.ts";
 
 export interface OutboxHostOptions {
   /** 插件配置（~/.allbot/allbot.json 的 dot 段）；只读 outbox.merge|dedupe|approval_fold。 */
@@ -28,6 +28,12 @@ const PUMP_MS = 5_000;
  * 通道发送器注册表只在这里定义：目前只有飞书真发。
  * 其他通道由 createChannelSender 降级到飞书并带来源前缀，不静默丢消息。
  */
+/** 带卡片按 interactive 发；不带卡片照旧发文本。 */
+async function sendFeishuMessage(chatId: string, text: string, opts?: OutboxSendOptions): Promise<void> {
+  if (opts?.card !== undefined) await sendCard(chatId, opts.card);
+  else await sendText(chatId, text, opts);
+}
+
 const HOST_SENDERS: Partial<Record<OutboxChannel, OutboxSendFn>> = {
   feishu: async (chatId, text, opts) => {
     if (chatId.trim() === "") {
@@ -35,7 +41,7 @@ const HOST_SENDERS: Partial<Record<OutboxChannel, OutboxSendFn>> = {
       return;
     }
     try {
-      await sendText(chatId, text, opts);
+      await sendFeishuMessage(chatId, text, opts);
     } catch (err) {
       console.error(`[outbox] 飞书发送失败：${err instanceof Error ? err.message : String(err)}`);
       throw err;

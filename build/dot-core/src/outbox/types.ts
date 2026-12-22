@@ -32,7 +32,7 @@ export function normalizeOutboxChannel(raw: unknown): OutboxChannel {
 /**
  * 出口事件种类（单源）：类型、HTTP 入口校验、调用方都从这一份派生。
  * - orphan_approval 是 push 侧的生产者 kind，进出口前映射成 approval_cleanup；
- * - paused 已进类型（④-1），发送侧 ④-2 才接，现在提交进来不产生消息。
+ * - paused（④-2 起接发送）按 key 去重发一条，不参与 notice 的 15 分钟正文去重。
  */
 export const OUTBOX_EVENT_KINDS = [
   "progress",
@@ -63,16 +63,22 @@ export interface OutboxEvent {
   /** approval_cleanup：待决策卡永不折叠，true 时走 approval 逻辑。 */
   pending?: boolean;
   /** 审批卡的飞书 interactive JSON（结构同 bridge/feishu-card.ts 的 FeishuCard）。
-   *  ④-1 只进类型，发送端口还不消费；不认卡片的通道回落 text。 */
+   *  带了就按卡片发一条；不认卡片的通道/降级路径回落 text。 */
+  card?: FeishuCard;
+}
+
+/** 发送端口选项：分段批次号 + 可选卡片。card 只透传给已注册通道，降级通道回落 text。 */
+export interface OutboxSendOptions {
+  batchId?: string;
   card?: FeishuCard;
 }
 
 /** 单个通道的发送函数。出口不 await，Promise 拒绝由发送器自己记死信。 */
-export type OutboxSendFn = (chatId: string, text: string, opts?: { batchId?: string }) => Promise<void>;
+export type OutboxSendFn = (chatId: string, text: string, opts?: OutboxSendOptions) => Promise<void>;
 
 /** 发送端口，浅接口：调用方只传通道，不感知内部注册表。 */
 export interface OutboxSender {
-  send(channel: OutboxChannel, chatId: string, text: string, opts?: { batchId?: string }): Promise<void>;
+  send(channel: OutboxChannel, chatId: string, text: string, opts?: OutboxSendOptions): Promise<void>;
 }
 
 /** 三个开关，各自独立；全关等于回到「每条事件立刻发一条」的现状。 */

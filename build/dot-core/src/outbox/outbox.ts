@@ -24,9 +24,11 @@ import {
   type OutboxHandle,
   type OutboxOptions,
   type OutboxSendFn,
+  type OutboxSendOptions,
   type OutboxSender,
   type OutboxStore,
 } from "./types.ts";
+import type { FeishuCard } from "../bridge/feishu-card.ts";
 
 /** 固定 20 秒节流窗口，锚在任务首条进度上，不因窗口内新进度重置。 */
 const PROGRESS_WINDOW_MS = 20_000;
@@ -42,6 +44,16 @@ const OUTBOX_KEY = Symbol.for("dot-core.outbox");
 /** 默认开关，避免每次 createOutbox 都重新构造对象。 */
 const DEFAULT_CFG: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
 
+/** 降级通道只带批次号，卡片不传给收件通道（回落正文）。 */
+function textOnlyOptions(opts?: OutboxSendOptions): { batchId?: string } | undefined {
+  return opts?.batchId === undefined ? undefined : { batchId: opts.batchId };
+}
+
+/** 分段正文的第二段起带「（续 i/n）」，同事件共用一个 batchId。 */
+function labeledChunk(chunk: string, batchId: string | undefined, segment: number, count: number): string {
+  return batchId !== undefined && segment > 1 ? `（续 ${segment}/${count}）${chunk}` : chunk;
+}
+
 /**
  * 把「通道 → 发送函数」的注册表收进一个浅发送器：事件只带 channel，出口/调用方都不查表。
  * 没注册发送器的通道不丢消息，降级到飞书并在正文前加该通道的来源前缀。
@@ -54,7 +66,7 @@ export function createChannelSender(senders: Partial<Record<OutboxChannel, Outbo
       const fallback = senders[DEFAULT_OUTBOX_CHANNEL];
       if (fallback === undefined) return Promise.resolve();
       const prefix = OUTBOX_CHANNELS[channel]?.prefix ?? "";
-      return fallback(chatId, `${prefix}${text}`, opts);
+      return fallback(chatId, `${prefix}${text}`, textOnlyOptions(opts));
     },
   };
 }
@@ -181,10 +193,19 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
   let disposed = false;
 
   /**
-   * 同步发出一段正文。sendText 是 Promise，但这里不 await：调用必须在 submit/flush
+   * 同步发出一条消息。sendText 是 Promise，但这里不 await：调用必须在 submit/flush
    * 的同步栈里发生，测试才能立刻断言；拒绝交给 catch 吞掉，不让出口挂掉。
+   * 带卡片时不拆段：卡片 JSON 由生产者侧构造好，出口只透传；text 一起给端口，
+   * 不认卡片的通道（webhook/微信/未注册通道）回落它。
    */
-  function send(chatId: string, text: string, channel: OutboxChannel = DEFAULT_OUTBOX_CHANNEL): void {
+  function send(chatId: string, text: string, channel: OutboxChannel = DEFAULT_OUTBOX_CHANNEL, card?: FeishuCard): void {
+    if (card !== undefined) {
+      const p = sender.send(channel, chatId, text, { card });
+      void Promise.resolve(p).catch(() => {
+        /* 发送失败由 sender 自己记死信，出口不重试 */
+      });
+      return;
+    }
     const chars = Array.from(text);
     const count = Math.ceil(chars.length / SEGMENT_SIZE);
     const batchId = count > 1 ? `outbox-${++batchCounter}` : undefined;
@@ -192,7 +213,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
     for (let i = 0; i < chars.length; i += SEGMENT_SIZE) {
       segment += 1;
       const chunk = chars.slice(i, i + SEGMENT_SIZE).join("");
-      const body = batchId && segment > 1 ? `（续 ${segment}/${count}）${chunk}` : chunk;
+      const body = labeledChunk(chunk, batchId, segment, count);
       const p = batchId ? sender.send(channel, chatId, body, { batchId }) : sender.send(channel, chatId, body);
       void Promise.resolve(p).catch(() => {
         /* 发送失败由 sender 自己记死信，出口不重试 */
@@ -218,13 +239,23 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
     }
   }
 
-  /** approval / pending cleanup 共用：同 key 只发一次，已发标记落 store。 */
+  /** notice 15 分钟正文去重：被去重返回 true，否则登记并返回 false。 */
+  function noticeSuppressed(event: OutboxEvent, at: number): boolean {
+    if (!config.dedupe) return false;
+    const h = dedupeHash(event.text);
+    const prev = noticeSeen.get(h);
+    if (prev !== undefined && at - prev < DEDUPE_WINDOW_MS) return true;
+    noticeSeen.set(h, at);
+    return false;
+  }
+
+  /** approval / pending cleanup / paused 共用：同 key 只发一次，已发标记落 store。 */
   function sendApproval(e: OutboxEvent, at: number): void {
     if (e.key) {
       if (store.has(e.key)) return;
       store.add(e.key);
     }
-    send(e.chatId, e.text, normalizeOutboxChannel(e.channel));
+    send(e.chatId, e.text, normalizeOutboxChannel(e.channel), e.card);
     lastActivityAt = at;
   }
 
@@ -282,7 +313,10 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
         break;
       }
 
-      case "approval": {
+      case "approval":
+      // paused 按 key（含暂停时刻更新戳）去重直发，不进 notice 的正文哈希去重，
+      // 否则不同时刻的同文案暂停会被 15 分钟窗口吞掉。
+      case "paused": {
         sendApproval(event, at);
         break;
       }
@@ -309,12 +343,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       }
 
       case "notice": {
-        if (config.dedupe) {
-          const h = dedupeHash(event.text);
-          const prev = noticeSeen.get(h);
-          if (prev !== undefined && at - prev < DEDUPE_WINDOW_MS) break;
-          noticeSeen.set(h, at);
-        }
+        if (noticeSuppressed(event, at)) break;
         send(event.chatId, event.text, channel);
         break;
       }
