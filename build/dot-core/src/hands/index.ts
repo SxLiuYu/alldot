@@ -375,7 +375,7 @@ export {
  */
 import type { BeforeToolCallEventLike, PluginApiLike } from "../plugin-api.ts";
 import { IdentityTable, taskIdFromSessionKey } from "./identity.ts";
-import { PRACTICE_TOOL_NAME } from "./hand.ts";
+import { HAND_REGISTRY, toIdentityTracked } from "./registry.ts";
 
 /**
  * 我们自己的工具名。身份钩子只管这些——内置工具由内置治理钩子管，别混。
@@ -383,26 +383,7 @@ import { PRACTICE_TOOL_NAME } from "./hand.ts";
  * 必须一一对上：漏一个，那只手就永远拿不到 taskId、一律 identity_missing。
  * 2026-11-25 评审补上 "files"（原先漏了，files 手在真会话里拿不到身份）。
  */
-export const IDENTITY_TRACKED_TOOLS = new Set<string>([
-  PRACTICE_TOOL_NAME,
-  "files",
-  "exec",
-  "bash",
-  "desktop",
-  "logged_browser",
-  "clean_browser",
-  "wechat",
-  "wecom",
-  "phone",
-  "phone_task",
-  "localmcp",
-  "tmall",
-  "devices",
-  "feishu",
-  "email",
-  "todo_rules",
-  "dot_recall",
-]);
+export const IDENTITY_TRACKED_TOOLS: Set<string> = toIdentityTracked(HAND_REGISTRY);
 
 export function registerIdentityHook(api: PluginApiLike, table: IdentityTable): void {
   const handler = (event: unknown, ctx: unknown) => {

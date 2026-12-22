@@ -34,12 +34,13 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 
 export { expandHome, PHONE_DEFAULT_MCP_URL, PHONE_DEFAULT_TOKEN_FILE };
 
-export const PHONE_TOOL_NAME = "phone";
+import { PHONE_TOOL_NAME } from "./tool-names.ts";
+export { PHONE_TOOL_NAME };
 
 export const PHONE_ACTIONS = ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"] as const;
 export type PhoneAction = (typeof PHONE_ACTIONS)[number];

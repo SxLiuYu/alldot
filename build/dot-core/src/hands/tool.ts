@@ -11,7 +11,7 @@
  */
 
 import type { AgentToolLike, ToolResultLike } from "../plugin-api.ts";
-import { PRACTICE_TOOL_NAME, runPracticeHand, type HandDeps } from "./hand.ts";
+import { PRACTICE_TOOL_NAME, runPracticeHand, type HandDeps } from "./shell.ts";
 
 export const PRACTICE_TOOL_DESCRIPTION = [
   "在练习文件夹里做四件事：list 列目录、read 读文件内容、mkdir 建文件夹、write 写 utf8 文本文件。",

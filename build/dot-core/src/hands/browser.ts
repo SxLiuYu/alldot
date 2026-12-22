@@ -42,7 +42,7 @@ import {
   type HandRequest,
   type HandRunOverrides,
   type HandSpec,
-} from "./hand.ts";
+} from "./shell.ts";
 
 export const BROWSER_ACTIONS = [
   "navigate",

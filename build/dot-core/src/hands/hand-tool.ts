@@ -14,20 +14,22 @@
  */
 
 import type { AgentToolLike, ToolResultLike } from "../plugin-api.ts";
-import type { HandOutcome, HandRequest, HandRunOverrides } from "./hand.ts";
+import type { HandOutcome, HandRequest, HandRunOverrides } from "./shell.ts";
 import { DESKTOP_ACTIONS } from "./desktop.ts";
 import { BROWSER_ACTIONS } from "./browser.ts";
 
-export const WECHAT_TOOL_NAME = "wechat";
-export const WECOM_TOOL_NAME = "wecom";
-export const PHONE_TOOL_NAME = "phone";
-export const PHONE_TASK_TOOL_NAME = "phone_task";
-export const LOCALMCP_TOOL_NAME = "localmcp";
-export const TMALL_TOOL_NAME = "tmall";
-export const DEVICES_TOOL_NAME = "devices";
-export const DESKTOP_TOOL_NAME = "desktop";
-export const LOGGED_BROWSER_TOOL_NAME = "logged_browser";
-export const CLEAN_BROWSER_TOOL_NAME = "clean_browser";
+export {
+  WECHAT_TOOL_NAME,
+  WECOM_TOOL_NAME,
+  PHONE_TOOL_NAME,
+  PHONE_TASK_TOOL_NAME,
+  LOCALMCP_TOOL_NAME,
+  TMALL_TOOL_NAME,
+  DEVICES_TOOL_NAME,
+  DESKTOP_TOOL_NAME,
+  LOGGED_BROWSER_TOOL_NAME,
+  CLEAN_BROWSER_TOOL_NAME,
+} from "./tool-names.ts";
 
 export const DESKTOP_TOOL_DESCRIPTION = [
   "操作这台电脑的桌面：status 读状态、snapshot 读界面结构、screenshot 截图、app 切换/打开程序、",
@@ -52,7 +54,7 @@ export const CLEAN_BROWSER_TOOL_DESCRIPTION = [
   "需要登录的站点别用这只手。",
 ].join("");
 
-export const FEISHU_TOOL_NAME = "feishu";
+export { FEISHU_TOOL_NAME } from "./tool-names.ts";
 
 export const FEISHU_TOOL_DESCRIPTION = [
   "飞书日历：calendars 看我有哪几个日历；events 看某个日历某段时间的日程（默认未来 7 天）；",
@@ -64,7 +66,7 @@ export const FEISHU_TOOL_DESCRIPTION = [
   "时间写 2026-11-26T15:00:00+08:00 或 2026-11-26 15:00。只读动作直接做；建/取消日程、发图片/文件会先出请示卡。",
 ].join("");
 
-export const EMAIL_TOOL_NAME = "email";
+export { EMAIL_TOOL_NAME } from "./tool-names.ts";
 
 export const EMAIL_TOOL_DESCRIPTION = [
   "邮箱：accounts 列出已配置的多个邮箱账号（不连接邮箱）；list 列邮件（可选 account、folder、limit、unread_only、since、before；since/before 用 YYYY-MM-DD）；",
@@ -224,7 +226,7 @@ export const DEVICES_TOOL_PARAMETERS = parametersFor(
   "tv_show 电视显示（params.text 或 params.name 或 params.url 三选一）；tv_say/genie_say 播报（params.text 必填）",
 );
 
-export const FILES_TOOL_NAME = "files";
+export { FILES_TOOL_NAME } from "./tool-names.ts";
 
 export const FILES_TOOL_DESCRIPTION = [
   "在任务声明的那个真实文件夹里做事（例如「在桌面建个文件夹」就是桌面上做）：",

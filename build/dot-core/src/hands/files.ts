@@ -40,11 +40,12 @@ import {
   type MkdirResult,
   type WriteResult,
 } from "./practice.ts";
-import { HAND_TEXT_LIMIT, renderList, runHandShell, type HandDeps, type HandOutcome, type HandRequest, type HandRunOverrides, type HandSpec } from "./hand.ts";
+import { HAND_TEXT_LIMIT, renderList, runHandShell, type HandDeps, type HandOutcome, type HandRequest, type HandRunOverrides, type HandSpec } from "./shell.ts";
 import type { GateInput } from "../gate/types.ts";
 import { getDataClasses } from "../gate/types.ts";
 
-export const FILES_TOOL_NAME = "files";
+import { FILES_TOOL_NAME } from "./tool-names.ts";
+export { FILES_TOOL_NAME };
 
 export const FILES_ACTIONS = ["list", "mkdir", "write", "read"] as const;
 export type FilesAction = (typeof FILES_ACTIONS)[number];

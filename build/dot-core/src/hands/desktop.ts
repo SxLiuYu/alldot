@@ -34,7 +34,8 @@ import {
   type HandRequest,
   type HandRunOverrides,
   type HandSpec,
-} from "./hand.ts";
+} from "./shell.ts";
+import { DESKTOP_TOOL_NAME } from "./tool-names.ts";
 
 export const DESKTOP_ACTIONS = [
   "status",
@@ -358,7 +359,7 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
   }
 
   const spec: HandSpec<DesktopContext> = {
-    toolName: "desktop",
+    toolName: DESKTOP_TOOL_NAME,
     normalize: (req) => normalizeDesktopAction(req.action),
     badActionText: DESKTOP_ACTION_HELP,
 

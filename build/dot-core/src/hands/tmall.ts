@@ -27,11 +27,12 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 import { PracticeError } from "./practice.ts";
 
-export const TMALL_TOOL_NAME = "tmall";
+import { TMALL_TOOL_NAME } from "./tool-names.ts";
+export { TMALL_TOOL_NAME };
 export const TMALL_ACTIONS = ["notify", "remind"] as const;
 export type TmallAction = (typeof TMALL_ACTIONS)[number];
 export const TMALL_READONLY_ACTIONS: readonly TmallAction[] = Object.freeze([]);

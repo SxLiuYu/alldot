@@ -41,11 +41,12 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 import { dataAge, withDataAge, type DataAgeInfo } from "./data-age.ts";
 
-export const WECOM_TOOL_NAME = "wecom";
+import { WECOM_TOOL_NAME } from "./tool-names.ts";
+export { WECOM_TOOL_NAME };
 
 export const WECOM_ACTIONS = ["status", "chats", "read", "history", "search", "refresh", "send"] as const;
 

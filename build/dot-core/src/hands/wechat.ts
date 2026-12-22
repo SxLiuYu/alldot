@@ -21,11 +21,12 @@ import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 import { dataAge, withDataAge } from "./data-age.ts";
 
-export const WECHAT_TOOL_NAME = "wechat";
+import { WECHAT_TOOL_NAME } from "./tool-names.ts";
+export { WECHAT_TOOL_NAME };
 
 export const WECHAT_ACTIONS = [
   "status",

@@ -30,10 +30,11 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 
-export const LOCALMCP_TOOL_NAME = "localmcp";
+import { LOCALMCP_TOOL_NAME } from "./tool-names.ts";
+export { LOCALMCP_TOOL_NAME };
 
 export const LOCALMCP_ACTIONS = ["agents", "result", "dispatch", "cancel"] as const;
 export type LocalMcpAction = (typeof LOCALMCP_ACTIONS)[number];

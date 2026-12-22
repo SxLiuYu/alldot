@@ -66,77 +66,18 @@ import {
   heartbeatPathIn,
   IdentityTable,
   PRACTICE_TOOL_NAME,
-  createBrowserHand,
-  createDesktopHand,
   createPracticeTool,
   createFeishuHand,
   readFeishuCredsFromFile,
-  createEmailHand,
-  createWechatHand,
-  createWecomHand,
-  createPhoneHand,
-  createPhoneTaskHand,
-  createLocalMcpHand,
-  createTmallHand,
-  createDevicesHand,
-  createTodoRulesHand,
-  TODO_RULES_TOOL_NAME,
-  TODO_RULES_TOOL_DESCRIPTION,
-  TODO_RULES_TOOL_PARAMETERS,
-  runFilesHand,
-  runExecHand,
-  runBashHand,
   resolveWecomPaths,
-  EXEC_TOOL_NAME,
-  EXEC_TOOL_DESCRIPTION,
-  EXEC_TOOL_PARAMETERS,
-  BASH_TOOL_NAME,
-  BASH_TOOL_DESCRIPTION,
-  BASH_TOOL_PARAMETERS,
   registerIdentityHook,
   registerBuiltinHooks,
   type BuiltinGovernor,
   type HandDeps,
 } from "./src/hands/index.ts";
+import { handRegistrations, toHandToolSpec, type HandRegistration, type HandRuntimeEnv } from "./src/hands/registry.ts";
 import {
-  BROWSER_TOOL_PARAMETERS,
-  CLEAN_BROWSER_TOOL_DESCRIPTION,
-  CLEAN_BROWSER_TOOL_NAME,
-  DESKTOP_TOOL_DESCRIPTION,
-  DESKTOP_TOOL_NAME,
-  DESKTOP_TOOL_PARAMETERS,
-  EMAIL_TOOL_DESCRIPTION,
-  EMAIL_TOOL_NAME,
-  EMAIL_TOOL_PARAMETERS,
-  FILES_TOOL_DESCRIPTION,
-  FILES_TOOL_NAME,
-  FILES_TOOL_PARAMETERS,
-  LOGGED_BROWSER_TOOL_DESCRIPTION,
-  LOGGED_BROWSER_TOOL_NAME,
-  WECHAT_TOOL_DESCRIPTION,
-  WECHAT_TOOL_NAME,
-  WECOM_TOOL_DESCRIPTION,
-  WECOM_TOOL_NAME,
-  WECOM_TOOL_PARAMETERS,
-  PHONE_TOOL_DESCRIPTION,
-  PHONE_TOOL_NAME,
-  PHONE_TOOL_PARAMETERS,
-  PHONE_TASK_TOOL_DESCRIPTION,
-  PHONE_TASK_TOOL_NAME,
-  PHONE_TASK_TOOL_PARAMETERS,
-  LOCALMCP_TOOL_DESCRIPTION,
-  LOCALMCP_TOOL_NAME,
-  LOCALMCP_TOOL_PARAMETERS,
-  TMALL_TOOL_DESCRIPTION,
-  TMALL_TOOL_NAME,
-  TMALL_TOOL_PARAMETERS,
-  DEVICES_TOOL_DESCRIPTION,
-  DEVICES_TOOL_NAME,
-  DEVICES_TOOL_PARAMETERS,
-  FEISHU_TOOL_DESCRIPTION,
   FEISHU_TOOL_NAME,
-  FEISHU_TOOL_PARAMETERS,
-  WECHAT_TOOL_PARAMETERS,
   createHandTool,
   type HandToolSpec,
 } from "./src/hands/hand-tool.ts";
@@ -278,6 +219,24 @@ function releasePrimary(ledgerPath: string): void {
  * 真正干活的部分。单独导出是为了能在测试里用一个假 api 跑完整个装载流程，
  * 不必起 allbot 网关。
  */
+/** 从手注册表挂工人手：条件不满足/缺 createTool 的就跳过（可选告警）。 */
+function registerHandsFromRegistry(args: {
+  registry: readonly HandRegistration[];
+  handDeps: HandDeps;
+  env: HandRuntimeEnv;
+  log: (level: "info" | "warn" | "error", msg: string) => void;
+  addHand: (reg: HandRegistration) => void;
+}): void {
+  for (const reg of args.registry) {
+    if (reg.createTool === undefined) continue;
+    if (!(reg.available?.(args.env) ?? true)) {
+      if (reg.warnWhenUnavailable !== undefined) args.log("warn", reg.warnWhenUnavailable);
+      continue;
+    }
+    args.addHand(reg);
+  }
+}
+
 export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): DotCoreHandle {
   const log = (level: "info" | "warn" | "error", message: string): void => {
     const logger = api.logger;
@@ -518,10 +477,14 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     ...(judgeApproval === undefined ? {} : { judgeApproval }),
   };
   const handTools: HandToolSpec[] = [];
-  const addHand = (name: string, make: () => HandToolSpec): void => {
+  const feishuCreds = readFeishuCredsFromFile(paths.configPath);
+  const capturedHands = new Map<string, unknown>();
+  const handEnv: HandRuntimeEnv = { config, feishuCreds, todoRulesPath, captured: capturedHands };
+  const addHand = (reg: HandRegistration): void => {
+    const name = reg.name;
     let spec: HandToolSpec;
     try {
-      spec = make();
+      spec = toHandToolSpec(reg, handDeps, handEnv);
     } catch (err) {
       log("warn", `${name} 建不起来（这只手不可用，不影响别的工具）：${(err as Error).message}`);
       return;
@@ -534,162 +497,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     }
     handTools.push(spec);
   };
-  addHand(FILES_TOOL_NAME, () => ({
-    name: FILES_TOOL_NAME,
-    description: FILES_TOOL_DESCRIPTION,
-    parameters: FILES_TOOL_PARAMETERS,
-    run: (req, overrides) => runFilesHand(handDeps, req, overrides),
-  }));
-  // 命令手（2026-11-27）：工人的工具表里原来没有它，所以「写完跑测试」只能去点桌面开终端，
-  // 16 步全耗在 desktop 上最后卡住。这里挂进来，带白名单与工作区 cwd，判档交给 judge。
-  addHand(EXEC_TOOL_NAME, () => ({
-    name: EXEC_TOOL_NAME,
-    description: EXEC_TOOL_DESCRIPTION,
-    parameters: EXEC_TOOL_PARAMETERS,
-    run: (req, overrides) => runExecHand(handDeps, req, overrides),
-  }));
-  // FreeHand 风格的 bash 手（2026-12-15）：完整 shell，能写脚本/造工具/跑任意命令。
-  // 仍走同一套七步与闸门（judge 把 bash 当 exec 类判档，危险/凭据/敏感数据照旧拦或出卡）。
-  addHand(BASH_TOOL_NAME, () => ({
-    name: BASH_TOOL_NAME,
-    description: BASH_TOOL_DESCRIPTION,
-    parameters: BASH_TOOL_PARAMETERS,
-    run: (req, overrides) => runBashHand(handDeps, req, overrides),
-  }));
-  addHand(DESKTOP_TOOL_NAME, () => {
-    // 20 秒（MCP 客户端默认）在复杂屏幕上不够：真机账本里 Snapshot/Screenshot 连续超时把任务打死。
-    // 60 秒只影响单次调用，不是整个任务；真卡住时仍然会中止。
-    const hand = createDesktopHand(handDeps, { timeoutMs: 60_000 });
-    return {
-      name: DESKTOP_TOOL_NAME,
-      description: DESKTOP_TOOL_DESCRIPTION,
-      parameters: DESKTOP_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
-  for (const [kind, name, description] of [
-    ["logged_browser", LOGGED_BROWSER_TOOL_NAME, LOGGED_BROWSER_TOOL_DESCRIPTION],
-    ["clean_browser", CLEAN_BROWSER_TOOL_NAME, CLEAN_BROWSER_TOOL_DESCRIPTION],
-  ] as const) {
-    addHand(name, () => {
-      const hand = createBrowserHand(handDeps, kind);
-      return {
-        name,
-        description,
-        parameters: BROWSER_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-  }
-
-  // 微信：只在配置开着时接（默认开）。服务没起不影响别的工具，调了就是「干不了」。
-  if (config.wechat.enabled) {
-    addHand(WECHAT_TOOL_NAME, () => {
-      const hand = createWechatHand(handDeps);
-      return {
-        name: WECHAT_TOOL_NAME,
-        description: WECHAT_TOOL_DESCRIPTION,
-        parameters: WECHAT_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-  }
-
-  // 企业微信（只读）：读 D:/项目/IM/wxwork_export 的解密副本。只读查询，判 1 档，
-  // 不进审批；库新旧由 status 如实说，不假装实时。
-  if (config.wecom.enabled) {
-    addHand(WECOM_TOOL_NAME, () => {
-      const hand = createWecomHand(handDeps);
-      return {
-        name: WECOM_TOOL_NAME,
-        description: WECOM_TOOL_DESCRIPTION,
-        parameters: WECOM_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-  }
-
-  // 手机只读手（2026-12-16）：走言出 APK 的 MCP 读状态/屏幕/应用/通知/通话，
-  // 五个动作全只读。token 从配置的文件每次现读，没配或没连上就如实说干不了。
-  // 手机任务手（2026-12-17）：同一份 MCP 连接，把事交给手机上的言出做。
-  // list/status/wait 只读直接做；run/answer/steer/cancel 每次出请示卡（审批策略 always，
-  // 不吃自动同意与同类免卡）；手机上付款/确认类步骤留在手机上（waiting_on_phone）。
-  if (config.phone.enabled) {
-    addHand(PHONE_TOOL_NAME, () => {
-      const hand = createPhoneHand(handDeps);
-      return {
-        name: PHONE_TOOL_NAME,
-        description: PHONE_TOOL_DESCRIPTION,
-        parameters: PHONE_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-    addHand(PHONE_TASK_TOOL_NAME, () => {
-      const hand = createPhoneTaskHand(handDeps);
-      return {
-        name: PHONE_TASK_TOOL_NAME,
-        description: PHONE_TASK_TOOL_DESCRIPTION,
-        parameters: PHONE_TASK_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-  }
-
-  // 本机 LocalMCP（2026-12-18）：把编码任务派给本机 ZCode 等本地 AI 引擎并取回结果。
-  // 不依赖配置开关，始终挂上；服务没起或读不到密钥时 prepare 如实失败，不假装派出去。
-  addHand(LOCALMCP_TOOL_NAME, () => {
-    const hand = createLocalMcpHand(handDeps);
-    return {
-      name: LOCALMCP_TOOL_NAME,
-      description: LOCALMCP_TOOL_DESCRIPTION,
-      parameters: LOCALMCP_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
-
-  // 天猫精灵出口（2026-12-20）：主动播报 notify / 建提醒 remind，走 AliGenie IAP 1.0。
-  // 不依赖配置开关，始终挂上；凭据在 ~/.allbot/dot/tmall.json 或环境变量里现读，
-  // 缺凭据时 prepare 如实失败，不假装播报成功。
-  addHand(TMALL_TOOL_NAME, () => {
-    const hand = createTmallHand(handDeps);
-    return {
-      name: TMALL_TOOL_NAME,
-      description: TMALL_TOOL_DESCRIPTION,
-      parameters: TMALL_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
-
-  // 客厅设备（2026-12-20）：电视显示/播报、天猫精灵音箱播报，网关经 HTTP 调 PC2（18901 / 18902）。
-  // 不依赖配置开关，始终挂上；PC2 缺端点/不可达时 act 如实失败，不假装成功。
-  addHand(DEVICES_TOOL_NAME, () => {
-    const hand = createDevicesHand(handDeps);
-    return {
-      name: DEVICES_TOOL_NAME,
-      description: DEVICES_TOOL_DESCRIPTION,
-      parameters: DEVICES_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
-
-  // 飞书日历：凭据直接读 allbot.json（跟桥读网关 token 同一个文件，不另存一份）。
-  // 没凭据就不挂这只手 —— 挂了也只会每次都回「没凭据」，白占工人工具表一格。
-  const feishuCreds = readFeishuCredsFromFile(paths.configPath);
-  let agendaFeishuHand: ReturnType<typeof createFeishuHand> | undefined;
-  if (feishuCreds !== null) {
-    addHand(FEISHU_TOOL_NAME, () => {
-      const hand = createFeishuHand(handDeps, { creds: feishuCreds });
-      agendaFeishuHand = hand;
-      return {
-        name: FEISHU_TOOL_NAME,
-        description: FEISHU_TOOL_DESCRIPTION,
-        parameters: FEISHU_TOOL_PARAMETERS,
-        run: (req, overrides) => hand.run(req, overrides),
-      };
-    });
-  } else {
-    log("warn", "飞书手没挂上：allbot.json 里没有 channels.feishu 的 appId/appSecret");
-  }
+  registerHandsFromRegistry({ registry: handRegistrations(), handDeps, env: handEnv, log, addHand });
+  const agendaFeishuHand = capturedHands.get(FEISHU_TOOL_NAME) as ReturnType<typeof createFeishuHand> | undefined;
   // 阶段 C：对外暴露的飞书查重/建日程手（桥恢复与 agenda handler 共用）。
   // agendaFeishuHand 由 addHand 惰性创建，这里封一层 FeishuHandLike；没凭据时是 undefined，
   // 桥会如实回 feishu_check_unavailable，派发器不注入 agendaHandler。
@@ -707,31 +516,6 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data, approvalId: out.approvalId };
     },
   };
-
-  // 邮箱：没配置也挂上，调用时如实回「未配置」（与方案一致，不假装成功）。
-  // 凭据只在 helper 子进程里读 ~/.allbot/dot/email.json，不进工人参数与账本。
-  addHand(EMAIL_TOOL_NAME, () => {
-    const hand = createEmailHand(handDeps);
-    return {
-      name: EMAIL_TOOL_NAME,
-      description: EMAIL_TOOL_DESCRIPTION,
-      parameters: EMAIL_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
-
-  addHand(TODO_RULES_TOOL_NAME, () => {
-    const hand = createTodoRulesHand(handDeps, {
-      // 与读取器 createPersonalTodoToolRunner 共用 todoRulesPath。
-      rulesPath: todoRulesPath,
-    });
-    return {
-      name: TODO_RULES_TOOL_NAME,
-      description: TODO_RULES_TOOL_DESCRIPTION,
-      parameters: TODO_RULES_TOOL_PARAMETERS,
-      run: (req, overrides) => hand.run(req, overrides),
-    };
-  });
 
   const governor = registerBuiltinHooks(api, { db, config, notify, logger: log });
   log("info", "已注册内置工具钩子（工人会话里每个工具都过闸门并记账；process/subagents 等直接拒）");

@@ -28,6 +28,8 @@ const REPO_ROOT = resolve(HERE, "..", "..");
 const DEFAULT_SRC_DIR = join(REPO_ROOT, "build", "dot-core", "src");
 const DEFAULT_BASELINE_PATH = join(REPO_ROOT, ".scratch", "guardrails", "boundaries-baseline.json");
 const CATALOG_REL = "hands/catalog.ts";
+// 允许写手/工具名字面量的定义点（唯一来源文件）：catalog.ts 兼容 + tool-names.ts 现行。
+const NAME_DEF_FILES = new Set([CATALOG_REL, "hands/tool-names.ts"]);
 
 // RULE-1 已知手/工具名（_TOOL_NAME 常量 + catalog 里的字面量），用来识别 name: "xxx" 形式的重复定义。
 const CORE_TOOL_NAMES = [
@@ -290,26 +292,26 @@ function scanRule1(files, noCommentsByFile) {
       definitions.push({ rel, kind: "const", label: m[1], value: m[2] });
       known.add(m[2].toLowerCase());
     }
-    if (rel === CATALOG_REL) {
+    if (NAME_DEF_FILES.has(rel)) {
       const reName = /\bname\s*:\s*["']([a-z][a-z0-9_]*)["']/g;
       while ((m = reName.exec(text))) known.add(m[1].toLowerCase());
     }
   }
   const result = new Map();
   const push = (rel, label, value) => {
-    if (rel === CATALOG_REL) return;
+    if (NAME_DEF_FILES.has(rel)) return;
     const key = `${rel}::${label}="${value}"`;
     result.set(key, {
       count: 1,
       file: rel,
-      detail: `定义手/工具名 ${label}="${value}"（只许在 src/${CATALOG_REL} 定义，其他目录只 import）`,
+      detail: `定义手/工具名 ${label}="${value}"（只许在 src/hands/tool-names.ts 定义，其他目录只 import）`,
     });
   };
   for (const d of definitions) {
     if (d.kind === "const") push(d.rel, d.label, d.value);
   }
   for (const [rel, text] of noCommentsByFile) {
-    if (rel === CATALOG_REL) continue;
+    if (NAME_DEF_FILES.has(rel)) continue;
     const reName = /\bname\s*:\s*["']([a-z][a-z0-9_]*)["']/g;
     let m;
     while ((m = reName.exec(text))) {

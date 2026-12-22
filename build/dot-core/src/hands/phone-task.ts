@@ -40,10 +40,11 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 
-export const PHONE_TASK_TOOL_NAME = "phone_task";
+import { PHONE_TASK_TOOL_NAME } from "./tool-names.ts";
+export { PHONE_TASK_TOOL_NAME };
 
 export const PHONE_TASK_ACTIONS = [
   "list",

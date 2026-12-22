@@ -33,7 +33,7 @@ import {
   type HandRunOverrides,
   type HandSpec,
   runHandShell,
-} from "./hand.ts";
+} from "./shell.ts";
 import { PracticeError } from "./practice.ts";
 import { declaredWorkspaceOf } from "./files.ts";
 import { guardChildStreams } from "../runtime/child-streams.ts";
@@ -372,7 +372,8 @@ function builtinReadonlyCommand(
   return null;
 }
 
-export const EXEC_TOOL_NAME = "exec";
+import { EXEC_TOOL_NAME } from "./tool-names.ts";
+export { EXEC_TOOL_NAME };
 
 export const EXEC_TOOL_DESCRIPTION =
   "在工作区里跑一条命令（跑测试、跑构建、看 git 状态、读代码）。不带 shell：不要用重定向、&&；" +

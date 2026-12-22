@@ -41,12 +41,13 @@ import {
   type HandRunOverrides,
   type HandSpec,
   runHandShell,
-} from "./hand.ts";
+} from "./shell.ts";
 import { PracticeError } from "./practice.ts";
 import { commandOf, execContextOf, type ExecContext } from "./exec.ts";
 import { guardChildStreams } from "../runtime/child-streams.ts";
 
-export const BASH_TOOL_NAME = "bash";
+import { BASH_TOOL_NAME } from "./tool-names.ts";
+export { BASH_TOOL_NAME };
 
 export const BASH_TOOL_DESCRIPTION =
   "在工作区里用 `bash -lc` 执行一条完整的 shell 命令（支持管道、重定向、&&、变量、脚本）。" +

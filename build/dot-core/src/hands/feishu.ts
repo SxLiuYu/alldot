@@ -28,10 +28,11 @@ import {
 } from "../bridge/feishu-transport.ts";
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { declaredWorkspaceOfTask } from "../task-declared.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 
-export const FEISHU_TOOL_NAME = "feishu";
+import { FEISHU_TOOL_NAME } from "./tool-names.ts";
+export { FEISHU_TOOL_NAME };
 
 export const FEISHU_ACTIONS = [
   "calendars",

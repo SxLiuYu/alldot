@@ -29,11 +29,12 @@ import {
   type HandResultExtra,
   type HandRunOverrides,
   type HandSpec,
-} from "./hand.ts";
+} from "./shell.ts";
 import { createHandTool } from "./hand-tool.ts";
 import type { TierVerdict } from "../gate/types.ts";
 
-export const TODO_RULES_TOOL_NAME = "todo_rules";
+import { TODO_RULES_TOOL_NAME } from "./tool-names.ts";
+export { TODO_RULES_TOOL_NAME };
 
 export const TODO_RULES_TOOL_DESCRIPTION = [
   "todo_rules：show 看当前待办口径（只读）；update 按 params.add / params.remove 增删条目（要审批）。",

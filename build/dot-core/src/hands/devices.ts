@@ -32,11 +32,12 @@ import type {
   HandRequest,
   HandRunOverrides,
   HandSpec,
-} from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+} from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 import { PracticeError } from "./practice.ts";
 
-export const DEVICES_TOOL_NAME = "devices";
+import { DEVICES_TOOL_NAME } from "./tool-names.ts";
+export { DEVICES_TOOL_NAME };
 export const DEVICES_ACTIONS = ["tv_show", "tv_say", "genie_say"] as const;
 export type DevicesAction = (typeof DEVICES_ACTIONS)[number];
 /** 三个动作都是对外写动作；没有只读动作，不进 replyTools。 */

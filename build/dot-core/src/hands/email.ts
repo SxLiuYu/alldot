@@ -18,11 +18,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { GateInput, TierVerdict } from "../gate/types.ts";
-import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./hand.ts";
-import { runHandShell } from "./hand.ts";
+import type { HandDeps, HandOutcome, HandPrepareResult, HandRequest, HandRunOverrides, HandSpec } from "./shell.ts";
+import { runHandShell } from "./shell.ts";
 import { guardChildStreams } from "../runtime/child-streams.ts";
 
-export const EMAIL_TOOL_NAME = "email";
+import { EMAIL_TOOL_NAME } from "./tool-names.ts";
+export { EMAIL_TOOL_NAME };
 
 export const EMAIL_ACTIONS = ["accounts", "list", "read", "send"] as const;
 export type EmailAction = (typeof EMAIL_ACTIONS)[number];
