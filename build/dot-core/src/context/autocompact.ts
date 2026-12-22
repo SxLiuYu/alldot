@@ -21,6 +21,7 @@
  */
 
 import type { WorkerMessage } from "../dispatch/local-worker.ts";
+import { toCompactableTools } from "../hands/registry.ts";
 
 // ── 常量（与 ZCode compact/policy.ts 对齐）────────────────────────────────────
 
@@ -43,11 +44,9 @@ export const DEFAULT_MICROCOMPACT_THRESHOLD_BUFFER_TOKENS = 2_000;
  * 2026-12-15 加 feishu/wecom/wechat：真机一单「把今天的日程整理成清单发我」翻了
  * 29 步（feishu 4、wecom 18、wechat 4），这三家的旧结果一条都没清，输入从 9K 涨到 36K，
  * 30 次模型调用共 668K input token；和 email 一样是大结果工具，必须一起清。
+ * 名单由 hands/registry.ts 的 HAND_REGISTRY（compactable: true）派生，不在这里手写。
  */
-export const MICROCOMPACT_COMPACTABLE_TOOLS = [
-  "practice", "desktop", "logged_browser", "clean_browser", "files", "exec", "bash", "email",
-  "feishu", "wecom", "wechat",
-] as const;
+export const MICROCOMPACT_COMPACTABLE_TOOLS: readonly string[] = toCompactableTools();
 
 // ── 类型 ─────────────────────────────────────────────────────────────────────
 

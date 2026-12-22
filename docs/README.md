@@ -5,7 +5,7 @@
 | 主题 | 唯一权威文件 | 状态 |
 | --- | --- | --- |
 | 飞书消息链路 | `build/dot-core/src/bridge/messages.ts`（统一消息入口编排；路由见 `bridge/routes.ts`） | 有效 |
-| 手工具注册 | `build/dot-core/src/hands/catalog.ts`（`HAND_CATALOG`；单只手契约见 `hands/hand.ts` 的 `HandSpec`） | 有效 |
+| 手工具注册 | `build/dot-core/src/hands/registry.ts`（`HAND_REGISTRY` / `HandRegistration` 单一登记；工具名字面量唯一来源 `hands/tool-names.ts`；单只手契约见 `hands/hand.ts` 的 `HandSpec`；`hands/catalog.ts` 的 `HAND_CATALOG` 由注册表派生） | 有效 |
 | 任务状态 | `build/dot-core/src/ledger/`（`schema.ts` 建表、`types.ts` 状态取值、`db.ts` 唯一写入口 `openLedger`） | 有效 |
 | 记忆写入 | `build/dot-core/src/memory/`（`index.ts` 的 `MemoryStore`） | 有效 |
 | 审批策略 | `build/dot-core/src/gate/`（`judge.ts` 判档 `judgeTier`、`approval.ts` 审批状态机） | 有效 |

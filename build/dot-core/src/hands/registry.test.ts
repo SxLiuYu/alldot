@@ -13,8 +13,13 @@ import assert from "node:assert/strict";
 import {
   DOT_HAND_TOOL_NAMES as REGISTRY_DOT_NAMES,
   HAND_REGISTRY,
+  groupReadOnlyActions,
+  groupToolNames,
   handRegistrations,
+  readOnlyActionsOf,
+  toAliasMap,
   toCatalogEntry,
+  toCompactableTools,
   toHandToolNames,
   toIdentityTracked,
   toToolName,
@@ -23,6 +28,9 @@ import {
 import { DOT_HAND_TOOL_NAMES } from "./hand.ts";
 import { IDENTITY_TRACKED_TOOLS } from "./index.ts";
 import { HAND_CATALOG, listReplyTools } from "./catalog.ts";
+import { MICROCOMPACT_COMPACTABLE_TOOLS } from "../context/autocompact.ts";
+import { PHONE_ONLY_TOOL_NAMES } from "../task-declared.ts";
+import type { HandToolSpec } from "./hand-tool.ts";
 
 const OLD_DOT_HAND_TOOL_NAMES = [
   "practice",
@@ -138,4 +146,78 @@ test("元数据：compactable / execLike / gateTool / aliases 与现状一致", 
       }
     }
   }
+});
+
+test("派生辅助名单：微压缩 / 别名 / 手机收窄 / 哨兵只读动作与注册表一致", () => {
+  const compactable = [...MICROCOMPACT_COMPACTABLE_TOOLS].sort();
+  assert.deepEqual(compactable, [
+    "bash",
+    "clean_browser",
+    "desktop",
+    "email",
+    "exec",
+    "feishu",
+    "files",
+    "logged_browser",
+    "practice",
+    "wechat",
+    "wecom",
+  ]);
+  assert.deepEqual([...toCompactableTools()].sort(), compactable);
+
+  const aliases = toAliasMap();
+  assert.equal(aliases.size, 27, "手别名与旧 SERVICE_ALIASES 的手部分逐条一致");
+  assert.equal(aliases.get("文件"), "files");
+  assert.equal(aliases.get("企业微信"), "wecom");
+  assert.equal(aliases.get("浏览器"), "logged_browser");
+  assert.equal(aliases.get("待办口径"), "todo_rules");
+  for (const [alias, name] of aliases) {
+    assert.ok(HAND_REGISTRY.some((h) => h.name === name), `别名 ${alias} → ${name} 必须指向注册表里的手`);
+  }
+
+  // task-declared.ts 不直接 import registry（hands 已依赖 task-declared，会成环）；用测试锁住一致。
+  assert.deepEqual([...PHONE_ONLY_TOOL_NAMES], [...groupToolNames("phone")]);
+
+  // 哨兵分类用到的只读动作：phone 组取并集，localmcp 取自身只读动作。
+  assert.deepEqual([...groupReadOnlyActions("phone")].sort(), [
+    "app_usage",
+    "apps",
+    "calls",
+    "device_status",
+    "files",
+    "list",
+    "notification_history",
+    "notifications",
+    "screen",
+    "status",
+    "wait",
+  ]);
+  assert.deepEqual([...readOnlyActionsOf("localmcp")].sort(), ["agents", "result"]);
+});
+
+test("演示：新增一只手只加一个注册对象，各派生名单同时出现该名字", () => {
+  const demo: HandRegistration = {
+    name: "demo_hand",
+    kind: "hand",
+    summary: "演示手（只用于测试派生）",
+    description: "demo",
+    parameters: { type: "object", properties: {} },
+    readOnlyActions: ["status"],
+    aliases: ["演示", "demo_hand"],
+    compactable: true,
+    execLike: true,
+    handOrder: 99,
+    registrationOrder: 99,
+    createTool: () => ({
+      run: (async () => ({ ok: true, code: "ok", text: "ok" })) as unknown as HandToolSpec["run"],
+    }),
+  };
+  const registry: readonly HandRegistration[] = [...HAND_REGISTRY, demo];
+  assert.ok(toHandToolNames(registry).includes("demo_hand"));
+  assert.ok(toIdentityTracked(registry).has("demo_hand"));
+  assert.equal(toCatalogEntry(demo).name, "demo_hand");
+  assert.ok(toCompactableTools(registry).includes("demo_hand"));
+  assert.equal(toAliasMap(registry).get("演示"), "demo_hand");
+  assert.equal(handRegistrations(registry).at(-1)?.name, "demo_hand");
+  assert.equal(new Set(registry.map(toToolName)).size, registry.length, "新增后工具名仍唯一");
 });

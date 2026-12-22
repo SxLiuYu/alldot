@@ -196,6 +196,8 @@ export interface HandRegistration {
   gateTool?: string;
   /** DOT_HAND_TOOL_NAMES 的展示顺序（保持迁移前的顺序）。 */
   handOrder?: number;
+  /** 同组工具（目前只有 phone 组 = phone + phone_task）：哨兵读动作取并集、任务声明定向收窄用。 */
+  group?: "phone";
   /** dot-core/index.ts 里 addHand 的注册顺序（保持迁移前的顺序；practice 不走 addHand）。 */
   registrationOrder?: number;
   reply?: ReplyBlock;
@@ -419,6 +421,7 @@ export const HAND_REGISTRY: readonly HandRegistration[] = Object.freeze([
     parameters: PHONE_TOOL_PARAMETERS,
     actions: PHONE_ACTIONS,
     readOnlyActions: PHONE_READONLY_ACTIONS,
+    group: "phone",
     handOrder: 8,
     reply: {
       tools: [
@@ -662,6 +665,7 @@ export const HAND_REGISTRY: readonly HandRegistration[] = Object.freeze([
     parameters: PHONE_TASK_TOOL_PARAMETERS,
     actions: PHONE_TASK_ACTIONS,
     readOnlyActions: PHONE_TASK_READONLY_ACTIONS,
+    group: "phone",
     handOrder: 9,
     available: (env) => Boolean(env.config.phone.enabled),
     createTool: (handDeps) => {
@@ -770,6 +774,50 @@ export function toIdentityTracked(registry: readonly HandRegistration[] = HAND_R
     if (reg.identityTracked ?? reg.kind === "hand") out.add(reg.name);
   }
   return out;
+}
+
+/** 注册表 → 微压缩要大结果清理的工具名（compactable 手，顺序按注册表声明）。 */
+export function toCompactableTools(registry: readonly HandRegistration[] = HAND_REGISTRY): readonly string[] {
+  return Object.freeze(registry.filter((h) => h.compactable === true).map(toToolName));
+}
+
+/** 注册表 → 白话命令别名（别名 → 工具名）；browser/terminal/snapshot 等非手别名由调用方另加。 */
+export function toAliasMap(registry: readonly HandRegistration[] = HAND_REGISTRY): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const reg of registry) {
+    for (const alias of reg.aliases ?? []) out.set(alias, reg.name);
+  }
+  return out;
+}
+
+/** 注册表 → 某只手声明的只读动作集合。 */
+export function readOnlyActionsOf(
+  name: string,
+  registry: readonly HandRegistration[] = HAND_REGISTRY,
+): ReadonlySet<string> {
+  const reg = registry.find((h) => h.name === name);
+  return new Set(reg?.readOnlyActions ?? []);
+}
+
+/** 注册表 → 同组所有手的只读动作并集（phone + phone_task 在哨兵里共用一套只读动作）。 */
+export function groupReadOnlyActions(
+  group: string,
+  registry: readonly HandRegistration[] = HAND_REGISTRY,
+): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const reg of registry) {
+    if (reg.group !== group) continue;
+    for (const action of reg.readOnlyActions) out.add(action);
+  }
+  return out;
+}
+
+/** 注册表 → 某组的工具名（任务声明手机定向收窄用）。 */
+export function groupToolNames(
+  group: string,
+  registry: readonly HandRegistration[] = HAND_REGISTRY,
+): readonly string[] {
+  return Object.freeze(registry.filter((h) => h.group === group).map(toToolName));
 }
 
 /** 注册对象 + 依赖 → HandToolSpec（name 不再第二处手写）。 */

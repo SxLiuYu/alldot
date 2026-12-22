@@ -6,6 +6,8 @@
  * 飞书工具侧现在只 re-export 这里，统一消息入口直接用大脑这一份。
  */
 
+import { toAliasMap } from "../hands/registry.ts";
+
 // ── 任务 / 设置命令（触发器、权限、记忆、人设、成本、数据开关、取消/进度/审批清单） ──
 
 const TRAILING_PUNCT = /[。！？!?.,，；;、）)]+$/;
@@ -15,40 +17,15 @@ const CANCEL_VERBS = "取消|停|停止|停掉|停下|别做了|别跑了|终止
 
 const TRIGGER_PAUSE_VERBS = "暂停|停用|关掉|关闭|停掉|停";
 const TRIGGER_RESUME_VERBS = "恢复|启用|打开|开启|重新打开|开";
-const SERVICE_ALIASES = new Map([
-  ["文件", "files"],
-  ["files", "files"],
-  ["浏览器", "logged_browser"],
+/** 非手工具的别名（手别名由 hands/registry.ts 的 aliases 派生，不在这里手写）。 */
+const NON_HAND_SERVICE_ALIASES: Array<[string, string]> = [
   ["browser", "browser"],
-  ["已登录浏览器", "logged_browser"],
-  ["logged_browser", "logged_browser"],
-  ["干净浏览器", "clean_browser"],
-  ["clean_browser", "clean_browser"],
-  ["桌面", "desktop"],
-  ["desktop", "desktop"],
-  ["微信", "wechat"],
-  ["wechat", "wechat"],
-  ["企微", "wecom"],
-  ["企业微信", "wecom"],
-  ["wecom", "wecom"],
-  ["飞书", "feishu"],
-  ["feishu", "feishu"],
-  ["邮箱", "email"],
-  ["邮件", "email"],
-  ["email", "email"],
-  ["命令", "exec"],
-  ["执行", "exec"],
   ["终端", "terminal"],
-  ["exec", "exec"],
   ["terminal", "terminal"],
   ["快照", "snapshot"],
   ["snapshot", "snapshot"],
-  ["练习", "practice"],
-  ["practice", "practice"],
-  ["待办", "todo_rules"],
-  ["待办口径", "todo_rules"],
-  ["todo_rules", "todo_rules"],
-]);
+];
+const SERVICE_ALIASES = new Map<string, string>([...toAliasMap(), ...NON_HAND_SERVICE_ALIASES]);
 const PERMISSION_CATEGORY_WORDS: Array<[string, "read" | "write" | "exec"]> = [
   ["读取", "read"],
   ["查看", "read"],

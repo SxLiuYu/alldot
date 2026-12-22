@@ -68,6 +68,22 @@ import {
 import { executeSkillbook, SKILLBOOK_TOOL_DEFINITION, SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
 import { runPracticeHand, type HandDeps, type HandOutcome } from "../hands/hand.ts";
 import { clipHands, identityInjection } from "../hands/catalog.ts";
+import {
+  BASH_TOOL_NAME,
+  CLEAN_BROWSER_TOOL_NAME,
+  DESKTOP_TOOL_NAME,
+  EMAIL_TOOL_NAME,
+  EXEC_TOOL_NAME,
+  FEISHU_TOOL_NAME,
+  FILES_TOOL_NAME,
+  LOCALMCP_TOOL_NAME,
+  LOGGED_BROWSER_TOOL_NAME,
+  PHONE_TASK_TOOL_NAME,
+  PHONE_TOOL_NAME,
+  PRACTICE_TOOL_NAME,
+  WECHAT_TOOL_NAME,
+  WECOM_TOOL_NAME,
+} from "../hands/tool-names.ts";
 import { TODO_RULES_TOOL_NAME } from "../hands/todo-rules.ts";
 import { checkRootAllowed, workspaceGateRefusal } from "../hands/files.ts";
 import { judgeTier } from "../gate/judge.ts";
@@ -443,13 +459,13 @@ export function isRetryableModelError(err: unknown): boolean {
  * 不再指到 exec；`shell` 仍指到 exec，它那条「这里不经过 shell」的报错正是模型需要看到的。
  */
 export const TOOL_ALIASES: Record<string, string> = {
-  command: "exec",
-  run_command: "exec",
-  exec_command: "exec",
-  execute: "exec",
-  shell: "exec",
-  cmd: "exec",
-  terminal: "exec",
+  command: EXEC_TOOL_NAME,
+  run_command: EXEC_TOOL_NAME,
+  exec_command: EXEC_TOOL_NAME,
+  execute: EXEC_TOOL_NAME,
+  shell: EXEC_TOOL_NAME,
+  cmd: EXEC_TOOL_NAME,
+  terminal: EXEC_TOOL_NAME,
 };
 
 /** 工具声明（OpenAI 形状 {type:"function",function:{name}}）里的名字；认不出返回 null。 */
@@ -466,10 +482,10 @@ function toolDeclName(decl: unknown): string | null {
  * 只收真正只读的动作；send / open / create / cancel / refresh 等有副作用的动作不短路。
  */
 const CHANNEL_READONLY_ACTIONS: Record<string, ReadonlySet<string>> = {
-  wecom: new Set(["status", "chats", "read", "history", "search"]),
-  email: new Set(["accounts", "list", "read"]),
-  wechat: new Set(["list", "chats", "read", "history"]),
-  feishu: new Set(["calendars", "events", "chats", "messages"]),
+  [WECOM_TOOL_NAME]: new Set(["status", "chats", "read", "history", "search"]),
+  [EMAIL_TOOL_NAME]: new Set(["accounts", "list", "read"]),
+  [WECHAT_TOOL_NAME]: new Set(["list", "chats", "read", "history"]),
+  [FEISHU_TOOL_NAME]: new Set(["calendars", "events", "chats", "messages"]),
 };
 
 /**
@@ -762,7 +778,7 @@ interface LocalRun {
 export const PRACTICE_TOOL_DECL = {
   type: "function",
   function: {
-    name: "practice",
+    name: PRACTICE_TOOL_NAME,
     description:
       "在练习文件夹里做事：列目录(list)、读文件(read)、建文件夹(mkdir)、写文本文件(write)。路径必须相对练习文件夹根。",
     parameters: {
@@ -996,7 +1012,7 @@ export function systemPrompt(
   // 与直答共用同一份手目录 + 裁剪函数（工单 04）：只认目录里实际挂上的手。
   const mountedHandNames = new Set(clipHands("worker", toolNames).mountedHands.map((h) => h.name));
   const has = (name: string): boolean => mountedHandNames.has(name);
-  const hasBrowser = has("clean_browser") || has("logged_browser");
+  const hasBrowser = has(CLEAN_BROWSER_TOOL_NAME) || has(LOGGED_BROWSER_TOOL_NAME);
   return [
     `${identityInjection("worker")[0]}规矩：`,
     `0) 现在是 ${nowText}（北京时间）。要算日期时间就按这个算，别为了问日期去开浏览器或桌面。`,
@@ -1020,7 +1036,7 @@ export function systemPrompt(
         ]
       : [
           "6) 按任务挑对手，不要一律用 practice：",
-    ...(has("todo_rules")
+    ...(has(TODO_RULES_TOOL_NAME)
       ? [
           "   · 用户在陈述长期口径（以后 / 每次都 / 长期：什么事要提醒、什么不用提醒、哪个群先忽略）→ todo_rules：" +
             "先 show 看现状，再 update 提交改动（会出请示卡）。出卡后本轮就结束，不要重复调用；" +
@@ -1034,57 +1050,57 @@ export function systemPrompt(
           "   · 打开网页、搜索、看页面内容、点网页上的按钮、填表单、截图 → clean_browser（不需要登录）或 logged_browser（要你已经登录的网站）",
         ]
       : []),
-    ...(has("desktop") ? ["   · 点桌面上别的程序、往别的程序里打字、看窗口 → desktop"] : []),
-    ...(has("wechat") ? ["   · 读微信消息、按名字找会话、发微信 → wechat（发消息会出请示卡）"] : []),
-    ...(has("feishu")
+    ...(has(DESKTOP_TOOL_NAME) ? ["   · 点桌面上别的程序、往别的程序里打字、看窗口 → desktop"] : []),
+    ...(has(WECHAT_TOOL_NAME) ? ["   · 读微信消息、按名字找会话、发微信 → wechat（发消息会出请示卡）"] : []),
+    ...(has(FEISHU_TOOL_NAME)
       ? [
           "   · 看飞书日历/日程、建日程、取消日程、把截图/文件发到用户飞书 → feishu（建和取消、发图片/文件都会出请示卡；",
           "     发图片用 send_image、发文件用 send_file，params 里给 path；只发用户本人，不能指定别人）",
         ]
       : []),
-    ...(has("phone")
+    ...(has(PHONE_TOOL_NAME)
       ? ["   · 读手机上的屏幕文字、应用列表、最近通知/通知历史、通话状态、公共目录文件列表 → phone（只读，直接做）"]
       : []),
-    ...(has("phone_task")
+    ...(has(PHONE_TASK_TOOL_NAME)
       ? [
           "   · 让手机去做事（打开应用、操作界面）、看/等/回答/取消手机任务、调音量/亮度/自动亮度/声音模式/勿扰/热点/手电/息屏时间/媒体控制、设闹钟/定时 → phone_task：",
           "     list/status/wait 只读直接做；run/answer/steer/cancel 先过模型审批员，安全且非不可逆就自动同意，不可逆/影响大或模型没结论、审批不可用时出请示卡；确定性写动作（set_volume/set_brightness/set_auto_brightness/set_sound_mode/set_dnd/set_hotspot/set_flashlight/set_screen_timeout/media_control/set_alarm/set_timer）一次调言出 MCP 做完并读回核验，也走同一套模型审批员；手机上付款、确认类步骤留在手机上，远程不能批准。",
           "     出卡后本轮就结束，不要重复调用；批准后系统会重排任务，届时直接重发同一次调用，不要换成 list 查一遍。",
         ]
       : []),
-    ...(has("localmcp")
+    ...(has(LOCALMCP_TOOL_NAME)
       ? [
           "   · 让本机 ZCode（写代码/改项目/跑命令）干活 → localmcp：agents 看可用引擎和会话，dispatch 派活（必填 prompt，可带 cwd/title/session），result 查进度和结果，cancel 取消。",
         ]
       : []),
-    ...(has("files")
+    ...(has(FILES_TOOL_NAME)
       ? ["   · 在真实位置（桌面 / 文档 / 下载 / 图片 / 任务里点名的路径）建目录、写文件、读文件 → files，path 写名字就行"]
       : []),
-    ...(has("practice") ? ["   · 只往练习文件夹里放东西 → practice"] : []),
-    ...(has("practice") && has("files")
+    ...(has(PRACTICE_TOOL_NAME) ? ["   · 只往练习文件夹里放东西 → practice"] : []),
+    ...(has(PRACTICE_TOOL_NAME) && has(FILES_TOOL_NAME)
       ? ["   · 任务是真实位置（桌面/文档/下载/图片）的活时，不许用 practice 假装做完：往练习夹里建等于没做，2026-11-25 真机上就是这么「建好了」但桌面上什么都没有的。"]
       : []),
-    ...(has("bash")
+    ...(has(BASH_TOOL_NAME)
       ? [
           "   · 要写脚本、造工具、跑管道/重定向/任意 shell 命令 → bash（bash -lc，在工作区里执行；" +
             "支持 heredoc、python/node、自己写的脚本；Windows 上别用 chmod，用 bash 脚本.sh / python 脚本.py 运行；删除/装软件/改权限会被闸门直接拒）。",
         ]
       : []),
-    ...(has("files") ? ["   · 读代码、写代码、改配置、看项目文件 → 一律用 files 的 read / write / list。"] : []),
-    ...(has("files") && hasBrowser
+    ...(has(FILES_TOOL_NAME) ? ["   · 读代码、写代码、改配置、看项目文件 → 一律用 files 的 read / write / list。"] : []),
+    ...(has(FILES_TOOL_NAME) && hasBrowser
       ? [
           "     不要用浏览器打开本地文件（file: 协议被拦），不要用桌面截图看代码——2026-11-26 真机上工人",
           "     读完目录后去开浏览器和桌面想「看一眼代码」，browser 报 file: 被拦、desktop 超时，白花 6 步。",
         ]
       : []),
-    ...(has("exec") || has("bash")
+    ...(has(EXEC_TOOL_NAME) || has(BASH_TOOL_NAME)
       ? [
           "     只读分析代码时，用 exec 的 cat / rg / sed 看就行；真正要跑脚本、造工具或执行代码就用 bash（同样过闸门）。",
           "     别用 node -e 或 python -c 动态执行源码——那会被判成执行性动作弹审批，命令里带 dot 路径时还会被直接拒（2026-11-30 真机）。",
         ]
       : []),
     "7) 点击、输入、提交这类动作会出请示卡等人点同意；回的是 awaiting_approval，不是失败，别重复猛试。",
-    `7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files${has("phone_task") ? "，说手机就调 phone（只读）或 phone_task（让手机做事）" : ""}${has("localmcp") ? "，要本机引擎（ZCode）写代码/改项目/跑命令就调 localmcp" : ""}。`,
+    `7.1) 有专用的手就直接用它，不要绕路：任务说飞书就调 feishu，说微信就调 wechat，说文件就调 files${has(PHONE_TASK_TOOL_NAME) ? "，说手机就调 phone（只读）或 phone_task（让手机做事）" : ""}${has(LOCALMCP_TOOL_NAME) ? "，要本机引擎（ZCode）写代码/改项目/跑命令就调 localmcp" : ""}。`,
     "     不要为了「先看一眼」去开浏览器或桌面——2026-11-25 真机上，建一条飞书日程之前先开了干净浏览器和桌面，" +
       "多走 3 步、耗了两分钟，什么也没查到。",
     "7.2) 某只手回了「没权限/干不了/被拒」，就照实说并把原话带回来，不要换一只不相干的手绕过去。",
@@ -1298,7 +1314,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     })),
   ];
   const toolNames = [
-    "practice",
+    PRACTICE_TOOL_NAME,
     ...(enableRecall ? [RECALL_TOOL_NAME] : []),
     ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
     ...extraHands.map((hand) => hand.name),
@@ -3078,7 +3094,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             messages.push({ role: "tool", tool_call_id: call.id, content: wrappedText });
             continue;
           }
-          if (call.name !== "practice" && !isRecall && !isSkillbook && hand === undefined) {
+          if (call.name !== PRACTICE_TOOL_NAME && !isRecall && !isSkillbook && hand === undefined) {
             // 这一支必须留一行日志：它既不落步骤也不报错，2026-11-25 真机上「6 步全要了不存在的工具」
             // 在账本里长得和「一步都没做」一模一样，查了两轮才定位。
             log("warn", `工人（${task.id}）第 ${step} 步要了不存在的工具 ${call.name}：${call.arguments.slice(0, 120)}`);
@@ -3160,7 +3176,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             return true;
           };
           if (hand !== undefined && priorReads.size > 0) {
-            if (call.name === "files") {
+            if (call.name === FILES_TOOL_NAME) {
               const readArgs = argsOf(call);
               const readAction = typeof readArgs["action"] === "string" ? readArgs["action"] : "";
               const readPath = typeof readArgs["path"] === "string" ? readArgs["path"] : "";
@@ -3268,9 +3284,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             };
           } else {
             // 真正动手才算：practice 与各手；recall/skillbook 是查资料，不计入。
-            if (call.name === "practice" || hand !== undefined) realActionCalls += 1;
+            if (call.name === PRACTICE_TOOL_NAME || hand !== undefined) realActionCalls += 1;
             outcome =
-              call.name === "practice"
+              call.name === PRACTICE_TOOL_NAME
                 ? await executePractice(task.id, call, runHandDeps)
                 : isRecall
                   ? executeRecall(task.id, call)

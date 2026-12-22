@@ -75,9 +75,9 @@ _Avoid_: 本地大脑, 第二大脑
 
 **手**:
 大脑可调用的一项工具能力，例如读写文件、发消息、操作浏览器、操作手机。
-- 所属目录：`build/dot-core/src/hands`（`catalog.ts` 汇总；每个 `*.ts` 一个手）
+- 所属目录：`build/dot-core/src/hands`（`registry.ts` 的 `HAND_REGISTRY` 单一登记；`tool-names.ts` 是手工具名唯一来源；`catalog.ts` 只做派生汇总；每个 `*.ts` 一个手）
 - 同名不同义：`build/dot-core/src/reply/*-query.ts` 与 `query_schedule` 是直答挂的只读查询工具，不是手；`practice` 是练习工具
-- 代码规范名：`HandSpec`（`build/dot-core/src/hands/hand.ts`）、`HAND_CATALOG`（`build/dot-core/src/hands/catalog.ts`）、`DOT_HAND_TOOL_NAMES`
+- 代码规范名：`HandSpec`（`build/dot-core/src/hands/hand.ts`）、`HandRegistration` / `HAND_REGISTRY`（`build/dot-core/src/hands/registry.ts`）、`*_TOOL_NAME`（`build/dot-core/src/hands/tool-names.ts`）、`HAND_CATALOG`（`build/dot-core/src/hands/catalog.ts`，由 `HAND_REGISTRY` 派生）、`DOT_HAND_TOOL_NAMES`
 - scope note：指可被执行的能力时用；说模型、skill、插件时不用
 _Avoid_: 工具, 技能, 插件
 
