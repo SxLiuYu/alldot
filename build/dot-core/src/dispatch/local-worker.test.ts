@@ -2734,6 +2734,11 @@ test("subagent_stop 能取消排队中的 explore 后台任务（回报已取消
   const f = fixture();
   try {
     let queuedId = "";
+    // 子任务卡在闸门上：父工人第二轮取消排队项后才放行，不靠 150ms 墙钟赛跑（全量并发下会超时）。
+    let releaseGate = (): void => {};
+    const childGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
     const h = backgroundHarness(f, [
       { brief: "查 A", agent: "explore" },
       { brief: "查 B", agent: "explore" },
@@ -2741,6 +2746,7 @@ test("subagent_stop 能取消排队中的 explore 后台任务（回报已取消
       { brief: "查 D（待停）", agent: "explore" },
     ], {
       childDelayMs: () => 150,
+      childGate,
       // 不等终态通知，第二轮才有机会看到「排队中」的目标去取消。
       notifyWaitMs: 0,
       secondTurn: (parentTurn, messages) => {
@@ -2748,6 +2754,7 @@ test("subagent_stop 能取消排队中的 explore 后台任务（回报已取消
           const queuedText = messages.find((m) => m.role === "tool" && m.content.includes("已排队"))?.content ?? "";
           queuedId = /后台子任务 (task_\S+) 已排队/.exec(queuedText)?.[1] ?? "";
           assert.notEqual(queuedId, "", "应该有一个排队中的子任务号");
+          releaseGate();
           return {
             text: "",
             toolCalls: [{ id: "stop", name: "subagent_stop", arguments: JSON.stringify({ task_id: queuedId, reason: "不需要了" }) }],
