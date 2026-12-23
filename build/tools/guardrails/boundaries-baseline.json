@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-22T14:53:53.273Z",
+  "generatedAt": "2026-12-23T07:30:26.381Z",
   "note": "架构边界存量基线：只允许减少，不允许新增；由 build/tools/check-boundaries.mjs 维护",
   "rules": {
     "1": {
@@ -60,7 +60,6 @@
       "cycle-edge:bridge->config.ts": 1,
       "cycle-edge:bridge->dispatch": 1,
       "cycle-edge:bridge->hands": 1,
-      "cycle-edge:bridge->maintenance": 1,
       "cycle-edge:bridge->plan": 1,
       "cycle-edge:bridge->reply": 1,
       "cycle-edge:bridge->runtime": 1,
@@ -76,20 +75,14 @@
       "cycle-edge:hands->context": 1,
       "cycle-edge:hands->reply": 1,
       "cycle-edge:hands->runtime": 1,
-      "cycle-edge:maintenance->hands": 1,
-      "cycle-edge:maintenance->plan": 1,
       "cycle-edge:plan->hands": 1,
       "cycle-edge:proactive->agenda": 1,
-      "cycle-edge:proactive->bridge": 1,
       "cycle-edge:proactive->reply": 1,
       "cycle-edge:reply->dispatch": 1,
       "cycle-edge:reply->hands": 1,
       "cycle-edge:runtime->context": 1,
       "cycle-edge:runtime->dispatch": 1,
-      "cycle-edge:runtime->hands": 1,
-      "dir:maintenance-only-ledger::maintenance/recheck-contract.ts->hands/files.ts": 1,
-      "dir:maintenance-only-ledger::maintenance/recheck-contract.ts->plan/contract.ts": 1,
-      "dir:proactive->bridge::proactive/inspection-confirm.ts->bridge/push.ts": 1
+      "cycle-edge:runtime->hands": 1
     }
   }
 }

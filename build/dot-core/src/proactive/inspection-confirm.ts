@@ -17,7 +17,6 @@ import {
   type CreateApprovalInput,
   type LedgerDb,
 } from "../ledger/index.ts";
-import { lastConclusion } from "../bridge/push.ts";
 import { declaredWorkspaceOfTask } from "../task-declared.ts";
 
 export type InspectionConfirmKind = "要动" | "要确认";
@@ -150,6 +149,8 @@ export function createInspectionConfirmCards(
 export interface InspectionConfirmWireDeps {
   db: LedgerDb;
   logger?: (level: "info" | "warn" | "error", message: string) => void;
+  /** 结论选段由调用方注入（proactive 不直连 bridge；生产传 bridge/push.ts 的 lastConclusion）。 */
+  lastConclusion(db: LedgerDb, taskId: string): string;
 }
 
 /**
@@ -163,6 +164,7 @@ export function wireInspectionConfirmAfterSettle(
 ): CreateInspectionConfirmResult | null {
   if (input.outcome !== "done") return null;
   try {
+    const { lastConclusion } = deps;
     const conclusion = lastConclusion(deps.db, input.taskId);
     if (conclusion.trim() === "") return null;
     if (extractInspectionConfirmItems(conclusion).length === 0) return null;

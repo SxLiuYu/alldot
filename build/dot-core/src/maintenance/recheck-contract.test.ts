@@ -9,6 +9,10 @@ import { join } from "node:path";
 import { migrate } from "../ledger/index.ts";
 import { createTask, getTask, setTaskState } from "../ledger/records.ts";
 import { makeTempDb } from "../ledger/test-helpers.ts";
+import { declaredWorkspaceOf } from "../hands/files.ts";
+import { checkContract, parseContract } from "../plan/contract.ts";
+
+const deps = { declaredWorkspaceOf, checkContract, parseContract };
 
 function freshDb() {
   const t = makeTempDb();
@@ -76,7 +80,7 @@ test("契约重验：交付物补全后转 done，并写 state_reason", () => {
   const { f, ws, taskId } = pausedWithDeliverable();
   try {
     writeFileSync(join(ws, "说明.md"), "实质内容，讲清楚一件事。".repeat(10), "utf8");
-    const r = recheckOne(f.db, taskId);
+    const r = recheckOne(f.db, taskId, deps);
     assert.equal(r.action, "done", r.detail);
     const after = getTask(f.db, taskId)!;
     assert.equal(after.state, "done");
@@ -91,7 +95,7 @@ test("契约重验：内容还是占位骨架时保持 paused", () => {
   const { f, ws, taskId } = pausedWithDeliverable();
   try {
     writeFileSync(join(ws, "说明.md"), "（待补：占位）".repeat(20), "utf8");
-    const r = recheckOne(f.db, taskId);
+    const r = recheckOne(f.db, taskId, deps);
     assert.equal(r.action, "kept", r.detail);
     assert.equal(getTask(f.db, taskId)!.state, "paused");
   } finally {
@@ -104,7 +108,7 @@ test("契约重验：dry 不写库，但仍报告可处理", () => {
   const { f, ws, taskId } = pausedWithDeliverable();
   try {
     writeFileSync(join(ws, "说明.md"), "实质内容，讲清楚一件事。".repeat(10), "utf8");
-    const r = recheckOne(f.db, taskId, true);
+    const r = recheckOne(f.db, taskId, deps, true);
     assert.equal(r.action, "done");
     assert.equal(getTask(f.db, taskId)!.state, "paused", "dry 不能改状态");
   } finally {
@@ -122,7 +126,7 @@ test("契约重验：旧禁词误伤「占位符」，按收敛规则复核后�
   );
   try {
     writeFileSync(join(ws, "说明.md"), "正文用了占位符这个技术术语，内容扎实。".repeat(10), "utf8");
-    const r = recheckOne(f.db, taskId);
+    const r = recheckOne(f.db, taskId, deps);
     assert.equal(r.action, "done", r.detail);
     assert.match(getTask(f.db, taskId)!.state_reason ?? "", /禁词过时误伤/);
   } finally {
@@ -140,7 +144,7 @@ test("契约重验：真有偷懒标记时不翻案，保持 paused", () => {
   );
   try {
     writeFileSync(join(ws, "说明.md"), "正文第一段。\n（待补内容：稍后写）\n" + "实质内容。".repeat(20), "utf8");
-    const r = recheckOne(f.db, taskId);
+    const r = recheckOne(f.db, taskId, deps);
     assert.equal(r.action, "kept", r.detail);
     assert.equal(getTask(f.db, taskId)!.state, "paused");
   } finally {
@@ -156,7 +160,7 @@ test("契约重验：failed 步数耗尽但交付达标，合法转 done", () =>
   );
   try {
     writeFileSync(join(ws, "说明.md"), "实质内容，讲清楚一件事。".repeat(10), "utf8");
-    const r = recheckOne(f.db, taskId);
+    const r = recheckOne(f.db, taskId, deps);
     assert.equal(r.action, "done", r.detail);
     const after = getTask(f.db, taskId)!;
     assert.equal(after.state, "done");
@@ -173,7 +177,7 @@ test("契约重验：非可重验理由的任务跳过，list 只列可重验的
   setTaskState(f.db, task.id, "failed", { reason: "有 2 步没成功", expect: ["running"] });
   try {
     assert.deepEqual(listRecheckable(f.db), []);
-    assert.equal(recheckOne(f.db, task.id).action, "skipped");
+    assert.equal(recheckOne(f.db, task.id, deps).action, "skipped");
   } finally {
     f.cleanup();
   }

@@ -92,6 +92,7 @@ import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
 import { wireInspectionConfirmAfterSettle } from "./src/proactive/inspection-confirm.ts";
+import { lastConclusion } from "./src/bridge/push.ts";
 import {
   ingestAgendaSource,
   type IngestResult,
@@ -1724,7 +1725,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       );
       // 巡检结论里的「要动 / 要确认」事项 → 审批确认卡（工单 10）。
       // 只在 done 且结论带标记时建卡；内部 try/catch，只记日志，不影响结算。
-      wireInspectionConfirmAfterSettle({ db, logger: log }, input);
+      wireInspectionConfirmAfterSettle({ db, logger: log, lastConclusion }, input);
       await proposeAfterSettle(input.taskId);
       healthAfterSettle();
       return report;

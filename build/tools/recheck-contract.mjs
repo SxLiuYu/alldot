@@ -17,6 +17,9 @@ import { join } from "node:path";
 const { parseRecheckArgs, recheckOne, listRecheckable } = await import(
   "../dot-core/src/maintenance/recheck-contract.ts"
 );
+const { declaredWorkspaceOf } = await import("../dot-core/src/hands/files.ts");
+const { checkContract, parseContract } = await import("../dot-core/src/plan/contract.ts");
+const deps = { declaredWorkspaceOf, checkContract, parseContract };
 
 const parsed = parseRecheckArgs(process.argv.slice(2));
 if (parsed.help) {
@@ -38,7 +41,7 @@ try {
   const targets = ids.length > 0 ? ids : listRecheckable(db);
   let changed = 0;
   for (const id of targets) {
-    const r = recheckOne(db, id, dry);
+    const r = recheckOne(db, id, deps, dry);
     console.log(`${r.action.padEnd(7)} ${id}：${r.detail}`);
     if (r.action === "done") changed += 1;
   }

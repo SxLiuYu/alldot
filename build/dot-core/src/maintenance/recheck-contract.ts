@@ -13,9 +13,16 @@ import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 import type { LedgerDb } from "../ledger/db.ts";
+import type { TaskRow } from "../ledger/index.ts";
 import { getTask, setTaskState } from "../ledger/records.ts";
-import { declaredWorkspaceOf } from "../hands/files.ts";
-import { checkContract, parseContract } from "../plan/contract.ts";
+import type { ContractCheckReport, TaskContract } from "../plan/contract.ts";
+
+/** 依赖注入：maintenance 只能依赖 ledger，hands/plan 的契约函数由调用方传进来。 */
+export interface RecheckContractDeps {
+  parseContract(task: TaskRow): TaskContract | null;
+  checkContract(db: LedgerDb, taskId: string): ContractCheckReport | null;
+  declaredWorkspaceOf(task: TaskRow): string | null;
+}
 
 const VAGUE_FORBID_WORDS = ["占位", "待补", "待填", "TODO", "FIXME"];
 const SAFE_FORBID_PATTERN = "TODO|FIXME|待补内容|内容待写|此处省略|略";
@@ -33,7 +40,8 @@ export function safeForbidOf(raw: string): string | null {
  * 只有当每个未完成项都满足：file 类型、证据是「命中禁止模式」、旧模式是纯裸词拼接、
  * 用收敛后的正则重读文件内容不再命中、且文件存在/字节达标/时间戳合格，才返回 true。
  */
-export function onlyStaleForbidMisses(db: LedgerDb, taskId: string): boolean {
+export function onlyStaleForbidMisses(db: LedgerDb, taskId: string, deps: RecheckContractDeps): boolean {
+  const { parseContract, checkContract, declaredWorkspaceOf } = deps;
   const task = getTask(db, taskId);
   if (task === null) return false;
   const contract = parseContract(task);
@@ -82,18 +90,24 @@ export function isRecheckable(reason: string | null): boolean {
 }
 
 /** 重验单个任务。dry=true 只报告不写库。 */
-export function recheckOne(db: LedgerDb, taskId: string, dry = false): RecheckResult {
+export function recheckOne(
+  db: LedgerDb,
+  taskId: string,
+  deps: RecheckContractDeps,
+  dry = false,
+): RecheckResult {
   const task = getTask(db, taskId);
   if (task === null) return { taskId, action: "skipped", detail: "任务不存在" };
   if (!["paused", "failed"].includes(task.state) || !isRecheckable(task.state_reason)) {
     return { taskId, action: "skipped", detail: `state=${task.state}，理由=${(task.state_reason ?? "").slice(0, 40)}，非可重验类型` };
   }
+  const { checkContract } = deps;
   const report = checkContract(db, taskId);
   if (report === null) return { taskId, action: "skipped", detail: "契约解析不出来" };
   const brokenHard = report.constraints.filter(
     (c) => c.severity === "hard" && !c.satisfied && !c.configError,
   );
-  const staleForbid = report.outstanding.length > 0 && onlyStaleForbidMisses(db, taskId);
+  const staleForbid = report.outstanding.length > 0 && onlyStaleForbidMisses(db, taskId, deps);
   if ((report.outstanding.length > 0 && !staleForbid) || brokenHard.length > 0) {
     return {
       taskId,
