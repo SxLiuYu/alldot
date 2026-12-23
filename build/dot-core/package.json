@@ -16,7 +16,7 @@
     "entry": "./index.ts",
     "delivery": "jiti-direct-typescript",
     "typecheck": "tsc --noEmit",
-    "moduleDirs": ["src/ledger", "src/gate", "src/bridge", "src/hands", "src/context", "src/dispatch", "src/reply", "src/say", "src/selfeval", "src/selfimprove", "src/runtime", "src/agents/zcode"]
+    "moduleDirs": ["src/agenda", "src/agents", "src/bridge", "src/context", "src/conversation", "src/dispatch", "src/drift", "src/fs", "src/gate", "src/hands", "src/ledger", "src/longtask", "src/maintenance", "src/mcp", "src/memory", "src/outbox", "src/personalize", "src/plan", "src/proactive", "src/progress", "src/reply", "src/rollback", "src/runtime", "src/say", "src/security", "src/selfeval", "src/selfimprove", "src/sentinel", "src/skills"]
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",

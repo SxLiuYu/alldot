@@ -551,7 +551,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     //    global runner 的 `hasHooks` 查的是 `registry.typedHooks`
     //    （allbot-src/src/plugins/hooks.ts:1094-1096），而 `api.registerHook` 写的是
     //    `registry.hooks`（plugins/registry.ts:197-260）。写错通道 = 钩子永不执行。
-    //    统一走 registerHookCompat（src/plugin-api.ts），没有 `on` 的老构建退回 registerHook。
+    //    统一走 registerHookCompat（src/plugin-api.ts）。
     // 2) 时机：这套安装里 dot-core 是**延迟加载**的（server.impl.ts:3074
     //    reloadDeferredGatewayPlugins，隔离演练网关日志：dot-core 08:08:56 才注册，
     //    而 gateway_start 在 08:08:49 已触发），所以只在钩子里做恢复 = 一次都不做。

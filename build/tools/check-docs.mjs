@@ -6,7 +6,7 @@
  *   1. docs/adr/*.md：每条 ADR 必须有 `Status:` 头；带 `Superseded By:` 的必须指向存在的 ADR 编号。
  *   2. docs/adr/README.md：每条 ADR 都在索引里；索引里每个 ADR 编号都有对应文件（无悬空）。
  *   3. 报告 package.json 的 `dot.moduleDirs` 声明数量与 `build/dot-core/src/` 实际目录数量差异
- *      （只报告，不算错误，不修改 package.json）。
+ *      （只报告，不算错误，不修改 package.json；统计时排除隐藏目录如 .zcode/）。
  *
  * 用法：
  *   node build/tools/check-docs.mjs [--json]
@@ -61,7 +61,7 @@ function moduleDirsReport() {
   }
   try {
     report.actualList = readdirSync(DOT_CORE_SRC)
-      .filter((name) => statSync(join(DOT_CORE_SRC, name)).isDirectory())
+      .filter((name) => !name.startsWith(".") && statSync(join(DOT_CORE_SRC, name)).isDirectory())
       .sort();
     report.actual = report.actualList.length;
   } catch (e) {

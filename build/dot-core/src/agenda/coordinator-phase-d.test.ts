@@ -2,7 +2,7 @@
  * src/agenda/coordinator-phase-d.test.ts —— 阶段 D 真实多事项链路验收。
  *
  * 一封邮件只调一次模型、建齐两条独立提案；执行每次只推进一条；
- * 拒绝/人工事项不影响其他事项；旧 matter_index 不建 child；重启复用缓存。
+ * 拒绝/人工事项不影响其他事项；不建 child；重启复用缓存。
  */
 
 import test from "node:test";
@@ -242,26 +242,6 @@ test("阶段 D：needs_review 事项不跳过，下一条必须 paused", async (
     assert.equal(tick.results[0]?.state, "paused", "needs_review 不能跳过直接 done");
     assert.equal(getTask(h.t.db, h.taskId)?.state, "paused");
     assert.equal(new AgendaStore(h.t.db).getProposal(rows[1]!.id)?.status, "needs_review");
-  } finally {
-    h.t.cleanup();
-  }
-});
-
-test("阶段 D：旧 matter_index 只读兼容，不建 child task", async () => {
-  const h = setup();
-  h.t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({
-    kind: "agenda", source_event_id: h.sourceId, proposal_id: "", matter_index: 1,
-  }), h.taskId);
-  try {
-    await runCoordinator(h.taskId, h.deps);
-    const children = h.t.db.prepare("SELECT declared_json FROM tasks WHERE id != ?").all(h.taskId) as Array<{ declared_json: string }>;
-    const withIndex = children.filter((c) => {
-      const d = JSON.parse(c.declared_json || "{}") as Record<string, unknown>;
-      return typeof d["matter_index"] === "number";
-    });
-    assert.equal(withIndex.length, 0, "旧 matter_index 不建子任务");
-    const rows = new AgendaStore(h.t.db).listProposalsOfSource(h.sourceId);
-    assert.equal(rows.length, 2, "旧 matter_index 不影响全量建提案");
   } finally {
     h.t.cleanup();
   }

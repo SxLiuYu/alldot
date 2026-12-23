@@ -9,8 +9,7 @@
  * 保存 proposal artifact 与业务行在同一事务，matter_key 由稳定内容 hash 生成，
  * 时间修改复用同一条提案并递增 version。阶段 C：双标记 + 分页查重前置到
  * create 前；执行中/结果未知的提案先恢复查重，命中补记，未命中转人工。
- * 阶段 D：取消 matter_index/child task，完整 Matter[] 从 extraction_hash 缓存读取；
- * 旧 matter_index 字段只读兼容但忽略其选索引行为。预算原子预留、usage 增强和
+ * 阶段 D：完整 Matter[] 从 extraction_hash 缓存读取，不建 child task。预算原子预留、usage 增强和
  * 数据保留仍留阶段 E。
  */
 
@@ -67,11 +66,6 @@ export interface AgendaDeclared {
   kind?: string;
   source_event_id?: string;
   proposal_id?: string;
-  /**
-   * 旧版多事项索引字段。阶段 D 只读兼容：解析时保留在类型里，但选提案完全
-   * 按 proposal 状态和创建顺序，不再用它选索引、更不建 child task。
-   */
-  matter_index?: number;
   /** 明确重试创建的版本；只给 retry_create 的既定动作使用。 */
   retry_version?: number;
   /** 明确重试创建时，旧提案 id；旧记录只读保留。 */
@@ -597,7 +591,7 @@ export async function runCoordinator(taskId: string, deps: CoordinatorDeps): Pro
     };
   }
 
-  // 阶段 D：多事项只靠 proposal 行推进，旧 declared.matter_index 只读兼容但不参与选择。
+  // 阶段 D：多事项只靠 proposal 行推进。
   // 阶段 C 明确 retry_create：桥建的 v2 先复用；旧版声明但没有 v2 时，
   // 从旧提案正文构造新版本。只处理当前 declared.proposal_id，不动其他事项。
   if (declared.retry_version !== undefined) {
@@ -895,8 +889,6 @@ export async function runCoordinator(taskId: string, deps: CoordinatorDeps): Pro
     },
   });
 
-  // 阶段 D：多事项只靠 proposal 行推进，旧 declared.matter_index 只读兼容但不参与选择。
-  void declared.matter_index;
   let matters: Matter[] = [];
   if (currentSource.extractionStatus !== "complete") {
       let extracted: ExtractResult;

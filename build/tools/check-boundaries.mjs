@@ -3,7 +3,7 @@
  * 架构边界检查（新人接手认知成本第 3 步 A）：4 条规则 + ratchet 基线。
  *
  * 规则：
- *   RULE-1 手/工具名只许在 src/hands/catalog.ts 定义一次，其他文件只 import 不定义。
+ *   RULE-1 手/工具名只许在 src/hands/tool-names.ts 定义一次，其他文件只 import 不定义。
  *   RULE-2 src/outbox/ 之外禁止直接调飞书 SDK / 发外网（fetch、http(s).request、WebSocket 等）。
  *   RULE-3 只有 src/ledger/ 写任务状态表（INSERT / UPDATE / DELETE / REPLACE）；
  *          其他目录只能调 ledger 导出的写函数。
@@ -12,7 +12,7 @@
  *
  * ratchet：首次运行把当前存量违规写进基线（允许清单），之后只拦新增；
  * 存量减少时自动收紧基线（只减不增）。基线位置：
- *   .scratch/guardrails/boundaries-baseline.json（工作区草稿目录，不进代码树）
+ *   build/tools/guardrails/boundaries-baseline.json（随仓库提交，首次用 --update-baseline 生成）
  *
  * 用法：
  *   node build/tools/check-boundaries.mjs [--json] [--update-baseline] [--self-test]
@@ -26,12 +26,11 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
 const DEFAULT_SRC_DIR = join(REPO_ROOT, "build", "dot-core", "src");
-const DEFAULT_BASELINE_PATH = join(REPO_ROOT, ".scratch", "guardrails", "boundaries-baseline.json");
-const CATALOG_REL = "hands/catalog.ts";
-// 允许写手/工具名字面量的定义点（唯一来源文件）：catalog.ts 兼容 + tool-names.ts 现行。
-const NAME_DEF_FILES = new Set([CATALOG_REL, "hands/tool-names.ts"]);
+const DEFAULT_BASELINE_PATH = join(REPO_ROOT, "build", "tools", "guardrails", "boundaries-baseline.json");
+// 允许写手/工具名字面量的定义点（唯一来源文件）：tool-names.ts（catalog.ts 已改为 HAND_REGISTRY 派生，不再定义名字面量）。
+const NAME_DEF_FILES = new Set(["hands/tool-names.ts"]);
 
-// RULE-1 已知手/工具名（_TOOL_NAME 常量 + catalog 里的字面量），用来识别 name: "xxx" 形式的重复定义。
+// RULE-1 已知手/工具名（_TOOL_NAME 常量清单），用来识别 name: "xxx" 形式的重复定义。
 const CORE_TOOL_NAMES = [
   "feishu", "wecom", "email", "wechat", "phone", "phone_task", "localmcp", "tmall",
   "devices", "desktop", "logged_browser", "clean_browser", "personal_todo", "dot_recall",
@@ -522,6 +521,17 @@ export function checkBoundaries(opts = {}) {
   );
 
   const existing = loadBaseline(baselinePath);
+  if (existing === null && !opts.updateBaseline) {
+    return {
+      ok: false,
+      errors: [
+        `缺少边界基线 ${baselinePath}；首次请运行 --update-baseline 生成并提交基线后再跑（不自动生成，避免棘轮失效）`,
+      ],
+      warnings,
+      baselinePath,
+      baselineGenerated: false,
+    };
+  }
   if (existing === null || opts.updateBaseline) {
     const baseline = {
       version: 1,
@@ -611,7 +621,7 @@ export function selfTestBoundaries() {
     write("b/y.ts", 'import "../c/z.ts";\nexport const b = 1;\n');
     write("c/z.ts", 'import "../a/x.ts";\nexport const c = 1;\n');
 
-    const first = checkBoundaries({ srcDir, baselinePath });
+    const first = checkBoundaries({ srcDir, baselinePath, updateBaseline: true });
     if (!first.ok || !first.baselineGenerated) {
       return { ok: false, message: `首次生成基线失败：${first.errors.join("; ")}` };
     }

@@ -39,7 +39,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -467,13 +467,12 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   const allbotConfigPath = deps.allbotConfigPath ?? resolveDotPaths().configPath;
   const modelTiersPath = deps.modelTiersPath ?? join(resolveDotPaths().dotDir, "models.json");
   const messagesStatePath = deps.messagesStatePath ?? join(resolveDotPaths().dotDir, "state", "messages-state.json");
-  // 共享近期对话（工单 03）：按用户聚合；启动时把旧飞书单聊历史一次性幂等迁入。
+  // 共享近期对话（工单 03）：按用户聚合（旧飞书历史已迁入，不再读）。
   const conversationPath = deps.conversationPath ?? join(resolveDotPaths().dotDir, "state", "conversation.json");
   const conversation = getSharedConversationStore({
     path: conversationPath,
     log: (line) => console.warn(`[共享近期对话] ${line}`),
   });
-  conversation.migrateFromFeishuHistory(join(dirname(conversationPath), "feishu-chat-history.json"));
   const say = deps.say;
   const dbOf = (): LedgerDb => (typeof deps.db === "function" ? deps.db() : deps.db);
   // 每个 handler 实例一只 store：测试可以传临时路径，不碰真的 memory.jsonl。

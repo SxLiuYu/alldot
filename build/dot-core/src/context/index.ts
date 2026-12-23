@@ -66,11 +66,7 @@ export function createAnchorHook(deps: ContextDeps): (event: unknown, ctx: unkno
  */
 export function registerAnchorHook(api: PluginApiLike, deps: ContextDeps): void {
   const hook = createAnchorHook(deps) as (event: unknown, ctx: unknown) => unknown;
-  if (typeof api.on === "function") {
-    api.on("before_prompt_build", hook);
-    return;
-  }
-  api.registerHook("before_prompt_build", hook, { name: "dot-core.context.anchor" });
+  api.on("before_prompt_build", hook);
 }
 
 export { buildAnchor, workspaceFromDeclared, ANCHOR_TEXT_LIMIT, type AnchorInput } from "./anchor.ts";

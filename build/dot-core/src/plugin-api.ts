@@ -161,7 +161,7 @@ export interface PluginApiLike {
    * `register()` 里登记的 gateway_start / before_tool_call / before_prompt_build
    * 一律被清空——日志里那两条 handler 的话一次都没出现，账本里 queued 任务两分钟没被领走。
    *
-   * 所以这里保留它只为了兼容老版本；新代码一律用下面的 `on`。
+   * 保留它只为跟 allbot 的 AllBotPluginApi 形状对齐；dot-core 一律走下面的 `on`。
    */
   registerHook: (
     events: string | string[],
@@ -176,33 +176,28 @@ export interface PluginApiLike {
    * 事件名与旧系统同名（gateway_start / gateway_stop / before_tool_call / after_tool_call /
    * before_prompt_build / before_compaction / after_compaction …）。
    */
-  on?: (
+  on: (
     hookName: string,
     handler: (event: unknown, ctx: AgentContextLike) => unknown,
-    opts?: { priority?: number },
+    opts?: { priority?: number; name?: string },
   ) => void;
   registerHttpRoute: (params: HttpRouteParamsLike) => void;
 }
 
 /**
- * 注册一个钩子：优先走 `api.on`（类型化钩子，真网关上真的会到），
- * 没有 `on` 的老版本才退回 `api.registerHook`。
+ * 注册一个钩子，走 `api.on`（类型化钩子，真网关上真的会到）。
  *
  * 全仓库的钩子都必须经过这里——直接调 `api.registerHook` 等于写一段永远不会执行的代码。
- * 返回实际用了哪条通道，调用方把它写进日志，出问题时一眼能看出来。
+ * 返回通道名，调用方把它写进日志，出问题时一眼能看出来。
  */
 export function registerHookCompat(
   api: PluginApiLike,
   hookName: string,
   handler: (event: unknown, ctx: AgentContextLike) => unknown,
   name: string,
-): "typed" | "legacy" {
-  if (typeof api.on === "function") {
-    api.on(hookName, handler);
-    return "typed";
-  }
-  api.registerHook(hookName, handler, { name });
-  return "legacy";
+): "typed" {
+  api.on(hookName, handler, { name });
+  return "typed";
 }
 
 /** 插件入口的默认导出形状（AllBotPluginModule 的对象形式）。 */

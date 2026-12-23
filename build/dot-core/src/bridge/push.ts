@@ -58,7 +58,7 @@ function brief(text: string, max = BRIEF): string {
 }
 
 /**
- * 跑偏裁判的结论写进 drift_verdict 事件：理由字段是 why（不是 reason），兼容读 reason。
+ * 跑偏裁判的结论写进 drift_verdict 事件：理由字段是 why（不是 reason）。
  * 取该任务最近一条（queryEvents 是 seq 升序，取 seq 最大的）；只有它判 off_track 才给
  * 复核提示，on_track / unclear / 没事件都返回 null，推送正文一个字不改。
  */

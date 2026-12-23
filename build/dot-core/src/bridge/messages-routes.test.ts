@@ -21,7 +21,7 @@ import {
 } from "../ledger/index.ts";
 import { BRIDGE_ROUTE_BASE, createBridgeRouteHandler, type BridgeRouteDeps } from "./index.ts";
 import { VOICE_TASK_ACK_TEXT } from "./message-entry-types.ts";
-import { conversationContextForTask } from "../conversation/index.ts";
+import { conversationContextForTask, getSharedConversationStore } from "../conversation/index.ts";
 import { type ReplyFn, type ReplyInput } from "../reply/index.ts";
 
 const TOKEN = "messages-route-test-token-0123456789";
@@ -67,7 +67,7 @@ function failedReply(fields: { failedSources?: string[]; attemptedSources?: stri
 
 async function startHarness(
   reply: Reply = okReply("好的。"),
-  opts: { feishuHistory?: unknown; now?: () => Date; profile?: Record<string, unknown> } = {},
+  opts: { now?: () => Date; profile?: Record<string, unknown> } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-messages-routes-"));
   const db = openLedger(join(dir, "dot.db"));
@@ -81,10 +81,6 @@ async function startHarness(
   const keepPath = join(dir, "keep.json");
   const messagesStatePath = join(dir, "state", "messages.json");
   const conversationPath = join(dir, "state", "conversation.json");
-  if (opts.feishuHistory !== undefined) {
-    mkdirSync(join(dir, "state"), { recursive: true });
-    writeFileSync(join(dir, "state", "feishu-chat-history.json"), JSON.stringify(opts.feishuHistory), "utf8");
-  }
   if (opts.profile !== undefined) writeFileSync(profilePath, JSON.stringify(opts.profile), "utf8");
 
   writeFileSync(configPath, JSON.stringify({ approvals: { auto_approve_max_tier: 0 } }), "utf8");
@@ -392,20 +388,17 @@ test("语音通道（2026-12-20 提速）：直答上下文只带最近 3 轮/60
   }
 });
 
-test("统一消息入口：旧飞书历史自动迁入并接到直答上下文；建任务带用户/会话来源", async () => {
-  const h = await startHarness(okReply("【要办】我去办"), {
-    feishuHistory: {
-      version: 1,
-      chats: [{ chatId: "sess_1", turns: [{ user: "旧问题", reply: "旧回答" }] }],
-    },
-  });
+test("统一消息入口：直答上下文接到近期对话；建任务带用户/会话来源", async () => {
+  const h = await startHarness(okReply("【要办】我去办"), {});
   try {
-    // 旧历史按 chatId（即 session_id）迁入；直答能用同一 session 读到。
-    const legacyPath = join(h.dir, "state", "feishu-chat-history.json");
-    assert.ok(existsSync(legacyPath), "旧历史文件仍在（迁入不是删除）");
+    // 旧飞书历史已迁入、不再读文件；直答上下文来自共享近期对话（直接 append 模拟已有历史）。
+    getSharedConversationStore({
+      path: h.conversationPath,
+      env: { ...process.env, DOT_CONVERSATION_FILE: h.conversationPath },
+    }).append("sess_1", "旧问题", "旧回答");
     const taskRes = await sendMessage(h, { message_id: "om_mig_1", text: "帮我把桌面归档？" });
     assert.equal(taskRes.json.kind, "task");
-    assert.ok(h.replyCalls[0]?.context?.includes("问：旧问题"), "直答上下文读到迁入的旧历史");
+    assert.ok(h.replyCalls[0]?.context?.includes("问：旧问题"), "直答上下文读到近期对话");
     assert.ok(h.replyCalls[0]?.context?.includes("答：旧回答"));
 
     const tasks = listTasks(h.db, { limit: 10 });
@@ -413,12 +406,12 @@ test("统一消息入口：旧飞书历史自动迁入并接到直答上下文�
     const sourceRef = JSON.parse(tasks[0]?.source_ref ?? "null") as Record<string, unknown>;
     assert.equal(sourceRef.user_id, "user_1", "建任务带用户键，任务侧可读同一份近期对话");
     assert.equal(sourceRef.session_id, "sess_1");
-    // 旧历史在 chatId/session_id 键下：任务侧按 user_id → session_id 回落，能续上迁入的历史。
+    // 近期对话在 chatId/session_id 键下：任务侧按 user_id → session_id 回落，能续上。
     const taskContext = conversationContextForTask(tasks[0]?.source_ref ?? null, {
       path: h.conversationPath,
       env: { ...process.env, DOT_CONVERSATION_FILE: h.conversationPath },
     });
-    assert.ok(taskContext.includes("问：旧问题"), "任务侧回落读得到迁入的旧历史");
+    assert.ok(taskContext.includes("问：旧问题"), "任务侧回落读得到近期对话");
     assert.ok(taskContext.includes("答：旧回答"));
   } finally {
     await h.cleanup();

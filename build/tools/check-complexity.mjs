@@ -14,7 +14,7 @@
  *   - dispatch/local-worker.ts 的 try 语句计数只减不增（首次基线冻结当前值）；
  *   - runLoop / registerDotCore / createLocalWorkerRuntime 的复杂度冻结为首次基线。
  *
- * 基线位置：.scratch/guardrails/complexity-baseline.json（工作区草稿目录，不进代码树）
+ * 基线位置：build/tools/guardrails/complexity-baseline.json（随仓库提交，首次用 --update-baseline 生成）
  *
  * 用法：
  *   node build/tools/check-complexity.mjs [--json] [--update-baseline] [--self-test]
@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
 const DEFAULT_SRC_DIR = join(REPO_ROOT, "build", "dot-core", "src");
-const DEFAULT_BASELINE_PATH = join(REPO_ROOT, ".scratch", "guardrails", "complexity-baseline.json");
+const DEFAULT_BASELINE_PATH = join(REPO_ROOT, "build", "tools", "guardrails", "complexity-baseline.json");
 const NEW_FUNCTION_MAX = 15;
 const FROZEN_FUNCTIONS = ["runLoop", "registerDotCore", "createLocalWorkerRuntime"];
 const TRY_FILE_REL = "dispatch/local-worker.ts";
@@ -671,6 +671,17 @@ export function checkComplexity(opts = {}) {
   }
 
   const existing = loadBaseline(baselinePath);
+  if (existing === null && !opts.updateBaseline) {
+    return {
+      ok: false,
+      errors: [
+        `缺少复杂度基线 ${baselinePath}；首次请运行 --update-baseline 生成并提交基线后再跑（不自动生成，避免棘轮失效）`,
+      ],
+      warnings,
+      baselinePath,
+      baselineGenerated: false,
+    };
+  }
   if (existing === null || opts.updateBaseline) {
     const baseline = {
       version: 1,
@@ -799,7 +810,7 @@ export function selfTestComplexity() {
     write("a.ts", `export function small(x: number) {\n  ${nestedIfs(2)}\n}\n`);
     write("big.ts", `export function existingBig(x: number) {\n  ${nestedIfs(3)}\n}\n`);
     write("dispatch/local-worker.ts", "export function w() {\n  try {\n    return 1;\n  } catch {\n    return 0;\n  }\n}\n");
-    const first = checkComplexity({ srcDir, baselinePath });
+    const first = checkComplexity({ srcDir, baselinePath, updateBaseline: true });
     if (!first.ok || !first.baselineGenerated) {
       return { ok: false, message: `首次生成基线失败：${first.errors.join("; ")}` };
     }

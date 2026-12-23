@@ -385,25 +385,15 @@ export function createBuiltinGovernor(deps: BuiltinHookDeps): BuiltinGovernor {
 
 /** 注册到 allbot 的两个钩子。 */
 export function registerBuiltinHooks(api: {
-  registerHook: (
-    events: string | string[],
-    handler: (event: unknown, ctx: unknown) => unknown,
-    opts?: Record<string, unknown>,
-  ) => void;
-  /** 类型化钩子通道；有就走它（真网关上只有这条会到，详见 src/plugin-api.ts 的注释）。 */
-  on?: (hookName: string, handler: (event: unknown, ctx: unknown) => unknown) => void;
+  /** 类型化钩子通道（真网关上只有这条会到，详见 src/plugin-api.ts 的注释）。 */
+  on: (hookName: string, handler: (event: unknown, ctx: unknown) => unknown) => void;
 }, deps: BuiltinHookDeps): BuiltinGovernor {
   const governor = createBuiltinGovernor(deps);
   const before = (event: unknown, ctx: unknown) => governor.beforeToolCall(event, ctx);
   const after = (event: unknown, ctx: unknown) => governor.afterToolCall(event, ctx);
   // 走类型化通道：registerHook 登记的内部钩子会在网关启动时被 clearInternalHooks() 清掉，
   // 那等于口闸从来没有生效过（2026-11-25 真机实测）。
-  if (typeof api.on === "function") {
-    api.on("before_tool_call", before);
-    api.on("after_tool_call", after);
-  } else {
-    api.registerHook("before_tool_call", before, { name: "dot-core.builtin.before" });
-    api.registerHook("after_tool_call", after, { name: "dot-core.builtin.after" });
-  }
+  api.on("before_tool_call", before);
+  api.on("after_tool_call", after);
   return governor;
 }

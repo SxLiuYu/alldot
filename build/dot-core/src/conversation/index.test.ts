@@ -171,68 +171,6 @@ test("共享近期对话：关闭时既不读也不写、不建文件", (t) => {
   assert.equal(offAgain.context("user_1"), "", "关闭时不读已有历史");
 });
 
-test("共享近期对话：飞书单聊历史一次性幂等迁入", (t) => {
-  const dir = tempDir(t);
-  const filePath = join(dir, "state", "conversation.json");
-  const legacyPath = join(dir, "state", "feishu-chat-history.json");
-  mkdirSync(join(dir, "state"), { recursive: true });
-  writeFileSync(
-    legacyPath,
-    JSON.stringify({
-      version: 1,
-      chats: [
-        { chatId: "oc_old_1", turns: [{ user: "旧问一", reply: "旧答一" }] },
-        {
-          chatId: "oc_old_2",
-          turns: [
-            { user: "旧问二", reply: "旧答二" },
-            { user: "", reply: "坏轮次" },
-          ],
-        },
-      ],
-    }),
-    "utf8",
-  );
-
-  const store = createConversationStore({ path: filePath, env: {} });
-  const first = store.migrateFromFeishuHistory(legacyPath);
-  assert.equal(first.migrated, true);
-  assert.equal(first.users, 2);
-  assert.equal(first.turns, 2);
-  assert.ok(store.context("oc_old_1").includes("旧问一"));
-  assert.ok(store.context("oc_old_2").includes("旧问二"));
-  assert.equal(store.context("oc_old_2").includes("坏轮次"), false);
-
-  // 重复执行（同进程 / 重启后）都不重复写入。
-  const second = store.migrateFromFeishuHistory(legacyPath);
-  assert.equal(second.migrated, false);
-  assert.equal(second.reason, "already_migrated");
-  const reloaded = createConversationStore({ path: filePath, env: {} });
-  const third = reloaded.migrateFromFeishuHistory(legacyPath);
-  assert.equal(third.migrated, false);
-  const ctx = reloaded.context("oc_old_1");
-  assert.equal(ctx.match(/问：旧问一/g)?.length, 1, "重复迁入不重复写轮次");
-
-  // 迁入之后新写的对话不被覆盖；再次调用迁移仍幂等。
-  reloaded.append("oc_old_1", "新问", "新答");
-  const afterAppend = createConversationStore({ path: filePath, env: {} });
-  afterAppend.migrateFromFeishuHistory(legacyPath);
-  const merged = afterAppend.context("oc_old_1");
-  assert.equal(merged.match(/问：旧问一/g)?.length, 1);
-  assert.ok(merged.includes("问：新问"));
-
-  // 文件不存在 / 坏 JSON：不抛、不写坏，可稍后重试。
-  const missingPath = join(dir, "state", "missing.json");
-  const missingResult = createConversationStore({ path: join(dir, "m.json"), env: {} }).migrateFromFeishuHistory(missingPath);
-  assert.equal(missingResult.migrated, false);
-  assert.equal(missingResult.reason, "missing");
-  const badLegacy = join(dir, "bad-legacy.json");
-  writeFileSync(badLegacy, "{坏", "utf8");
-  const badResult = createConversationStore({ path: join(dir, "b.json"), env: {} }).migrateFromFeishuHistory(badLegacy);
-  assert.equal(badResult.migrated, false);
-  assert.equal(badResult.reason, "invalid");
-});
-
 test("共享近期对话：默认路径与覆盖，任务从 source_ref 读到同一份对话", (t) => {
   assert.equal(
     resolveConversationPath({}, "C:/Users/test"),
@@ -264,25 +202,19 @@ test("共享近期对话：默认路径与覆盖，任务从 source_ref 读到�
   assert.equal(conversationContextForTask(null, { path: filePath, env }), "");
 });
 
-test("共享近期对话：旧历史按 chatId 迁入，任务带 user_id+session_id 也能续上", (t) => {
+test("共享近期对话：user_id 下没内容时回落到 session_id（飞书适配器口径）", (t) => {
   const dir = tempDir(t);
   const filePath = join(dir, "state", "conversation.json");
-  const legacyPath = join(dir, "state", "feishu-chat-history.json");
   mkdirSync(join(dir, "state"), { recursive: true });
-  writeFileSync(
-    legacyPath,
-    JSON.stringify({ version: 1, chats: [{ chatId: "oc_chat_1", turns: [{ user: "旧问题", reply: "旧回答" }] }] }),
-    "utf8",
-  );
   resetSharedConversationStore();
   const env = { ...process.env, DOT_CONVERSATION_FILE: filePath };
   const store = createConversationStore({ path: filePath, env });
-  assert.equal(store.migrateFromFeishuHistory(legacyPath).migrated, true);
+  store.append("oc_chat_1", "旧问题", "旧回答");
 
   // 飞书适配器发的是 user_id=open_id、session_id=chat_id；user_id 下没有内容时回落到 session_id。
   const ref = JSON.stringify({ via: "dot-bridge", channel: "feishu", user_id: "ou_user_1", session_id: "oc_chat_1" });
   const ctx = conversationContextForTask(ref, { path: filePath, env });
-  assert.ok(ctx.includes("问：旧问题"), "user_id 下没历史时回落到 session_id 的迁入历史");
+  assert.ok(ctx.includes("问：旧问题"), "user_id 下没历史时回落到 session_id");
   assert.ok(ctx.includes("答：旧回答"));
   resetSharedConversationStore();
 });

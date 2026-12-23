@@ -33,6 +33,10 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      # 文档/ADR/架构图/边界/复杂度门禁：基线随仓库提交，缺失即失败（不自动生成）。
+      - name: Docs & guardrails check
+        run: node build/tools/check-docs.mjs
+
       # S1–S27 离线门禁。S23 是真机 ZCode 委派，本机实测有偶发失败且
       # runner 没有 ZCode，单独留给开发机跑；其余检查全上，防 S24/S27 这类长期腐化。
       - name: Phase1 gate (S1-S22, S24-S27)

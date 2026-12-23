@@ -1313,6 +1313,13 @@ test("入口：gateway_start 起派发器、gateway_stop 停，handle.stop 也�
     ) => {
       hooks.push({ events, handler, opts });
     },
+    on: (
+      hookName: string,
+      handler: (event: unknown, ctx: unknown) => unknown,
+      opts?: { name?: string },
+    ) => {
+      hooks.push({ events: hookName, handler, opts });
+    },
     registerHttpRoute: () => {},
   };
 

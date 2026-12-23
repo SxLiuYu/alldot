@@ -8,8 +8,8 @@
  * - 落盘 <dot>/state/conversation.json（DOT_CONVERSATION_FILE 可覆盖）；坏 JSON / 坏结构 /
  *   残缺条目一律当空并记日志，绝不抛；写盘失败只在内存里保留、记日志。
  * - 只存用户原话与回答正文，不存工具原始输出、凭据、token。
- * - 现有飞书单聊历史 state/feishu-chat-history.json 可一次性幂等迁入（迁移标记落盘，
- *   重复执行不重复写入）。
+ * - 旧飞书单聊历史 state/feishu-chat-history.json 已于 2026-12-18 一次性迁入并标记完成，
+ *   此后不再读它（迁移函数已删，见 2026-12-23 考古清理）。
  * - 直答（统一消息入口）与任务（按任务 source_ref 里的用户/会话键）都读同一份。
  */
 
@@ -25,8 +25,6 @@ export const CONVERSATION_MAX_USERS = 200;
 export const CONVERSATION_FILE_VERSION = 1;
 export const CONVERSATION_FILE_NAME = "conversation.json";
 export const CONVERSATION_HEADER = "最近几轮对话（旧的在前）：";
-
-const MIGRATION_KEY_FEISHU = "feishu-chat-history";
 
 export type ConversationEnv = Record<string, string | undefined>;
 
@@ -48,19 +46,6 @@ export interface ConversationStoreOptions extends ConversationLimits {
   now?: () => Date;
 }
 
-export interface FeishuMigrationResult {
-  migrated: boolean;
-  users: number;
-  turns: number;
-  reason?: string;
-}
-
-interface MigrationRecord {
-  at: string;
-  users: number;
-  turns: number;
-}
-
 interface ResolvedLimits {
   turns: number;
   maxChars: number;
@@ -73,8 +58,6 @@ export interface ConversationStore {
   context(userKey: string, opts?: ConversationLimits): string;
   /** 记一轮用户原话 + 回答正文；成功返回 true（写盘失败仍保留内存并返回 true）。 */
   append(userKey: string, userText: string, replyText: string, opts?: ConversationLimits): boolean;
-  /** 把旧飞书单聊历史一次性迁入；重复执行不重复写入。 */
-  migrateFromFeishuHistory(filePath: string): FeishuMigrationResult;
 }
 
 /** 生产默认路径；DOT_CONVERSATION_FILE 显式给了就用它（测试注入临时路径）。 */
@@ -177,36 +160,20 @@ function readJsonFile(path: string, log?: (line: string) => void): unknown {
   }
 }
 
-function parseMigrations(value: unknown): Record<string, MigrationRecord> {
-  const out: Record<string, MigrationRecord> = {};
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return out;
-  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const rec = raw as Record<string, unknown>;
-    if (typeof rec.at !== "string" || rec.at.trim() === "") continue;
-    out[key] = {
-      at: rec.at,
-      users: typeof rec.users === "number" && Number.isFinite(rec.users) ? rec.users : 0,
-      turns: typeof rec.turns === "number" && Number.isFinite(rec.turns) ? rec.turns : 0,
-    };
-  }
-  return out;
-}
-
 function parseFileData(
   value: unknown,
   limits: ResolvedLimits,
   log?: (line: string) => void,
-): { users: Map<string, ConversationTurn[]>; migrations: Record<string, MigrationRecord> } {
+): { users: Map<string, ConversationTurn[]> } {
   const users = new Map<string, ConversationTurn[]>();
-  if (limits.turns <= 0) return { users, migrations: {} };
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return { users, migrations: {} };
+  if (limits.turns <= 0) return { users };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return { users };
   const rec = value as Record<string, unknown>;
   if (!Array.isArray(rec.users)) {
     if (Object.keys(rec).length > 0) {
       log?.("共享近期对话：状态文件结构不对（缺 users 数组），先当空");
     }
-    return { users, migrations: parseMigrations(rec.migrations) };
+    return { users };
   }
   for (const entry of rec.users) {
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -222,7 +189,7 @@ function parseFileData(
     users.set(userId, trimmed);
   }
   lruTrim(users, limits.maxUsers);
-  return { users, migrations: parseMigrations(rec.migrations) };
+  return { users };
 }
 
 /**
@@ -237,7 +204,6 @@ export function createConversationStore(opts: ConversationStoreOptions = {}): Co
 
   const loaded = parseFileData(readJsonFile(path, log), baseLimits, log);
   const users = loaded.users;
-  const migrations = loaded.migrations;
 
   const limitsFor = (override?: ConversationLimits): ResolvedLimits => {
     if (override === undefined) return baseLimits;
@@ -264,7 +230,6 @@ export function createConversationStore(opts: ConversationStoreOptions = {}): Co
       version: CONVERSATION_FILE_VERSION,
       users: kept,
     };
-    if (Object.keys(migrations).length > 0) payload.migrations = migrations;
     writeJsonAtomic(path, payload, { log, logPrefix: "共享近期对话：" });
   };
 
@@ -306,71 +271,6 @@ export function createConversationStore(opts: ConversationStoreOptions = {}): Co
       lruTrim(users, limits.maxUsers);
       persist(limits);
       return true;
-    },
-    migrateFromFeishuHistory(filePath: string): FeishuMigrationResult {
-      if (baseLimits.turns <= 0) return { migrated: false, users: 0, turns: 0, reason: "disabled" };
-      if (migrations[MIGRATION_KEY_FEISHU] !== undefined) {
-        return { migrated: false, users: 0, turns: 0, reason: "already_migrated" };
-      }
-      let raw: string;
-      try {
-        raw = readFileSync(filePath, "utf8");
-      } catch (err) {
-        const code = (err as { code?: string } | null)?.code;
-        if (code !== "ENOENT") {
-          log?.(`共享近期对话：旧飞书历史读不了（${String(err).slice(0, 120)}）`);
-        }
-        return { migrated: false, users: 0, turns: 0, reason: code === "ENOENT" || code === undefined ? "missing" : "unreadable" };
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw) as unknown;
-      } catch (err) {
-        log?.(`共享近期对话：旧飞书历史不是合法 JSON，先跳过（${String(err).slice(0, 120)}）`);
-        return { migrated: false, users: 0, turns: 0, reason: "invalid" };
-      }
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        log?.("共享近期对话：旧飞书历史结构不对，先跳过");
-        return { migrated: false, users: 0, turns: 0, reason: "invalid" };
-      }
-      const legacyChats = (parsed as Record<string, unknown>).chats;
-      if (!Array.isArray(legacyChats)) {
-        log?.("共享近期对话：旧飞书历史缺 chats 数组，先跳过");
-        return { migrated: false, users: 0, turns: 0, reason: "invalid" };
-      }
-
-      let importedUsers = 0;
-      let importedTurns = 0;
-      for (const entry of legacyChats) {
-        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
-        const item = entry as Record<string, unknown>;
-        const chatId = typeof item.chatId === "string" ? item.chatId.trim() : "";
-        if (chatId === "") continue;
-        const cleaned = cleanTurns(item.turns);
-        if (cleaned.length === 0) continue;
-        const existing = users.get(chatId) ?? [];
-        const seen = new Set(existing.map((t) => `${t.user}\u0000${t.reply}`));
-        const fresh = cleaned.filter((t) => {
-          const key = `${t.user}\u0000${t.reply}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-        const merged = trimTurns([...fresh, ...existing], baseLimits);
-        if (merged.length === 0) continue;
-        users.delete(chatId);
-        users.set(chatId, merged);
-        importedUsers += 1;
-        importedTurns += fresh.length;
-      }
-      lruTrim(users, baseLimits.maxUsers);
-      migrations[MIGRATION_KEY_FEISHU] = {
-        at: now().toISOString(),
-        users: importedUsers,
-        turns: importedTurns,
-      };
-      persist(baseLimits);
-      return { migrated: true, users: importedUsers, turns: importedTurns };
     },
   };
 }

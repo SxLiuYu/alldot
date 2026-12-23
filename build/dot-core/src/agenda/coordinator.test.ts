@@ -637,7 +637,7 @@ test("coordinator：一条来源提取出多个事项时，只主任务建一次
     const children = t.db.prepare("SELECT id, declared_json FROM tasks WHERE id != ?").all(taskId) as Array<{ id: string; declared_json: string }>;
     const agendaChildren = children.filter((c) => {
       const d = JSON.parse(c.declared_json || "{}") as Record<string, unknown>;
-      return d["kind"] === "agenda" && typeof d["matter_index"] === "number";
+      return d["kind"] === "agenda";
     });
     assert.equal(agendaChildren.length, 0, "阶段 B 不新建 child task；多事项编排留到阶段 D");
   } finally {

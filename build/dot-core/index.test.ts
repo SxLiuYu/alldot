@@ -22,7 +22,6 @@ import plugin, { PLUGIN_ID, PLUGIN_VERSION, registerDotCore } from "./index.ts";
 import { StartupAssertionError } from "./src/config.ts";
 import { BRIDGE_ROUTE_BASE } from "./src/bridge/index.ts";
 import { SOURCE_EVENT_TYPE } from "./src/proactive/source-event-store.ts";
-import { emailUnreadTriggerTemplate } from "./src/proactive/trigger-templates.ts";
 import { beginStep, createTask, endStep, getArtifact, listSteps, listTasks, putArtifact, queryEvents, type LedgerDb } from "./src/ledger/index.ts";
 import type { AgentToolLike, PluginApiLike, PluginLoggerLike } from "./src/plugin-api.ts";
 
@@ -68,6 +67,7 @@ function makeHarness(allbotConfig: unknown = {}, pluginConfig?: unknown): Harnes
       toolOpts.push(opts ?? {});
     },
     registerHook: (events, handler, opts) => hooks.push({ events, handler, opts }),
+    on: (hookName, handler, opts) => hooks.push({ events: hookName, handler, opts }),
     registerHttpRoute: (params) => routes.push({ path: params.path, match: params.match, auth: params.auth }),
   };
 
@@ -401,8 +401,17 @@ test("主动监控接线：enabled=true 构造 ProactiveMonitor 并 start，enab
   const practiceRootOn = join(on.dir, "练习");
   mkdirSync(practiceRootOn, { recursive: true });
   writeDotConfig(on, { practice: { root: practiceRootOn }, proactive: { enabled: true, poll_interval_ms: 600000 } });
-  // 空触发器列表不会跑探针；用 trigger-templates 的模板落一条（临时目录，不是线上 triggers.json）。
-  const tpl = emailUnreadTriggerTemplate();
+  // 空触发器列表不会跑探针；用一条「邮件未读」触发器（形状照 src/proactive/index.ts 的 Trigger，
+  // 预置模板已删，这里内联）落一条（临时目录，不是线上 triggers.json）。
+  const tpl = {
+    name: "邮件未读监控",
+    type: "email",
+    enabled: true,
+    condition: { folder: "INBOX", emailBaselined: false, seenUids: [] as string[] },
+    taskTemplate:
+      "处理新邮件 {{uid}}：主题「{{subject}}」，来自 {{from}}。读一下正文，需要回复或要动手的事按账本流程做，并把结论告诉我。",
+    cooldownSec: 300,
+  };
   writeFileSync(join(on.dotDir, "triggers.json"), JSON.stringify([
     { ...tpl, id: "trg_test_email_unread", created_at: new Date().toISOString() },
   ]), "utf8");

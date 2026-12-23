@@ -408,9 +408,5 @@ export function registerIdentityHook(api: PluginApiLike, table: IdentityTable): 
   };
   // 走 api.on：registerHook 写的 registry.hooks 不在 typedHooks 里，
   // 全局 runner 的 hasHooks 恒为 false → 身份钩子永不触发（2026-11-25 实测）。
-  if (typeof api.on === "function") {
-    api.on("before_tool_call", handler);
-  } else {
-    api.registerHook("before_tool_call", handler, { name: "dot-core.hands.identity" });
-  }
+  api.on("before_tool_call", handler);
 }

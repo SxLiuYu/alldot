@@ -20,6 +20,7 @@
 //     测试/插件目录自带 package.json 写 {"type":"module"} 即可消除。
 
 import { spawnSync } from "node:child_process";
+import { checkDocs } from "./check-docs.mjs";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative } from "node:path";
@@ -233,8 +234,20 @@ function main() {
     homeIsolated: true,
   };
   console.log(`RUN_TESTS_SUMMARY ${JSON.stringify(summary)}`);
+  // 完整跑（非 --only）后接文档/守卫门禁：基线缺失或新增违规会让整条命令非 0。
+  let code = r.status ?? 1;
+  if (!args.only) {
+    try {
+      const docs = checkDocs();
+      console.log(`DOCS_CHECK ${JSON.stringify({ ok: docs.ok, errors: docs.errors.length, warnings: docs.warnings.length })}`);
+      if (!docs.ok && code === 0) code = 1;
+    } catch (err) {
+      console.error(`DOCS_CHECK 异常：${err instanceof Error ? err.message : String(err)}`);
+      if (code === 0) code = 1;
+    }
+  }
   // 大段 TAP 经管道输出时，process.exit 会截断尚未 flush 的 stdout。
-  process.exitCode = r.status ?? 1;
+  process.exitCode = code;
 }
 
 main();
