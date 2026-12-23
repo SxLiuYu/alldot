@@ -87,7 +87,7 @@ import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatc
 import { checkPoolSystemAtStartup } from "./src/dispatch/pool-system-check.ts";
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
-import { ProactiveMonitor } from "./src/proactive/index.ts";
+import { ProactiveMonitor, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
 import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
@@ -170,6 +170,14 @@ export interface DotCoreHandle {
   stop: () => void;
 }
 
+function unrefTimer(timer: unknown): void {
+  (timer as { unref?(): void } | undefined)?.unref?.();
+}
+
+function ignoreCloseError(): undefined {
+  return undefined;
+}
+
 function envOptions(): DotCoreOptions {
   const env = process.env;
   const opts: DotCoreOptions = {};
@@ -213,6 +221,770 @@ function releasePrimary(ledgerPath: string): void {
   const store = globalThis as unknown as Record<symbol, unknown>;
   const held = store[PRIMARY_CLAIM] as PrimaryClaim | undefined;
   if (held !== undefined && held.ledgerPath === ledgerPath) delete store[PRIMARY_CLAIM];
+}
+
+type LogLineFn = (level: "info" | "warn" | "error", message: string) => void;
+
+// ── I4：桥路由装配 + 自我优化审批流转（batch 3）────────────────────────────────
+
+interface BridgeRoutesInput {
+  api: PluginApiLike;
+  db: LedgerDb;
+  config: DotCoreConfig;
+  configFile: string;
+  paths: DotPaths;
+  selfImproveRoot: string;
+  completeJson: (p: string) => Promise<string>;
+  say: ReturnType<typeof createSayRewriter> | undefined;
+  reply: ReturnType<typeof createReplyService>;
+  agendaFeishu: FeishuHandLike | undefined;
+  log: LogLineFn;
+  onWorkQueued: () => void;
+}
+
+interface SelfImproveFlowInput {
+  db: LedgerDb;
+  config: DotCoreConfig;
+  completeJson: (p: string) => Promise<string>;
+  selfImproveRoot: string;
+  paths: DotPaths;
+  log: LogLineFn;
+}
+
+interface ApprovalDecidedInput {
+  decision: string;
+  approval: { detail_json?: string | null };
+}
+
+function parseApprovalDetail(detailJson: string | null | undefined): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(detailJson ?? "{}");
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function stringFieldOf(from: Record<string, unknown>, key: string): string {
+  const value = from[key];
+  return typeof value === "string" ? value : "";
+}
+
+function buildProposalCard(detail: Record<string, unknown>, proposalId: string): {
+  id: string;
+  kind: "config" | "prompt" | "code";
+  target: string;
+  why: string;
+  evidence: string;
+  proposedChange: string;
+  risk: string;
+  expectedGain: string;
+} {
+  const kindRaw = typeof detail["kind"] === "string" ? detail["kind"] : "code";
+  const kind: "config" | "prompt" | "code" = kindRaw === "config" || kindRaw === "prompt" ? kindRaw : "code";
+  const camel = stringFieldOf(detail, "proposedChange");
+  return {
+    id: proposalId,
+    kind,
+    target: stringFieldOf(detail, "target"),
+    why: stringFieldOf(detail, "why"),
+    evidence: stringFieldOf(detail, "evidence"),
+    proposedChange: camel !== "" ? camel : stringFieldOf(detail, "proposed_change"),
+    risk: stringFieldOf(detail, "risk"),
+    expectedGain: stringFieldOf(detail, "expectedGain"),
+  };
+}
+
+function deployPatchApproval(flow: SelfImproveFlowInput, pipeline: Parameters<typeof deployReadyPatch>[0], patchId: string): { ok: boolean; reason: string } {
+  let res: { ok: boolean; reason: string; backupDir?: string | null; reloadRequested?: boolean };
+  try {
+    res = deployReadyPatch(pipeline, patchId);
+  } catch (err) {
+    res = { ok: false, reason: (err as Error).message };
+  }
+  appendEvent(flow.db, {
+    type: res.ok ? "self_deploy_done" : "self_deploy_failed",
+    payload: { patch_id: patchId, reason: res.reason, backup: res.backupDir ?? null, reload: res.reloadRequested ?? null },
+  });
+  flow.log(res.ok ? "info" : "warn", `自我优化补丁 ${patchId} 上机${res.ok ? "成功" : "失败"}：${res.reason}`);
+  return { ok: res.ok, reason: res.reason };
+}
+
+async function generateProposalPatch(flow: SelfImproveFlowInput, pipeline: Parameters<typeof generatePatchForProposal>[0], detail: Record<string, unknown>, proposalId: string): Promise<{ ok: boolean; reason: string }> {
+  const proposal = buildProposalCard(detail, proposalId);
+  if (proposal.target === "" || proposal.proposedChange === "") {
+    return { ok: false, reason: "这张卡缺少目标或改动内容，没法生成补丁" };
+  }
+  try {
+    const r = await generatePatchForProposal(pipeline, proposal);
+    flow.log(r.ok ? "info" : "warn", `提案 ${proposalId} 生成补丁${r.ok ? "成功" : "没成"}：${r.reason}`);
+    if (!r.ok) return { ok: false, reason: `补丁没生成：${r.reason}` };
+    return {
+      ok: true,
+      reason: r.approvalId === null
+        ? "补丁已生成，但上机确认卡没发出来"
+        : "补丁已生成并通过测试，又发了一张上机确认卡给你",
+    };
+  } catch (err) {
+    return { ok: false, reason: `生成补丁出错：${(err as Error).message}` };
+  }
+}
+
+async function handleApprovalDecided(flow: SelfImproveFlowInput, approvalArgs: ApprovalDecidedInput): Promise<{ ok: boolean; reason: string } | null> {
+  if (approvalArgs.decision !== "approved") return null;
+  const detail = parseApprovalDetail(approvalArgs.approval.detail_json);
+  if (detail === null) return null;
+  const proposalId = typeof detail["proposal_id"] === "string" ? detail["proposal_id"] : "";
+  if (proposalId === "") return null;
+  const patchId = typeof detail["patch_id"] === "string" ? detail["patch_id"] : "";
+  const pipeline = {
+    db: flow.db,
+    root: flow.selfImproveRoot,
+    config: flow.config,
+    complete: flow.completeJson,
+    reloadRequestPath: join(flow.paths.dotDir, "state", "reload-request.json"),
+    logger: flow.log,
+  };
+  if (patchId !== "") return deployPatchApproval(flow, pipeline, patchId);
+  return await generateProposalPatch(flow, pipeline, detail, proposalId);
+}
+
+function installBridgeRoutes(input: BridgeRoutesInput): void {
+  const { api, db, config, configFile, paths, selfImproveRoot, completeJson, say, reply, agendaFeishu, log } = input;
+  const flow: SelfImproveFlowInput = { db, config, completeJson, selfImproveRoot, paths, log };
+  registerBridgeRoutes(
+    api as unknown as Parameters<typeof registerBridgeRoutes>[0],
+    {
+      db,
+      tokenPath: paths.tokenPath,
+      keepPath: paths.keepPath,
+      onWorkQueued: input.onWorkQueued,
+      selfImproveConfig: config,
+      configPath: configFile,
+      feishu: agendaFeishu,
+      onApprovalDecided: async (approvalArgs) => await handleApprovalDecided(flow, approvalArgs),
+      ...(say === undefined ? {} : { say }),
+      reply,
+    },
+  );
+  log(
+    "info",
+    `已挂桥路由（token ${paths.tokenPath}，keep ${paths.keepPath}，说人话改写 ${say === undefined ? "关" : "开"}）`,
+  );
+}
+
+// ── I5：子任务运行时装配（宿主 / 本机工人回退 + 无头工人灰度）────────────────────
+
+interface SubagentRuntimeInput {
+  api: PluginApiLike;
+  db: LedgerDb;
+  config: DotCoreConfig;
+  paths: DotPaths;
+  handDeps: HandDeps;
+  handTools: HandToolSpec[];
+  identity: IdentityTable;
+  liveAutoApprove: ReturnType<typeof createLiveAutoApproveMaxTier>;
+  snapshotsRoot: string;
+  log: LogLineFn;
+}
+
+interface SubagentRuntimeResult {
+  subagent: SubagentRuntimeLike | undefined;
+  runtimeSource: string;
+  zcodeForeman: ReturnType<typeof createZCodeForeman> | undefined;
+  zcodeWorker: ZCodeWorkerRuntime | undefined;
+}
+
+function createLocalWorkerFallback(input: SubagentRuntimeInput, zcodeForeman: ReturnType<typeof createZCodeForeman> | undefined): SubagentRuntimeLike | undefined {
+  try {
+    return createLocalWorkerRuntime({
+      db: input.db,
+      config: input.config,
+      logger: input.log,
+      handDeps: {
+        notify: input.handDeps.notify,
+        snapshotsRoot: input.snapshotsRoot,
+        identity: input.identity,
+        liveSettings: { autoApproveMaxTier: input.liveAutoApprove, refreshDataClasses: input.liveAutoApprove.refreshDataClasses },
+      },
+      extraHands: input.handTools,
+      enableRecall: true,
+      skillIndexPath: skillIndexPath(input.paths.dotDir),
+      ...(zcodeForeman === undefined ? {} : { zcode: zcodeForeman }),
+      onUsage: (usageInput) => {
+        try {
+          recordSpend(input.db, {
+            task_id: usageInput.taskId,
+            model: usageInput.model,
+            input_tokens: usageInput.usage.input_tokens,
+            output_tokens: usageInput.usage.output_tokens,
+          });
+        } catch (err) {
+          input.log("warn", `任务 ${usageInput.taskId} 用量记账失败：${(err as Error).message}`);
+        }
+      },
+    });
+  } catch (workerErr) {
+    input.log("error", `本机工人也建不起来，派发器待命：${(workerErr as Error).message}`);
+    return undefined;
+  }
+}
+
+function wrapZcodeRouter(input: SubagentRuntimeInput, fallbackSubagent: SubagentRuntimeLike): { subagent: SubagentRuntimeLike; zcodeWorker: ZCodeWorkerRuntime | undefined } {
+  let zcodeWorker: ZCodeWorkerRuntime;
+  try {
+    zcodeWorker = createZCodeWorkerRuntime({
+      db: input.db,
+      snapshotsRoot: input.snapshotsRoot,
+      hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
+      approvalWaitMs: input.config.approvals.inline_wait_ms,
+      runTimeoutMs: input.config.dispatch.session_timeout_ms,
+      autoApproveMaxTier: input.liveAutoApprove,
+      lockKey: "dot-core.zcode-worker",
+      logger: input.log,
+    });
+    const routed = createWorkerRouter({
+      db: input.db,
+      primary: zcodeWorker,
+      fallback: fallbackSubagent,
+      maxTier: () => input.config.dispatch.zcode_worker_max_tier,
+      enabled: () => input.config.dispatch.zcode_worker,
+      logger: input.log,
+    });
+    input.log(
+      "info",
+      `无头工人灰度已开：判定档 ≤ ${input.config.dispatch.zcode_worker_max_tier} 的任务派无头工人，其余仍走本机工人`,
+    );
+    return { subagent: routed, zcodeWorker };
+  } catch (err) {
+    input.log("warn", `无头工人建不起来，仍走本机工人：${(err as Error).message}`);
+    return { subagent: fallbackSubagent, zcodeWorker: undefined };
+  }
+}
+
+function createSubagentRuntime(input: SubagentRuntimeInput): SubagentRuntimeResult {
+  const zcodeForeman = input.config.dispatch.zcode_foreman
+    ? createZCodeForeman({
+        db: input.db,
+        snapshotsRoot: input.snapshotsRoot,
+        hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
+        approvalWaitMs: input.config.approvals.inline_wait_ms,
+        autoApproveMaxTier: input.liveAutoApprove,
+        logger: input.log,
+      })
+    : undefined;
+  let subagent: SubagentRuntimeLike | undefined;
+  let runtimeSource = "宿主";
+  let zcodeWorker: ZCodeWorkerRuntime | undefined;
+  try {
+    subagent = input.api.runtime?.subagent;
+    if (subagent === undefined) throw new Error("api.runtime.subagent 不可用");
+  } catch (err) {
+    runtimeSource = "本机工人";
+    input.log("warn", `宿主运行时不可用，改用本机工人（不依赖网关 WS 权限）：${(err as Error).message}`);
+    subagent = createLocalWorkerFallback(input, zcodeForeman);
+    if (input.config.dispatch.zcode_worker && subagent !== undefined) {
+      const wrapped = wrapZcodeRouter(input, subagent);
+      subagent = wrapped.subagent;
+      zcodeWorker = wrapped.zcodeWorker;
+      if (zcodeWorker !== undefined) runtimeSource = "本机工人 + 无头工人（灰度）";
+    }
+  }
+  return { subagent, runtimeSource, zcodeForeman, zcodeWorker };
+}
+
+// ── I8：主动监控 collector 与装配（batch 3）────────────────────────────────────
+
+interface WorkMonitorCursor {
+  path: string;
+  dir: string;
+  sinceIso: string | null;
+  sourceHealth: unknown;
+}
+
+interface WorkMonitorMeta {
+  emails: number;
+  wecom: number;
+  snapshotPath: string | null;
+}
+
+interface WorkMonitorResult {
+  skip: boolean;
+  intent?: string;
+  meta?: WorkMonitorMeta;
+  cursor?: WorkMonitorCursor;
+}
+
+interface WecomReadResult {
+  ok: boolean;
+  attempted: boolean;
+  notConfigured: boolean;
+  items: ReturnType<typeof readRecentMessages>;
+  failureDetail: string;
+  lagNote: string | undefined;
+}
+
+interface EmailReadResult {
+  ok: boolean;
+  attempted: boolean;
+  notConfigured: boolean;
+  emails: EmailMessageRow[];
+  failureDetail: string;
+}
+
+interface WorkMonitorCollectorInput {
+  paths: DotPaths;
+  config: DotCoreConfig;
+  todoRulesPath: string;
+  log: LogLineFn;
+  wecomTodoPaths: ReturnType<typeof resolveWecomPaths>;
+  wecomTodoDbPresent: () => boolean;
+}
+
+function readCollectorCursor(cursorPath: string, nowD: Date, everyMin: number): { sinceMs: number; prevSinceIso: string | null; prevHealthRaw: unknown } {
+  let sinceMs = nowD.getTime() - everyMin * 60_000;
+  let prevSinceIso: string | null = null;
+  let prevHealthRaw: unknown = undefined;
+  try {
+    const raw = JSON.parse(readFileSync(cursorPath, "utf8")) as { sinceIso?: unknown; sourceHealth?: unknown };
+    const t = typeof raw.sinceIso === "string" ? Date.parse(raw.sinceIso) : NaN;
+    if (Number.isFinite(t) && t > 0) {
+      sinceMs = t;
+      prevSinceIso = raw.sinceIso as string;
+    }
+    prevHealthRaw = raw.sourceHealth;
+  } catch { /* 没有游标就按一个周期回看 */ }
+  sinceMs = Math.max(sinceMs, nowD.getTime() - 7 * 86_400_000);
+  return { sinceMs, prevSinceIso, prevHealthRaw };
+}
+
+function readWecomItems(input: WorkMonitorCollectorInput, sinceMs: number): WecomReadResult {
+  const result: WecomReadResult = {
+    ok: false,
+    attempted: false,
+    notConfigured: false,
+    items: [],
+    failureDetail: "",
+    lagNote: undefined,
+  };
+  if (input.config.wecom.enabled === false) {
+    result.notConfigured = true;
+    return result;
+  }
+  if (!input.wecomTodoDbPresent()) {
+    result.attempted = true;
+    result.failureDetail = "企业微信解密库不在或已过期";
+    return result;
+  }
+  result.attempted = true;
+  try {
+    result.items = readRecentMessages(input.wecomTodoPaths, {
+      since: Math.floor(sinceMs / 1000),
+      limit: 80,
+      conversations: 10,
+    });
+    result.ok = true;
+    result.lagNote = wecomLagDetail(wecomStaleness(input.wecomTodoPaths).lagSec);
+  } catch (err) {
+    result.failureDetail = `企业微信读取失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+  return result;
+}
+
+async function readEmailItems(sinceMs: number): Promise<EmailReadResult> {
+  const emailRes = await listEmailMessages({
+    since: new Date(sinceMs).toISOString().slice(0, 10),
+    limit: 50,
+  });
+  if (emailRes.ok === true) {
+    return { ok: true, attempted: true, notConfigured: false, emails: emailRes.items, failureDetail: "" };
+  }
+  if (emailRes.status === "not_configured") {
+    return { ok: false, attempted: false, notConfigured: true, emails: [], failureDetail: "" };
+  }
+  return {
+    ok: false,
+    attempted: true,
+    notConfigured: false,
+    emails: [],
+    failureDetail: `邮箱没查成：${emailRes.detail ?? emailRes.status}`,
+  };
+}
+
+function buildFailureNotices(
+  healthUpdate: ReturnType<typeof updateSourceHealth>,
+  emailFailureDetail: string,
+  wecomFailureDetail: string,
+): string[] {
+  const notices: string[] = [];
+  for (const source of healthUpdate.reminders) {
+    const count = healthUpdate.health.failures[source] ?? 3;
+    const label = source === "email" ? "邮箱" : "企业微信";
+    const detail = source === "email" ? emailFailureDetail : wecomFailureDetail;
+    notices.push(`${label}已连续 ${count} 次没查成${detail === "" ? "" : `（${detail}）`}`);
+  }
+  return notices;
+}
+
+function buildCollectorDigest(input: {
+  trigger: Trigger;
+  paths: DotPaths;
+  log: LogLineFn;
+  sinceMs: number;
+  nowD: Date;
+  emails: EmailMessageRow[];
+  wecomItems: ReturnType<typeof readRecentMessages>;
+  notes: string[];
+  rules: ReturnType<typeof readTodoRulesFile>;
+  allSettled: boolean;
+  emailOk: boolean;
+  wecomOk: boolean;
+}): { builtNew: boolean; digest?: string; meta?: WorkMonitorMeta; snapshotPath: string | null } {
+  let snapshotPath: string | null = null;
+  if (!input.emailOk && !input.wecomOk) {
+    input.log("warn", `主动监控触发器 ${input.trigger.name} 预采集两个来源都不可用`);
+    return { builtNew: false, snapshotPath };
+  }
+  const built = buildWorkDigest({
+    sinceMs: input.sinceMs,
+    nowMs: input.nowD.getTime(),
+    emails: input.emails,
+    wecom: input.wecomItems,
+    notes: input.notes,
+    rules: input.rules,
+  });
+  if (!built.hasNew) {
+    input.log(
+      "info",
+      `主动监控触发器 ${input.trigger.name} 预采集没有新增（邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}，过滤 ${built.filtered.emails + built.filtered.wecom} 条）`,
+    );
+    return { builtNew: false, snapshotPath };
+  }
+  try {
+    const snapDir = join(input.paths.dotDir, "state", "proactive");
+    mkdirSync(snapDir, { recursive: true });
+    snapshotPath = join(snapDir, `collect-${input.trigger.id}-${input.nowD.getTime()}.json`);
+    writeFileSync(snapshotPath, built.snapshot, "utf8");
+  } catch (err) {
+    input.log("warn", `写采集快照失败（摘要仍会传给任务）：${err instanceof Error ? err.message : String(err)}`);
+  }
+  const meta: WorkMonitorMeta = { emails: built.counts.emails, wecom: built.counts.wecom, snapshotPath };
+  input.log(
+    "info",
+    `主动监控触发器 ${input.trigger.name} 预采集新增：邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}（过滤 ${built.filtered.emails + built.filtered.wecom} 条），摘要 ${built.digest.length} 字${input.allSettled ? "" : "（有来源没查成，游标不推进）"}`,
+  );
+  return { builtNew: true, digest: built.digest, meta, snapshotPath };
+}
+
+function saveCollectorCursor(path: string, dir: string, sinceIso: string | null, sourceHealth: unknown, log: LogLineFn, failureMessage: string): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...(sinceIso === null ? {} : { sinceIso }),
+        sourceHealth,
+      }),
+      "utf8",
+    );
+  } catch (err) {
+    log("warn", `${failureMessage}：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+interface CollectorSchedule {
+  nowD: Date;
+  everyMin: number;
+  stateDir: string;
+  cursorPath: string;
+}
+
+function collectorSchedule(trigger: Trigger, dotDir: string): CollectorSchedule {
+  const nowD = new Date();
+  const everyMinRaw = Number(trigger.condition.everyMinutes);
+  const everyMin = Number.isFinite(everyMinRaw) && everyMinRaw >= 10 ? everyMinRaw : 120;
+  const stateDir = join(dotDir, "state");
+  const cursorPath = join(stateDir, `collector-${trigger.id}.json`);
+  return { nowD, everyMin, stateDir, cursorPath };
+}
+
+interface CollectorRoundResult {
+  email: EmailReadResult;
+  wecom: WecomReadResult;
+  notes: string[];
+  allSettled: boolean;
+  healthUpdate: ReturnType<typeof updateSourceHealth>;
+  failureNotices: string[];
+}
+
+async function readCollectorSources(input: WorkMonitorCollectorInput, cursor: { sinceMs: number; prevHealthRaw: unknown }): Promise<CollectorRoundResult> {
+  const notes: string[] = [];
+  const wecom = readWecomItems(input, cursor.sinceMs);
+  if (wecom.lagNote !== undefined) notes.push(wecom.lagNote);
+  const email = await readEmailItems(cursor.sinceMs);
+  const allSettled = (email.ok || email.notConfigured) && (wecom.ok || wecom.notConfigured);
+  const roundStatus: Partial<Record<PatrolSource, boolean>> = {};
+  if (email.attempted) roundStatus.email = email.ok;
+  if (wecom.attempted) roundStatus.wecom = wecom.ok;
+  const healthUpdate = updateSourceHealth(parseSourceHealth(cursor.prevHealthRaw), roundStatus);
+  const failureNotices = buildFailureNotices(healthUpdate, email.failureDetail, wecom.failureDetail);
+  return { email, wecom, notes, allSettled, healthUpdate, failureNotices };
+}
+
+function nextCollectorSince(allSettled: boolean, emailOk: boolean, wecomOk: boolean, builtNew: boolean, nowIso: string, prevSinceIso: string | null): string | null {
+  return allSettled && (emailOk || wecomOk || builtNew) ? nowIso : prevSinceIso;
+}
+
+function buildCollectorIntent(trigger: Trigger, rulesSummary: string, built: { digest?: string; snapshotPath: string | null }, failureNotices: string[]): ReturnType<typeof buildWorkMonitorIntent> {
+  return buildWorkMonitorIntent({
+    taskTemplate: trigger.taskTemplate,
+    rulesSummary,
+    ...(built.digest === undefined ? {} : { digest: built.digest, snapshotPath: built.snapshotPath }),
+    ...(failureNotices.length === 0 ? {} : { failureNotices }),
+  });
+}
+
+function createWorkMonitorCollector(input: WorkMonitorCollectorInput): { collect(trigger: Trigger): Promise<WorkMonitorResult> } {
+  async function collect(trigger: Trigger): Promise<WorkMonitorResult> {
+    if (trigger.condition.collector !== "work_monitor") return { skip: false };
+    return await runWorkMonitorCollect(trigger);
+  }
+
+  async function runWorkMonitorCollect(trigger: Trigger): Promise<WorkMonitorResult> {
+    const { nowD, everyMin, stateDir, cursorPath } = collectorSchedule(trigger, input.paths.dotDir);
+    const cursor = readCollectorCursor(cursorPath, nowD, everyMin);
+    const rules = readTodoRulesFile({ rulesPath: input.todoRulesPath, ruleWarning: (m) => input.log("warn", m) });
+    const rulesSummary = formatTodoRulesSummary(rules);
+    const round = await readCollectorSources(input, cursor);
+    const built = buildCollectorDigest({
+      trigger,
+      paths: input.paths,
+      log: input.log,
+      sinceMs: cursor.sinceMs,
+      nowD,
+      emails: round.email.emails,
+      wecomItems: round.wecom.items,
+      notes: round.notes,
+      rules,
+      allSettled: round.allSettled,
+      emailOk: round.email.ok,
+      wecomOk: round.wecom.ok,
+    });
+    if (round.failureNotices.length > 0) {
+      input.log("warn", `主动监控触发器 ${trigger.name} 来源连续失败提醒：${round.failureNotices.join("；")}`);
+    }
+    const nextSinceIso = nextCollectorSince(round.allSettled, round.email.ok, round.wecom.ok, built.builtNew, nowD.toISOString(), cursor.prevSinceIso);
+    const health = round.healthUpdate.health;
+    if (!built.builtNew && round.failureNotices.length === 0) {
+      saveCollectorCursor(cursorPath, stateDir, nextSinceIso, health, input.log, "写采集游标/来源健康状态失败（下轮可能重复摘要）");
+      return { skip: true };
+    }
+    const intent = buildCollectorIntent(trigger, rulesSummary, built, round.failureNotices);
+    return {
+      skip: false,
+      intent,
+      ...(built.meta === undefined ? {} : { meta: built.meta }),
+      cursor: { path: cursorPath, dir: stateDir, sinceIso: nextSinceIso, sourceHealth: health },
+    };
+  }
+  return { collect };
+}
+
+function triggerAllowedTools(trigger: Trigger): string[] | undefined {
+  const rawList = trigger.condition.allowedTools;
+  if (!Array.isArray(rawList) || rawList.length === 0) return undefined;
+  const out: string[] = [];
+  for (const x of rawList) {
+    if (typeof x === "string" && x.trim() !== "") out.push(x.trim());
+  }
+  return out;
+}
+
+function createProactiveTask(input: {
+  db: LedgerDb;
+  config: DotCoreConfig;
+  trigger: Trigger;
+  collected: WorkMonitorResult;
+}): ReturnType<typeof createTask> {
+  const triggerWorkspace = input.trigger.condition.workspace;
+  const workspace =
+    typeof triggerWorkspace === "string" && triggerWorkspace.trim() !== ""
+      ? triggerWorkspace
+      : input.config.dispatch.default_workspace;
+  const allowedTools = triggerAllowedTools(input.trigger);
+  return createTask(input.db, {
+    intent: input.collected.intent ?? input.trigger.taskTemplate,
+    budget_tokens: null,
+    declared: {
+      proactive: true,
+      trigger_id: input.trigger.id,
+      trigger_type: input.trigger.type,
+      ...(typeof workspace === "string" && workspace.trim() !== "" ? { workspace } : {}),
+      ...(allowedTools === undefined ? {} : { allowed_tools: allowedTools }),
+      ...(input.trigger.condition.auxCalls === false ? { aux_calls: false } : {}),
+    },
+    source: "proactive",
+    source_ref: { via: "proactive", trigger: input.trigger.name },
+  });
+}
+
+function unreadEmailRows(messages: Array<Record<string, unknown>>): Array<{ uid: string; subject: string; from: string; date: string }> {
+  const rows: Array<{ uid: string; subject: string; from: string; date: string }> = [];
+  for (const m of messages) rows.push(toUnreadEmailRow(m));
+  return rows;
+}
+
+function toUnreadEmailRow(m: Record<string, unknown>): { uid: string; subject: string; from: string; date: string } {
+  return {
+    uid: String(m["uid"] ?? ""),
+    subject: String(m["subject"] ?? ""),
+    from: Array.isArray(m["from"]) ? (m["from"] as unknown[]).join("、") : String(m["from"] ?? ""),
+    date: String(m["date"] ?? ""),
+  };
+}
+
+interface ProactiveMonitorInstallInput {
+  db: LedgerDb;
+  config: DotCoreConfig;
+  paths: DotPaths;
+  opts: DotCoreOptions;
+  log: LogLineFn;
+  wakeDispatcher: () => void;
+  collector: ReturnType<typeof createWorkMonitorCollector>;
+  proactiveLedgers: Set<string>;
+}
+
+function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor: ProactiveMonitor | undefined } {
+  const { db, config, paths, opts, log, collector, proactiveLedgers } = input;
+  if (!config.proactive.enabled) {
+    log("info", "主动监控未启用（config.proactive.enabled=false）：不轮询、不建自动任务");
+    return { monitor: undefined };
+  }
+  if (proactiveLedgers.has(paths.ledgerPath)) {
+    log("info", "主动监控已在本进程的另一个实例里为同一账本启动，这份跳过（避免重复轮询建重复任务）");
+    return { monitor: undefined };
+  }
+  const runEmail = opts.proactiveEmailRunner ?? createEmailRunner();
+  let monitor: ProactiveMonitor;
+
+  async function onTrigger(trigger: Trigger): Promise<void> {
+    const isAgenda = config.proactive.agenda.enabled && trigger.agenda?.enabled === true;
+    if (isAgenda) {
+      log("info", `主动监控触发器 ${trigger.name} 的来源任务已由 ingest 建好，跳过模板建任务`);
+      return;
+    }
+    const collected = await collector.collect(trigger);
+    if (collected.skip) return;
+    const row = createProactiveTask({ db, config, trigger, collected });
+    input.wakeDispatcher();
+    if (collected.cursor !== undefined) {
+      saveCollectorCursor(
+        collected.cursor.path,
+        collected.cursor.dir,
+        collected.cursor.sinceIso,
+        collected.cursor.sourceHealth,
+        log,
+        "写采集游标失败（下轮可能重复摘要）",
+      );
+    }
+    if (collected.meta !== undefined) {
+      try {
+        appendEvent(db, {
+          type: "proactive_collected",
+          task_id: row.id,
+          payload: {
+            trigger: trigger.name,
+            emails: collected.meta.emails,
+            wecom: collected.meta.wecom,
+            snapshot_path: collected.meta.snapshotPath,
+          },
+        });
+      } catch { /* 事件写不进不影响任务 */ }
+    }
+    log("info", `主动监控触发器 ${trigger.name} 建了任务 ${row.id}`);
+  }
+
+  async function onSuggestTick(): Promise<void> {
+    await runSuggestTick({
+      db,
+      store: getMemoryStore(),
+      enabled: config.proactive.suggest_enabled,
+      cooldownSec: config.proactive.suggest_cooldown_sec,
+      defaultWorkspace: config.dispatch.default_workspace,
+      log,
+    });
+  }
+
+  async function onHeartbeatCheck(): Promise<void> {
+    async function defaultProactiveNotifier(_text: string): Promise<void> {
+      log("warn", "主动自检该提醒了，但老的通知通道已下线，未发送");
+    }
+    const triggersPath = join(paths.dotDir, "triggers.json");
+    const proactiveNotifier = opts.proactiveNotifier ?? defaultProactiveNotifier;
+    const checked = await runProactiveHeartbeatCheck({
+      triggersPath,
+      gatewayHeartbeatPath: heartbeatPathIn(paths.dotDir),
+      statePath: join(paths.dotDir, "state", "proactive-heartbeat.json"),
+      notify: proactiveNotifier,
+      log: (line) => log("info", line),
+    });
+    if (checked.shouldNotify && checked.sent) {
+      log("info", "主动自检：已发出一次提醒");
+    } else if (checked.shouldNotify && !checked.sent) {
+      log("warn", `主动自检：提醒没发出去（${checked.error ?? "未知"}）`);
+    }
+  }
+
+  async function onSourceEvent(event: SourceEventInput): Promise<void> {
+    let trigger: Trigger | undefined;
+    for (const t of monitor.list()) {
+      if (t.id === event.triggerId) {
+        trigger = t;
+        break;
+      }
+    }
+    if (trigger?.agenda?.enabled !== true) return;
+    const saved: IngestResult = ingestAgendaSource(db, event);
+    log("info", `来源事件 ${saved.sourceId} ${saved.isNew ? "已记录并派发" : "重复跳过"}，任务 ${saved.taskId}`);
+  }
+
+  async function fetchEmailBody(uid: string): Promise<string> {
+    const out = await runEmail("read", { uid, peek: true });
+    if (out.ok !== true || typeof out["body"] !== "string") throw new Error("邮箱原文读取失败");
+    return out["body"] as string;
+  }
+
+  async function listUnreadEmails(folder?: string): Promise<Array<{ uid: string; subject: string; from: string; date: string }>> {
+    const out = await runEmail("list", { limit: 20, unreadOnly: true, ...(folder ? { folder } : {}) });
+    if (out.ok !== true) {
+      const detail = `邮箱探针失败：${String(out.error ?? "unknown")}`;
+      log("warn", detail);
+      throw new Error(detail);
+    }
+    if (!Array.isArray(out["messages"])) throw new Error("邮箱探针返回格式错误");
+    return unreadEmailRows(out["messages"] as Array<Record<string, unknown>>);
+  }
+
+  monitor = new ProactiveMonitor(
+    onTrigger,
+    join(paths.dotDir, "triggers.json"),
+    {
+      onSuggestTick,
+      onHeartbeatCheck,
+      log: (line) => log("info", line),
+      webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
+      onSourceEvent: config.proactive.agenda.enabled ? onSourceEvent : undefined,
+      fetchEmailBody,
+      listUnreadEmails,
+    },
+  );
+  monitor.start(config.proactive.poll_interval_ms);
+  proactiveLedgers.add(paths.ledgerPath);
+  log("info", `主动监控已启动（轮询 ${config.proactive.poll_interval_ms} 毫秒，触发器文件 ${join(paths.dotDir, "triggers.json")}）`);
+  return { monitor };
 }
 
 /**
@@ -718,107 +1490,20 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 2026-12-17 提速：桥路由建任务/批审批后立刻叫醒派发器。Dispatcher 在下面才创建，
   // 这里先留一个可变引用，调用发生时它已经赋值。
   let wakeDispatcher: (() => void) | null = null;
-  registerBridgeRoutes(
-    api as unknown as Parameters<typeof registerBridgeRoutes>[0],
-    {
-      db,
-      tokenPath: paths.tokenPath,
-      keepPath: paths.keepPath,
-      onWorkQueued: () => wakeDispatcher?.(),
-      // 部署补丁要查开关（deploy.ts 里 fail-closed：不给配置就当关着）
-      selfImproveConfig: config,
-      // /settings 读写的就是 dot 自己的 config.json（用实际加载的那个路径，不是默认路径）
-      configPath: configFile,
-      feishu: agendaFeishu,
-      /**
-       * 自我优化的最后一段：审批一落定就接着往下走，不用人再手动调函数
-       * （2026-11-25 复核：applyProposal 全仓没有生产调用点，点「同意」什么也不会发生）。
-       *   第一张卡（提案，detail 里只有 proposal_id）→ 生成补丁 + 跑测试，并再出一张「要不要上机」的卡
-       *   第二张卡（补丁，detail 里有 patch_id）      → 备份、打补丁、跑测试，不过回滚
-       * 拒绝一律什么都不做。
-       */
-      onApprovalDecided: async ({ decision, approval }) => {
-        if (decision !== "approved") return null;
-        let detail: Record<string, unknown> = {};
-        try {
-          const parsed: unknown = JSON.parse(approval.detail_json ?? "{}");
-          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-            detail = parsed as Record<string, unknown>;
-          }
-        } catch {
-          return null;
-        }
-        const proposalId = typeof detail["proposal_id"] === "string" ? detail["proposal_id"] : "";
-        if (proposalId === "") return null;
-        const patchId = typeof detail["patch_id"] === "string" ? detail["patch_id"] : "";
-        const pipeline = {
-          db,
-          root: selfImproveRoot,
-          config,
-          complete: completeJson,
-          reloadRequestPath: join(paths.dotDir, "state", "reload-request.json"),
-          logger: log,
-        };
-        if (patchId !== "") {
-          let res: { ok: boolean; reason: string; backupDir?: string | null; reloadRequested?: boolean };
-          try {
-            res = deployReadyPatch(pipeline, patchId);
-          } catch (err) {
-            res = { ok: false, reason: (err as Error).message };
-          }
-          appendEvent(db, {
-            type: res.ok ? "self_deploy_done" : "self_deploy_failed",
-            payload: { patch_id: patchId, reason: res.reason, backup: res.backupDir ?? null, reload: res.reloadRequested ?? null },
-          });
-          log(res.ok ? "info" : "warn", `自我优化补丁 ${patchId} 上机${res.ok ? "成功" : "失败"}：${res.reason}`);
-          return { ok: res.ok, reason: res.reason };
-        }
-        const kindRaw = typeof detail["kind"] === "string" ? detail["kind"] : "code";
-        const kind: "config" | "prompt" | "code" = kindRaw === "config" || kindRaw === "prompt" ? kindRaw : "code";
-        const proposal = {
-          id: proposalId,
-          kind,
-          target: typeof detail["target"] === "string" ? detail["target"] : "",
-          why: typeof detail["why"] === "string" ? detail["why"] : "",
-          evidence: typeof detail["evidence"] === "string" ? detail["evidence"] : "",
-          proposedChange:
-            typeof detail["proposedChange"] === "string"
-              ? detail["proposedChange"]
-              : typeof detail["proposed_change"] === "string"
-                ? detail["proposed_change"]
-                : "",
-          risk: typeof detail["risk"] === "string" ? detail["risk"] : "",
-          expectedGain: typeof detail["expectedGain"] === "string" ? detail["expectedGain"] : "",
-        };
-        if (proposal.target === "" || proposal.proposedChange === "") {
-          return { ok: false, reason: "这张卡缺少目标或改动内容，没法生成补丁" };
-        }
-        // 等生成结果再回（2026-12-15 真机：原来后台悄悄跑、只写日志，用户点了同意
-        // 什么反馈都没有；29 张卡 17 张同意，没有一张真正改过东西）。
-        // 生成要调模型 + 跑全量测试，桥那侧按慢路径处理（先回执，后台等这里，结果再推）。
-        try {
-          const r = await generatePatchForProposal(pipeline, proposal);
-          log(r.ok ? "info" : "warn", `提案 ${proposalId} 生成补丁${r.ok ? "成功" : "没成"}：${r.reason}`);
-          if (!r.ok) return { ok: false, reason: `补丁没生成：${r.reason}` };
-          return {
-            ok: true,
-            reason: r.approvalId === null
-              ? "补丁已生成，但上机确认卡没发出来"
-              : "补丁已生成并通过测试，又发了一张上机确认卡给你",
-          };
-        } catch (err) {
-          return { ok: false, reason: `生成补丁出错：${(err as Error).message}` };
-        }
-      },
-      ...(say === undefined ? {} : { say }),
-      // 只回答通道的大脑一侧（brain_reply → POST /dot/bridge/v1/reply）。
-      reply,
-    },
-  );
-  log(
-    "info",
-    `已挂桥路由（token ${paths.tokenPath}，keep ${paths.keepPath}，说人话改写 ${say === undefined ? "关" : "开"}）`,
-  );
+  installBridgeRoutes({
+    api,
+    db,
+    config,
+    configFile,
+    paths,
+    selfImproveRoot,
+    completeJson,
+    say,
+    reply,
+    agendaFeishu,
+    log,
+    onWorkQueued: () => wakeDispatcher?.(),
+  });
 
   // ── 8b) 模型池 system 透传自检（只打日志，不阻塞启动）───────────────────
   // 2026-12-16：alldot 的 system 消息靠 Agent2API 的提示词规则 `client is other → passthrough`
@@ -862,111 +1547,19 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 工具走我们自己的手。2026-11-25 实测：连网关 WS 那条退路也不行——共享令牌连上来是
   // 没有权限的（allbot 自己的测试：「shared token => connected with cleared scopes」，
   // 调 agent 回 missing scope: operator.write），所以只能自己带工人。
-  let subagent: SubagentRuntimeLike | undefined;
-  let runtimeSource = "宿主";
-  // 无头 ZCode 工人（灰度开关 config.dispatch.zcode_worker，默认关）：开着才在
-  // 本机工人外面包一层派发侧路由（src/dispatch/worker-router.ts），把判定档 ≤
-  // zcode_worker_max_tier 的任务派给无头工人。见下面 catch 分支里的装配。
-  let zcodeWorker: ZCodeWorkerRuntime | undefined;
-  // ZCode 编码工头（默认关，config.dispatch.zcode_foreman）。开启后 delegate 带齐
-  // done_when/acceptance_commands/workspace 时先交给 guarded ZCode；探测不到或起不来
-  // 就回落本机子工人，既有路径不变。闸门、审批、账本仍在 dot-core 这一侧。
-  const zcodeForeman = config.dispatch.zcode_foreman
-    ? createZCodeForeman({
-        db,
-        snapshotsRoot,
-        hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
-        // 验收命令等批准的口径与本机工人一致（node -e / node --test 实测 4 档，
-        // 不等会把委派直接判失败并留孤儿审批单）。
-        approvalWaitMs: config.approvals.inline_wait_ms,
-        // 自动同意上限与本机工人吃同一个实时值（改 config.json 最多 20 秒生效）。
-        autoApproveMaxTier: liveAutoApprove,
-        logger: log,
-      })
-    : undefined;
-  try {
-    subagent = api.runtime?.subagent;
-    if (subagent === undefined) throw new Error("api.runtime.subagent 不可用");
-  } catch (err) {
-    runtimeSource = "本机工人";
-    log("warn", `宿主运行时不可用，改用本机工人（不依赖网关 WS 权限）：${(err as Error).message}`);
-    try {
-      subagent = createLocalWorkerRuntime({
-        db,
-        config,
-        logger: log,
-        // identity 必须给：四只手的第一步都是「取身份」（src/hands/hand.ts:resolveIdentity），
-        // 身份表在、而这次 toolCallId 没登记过 → 一律 refusal("identity_missing")。
-        // 工人不是宿主会话、不触发 before_tool_call 钩子，所以由工人在每次调用前
-        // 自己补登记（local-worker.ts runLoop 里的 identityTable.remember）。
-        handDeps: { notify, snapshotsRoot, identity, liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses } },
-        extraHands: handTools,
-        // dot_recall 进工人的工具表（读账本，不落步骤）；系统提示词里会给一句用法。
-        enableRecall: true,
-        // skillbook 也进工人工具表（读技能库里的做法说明，不落步骤）。
-        // 索引由 build/tools/skills-index.mjs 生成；没有索引时这条工具会说「先建索引」。
-        skillIndexPath: skillIndexPath(paths.dotDir),
-        // ZCode 工头（配置开启时才有）。delegate 带契约时先给它，不可用自动回落。
-        ...(zcodeForeman === undefined ? {} : { zcode: zcodeForeman }),
-        // 每轮用量写 spend_ledger：这是「预算过八成」重排点的分子
-        // （config.budget.tokens 是分母，见下面的 afterSettle）。
-        onUsage: (input) => {
-          try {
-            recordSpend(db, {
-              task_id: input.taskId,
-              model: input.model,
-              input_tokens: input.usage.input_tokens,
-              output_tokens: input.usage.output_tokens,
-            });
-          } catch (err) {
-            log("warn", `任务 ${input.taskId} 用量记账失败：${(err as Error).message}`);
-          }
-        },
-      });
-    } catch (workerErr) {
-      subagent = undefined;
-      log("error", `本机工人也建不起来，派发器待命：${(workerErr as Error).message}`);
-    }
-    // 灰度开关（config.dispatch.zcode_worker，默认关）：开着才把判定档 ≤ max_tier 的
-    // 任务派给无头 ZCode 工人（src/dispatch/zcode-worker.ts），其余仍走上面的本机工人；
-    // 判档与分流在派发侧（src/dispatch/worker-router.ts）。旧代码路径一行不删：
-    // 开关关着 = 原来的本机工人直连，行为不变；回退 = zcode_worker 改回 false 一个字段。
-    // 档位 5/6（human/deny）永不派无头工人（router 侧再兜一道）。
-    if (config.dispatch.zcode_worker && subagent !== undefined) {
-      try {
-        zcodeWorker = createZCodeWorkerRuntime({
-          db,
-          snapshotsRoot,
-          hookScript: fileURLToPath(new URL("../tools/zcode-hook.mjs", import.meta.url)),
-          // 钩子桥等审批的口径与本机工人/工头一致（config.approvals.inline_wait_ms）。
-          approvalWaitMs: config.approvals.inline_wait_ms,
-          runTimeoutMs: config.dispatch.session_timeout_ms,
-          // 自动同意上限与本机工人吃同一个实时值（无头每步弹卡的洞就是没接这个）。
-          autoApproveMaxTier: liveAutoApprove,
-          // 进程级单例：网关会把这个插件装多份，globalThis 登记表只留一个工人
-          //（zcode-worker.ts 的 lockKey 口径）。
-          lockKey: "dot-core.zcode-worker",
-          logger: log,
-        });
-        subagent = createWorkerRouter({
-          db,
-          primary: zcodeWorker,
-          fallback: subagent,
-          maxTier: () => config.dispatch.zcode_worker_max_tier,
-          enabled: () => config.dispatch.zcode_worker,
-          logger: log,
-        });
-        runtimeSource = "本机工人 + 无头工人（灰度）";
-        log(
-          "info",
-          `无头工人灰度已开：判定档 ≤ ${config.dispatch.zcode_worker_max_tier} 的任务派无头工人，其余仍走本机工人`,
-        );
-      } catch (err) {
-        zcodeWorker = undefined;
-        log("warn", `无头工人建不起来，仍走本机工人：${(err as Error).message}`);
-      }
-    }
-  }
+  const { subagent, runtimeSource, zcodeForeman, zcodeWorker } = createSubagentRuntime({
+    api,
+    db,
+    config,
+    paths,
+    handDeps,
+    handTools,
+    identity,
+    liveAutoApprove,
+    snapshotsRoot,
+    log,
+  });
+
   // 结算之后的收尾：里程碑快照 → 阶段小结 → 推进里程碑 → 记重排点 → 跑偏裁判
   // （src/dispatch/after-settle.ts）。小结与裁判都走模型池（与工人同一个地址）；
   // 拿不到模型时各自退成 skipped / unclear，不影响结算（也不假装 on_track）。
@@ -1177,336 +1770,24 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // 为了测试里每个用例用自己的临时账本，互不影响。
   const proactiveRegistry = globalThis as unknown as { __dotProactiveByLedger?: Set<string> };
   const proactiveLedgers = (proactiveRegistry.__dotProactiveByLedger ??= new Set<string>());
-  let proactiveMonitor: ProactiveMonitor | undefined;
-  if (config.proactive.enabled && !proactiveLedgers.has(paths.ledgerPath)) {
-    const runEmail = opts.proactiveEmailRunner ?? createEmailRunner();
-    const monitor = new ProactiveMonitor(
-      async (trigger, events) => {
-        const isAgenda = config.proactive.agenda.enabled && trigger.agenda?.enabled === true;
-        if (isAgenda) {
-          // 阶段 B：来源任务已由 onSourceEvent → ingestAgendaSource 在同事务建好。
-          // ingest 成功即成功；onTrigger 不再按 sourceKey 做全局去重守卫，
-          // 否则同一来源多次事件会互相吞掉。非 agenda 模板路径保持旧行为。
-          log("info", `主动监控触发器 ${trigger.name} 的来源任务已由 ingest 建好，跳过模板建任务`);
-          return;
-        }
-        try {
-          // 2026-12-16：周期巡检的前置确定性采集。先按游标取企微/邮箱增量（≤7KB 摘要），
-          // 没有新增直接返回：不建任务、不调模型、不推送；有新增把摘要附进 intent，
-          // 完整快照另存 state/proactive/，模型只负责据此写总结，不再自己翻原始消息。
-          let collectorIntent: string | null = null;
-          let collectorMeta: { emails: number; wecom: number; snapshotPath: string | null } | null = null;
-          let pendingCursor: { path: string; dir: string; sinceIso: string | null; sourceHealth: unknown } | null = null;
-          if (trigger.condition.collector === "work_monitor") {
-            const nowD = new Date();
-            const everyMinRaw = Number(trigger.condition.everyMinutes);
-            const everyMin = Number.isFinite(everyMinRaw) && everyMinRaw >= 10 ? everyMinRaw : 120;
-            const stateDir = join(paths.dotDir, "state");
-            const cursorPath = join(stateDir, `collector-${trigger.id}.json`);
-            let sinceMs = nowD.getTime() - everyMin * 60_000;
-            let prevSinceIso: string | null = null;
-            let prevHealthRaw: unknown = undefined;
-            try {
-              const raw = JSON.parse(readFileSync(cursorPath, "utf8")) as { sinceIso?: unknown; sourceHealth?: unknown };
-              const t = typeof raw.sinceIso === "string" ? Date.parse(raw.sinceIso) : NaN;
-              if (Number.isFinite(t) && t > 0) {
-                sinceMs = t;
-                prevSinceIso = raw.sinceIso as string;
-              }
-              prevHealthRaw = raw.sourceHealth;
-            } catch { /* 没有游标就按一个周期回看 */ }
-            // 回看最多 7 天，避免坏游标或长期没跑时一次拉爆。
-            sinceMs = Math.max(sinceMs, nowD.getTime() - 7 * 86_400_000);
-
-            // 待办口径：与待办读取器共用 todoRulesPath 与解析；坏文件/缺文件按没有规则处理。
-            const rules = readTodoRulesFile({ rulesPath: todoRulesPath, ruleWarning: (m) => log("warn", m) });
-            const rulesSummary = formatTodoRulesSummary(rules);
-
-            const notes: string[] = [];
-            let emailOk = false;
-            let emails: EmailMessageRow[] = [];
-            let wecomOk = false;
-            let wecomItems: ReturnType<typeof readRecentMessages> = [];
-            let emailAttempted = false;
-            let wecomAttempted = false;
-            let emailNotConfigured = false;
-            let wecomNotConfigured = false;
-            let emailFailureDetail = "";
-            let wecomFailureDetail = "";
-            if (config.wecom.enabled !== false) {
-              if (wecomTodoDbPresent()) {
-                wecomAttempted = true;
-                try {
-                  wecomItems = readRecentMessages(wecomTodoPaths, {
-                    since: Math.floor(sinceMs / 1000),
-                    limit: 80,
-                    conversations: 10,
-                  });
-                  wecomOk = true;
-                  const lag = wecomLagDetail(wecomStaleness(wecomTodoPaths).lagSec);
-                  if (lag !== undefined) notes.push(lag);
-                } catch (err) {
-                  wecomFailureDetail = `企业微信读取失败：${err instanceof Error ? err.message : String(err)}`;
-                }
-              } else {
-                // 企微开着但解密库不在（常见于解密库过期）：算来源失败，不假装没配。
-                wecomAttempted = true;
-                wecomFailureDetail = "企业微信解密库不在或已过期";
-              }
-            } else {
-              wecomNotConfigured = true;
-            }
-            const emailRes = await listEmailMessages({
-              since: new Date(sinceMs).toISOString().slice(0, 10),
-              limit: 50,
-            });
-            if (emailRes.ok === true) {
-              emailOk = true;
-              emailAttempted = true;
-              emails = emailRes.items;
-            } else if (emailRes.status === "not_configured") {
-              emailNotConfigured = true;
-            } else {
-              emailAttempted = true;
-              emailFailureDetail = `邮箱没查成：${emailRes.detail ?? emailRes.status}`;
-            }
-            const allSettled = (emailOk || emailNotConfigured) && (wecomOk || wecomNotConfigured);
-
-            // 来源连续失败阈值：未达阈值不推；连续达到阈值才提醒一次（成功后归零）。
-            const roundStatus: Partial<Record<PatrolSource, boolean>> = {};
-            if (emailAttempted) roundStatus.email = emailOk;
-            if (wecomAttempted) roundStatus.wecom = wecomOk;
-            const healthUpdate = updateSourceHealth(parseSourceHealth(prevHealthRaw), roundStatus);
-            const health = healthUpdate.health;
-            const failureNotices = healthUpdate.reminders.map((source) => {
-              const count = health.failures[source] ?? 3;
-              const label = source === "email" ? "邮箱" : "企业微信";
-              const detail = source === "email" ? emailFailureDetail : wecomFailureDetail;
-              return `${label}已连续 ${count} 次没查成${detail === "" ? "" : `（${detail}）`}`;
-            });
-
-            let digest: string | undefined;
-            let snapshotPath: string | null = null;
-            let builtNew = false;
-            if (emailOk || wecomOk) {
-              const built = buildWorkDigest({
-                sinceMs,
-                nowMs: nowD.getTime(),
-                emails,
-                wecom: wecomItems,
-                notes,
-                rules,
-              });
-              if (built.hasNew) {
-                builtNew = true;
-                try {
-                  const snapDir = join(stateDir, "proactive");
-                  mkdirSync(snapDir, { recursive: true });
-                  snapshotPath = join(snapDir, `collect-${trigger.id}-${nowD.getTime()}.json`);
-                  writeFileSync(snapshotPath, built.snapshot, "utf8");
-                } catch (err) {
-                  log("warn", `写采集快照失败（摘要仍会传给任务）：${err instanceof Error ? err.message : String(err)}`);
-                }
-                digest = built.digest;
-                collectorMeta = { emails: built.counts.emails, wecom: built.counts.wecom, snapshotPath };
-                log(
-                  "info",
-                  `主动监控触发器 ${trigger.name} 预采集新增：邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}（过滤 ${built.filtered.emails + built.filtered.wecom} 条），摘要 ${built.digest.length} 字${allSettled ? "" : "（有来源没查成，游标不推进）"}`,
-                );
-              } else {
-                log(
-                  "info",
-                  `主动监控触发器 ${trigger.name} 预采集没有新增（邮箱 ${built.counts.emails}、企微 ${built.counts.wecom}，过滤 ${built.filtered.emails + built.filtered.wecom} 条）`,
-                );
-              }
-            } else {
-              log("warn", `主动监控触发器 ${trigger.name} 预采集两个来源都不可用`);
-            }
-            if (failureNotices.length > 0) {
-              log("warn", `主动监控触发器 ${trigger.name} 来源连续失败提醒：${failureNotices.join("；")}`);
-            }
-
-            // 游标只在「所有来源都查成或明确没配」且确实有来源查过时推进；只推进到本轮开始。
-            const nextSinceIso =
-              allSettled && (emailOk || wecomOk || builtNew) ? nowD.toISOString() : prevSinceIso;
-            const saveHealthState = (sinceIso: string | null): void => {
-              try {
-                mkdirSync(stateDir, { recursive: true });
-                writeFileSync(
-                  cursorPath,
-                  JSON.stringify({
-                    ...(sinceIso === null ? {} : { sinceIso }),
-                    sourceHealth: health,
-                  }),
-                  "utf8",
-                );
-              } catch (err) {
-                log("warn", `写采集游标/来源健康状态失败（下轮可能重复摘要）：${err instanceof Error ? err.message : String(err)}`);
-              }
-            };
-
-            // 无新增且没有达到阈值的来源失败提醒 → 不建任务、不推送；规则/非工作过滤后没新增也走这里。
-            if (!builtNew && failureNotices.length === 0) {
-              saveHealthState(nextSinceIso);
-              return;
-            }
-            collectorIntent = buildWorkMonitorIntent({
-              taskTemplate: trigger.taskTemplate,
-              rulesSummary,
-              ...(digest === undefined ? {} : { digest, snapshotPath }),
-              ...(failureNotices.length === 0 ? {} : { failureNotices }),
-            });
-            pendingCursor = { path: cursorPath, dir: stateDir, sinceIso: nextSinceIso, sourceHealth: health };
-          }
-          // 主动任务必须自带工作区：default_workspace 的兜底只对 explore 子任务生效
-          // （local-worker.ts 的 agentType === "explore"），普通任务不带就报
-          // workspace_missing。触发器自己写了 workspace 就用它的（要读别的目录时），
-          // 否则用 dispatch.default_workspace。2026-12-08 真机第一个主动任务就是这样
-          // 先报 workspace_missing、补了默认工作区后又全被 outside_root 拒掉。
-          const triggerWorkspace = trigger.condition.workspace;
-          const workspace =
-            typeof triggerWorkspace === "string" && triggerWorkspace.trim() !== ""
-              ? triggerWorkspace
-              : config.dispatch.default_workspace;
-          // 用户 2026-12-16 口径：主动任务不设 token 预算上限（「设置预算任务完不成了，影响体验」）。
-          // 触发器和旧配置里的 budgetTokens 不再转成任务预算，避免任务跑到一半被预算停掉。
-          const row = createTask(db, {
-            intent: collectorIntent ?? trigger.taskTemplate,
-            budget_tokens: null,
-            declared: {
-              proactive: true,
-              trigger_id: trigger.id,
-              trigger_type: trigger.type,
-              ...(typeof workspace === "string" && workspace.trim() !== "" ? { workspace } : {}),
-              // 2026-12-16 优化：触发器可声明这个任务只允许用哪几只工具、要不要附加模型调用
-              // （只读巡检写 allowedTools:["wecom","email","files"]、auxCalls:false）。
-              ...(Array.isArray(trigger.condition.allowedTools) && trigger.condition.allowedTools.length > 0
-                ? {
-                    allowed_tools: trigger.condition.allowedTools
-                      .filter((x): x is string => typeof x === "string" && x.trim() !== "")
-                      .map((x) => x.trim()),
-                  }
-                : {}),
-              ...(trigger.condition.auxCalls === false ? { aux_calls: false } : {}),
-            },
-            source: "proactive",
-            source_ref: { via: "proactive", trigger: trigger.name },
-          });
-          dispatch.wake();
-          if (pendingCursor !== null) {
-            try {
-              mkdirSync(pendingCursor.dir, { recursive: true });
-              writeFileSync(
-                pendingCursor.path,
-                JSON.stringify({
-                  ...(pendingCursor.sinceIso === null ? {} : { sinceIso: pendingCursor.sinceIso }),
-                  sourceHealth: pendingCursor.sourceHealth,
-                }),
-                "utf8",
-              );
-            } catch (err) {
-              log("warn", `写采集游标失败（下轮可能重复摘要）：${err instanceof Error ? err.message : String(err)}`);
-            }
-          }
-          if (collectorMeta !== null) {
-            try {
-              appendEvent(db, {
-                type: "proactive_collected",
-                task_id: row.id,
-                payload: {
-                  trigger: trigger.name,
-                  emails: collectorMeta.emails,
-                  wecom: collectorMeta.wecom,
-                  snapshot_path: collectorMeta.snapshotPath,
-                },
-              });
-            } catch { /* 事件写不进不影响任务 */ }
-          }
-          log("info", `主动监控触发器 ${trigger.name} 建了任务 ${row.id}`);
-        } catch (err) {
-          // 建任务失败必须抛：监控要在事件落盘且任务建出后才推进 UID/网页基线。
-          throw err;
-        }
-      },
-      join(paths.dotDir, "triggers.json"),
-      {
-        // D10：猜你想要——每轮触发器检查之后再跑一次建议（共享 ticking 互斥、外层 5 秒硬超时）。
-        // 只做本地规则：读账本最近完成的任务 + memory 的档案/偏好，不调模型、不发外部请求。
-        // 默认关（proactive.suggest_enabled=false）：关着 runSuggestTick 直接返回。
-        onSuggestTick: async () => {
-          await runSuggestTick({
-            db,
-            store: getMemoryStore(),
-            enabled: config.proactive.suggest_enabled,
-            cooldownSec: config.proactive.suggest_cooldown_sec,
-            defaultWorkspace: config.dispatch.default_workspace,
-            log,
-          });
-        },
-        // 工单 08：心跳自检——触发器超期、网关停摆超过阈值时提醒一次
-        // （去重/节流在 src/proactive/heartbeat.ts，正常时不打扰）。老的通知客户端已下线：
-        // 没注入 proactiveNotifier 时不发任何东西，只在日志里记下该提醒。
-        onHeartbeatCheck: async () => {
-          const triggersPath = join(paths.dotDir, "triggers.json");
-          const proactiveNotifier = opts.proactiveNotifier ?? (async (_text: string): Promise<void> => {
-            log("warn", "主动自检该提醒了，但老的通知通道已下线，未发送");
-          });
-          const checked = await runProactiveHeartbeatCheck({
-            triggersPath,
-            gatewayHeartbeatPath: heartbeatPathIn(paths.dotDir),
-            statePath: join(paths.dotDir, "state", "proactive-heartbeat.json"),
-            notify: proactiveNotifier,
-            log: (line) => log("info", line),
-          });
-          if (checked.shouldNotify && checked.sent) {
-            log("info", "主动自检：已发出一次提醒");
-          } else if (checked.shouldNotify && !checked.sent) {
-            log("warn", `主动自检：提醒没发出去（${checked.error ?? "未知"}）`);
-          }
-        },
-        log: (line) => log("info", line),
-        webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
-        onSourceEvent: config.proactive.agenda.enabled ? async (event) => {
-          // 触发器没开 agenda 就只走旧模板路径，不保存来源事件。
-          const trigger = monitor.list().find((t) => t.id === event.triggerId);
-          if (trigger?.agenda?.enabled !== true) return;
-          // 来源保存 + agenda 任务创建 + dispatched 是同一个事务；失败必须抛，
-          // ProactiveMonitor 才不会推进 UID / 网页游标。
-          const saved: IngestResult = ingestAgendaSource(db, event);
-          log("info", `来源事件 ${saved.sourceId} ${saved.isNew ? "已记录并派发" : "重复跳过"}，任务 ${saved.taskId}`);
-        } : undefined,
-        fetchEmailBody: async (uid) => {
-          // 监控取正文不能标已读：用户还没处理，未读状态必须先留着。
-          const out = await runEmail("read", { uid, peek: true });
-          if (out.ok !== true || typeof out["body"] !== "string") throw new Error("邮箱原文读取失败");
-          return out["body"] as string;
-        },
-        listUnreadEmails: async (folder) => {
-          const out = await runEmail("list", { limit: 20, unreadOnly: true, ...(folder ? { folder } : {}) });
-          if (out.ok !== true) {
-            const detail = `邮箱探针失败：${String(out.error ?? "unknown")}`;
-            log("warn", detail);
-            throw new Error(detail);
-          }
-          if (!Array.isArray(out["messages"])) throw new Error("邮箱探针返回格式错误");
-          return (out["messages"] as Array<Record<string, unknown>>).map((m) => ({
-            uid: String(m["uid"] ?? ""),
-            subject: String(m["subject"] ?? ""),
-            from: Array.isArray(m["from"]) ? (m["from"] as unknown[]).join("、") : String(m["from"] ?? ""),
-            date: String(m["date"] ?? ""),
-          }));
-        },
-      },
-    );
-    monitor.start(config.proactive.poll_interval_ms);
-    proactiveMonitor = monitor;
-    proactiveLedgers.add(paths.ledgerPath);
-    log("info", `主动监控已启动（轮询 ${config.proactive.poll_interval_ms} 毫秒，触发器文件 ${join(paths.dotDir, "triggers.json")}）`);
-  } else if (!config.proactive.enabled) {
-    log("info", "主动监控未启用（config.proactive.enabled=false）：不轮询、不建自动任务");
-  } else {
-    log("info", "主动监控已在本进程的另一个实例里为同一账本启动，这份跳过（避免重复轮询建重复任务）");
-  }
+  const collector = createWorkMonitorCollector({
+    paths,
+    config,
+    todoRulesPath,
+    log,
+    wecomTodoPaths,
+    wecomTodoDbPresent,
+  });
+  const { monitor: proactiveMonitor } = installProactiveMonitor({
+    db,
+    config,
+    paths,
+    opts,
+    log,
+    wakeDispatcher: wakeDispatcher as () => void,
+    collector,
+    proactiveLedgers,
+  });
 
   /** 快照回收 + agenda 保留定时器：只在主份起，全部 unref，stop() 清全部 timer。 */
   function installMaintenance(input: {
@@ -1532,11 +1813,16 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     // 18 万个文件，哪怕异步走完也要一两分钟，libuv 的 4 个线程全占着，
     // 网关期间的其它请求（手机轮询）就排队。所以：盘不紧、占用也没接近上限时，干脆不走。
     let lastTotalBytes: number | null = null;
-    const sweepNow = async (reason: string): Promise<void> => {
+    function liveTaskIds(): string[] {
+      const ids: string[] = [];
+      for (const t of listTasks(db, { state: ["running", "queued"] })) ids.push(t.id);
+      return ids;
+    }
+    async function sweepNow(reason: string): Promise<void> {
       if (sweeping) return; // 上一轮还没走完就别叠上去
       sweeping = true;
       try {
-        const live = listTasks(db, { state: ["running", "queued"] }).map((t) => t.id);
+        const live = liveTaskIds();
         const configured = gbToBytes(config.keepalive.snapshots_max_gb);
         const out = await sweepSnapshotsAsync({
           root: snapshotsRoot,
@@ -1571,38 +1857,39 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       }
     };
     /** 盘紧，或者上次量到的占用已经到上限八成：才值得再走一遍全树。 */
-    const worthSweeping = (): boolean => {
+    function worthSweeping(): boolean {
       const free = freeBytesAt(snapshotsRoot);
       if (free !== null && free < TIGHT_FREE_BYTES) return true;
       const configured = gbToBytes(config.keepalive.snapshots_max_gb);
       return lastTotalBytes !== null && lastTotalBytes >= configured * 0.8;
-    };
+    }
+    function sweepOnTimer(): void {
+      if (worthSweeping()) void sweepNow("定时巡检");
+    }
+    function sweepOnBoot(): void {
+      if (worthSweeping()) void sweepNow("启动巡检");
+    }
+    function sweepOnTightTimer(): void {
+      const free = freeBytesAt(snapshotsRoot);
+      if (free !== null && free < TIGHT_FREE_BYTES) void sweepNow("盘紧");
+    }
+    function retentionOnTimer(): void {
+      runRetention("定时");
+    }
+    function retentionIntervalMs(): number {
+      return opts.retentionIntervalMs ?? 24 * 60 * 60 * 1000;
+    }
     // 定时器也只在主份上起：两份各扫一遍 18 万个文件的快照目录，白白抢 IO。
-    const sweepTimer = isPrimary
-      ? setInterval(() => {
-          if (worthSweeping()) void sweepNow("定时巡检");
-        }, 30 * 60 * 1000)
-      : undefined;
-    (sweepTimer as { unref?: () => void } | undefined)?.unref?.();
+    const sweepTimer = isPrimary ? setInterval(sweepOnTimer, 30 * 60 * 1000) : undefined;
+    unrefTimer(sweepTimer);
     // 启动后盘紧才立刻走一遍；盘宽裕就等定时那一轮，别在启动窗口里拖慢网关。
-    const sweepBoot = isPrimary
-      ? setTimeout(() => {
-          if (worthSweeping()) void sweepNow("启动巡检");
-        }, 15_000)
-      : undefined;
-    (sweepBoot as { unref?: () => void } | undefined)?.unref?.();
+    const sweepBoot = isPrimary ? setTimeout(sweepOnBoot, 15_000) : undefined;
+    unrefTimer(sweepBoot);
     // 盘紧时不必等那半小时。量余量是 1 个系统调用，很便宜。
-    const tightTimer = isPrimary
-      ? setInterval(() => {
-          const free = freeBytesAt(snapshotsRoot);
-          if (free !== null && free < TIGHT_FREE_BYTES) void sweepNow("盘紧");
-        }, 5 * 60 * 1000)
-      : undefined;
-    (tightTimer as { unref?: () => void } | undefined)?.unref?.();
-    const retentionTimer = isPrimary
-      ? setInterval(() => runRetention("定时"), opts.retentionIntervalMs ?? 24 * 60 * 60 * 1000)
-      : undefined;
-    (retentionTimer as { unref?: () => void } | undefined)?.unref?.();
+    const tightTimer = isPrimary ? setInterval(sweepOnTightTimer, 5 * 60 * 1000) : undefined;
+    unrefTimer(tightTimer);
+    const retentionTimer = isPrimary ? setInterval(retentionOnTimer, retentionIntervalMs()) : undefined;
+    unrefTimer(retentionTimer);
     function maintenanceStop(): void {
       if (retentionTimer !== undefined) clearInterval(retentionTimer);
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
@@ -1621,17 +1908,13 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     runRetention,
     log,
   });
-  const stopChannel = registerHookCompat(
-    api,
-    "gateway_stop",
-    async () => {
-      dispatch.stop();
-      clearGatewayDispatcher();
-      if (zcodeForeman !== undefined) await zcodeForeman.close();
-      if (zcodeWorker !== undefined) await zcodeWorker.close();
-    },
-    "dot-core.dispatch.stop",
-  );
+  async function stopGatewayDispatch(): Promise<void> {
+    dispatch.stop();
+    clearGatewayDispatcher();
+    if (zcodeForeman !== undefined) await zcodeForeman.close();
+    if (zcodeWorker !== undefined) await zcodeWorker.close();
+  }
+  const stopChannel = registerHookCompat(api, "gateway_stop", stopGatewayDispatch, "dot-core.dispatch.stop");
   log(
     "info",
     `派发器已就位（dispatch.enabled=${config.dispatch.enabled}，间隔 ${config.dispatch.interval_ms}ms，` +
@@ -1651,7 +1934,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     stop: () => {
       dispatch.stop();
       clearGatewayDispatcher();
-      if (zcodeWorker !== undefined) void zcodeWorker.close().catch(() => undefined);
+      if (zcodeWorker !== undefined) void zcodeWorker.close().then(undefined, ignoreCloseError);
       proactiveMonitor?.stop();
       proactiveLedgers.delete(paths.ledgerPath);
       heartbeat.stop();
