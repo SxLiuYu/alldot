@@ -10,7 +10,7 @@
  *   maxAttempts 写一条死信、加入 seen、彻底停掉，避免 10 秒一轮的重试风暴。
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { listApprovals } from "./approvals.ts";
@@ -27,6 +27,7 @@ import { formatProgressText, userQuoteText } from "./message-format.ts";
 import { submitToOutbox } from "./outbox-host.ts";
 import type { OutboxChannel, OutboxEvent, OutboxEventKind } from "../outbox/types.ts";
 import { normalizeOutboxChannel } from "../outbox/types.ts";
+import { APPROVAL_CLEANUP_BATCH_KEY, appendSeenKey, legacySeenPathsFor, migrateSeenFile, readSeenKeys } from "../outbox/seen-store.ts";
 import { openLedger } from "../ledger/db.ts";
 import { queryEvents, scanEventsDesc } from "../ledger/events.ts";
 import { listTasks, listSteps, listMilestones, sumSpend, getTask, type TaskRow } from "../ledger/index.ts";
@@ -313,13 +314,6 @@ function taskChannel(t: TaskRow): OutboxChannel {
     /* 来源不是 JSON 就退回 source 字段 */
   }
   return normalizeOutboxChannel(t.source);
-}
-
-/** PushEvent 的 key 形如 approval:<id> / orphan:<id> / approval_cleanup:<seq>；
- *  出口按审批 id 去重与折叠，去掉前缀才是那段 id。 */
-function outboxKeyOf(key: string): string {
-  const at = key.indexOf(":");
-  return at < 0 ? key : key.slice(at + 1);
 }
 
 /** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
@@ -754,14 +748,16 @@ export function pickPushEvents(
   return out;
 }
 
-/** 推送事件 → 出口事件（kind 映射与字段搬运收在一处，不把分支堆进轮询主循环）。 */
+/** 推送事件 → 出口事件（kind 映射与字段搬运收在一处，不把分支堆进轮询主循环）。
+ *  key 一律透传 push seen 全键（approval:<id> / orphan:<id> / progress:<id>:<bucket> /
+ *  result:<id>[:part:N] / paused:<id>:<ts>），出口 seen 与 push seen 同一个键空间。 */
 function outboxEventOf(e: PushEvent): OutboxEvent {
   const channel = normalizeOutboxChannel(e.channel);
   if (e.kind === "approval") {
     return {
       kind: "approval",
       channel,
-      key: outboxKeyOf(e.key),
+      key: e.key,
       chatId: "",
       text: e.text,
       ...(e.card === undefined ? {} : { card: e.card }),
@@ -773,9 +769,9 @@ function outboxEventOf(e: PushEvent): OutboxEvent {
   if (e.kind === "orphan_approval") {
     return {
       kind: "approval_cleanup",
-      // 失效回收按批折叠：同一轮回收的卡共用一个 key，出口才合成一条「另有 N 张」。
-      // 待决策卡例外：它不折叠，仍按审批 id 去重，免得一批里只发出第一张。
-      key: e.pending === true ? outboxKeyOf(e.key) : "approval_cleanup_batch",
+      // 失效回收按批折叠：同一轮回收的卡共用一个折叠分组 key（只内存分组，不落 seen）。
+      // 待决策卡例外：它不折叠，仍按 push 全键 orphan:<id> 去重，免得一批里只发出第一张。
+      key: e.pending === true ? e.key : APPROVAL_CLEANUP_BATCH_KEY,
       channel,
       chatId: "",
       text: e.text,
@@ -787,12 +783,13 @@ function outboxEventOf(e: PushEvent): OutboxEvent {
       kind: e.kind,
       channel,
       chatId: "",
+      key: e.key,
       text: e.text,
       ...(e.taskId === undefined ? {} : { taskId: e.taskId }),
       ...(e.userQuote === undefined ? {} : { userQuote: e.userQuote }),
     };
   }
-  return { kind: "notice", channel, chatId: "", text: e.text };
+  return { kind: "notice", channel, chatId: "", key: e.key, text: e.text };
 }
 
 /** 飞书应用机器人（charlie）发送：统一走 feishu-transport 的直连 HTTP 原语。
@@ -895,32 +892,12 @@ export function createWechatSender(pythonExe: string, scriptPath: string, marker
     });
 }
 
-function readSeen(path: string): string[] {  try {
-    if (!existsSync(path)) return [];
-    return readFileSync(path, "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l !== "")
-      .map((l) => {
-        try {
-          return String((JSON.parse(l) as { key?: unknown }).key ?? "");
-        } catch {
-          return "";
-        }
-      })
-      .filter((k) => k !== "");
-  } catch {
-    return [];
-  }
+function readSeen(path: string): string[] {
+  return readSeenKeys(path);
 }
 
 function appendSeen(path: string, key: string): void {
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, JSON.stringify({ key, at: new Date().toISOString() }) + "\n", "utf8");
-  } catch {
-    /* 记不下最多重推一次，不值得让巡环挂掉 */
-  }
+  appendSeenKey(path, key);
 }
 
 /** 失败次数 -> 下次重试要等多久；第 5 次失败后不再重试。 */
@@ -977,12 +954,43 @@ export interface PushLoopHandle {
   markApprovalSent(key: string): void;
 }
 
+/** 把落盘 seen 里别的进程追加的 key 合并进内存集合（拆出循环，保持主循环复杂度不增）。 */
+function mergeSeenFromDisk(seen: Set<string>, path: string): void {
+  for (const key of readSeen(path)) if (!seen.has(key)) seen.add(key);
+}
+
+/** 统一的「已推」登记：内存两个集合 + 落盘追加。 */
+function markPushSent(
+  seen: Set<string>,
+  approvalSent: Set<string>,
+  path: string,
+  key: string,
+  kind?: string,
+): void {
+  seen.add(key);
+  if (kind === "approval") approvalSent.add(key);
+  appendSeen(path, key);
+}
+
+/** 挑事件时的 L5 判据：主 seen 或审批集合任一中过就算已推。 */
+function hasSeenOrApproval(seen: ReadonlySet<string>, approvalSent: ReadonlySet<string>, key: string): boolean {
+  return seen.has(key) || approvalSent.has(key);
+}
+
+/** 定时器回调：停掉后不再跑 tick（拆出分支，保持匿名回调复杂度不增）。 */
+function emitTick(stopped: boolean, tick: (announce: boolean) => Promise<void>): void {
+  if (!stopped) void tick(true);
+}
+
 /** 起一轮轮询；返回 stop()（带 markApprovalSent）。启动时只登记不发。 */
 export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   const now = o.now ?? (() => new Date());
   const maxAttempts = Math.max(1, Math.floor(o.maxAttempts ?? 5));
   const delays = o.retryDelaysSec ?? RETRY_DELAYS_SEC;
   const deadLetterPath = o.deadLetterPath ?? join(dirname(o.seenPath), "push-dead-letter.jsonl");
+  // 去重收敛：启动先把旧出口 seen（裸审批 id）与旧 push seen 预置进统一文件，幂等；
+  // 之后每轮读盘刷新，另一个进程（8799/18789）追加的 key 也能看到。
+  migrateSeenFile(o.seenPath, legacySeenPathsFor(o.seenPath));
   const seen = new Set<string>(readSeen(o.seenPath));
   // 审批卡去重用落盘 seen（同一 id 只发一次，跨重启也认）；approvalSent 只留给
   // markApprovalSent（桥的 /api/approvals/resend 成功登记）与 L5 限额的兼容口径。
@@ -995,9 +1003,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
 
   const giveUp = (key: string, kind?: string): void => {
     retries.delete(key);
-    seen.add(key);
-    if (kind === "approval") approvalSent.add(key);
-    appendSeen(o.seenPath, key);
+    markPushSent(seen, approvalSent, o.seenPath, key, kind);
   };
 
   const tick = async (announce: boolean): Promise<void> => {
@@ -1011,6 +1017,8 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   };
 
   const tickInner = async (announce: boolean): Promise<void> => {
+    // 别的进程（出口/网关）可能往同一 seen 文件追加了 key，先合并再挑事件。
+    mergeSeenFromDisk(seen, o.seenPath);
     let events: PushEvent[] = [];
     try {
       const po = o.pickOptions;
@@ -1027,7 +1035,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
               : {
                   ...po,
                   // L5：把「已推过」告诉挑选阶段，每父限额只数没推过的。
-                  isSent: po.isSent ?? ((key: string) => seen.has(key) || approvalSent.has(key)),
+                  isSent: po.isSent ?? ((key: string) => hasSeenOrApproval(seen, approvalSent, key)),
                   log: po.log ?? o.log,
                 },
           );
@@ -1081,9 +1089,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   };
 
   void tick(false);
-  const timer = setInterval(() => {
-    if (!stopped) void tick(true);
-  }, o.tickMs ?? Math.max(5, Math.floor(o.pollSec)) * 1000);
+  const timer = setInterval(() => emitTick(stopped, tick), o.tickMs ?? Math.max(5, Math.floor(o.pollSec)) * 1000);
   if (typeof timer.unref === "function") timer.unref();
 
   const stop = (() => {

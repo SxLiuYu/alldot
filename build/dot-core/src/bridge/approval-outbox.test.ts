@@ -4,12 +4,13 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { startPushLoop, pickPushEvents, type PushEvent, type PushSend } from "./push.ts";
 import { createOutbox } from "../outbox/outbox.ts";
+import { SeenFileStore } from "../outbox/seen-store.ts";
 import type { OutboxConfig, OutboxEvent, OutboxStore } from "../outbox/types.ts";
 import { appendEvent, createTask, migrate } from "../ledger/index.ts";
 import { makeTempDb } from "../ledger/test-helpers.ts";
@@ -57,7 +58,7 @@ test("审批卡同 id 只发一次：两个 seen 实例跨重启也不重发，s
     await oneTick();
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0]?.kind, "approval");
-    assert.equal(submitted[0]?.key, "apv_same");
+    assert.equal(submitted[0]?.key, "approval:apv_same");
     const second = loopWith({ dir, seenPath, events: [event], submit: (e) => submitted.push(e) });
     try {
       await oneTick();
@@ -214,7 +215,7 @@ test("待决策卡带 pending:true 永不折叠", async () => {
       clock: () => 0,
     });
     try {
-      box.submit({ kind: "approval_cleanup", key: "apv_pending", chatId: "c", text: "还在等决策", pending: true });
+      box.submit({ kind: "approval_cleanup", key: "orphan:apv_pending", chatId: "c", text: "还在等决策", pending: true });
       box.flush(0);
       assert.equal(got.length, 1);
       assert.equal(got[0], "还在等决策");
@@ -293,6 +294,51 @@ test("push 挑事件时从任务来源定通道：言出归 voice，来源不明
     assert.equal(picked.find((e) => e.taskId === plain.id)?.channel, "feishu");
   } finally {
     t.cleanup();
+  }
+});
+
+test("升级迁移：旧 outbox/seen.json 的裸 id 预置进 push seen，旧审批不重推、新审批照推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-migrate-"));
+  const seenPath = join(dir, "state", "push-seen.jsonl");
+  mkdirSync(join(dir, "outbox"), { recursive: true });
+  writeFileSync(join(dir, "outbox", "seen.json"), JSON.stringify(["apv_old"]));
+  const submitted: OutboxEvent[] = [];
+  const events: PushEvent[] = [];
+  const stop = loopWith({ dir, seenPath, events, submit: (e) => submitted.push(e) });
+  try {
+    await oneTick(); // 启动时迁移旧 seen
+    events.push(
+      { key: "approval:apv_old", kind: "approval", text: "升级前发过的审批" },
+      { key: "approval:apv_new", kind: "approval", text: "升级后新的审批" },
+    );
+    await oneTick();
+    assert.deepEqual(submitted.map((e) => e.key), ["approval:apv_new"], "旧审批不重推、新审批不漏推");
+    const keys = readFileSync(seenPath, "utf8").split(/\r?\n/).filter((l) => l !== "").map((l) => JSON.parse(l).key as string);
+    assert.ok(keys.includes("approval:apv_old"), "旧裸 id 已迁成统一全键");
+    assert.ok(keys.includes("approval:apv_new"));
+    assert.equal(submitted[0]?.key, "approval:apv_new", "出口事件 key 与 push seen 同口径");
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("双进程共享 seen：另一进程写入的 key 下一轮就被 push 看到，不再重推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-approval-crossproc-"));
+  const seenPath = join(dir, "state", "push-seen.jsonl");
+  const events: PushEvent[] = [];
+  const submitted: OutboxEvent[] = [];
+  const stop = loopWith({ dir, seenPath, events, submit: (e) => submitted.push(e) });
+  try {
+    await oneTick();
+    const other = new SeenFileStore(seenPath, []); // 另一进程（如 18789 出口）
+    other.add("approval:apv_other");
+    events.push({ key: "approval:apv_other", kind: "approval", text: "别的进程已发" });
+    await oneTick();
+    assert.equal(submitted.length, 0, "读到另一个进程追加的 key，不重推");
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

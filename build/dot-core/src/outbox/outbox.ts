@@ -10,9 +10,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
 
 import {
   DEFAULT_OUTBOX_CHANNEL,
@@ -26,9 +23,11 @@ import {
   type OutboxSendFn,
   type OutboxSendOptions,
   type OutboxSender,
-  type OutboxStore,
 } from "./types.ts";
+import { defaultOutboxSeenPath, SeenFileStore } from "./seen-store.ts";
 import type { FeishuCard } from "../bridge/feishu-card.ts";
+
+export { defaultOutboxSeenPath } from "./seen-store.ts";
 
 /** 固定 20 秒节流窗口，锚在任务首条进度上，不因窗口内新进度重置。 */
 const PROGRESS_WINDOW_MS = 20_000;
@@ -101,60 +100,6 @@ function dedupeHash(text: string): string {
   return createHash("sha256").update(normalizeCore(text), "utf8").digest("hex").slice(0, 32);
 }
 
-/** 默认 seen 端口：JSON 数组落盘，读写失败静默吞掉（记不下最多重推一次）。 */
-class JsonFileStore implements OutboxStore {
-  private readonly seen: Set<string>;
-  private readonly path: string;
-
-  constructor(path: string) {
-    this.path = path;
-    this.seen = new Set<string>(readKeys(path));
-  }
-
-  has(key: string): boolean {
-    return this.seen.has(key);
-  }
-
-  add(key: string): void {
-    if (this.seen.has(key)) return;
-    this.seen.add(key);
-    try {
-      mkdirSync(dirname(this.path), { recursive: true });
-      writeFileSync(this.path, JSON.stringify([...this.seen]), "utf8");
-    } catch {
-      /* 落盘失败不影响本次进程内的去重 */
-    }
-  }
-
-  keys(): string[] {
-    return [...this.seen];
-  }
-}
-
-function readKeys(path: string): string[] {
-  try {
-    if (!existsSync(path)) return [];
-    const raw = readFileSync(path, "utf8").trim();
-    if (raw === "") return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed.filter((k): k is string => typeof k === "string" && k !== "");
-    // 兼容 push.ts 的 JSONL {key, at} 口径
-    return raw
-      .split(/\r?\n/)
-      .map((line) => {
-        try {
-          const row = JSON.parse(line) as { key?: unknown };
-          return typeof row.key === "string" ? row.key : "";
-        } catch {
-          return "";
-        }
-      })
-      .filter((k) => k !== "");
-  } catch {
-    return [];
-  }
-}
-
 /** 任务的进度窗口：firstAt 是锚，idx 是已结算到的窗口序号。 */
 interface ProgressWindow {
   chatId: string;
@@ -178,7 +123,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
   const sender = opts.sender;
   const config: OutboxConfig = { ...DEFAULT_CFG, ...opts.config };
   const clock = opts.clock ?? (() => Date.now());
-  const store = opts.store ?? new JsonFileStore(opts.seenPath ?? join(homedir(), ".allbot", "dot", "outbox", "seen.json"));
+  const store = opts.store ?? new SeenFileStore(opts.seenPath ?? defaultOutboxSeenPath());
 
   const progress = new Map<string, ProgressWindow>();
   const running = new Set<string>();
@@ -395,9 +340,4 @@ export function createOutbox(opts: OutboxOptions): OutboxHandle {
   const instance = buildOutbox(opts);
   slot.instance = instance;
   return instance;
-}
-
-/** 默认 seen 路径，给调用方/测试参考。 */
-export function defaultOutboxSeenPath(): string {
-  return join(homedir(), ".allbot", "dot", "outbox", "seen.json");
 }

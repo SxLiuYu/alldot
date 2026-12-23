@@ -297,7 +297,7 @@ test("startPushLoop：审批卡只进出口提交处，sender 一次都不调（
     assert.equal(senderCalls, 0, "审批卡不许再直接交给 sender");
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0]?.kind, "approval");
-    assert.equal(submitted[0]?.key, "apv_c1");
+    assert.equal(submitted[0]?.key, "approval:apv_c1");
     assert.equal(submitted[0]?.text, "要你批一下");
   } finally {
     teardown(dir, stop);

@@ -55,8 +55,8 @@ export interface OutboxEvent {
   text: string;
   /** progress / result 用：同一任务固定 20 秒节流、结果抢占进度。 */
   taskId?: string;
-  /** 统一去重键（与 push 侧 seen 键同口径，如 approval:apv_x / progress:<id>:<桶号> / paused:<id>:<ts>）。
-   *  approval 去重、approval_cleanup 折叠按它分组。 */
+  /** 统一去重键（与 push 侧 seen 键同口径，全键：approval:<id> / orphan:<id> / progress:<id>:<桶号> / paused:<id>:<ts>）。
+   *  approval / pending approval_cleanup / paused 去重、approval_cleanup 折叠按它分组。 */
   key?: string;
   /** result 必填：用户原话前 30 字，结果消息以它开头。 */
   userQuote?: string;
@@ -100,9 +100,9 @@ export interface OutboxOptions {
   config: OutboxConfig;
   /** 返回 epoch ms；默认 Date.now。submit 用，flush 直接吃传入的 now。 */
   clock?: () => number;
-  /** approval 已发标记；默认落 ~/.allbot/dot/outbox/seen.json。 */
+  /** approval 已发标记；默认落 ~/.allbot/dot/state/push-seen.jsonl（与 push seen 同文件，追加式 JSONL）。 */
   store?: OutboxStore;
-  /** 覆盖默认 seen 文件路径。 */
+  /** 覆盖默认 seen 文件路径（旧 outbox/seen.json 会在启动时迁移进来）。 */
   seenPath?: string;
 }
 
