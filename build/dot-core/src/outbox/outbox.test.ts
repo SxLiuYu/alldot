@@ -131,6 +131,44 @@ test("30 秒静默兜底只在任务在跑时发，主 agent 出 result 后不�
   assert.equal(f.calls.length, 3);
 });
 
+test("静默兜底：进度首行已带「还在办：」不再重复加前缀", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({
+    kind: "progress",
+    chatId: "c1",
+    taskId: "t1",
+    text: "还在办：交易时段行情监控。先看当前北京时间：只在工作日\n已做 1 步",
+  });
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 1);
+  f.flush(T + 50_000);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1]!.text, "还在办：交易时段行情监控。先看当前北京时间：只在工作日");
+  assert.equal(f.calls[1]!.text.startsWith("还在办：还在办："), false, "不得双前缀");
+});
+
+test("静默兜底：同一文案不重复发，进度文案变了能再发", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "还在办：A\n已做 1 步" });
+  f.flush(T + 20_000);
+  assert.equal(f.calls.length, 1);
+  f.flush(T + 50_000);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1]!.text, "还在办：A");
+  f.flush(T + 80_000);
+  assert.equal(f.calls.length, 2, "同一文案不再重复发");
+  // 进度文案变了 → 窗口先结算新文案，随后静默兜底再补一条「还在办」
+  f.at(T + 81_000);
+  h!.submit({ kind: "progress", chatId: "c1", taskId: "t1", text: "还在办：B\n已做 2 步" });
+  f.flush(T + 111_000);
+  assert.equal(f.calls.length, 3, "新文案经进度窗口结算发出");
+  f.flush(T + 141_000);
+  assert.equal(f.calls.length, 4, "进度文案变了，静默兜底再发一条");
+  assert.equal(f.calls[3]!.text, "还在办：B");
+});
+
 test("approval 同 key 只发一次；换 store 实例模拟重启（同一 seen 文件）仍只发一次", () => {
   const dir = mkdtempSync(join(tmpdir(), "outbox-seen-"));
   const seenPath = join(dir, "seen.json");

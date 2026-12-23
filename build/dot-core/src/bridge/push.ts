@@ -316,6 +316,24 @@ function taskChannel(t: TaskRow): OutboxChannel {
   return normalizeOutboxChannel(t.source);
 }
 
+/**
+ * 进度标题的意图来源：主动任务（source_ref.trigger，如「交易时段行情监控」）用触发器名，
+ * 不让 taskTemplate 全文漏进「还在办」首行；读不到 trigger / 坏 JSON 回落任务意图。
+ */
+function progressIntentName(t: TaskRow): string {
+  if (t.source_ref !== null && t.source_ref !== undefined && t.source_ref !== "") {
+    try {
+      const ref = JSON.parse(t.source_ref) as { trigger?: unknown } | null;
+      if (ref !== null && typeof ref === "object" && typeof ref.trigger === "string" && ref.trigger.trim() !== "") {
+        return ref.trigger.trim();
+      }
+    } catch {
+      /* 坏 JSON 回落 t.intent */
+    }
+  }
+  return t.intent;
+}
+
 /** 结果完整分段：优先收在换行或句界，找不到边界才硬切。切分只改消息包装，
  *  不删文字、不补省略号；每段独立 key，失败重试不会把已经成功的段再发一遍。
  *  2026-12-15：结果正文前不再加短号与「（i/n 段）」前缀——那是机器话，用户看不懂也不需要。 */
@@ -698,8 +716,9 @@ export function pickPushEvents(
         kind: "progress",
         channel: taskChannel(t),
         // 文案只在 message-format.ts 拼装；push 这里只喂账本数据，不再自己写一份。
+        // 进度标题优先用触发器名（source_ref.trigger），别让 taskTemplate 全文漏进首行。
         text: formatProgressText({
-          intent: t.intent,
+          intent: progressIntentName(t),
           steps: listSteps(db, t.id),
           milestones: listMilestones(db, t.id),
           spent: sumSpend(db, t.id),

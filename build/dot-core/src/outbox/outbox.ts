@@ -131,6 +131,8 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
   let latestProgressText = "";
   let latestProgressChatId = "";
   let latestProgressChannel: OutboxChannel = DEFAULT_OUTBOX_CHANNEL;
+  /** 静默兜底上一次发出的进度整段文案；同一文案不再重复发，变了才发。 */
+  let lastSilentSentText: string | null = null;
   let lastActivityAt = clock();
   let batchCounter = 0;
   let disposed = false;
@@ -293,6 +295,20 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
     }
   }
 
+  /**
+   * 到期项三：静默兜底。主 agent 已出 result 的任务不在 running 里，自然不重复。
+   * 双前缀修复：进度首行若已带「还在办：」就不再加前缀；同一文案不重复发，变了才发。
+   */
+  function sendSilentFallback(now: number): void {
+    if (!config.merge || running.size === 0 || now - lastActivityAt < SILENT_AFTER_MS) return;
+    if (latestProgressText === lastSilentSentText) return;
+    const line = latestProgressText.split(/\r?\n/, 1)[0] ?? "";
+    const body = line.startsWith("还在办：") ? line : `还在办：${line}`;
+    send(latestProgressChatId, body, latestProgressChannel);
+    lastSilentSentText = latestProgressText;
+    lastActivityAt = now;
+  }
+
   function flush(now: number): void {
     if (disposed) return;
 
@@ -308,12 +324,8 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       lastActivityAt = now;
     }
 
-    // 到期项三：静默兜底。主 agent 已出 result 的任务不在 running 里，自然不重复。
-    if (config.merge && running.size > 0 && now - lastActivityAt >= SILENT_AFTER_MS) {
-      const line = latestProgressText.split(/\r?\n/, 1)[0] ?? "";
-      send(latestProgressChatId, `还在办：${line}`, latestProgressChannel);
-      lastActivityAt = now;
-    }
+    // 到期项三：静默兜底（双前缀修复 + 同文案不重复发，逻辑在 sendSilentFallback）。
+    sendSilentFallback(now);
   }
 
   function dispose(): void {

@@ -1227,6 +1227,43 @@ test("startPushLoop：progress 走真 pickPushEvents，同桶只推一次、跨�
   }
 });
 
+test("pickPushEvents：source_ref.trigger 存在时进度标题用触发器名，taskTemplate 全文不漏进首行", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const template = "交易时段 A 股行情监控。先看当前北京时间：只在工作日 9:30-15:00 推送，周末与法定节假日休市不推。";
+    const id = createTask(t.db, { intent: template, state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    t.db.prepare("UPDATE tasks SET source_ref = ? WHERE id = ?").run(
+      JSON.stringify({ trigger: "交易时段行情监控", via: "proactive" }),
+      id,
+    );
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const prog = out.find((e) => e.kind === "progress");
+    assert.ok(prog, "running 任务有进度事件");
+    assert.ok(prog!.text.startsWith("还在办：交易时段行情监控"), `首行应为触发器名：${prog!.text}`);
+    assert.equal(prog!.text.includes("先看当前北京时间"), false, "taskTemplate 全文不能漏进首行");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：source_ref 坏 JSON 回落任务意图，进度标题仍用 intent", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, { intent: "整理季度报表", state: "running" });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    t.db.prepare("UPDATE tasks SET source_ref = ? WHERE id = ?").run("{坏 JSON", id);
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    const prog = out.find((e) => e.kind === "progress");
+    assert.ok(prog, "running 任务有进度事件");
+    assert.ok(prog!.text.startsWith("还在办：整理季度报表"), `坏 JSON 应回落 intent：${prog!.text}`);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("pickPushEvents：顶层 paused 推一次原因，子任务 paused 不推", () => {
   const t = makeTempDb();
   try {
