@@ -107,9 +107,9 @@ _Avoid_: 本地智能, 自治
 
 **主动消息**:
 大脑自己发起并送到入口的消息：巡检报告、晨报、行情、任务进度与结果、审批卡、提醒。
-- 所属目录：`build/dot-core/src/proactive`（触发与监控）、`build/dot-core/src/bridge/push.ts`（推送）、`build/dot-core/src/outbox`（出口事件）
-- 同名不同义：`ProactiveMonitor` 触发后是建任务（`onTrigger`）；真正发消息走 `PushEvent` / `OutboxEvent`，两层不要混说
-- 代码规范名：`ProactiveMonitor`、`PushEvent`、`OutboxEvent`（`kind: progress | result | approval | approval_cleanup | notice`）、`PushSend`
+- 所属目录：`build/dot-core/src/proactive`（触发与监控）、`build/dot-core/src/bridge/push.ts`（推送）、`build/dot-core/src/outbox`（出口事件与统一 seen 键）
+- 同名不同义：`ProactiveMonitor` 触发后是建任务（`onTrigger`）；真正发消息走 `PushEvent` / `OutboxEvent`，两层不要混说（`PushEvent` 是 push 生产者视图，`OutboxEvent` 是出口统一事件）
+- 代码规范名：`ProactiveMonitor`、`PushEvent`、`OutboxEvent`（`OUTBOX_EVENT_KINDS` 单源 6 种 `kind: progress | result | approval | approval_cleanup | notice | paused`；`card?` 带审批卡 JSON、统一 `key` 全键 `approval:<id>` / `orphan:<id>` / `paused:<id>:<ts>` / `progress:<id>:<bucket>` / `result:<id>[:part:N]`）、`PushSend`、`SeenFileStore` / `normalizeSeenKey`（`outbox/seen-store.ts`，统一落 `push-seen.jsonl` 追加式 JSONL）
 - scope note：说大脑主动发出的用户消息时用；说触发器生成任务时用「触发器」
 _Avoid_: 推送任务, 定时消息
 
@@ -192,7 +192,7 @@ _Avoid_: ProactivePush（不存在）, 定时消息
 - 唯一含义：`OutboxEventKind` 的 `"notice"` 与相关文案构造函数
 - 所属目录：`build/dot-core/src/outbox`（`types.ts`）、`build/dot-core/src/bridge`（`message-format.ts`、`push.ts`、`approval-notice.ts`）
 - 同名不同义：`ApprovalNotice`（审批文案构造器，不是通用系统提示）、`HandDeps.notify`（回调）、`FeishuCard`（卡片 JSON）
-- 代码规范名：`OutboxEventKind` 的 `"notice"`、`buildFallbackNoticeText()`（`build/dot-core/src/bridge/message-format.ts`）、`approvalLifecycleNotice()`。仓库没有 `SystemNotice` 导出
+- 代码规范名：`OUTBOX_EVENT_KINDS` 的 `"notice"`（`OutboxEventKind` 由它派生）、`buildFallbackNoticeText()`（`build/dot-core/src/bridge/message-format.ts`）、`approvalLifecycleNotice()`。仓库没有 `SystemNotice` 导出
 - scope note：说系统级说明 / 兜底文案时用；说审批单通知时用 `ApprovalNotice`
 - 分面名：`outbox.notice.system`（领域·动作·对象·触发源）
 _Avoid_: SystemNotice（不存在）, 报错

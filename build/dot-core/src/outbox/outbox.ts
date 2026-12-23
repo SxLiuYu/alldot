@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 
 import {
   DEFAULT_OUTBOX_CHANNEL,
+  DEFAULT_OUTBOX_CONFIG,
   OUTBOX_CHANNELS,
   normalizeOutboxChannel,
   type OutboxChannel,
@@ -39,9 +40,6 @@ const DEDUPE_WINDOW_MS = 15 * 60_000;
 const SEGMENT_SIZE = 8000;
 
 const OUTBOX_KEY = Symbol.for("dot-core.outbox");
-
-/** 默认开关，避免每次 createOutbox 都重新构造对象。 */
-const DEFAULT_CFG: OutboxConfig = { merge: true, dedupe: true, approvalFold: true };
 
 /** 降级通道只带批次号，卡片不传给收件通道（回落正文）。 */
 function textOnlyOptions(opts?: OutboxSendOptions): { batchId?: string } | undefined {
@@ -121,7 +119,7 @@ interface CleanupGroup {
 
 function buildOutbox(opts: OutboxOptions): OutboxHandle {
   const sender = opts.sender;
-  const config: OutboxConfig = { ...DEFAULT_CFG, ...opts.config };
+  const config: OutboxConfig = { ...DEFAULT_OUTBOX_CONFIG, ...opts.config };
   const clock = opts.clock ?? (() => Date.now());
   const store = opts.store ?? new SeenFileStore(opts.seenPath ?? defaultOutboxSeenPath());
 

@@ -9,7 +9,7 @@
 | 任务状态 | `build/dot-core/src/ledger/`（`schema.ts` 建表、`types.ts` 状态取值、`db.ts` 唯一写入口 `openLedger`） | 有效 |
 | 记忆写入 | `build/dot-core/src/memory/`（`index.ts` 的 `MemoryStore`） | 有效 |
 | 审批策略 | `build/dot-core/src/gate/`（`judge.ts` 判档 `judgeTier`、`approval.ts` 审批状态机） | 有效 |
-| 主动消息 / 出口事件 | `build/dot-core/src/outbox/`（`types.ts` 的 `OutboxEventKind`、`outbox.ts` 的 `createOutbox`） | 有效 |
+| 主动消息 / 出口事件 | `build/dot-core/src/outbox/`（`types.ts` 的 `OUTBOX_EVENT_KINDS` 单源 kind 与 `OutboxEvent`（`card?` / 统一 `key`）、`outbox.ts` 的 `createOutbox`、`seen-store.ts` 的统一 seen 键与 `push-seen.jsonl` 追加/迁移；推送侧 `bridge/push.ts` 的 `pickPushEvents` / `startPushLoop`（`outboxEventOf` 映射到出口）、`bridge/outbox-host.ts` 的 `submitToOutbox`） | 有效 |
 | 触发器 / 主动监控 | `build/dot-core/src/proactive/index.ts`（`ProactiveMonitor`、`Trigger`） | 有效 |
 | 派发循环 | `build/dot-core/src/dispatch/scheduler.ts`（`Dispatcher`） | 有效 |
 | 直答 | `build/dot-core/src/reply/index.ts`（`createReplyService`） | 有效 |

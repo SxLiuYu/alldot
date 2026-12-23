@@ -226,8 +226,3 @@ export class SeenFileStore implements OutboxStore {
     return [...this.seen];
   }
 }
-
-/** 供测试或调用方读当前统一 seen 文件（归一后的 key 列表）。 */
-export function seenKeysOf(path: string): string[] {
-  return readSeenKeys(path);
-}

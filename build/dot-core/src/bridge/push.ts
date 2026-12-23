@@ -294,10 +294,10 @@ function isQuietConclusion(source: string | null | undefined, conclusion: string
 }
 
 /**
- * 一条要推给用户的事：出口事件的生产者视图（④-1 只统一类型，映射/发送逻辑不变）。
- * 与 OutboxEvent 共用全部字段定义，差异只有两处：
- * - key 在 push 侧必填（生产者的 seen 去重键，形如 approval:apv_x / result:task_x）；
- * - 多一个生产者 kind orphan_approval，提交出口时映射成 approval_cleanup。
+ * 一条要推给用户的事：出口事件的生产者视图。与 OutboxEvent 共用全部字段定义
+ * （kind 单源、card、统一 key 均已收进 OutboxEvent），差异只有两处：
+ * - key 在 push 侧必填（统一 seen 全键，形如 approval:<id> / result:<taskId>[:part:N]）；
+ * - 多一个生产者 kind orphan_approval，提交出口时由 outboxEventOf 映射成 approval_cleanup。
  * 不带 chatId：提交出口时由出口宿主补。
  */
 export type PushEvent = Omit<OutboxEvent, "kind" | "chatId" | "key"> & {
