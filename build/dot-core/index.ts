@@ -524,72 +524,82 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   registerAnchorHook(api, { db, logger: log });
   log("info", "已注册 before_prompt_build 锚点钩子（只管 task:* 工人会话）");
 
-  // ── 7) A.9 恢复协议：加载时校验 + 恢复，gateway_start 再兜一次 ──────────
-  //
-  // 两条事实（都在源码里，2026-11-25 复核）：
-  // 1) 注册通道必须是 `api.on`（类型化钩子），不是 `api.registerHook`：
-  //    global runner 的 `hasHooks` 查的是 `registry.typedHooks`
-  //    （allbot-src/src/plugins/hooks.ts:1094-1096），而 `api.registerHook` 写的是
-  //    `registry.hooks`（plugins/registry.ts:197-260）。写错通道 = 钩子永不执行。
-  //    统一走 registerHookCompat（src/plugin-api.ts），没有 `on` 的老构建退回 registerHook。
-  // 2) 时机：这套安装里 dot-core 是**延迟加载**的（server.impl.ts:3074
-  //    reloadDeferredGatewayPlugins，隔离演练网关日志：dot-core 08:08:56 才注册，
-  //    而 gateway_start 在 08:08:49 已触发），所以只在钩子里做恢复 = 一次都不做。
-  //    改法：加载时先跑一遍恢复，钩子留着兜住「插件先加载、钩子后触发」的构建；
-  //    recover() 自身幂等（src/ledger/recover.ts 注释），跑两次不会重复建单。
-  const runRecovery = (firstTime: boolean): void => {
-    const integrity = verifyLedger(db);
-    if (!integrity.ok) {
-      const detail = `账本完整性校验失败（chain=${integrity.chain.ok}，steps=${integrity.steps.ok}）：拒绝继续，先修账本`;
-      log("error", detail);
-      throw new Error(detail);
-    }
-    // 僵尸工人行：进程重启后 workers 里还挂着 status='running' 的，都是上一次进程留下的。
-    // 不清就一直"有个工人还在跑"，恢复协议每轮都要照顾它们，日志里也说不清哪个还活着
-    // （2026-11-27 实测积了 7 条 11-25 的）。
-    // 2026-11-27 再收口径：加载时这个进程一步活都还没派，所以**所有** running 行都是死的，
-    // 原来按「半小时没心跳」筛，会把 20 分钟前那次崩溃留下的行留下。钩子里那次（firstTime=false）
-    // 可能已经有本进程的工人在跑，仍按半小时心跳筛，别误杀。
-    // 只改 workers 行、写一条事件留痕，不碰任务状态。
-    const staleCutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-    const reaped = firstTime
-      ? db.prepare("UPDATE workers SET status = 'lost' WHERE status = 'running'").run()
-      : db
-          .prepare(
-            "UPDATE workers SET status = 'lost' WHERE status = 'running' AND (last_event_at IS NULL OR last_event_at < ?)",
-          )
-          .run(staleCutoff);
-    const reapedCount = Number(reaped.changes ?? 0);
-    if (reapedCount > 0) {
-      appendEvent(db, { type: "workers_reaped", payload: { count: reapedCount, cutoff: staleCutoff } });
-      log("info", `清了 ${reapedCount} 条僵尸工人行（status=running 但超过 30 分钟没心跳）`);
-    }
-    const report = recover(db, { approvalTtlHours: config.approvals.ttl_hours });
-    if (config.proactive.agenda.enabled) {
-      const recovered = recoverAgenda(db);
-      if (recovered.createdTasks.length > 0 || recovered.needsReview.length > 0) {
-        log(
-          "warn",
-          `主动值班启动恢复：补建任务 ${recovered.createdTasks.length}，转人工提案 ${recovered.needsReview.length}`,
-        );
+  /** A.9 恢复协议：加载时校验 + 恢复，gateway_start 再兜一次；非主份跳过。 */
+  function installRecoveryProtocol(input: {
+    api: PluginApiLike;
+    db: LedgerDb;
+    config: DotCoreConfig;
+    isPrimary: boolean;
+    log: (level: "info" | "warn" | "error", msg: string) => void;
+  }): { recoverChannel: string } {
+    const { api, db, config, isPrimary, log } = input;
+    // 两条事实（都在源码里，2026-11-25 复核）：
+    // 1) 注册通道必须是 `api.on`（类型化钩子），不是 `api.registerHook`：
+    //    global runner 的 `hasHooks` 查的是 `registry.typedHooks`
+    //    （allbot-src/src/plugins/hooks.ts:1094-1096），而 `api.registerHook` 写的是
+    //    `registry.hooks`（plugins/registry.ts:197-260）。写错通道 = 钩子永不执行。
+    //    统一走 registerHookCompat（src/plugin-api.ts），没有 `on` 的老构建退回 registerHook。
+    // 2) 时机：这套安装里 dot-core 是**延迟加载**的（server.impl.ts:3074
+    //    reloadDeferredGatewayPlugins，隔离演练网关日志：dot-core 08:08:56 才注册，
+    //    而 gateway_start 在 08:08:49 已触发），所以只在钩子里做恢复 = 一次都不做。
+    //    改法：加载时先跑一遍恢复，钩子留着兜住「插件先加载、钩子后触发」的构建；
+    //    recover() 自身幂等（src/ledger/recover.ts 注释），跑两次不会重复建单。
+    const runRecovery = (firstTime: boolean): void => {
+      const integrity = verifyLedger(db);
+      if (!integrity.ok) {
+        const detail = `账本完整性校验失败（chain=${integrity.chain.ok}，steps=${integrity.steps.ok}）：拒绝继续，先修账本`;
+        log("error", detail);
+        throw new Error(detail);
       }
-    }
+      // 僵尸工人行：进程重启后 workers 里还挂着 status='running' 的，都是上一次进程留下的。
+      // 不清就一直"有个工人还在跑"，恢复协议每轮都要照顾它们，日志里也说不清哪个还活着
+      // （2026-11-27 实测积了 7 条 11-25 的）。
+      // 2026-11-27 再收口径：加载时这个进程一步活都还没派，所以**所有** running 行都是死的，
+      // 原来按「半小时没心跳」筛，会把 20 分钟前那次崩溃留下的行留下。钩子里那次（firstTime=false）
+      // 可能已经有本进程的工人在跑，仍按半小时心跳筛，别误杀。
+      // 只改 workers 行、写一条事件留痕，不碰任务状态。
+      const staleCutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      const reaped = firstTime
+        ? db.prepare("UPDATE workers SET status = 'lost' WHERE status = 'running'").run()
+        : db
+            .prepare(
+              "UPDATE workers SET status = 'lost' WHERE status = 'running' AND (last_event_at IS NULL OR last_event_at < ?)",
+            )
+            .run(staleCutoff);
+      const reapedCount = Number(reaped.changes ?? 0);
+      if (reapedCount > 0) {
+        appendEvent(db, { type: "workers_reaped", payload: { count: reapedCount, cutoff: staleCutoff } });
+        log("info", `清了 ${reapedCount} 条僵尸工人行（status=running 但超过 30 分钟没心跳）`);
+      }
+      const report = recover(db, { approvalTtlHours: config.approvals.ttl_hours });
+      if (config.proactive.agenda.enabled) {
+        const recovered = recoverAgenda(db);
+        if (recovered.createdTasks.length > 0 || recovered.needsReview.length > 0) {
+          log(
+            "warn",
+            `主动值班启动恢复：补建任务 ${recovered.createdTasks.length}，转人工提案 ${recovered.needsReview.length}`,
+          );
+        }
+      }
+      log(
+        "info",
+        `恢复协议：${report.headline}（epoch+${report.runEpochBumped.length}，孤儿 ${report.orphans.length}，` +
+          `回队 ${report.tasksRequeued.length}，转等人 ${report.tasksAwaitingHuman.length}）`,
+      );
+    };
+    if (isPrimary) runRecovery(true);
+    const recoverChannel = isPrimary
+      ? registerHookCompat(api, "gateway_start", () => runRecovery(false), "dot-core.gateway.recover")
+      : "跳过（同进程已有主份）";
     log(
       "info",
-      `恢复协议：${report.headline}（epoch+${report.runEpochBumped.length}，孤儿 ${report.orphans.length}，` +
-        `回队 ${report.tasksRequeued.length}，转等人 ${report.tasksAwaitingHuman.length}）`,
+      isPrimary
+        ? `恢复协议已在加载时执行；gateway_start 钩子（${recoverChannel}）再兜一次`
+        : "恢复协议：同进程已有主份在跑，这份跳过",
     );
-  };
-  if (isPrimary) runRecovery(true);
-  const recoverChannel = isPrimary
-    ? registerHookCompat(api, "gateway_start", () => runRecovery(false), "dot-core.gateway.recover")
-    : "跳过（同进程已有主份）";
-  log(
-    "info",
-    isPrimary
-      ? `恢复协议已在加载时执行；gateway_start 钩子（${recoverChannel}）再兜一次`
-      : "恢复协议：同进程已有主份在跑，这份跳过",
-  );
+    return { recoverChannel };
+  }
+  const { recoverChannel } = installRecoveryProtocol({ api, db, config, isPrimary, log });
 
   // ── 8) 桥：18789 上的 /dot/bridge/v1 ────────────────────────────────────
   // 说人话改写（第 3 步 C）：开关默认关；关着就**不注入** say，桥的卡片逐字不动。
@@ -948,86 +958,104 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   // （src/dispatch/after-settle.ts）。小结与裁判都走模型池（与工人同一个地址）；
   // 拿不到模型时各自退成 skipped / unclear，不影响结算（也不假装 on_track）。
   // complete 已在上面的桥接线段定义（说人话改写与这里共用同一份）。
-  // ── 自我优化：结算之后看一次账本，提改动建议（只写账本 + 请示卡，绝不改源码）──
-  // 2026-11-25 用户要求「这个默认开」：能力默认开，开关仍在 config.self_improve.enabled，
-  // 但**出闸是硬的**：apply.ts 的黑名单（闸门/拒绝名单/账本/看门狗/selfimprove 自己）
-  // 一律拒绝，改配置也只能走请示卡等人点。提案上限 max_proposals_per_day（默认 2）。
-  let lastProposeAt = 0;
-  const proposeAfterSettle = async (taskId: string): Promise<void> => {
-    if (config.self_improve.enabled !== true) return;
-    // 到当天上限就不再调模型：不然每个任务结算都白花一次调用。
-    try {
-      if (proposalsToday(db) >= config.self_improve.max_proposals_per_day) return;
-    } catch {
-      return;
-    }
-    // 两次提案至少隔 10 分钟：连着结算三单就提三次会很吵。
-    if (Date.now() - lastProposeAt < 10 * 60 * 1000) return;
-    lastProposeAt = Date.now();
-    try {
-      // 证据三路（2026-11-25 用户要求「根据历史会话的问题和用户反馈改进」）：
-      //   1) 失败/中断的步骤（工具的原文报错）；
-      //   2) 没做成的任务（意图 + 账本给的终态原因）——很多失败根本没落步骤，只看步骤会漏光；
-      //   3) 用户反馈（对话里点「不对」写进来的 user_feedback）——用户说的比账本更准。
-      const samples: string[] = [];
-      for (const row of db
-        .prepare(
-          "select tool, status, substr(coalesce(error,''),1,160) e from steps where status in ('failed','interrupted') order by rowid desc limit 8",
-        )
-        .all() as Array<{ tool: string; status: string; e: string }>) {
-        samples.push(`步骤 ${row.tool} ${row.status}${row.e === "" ? "" : `：${row.e}`}`);
+  /** 结算后自我优化提案 + 每日健康回看（两路独立计时，都不改源码）。 */
+  function installSelfImproveAfterSettle(input: {
+    db: LedgerDb;
+    config: DotCoreConfig;
+    completeJson: (p: string) => Promise<string>;
+    selfImproveRoot: string;
+    log: (level: "info" | "warn" | "error", msg: string) => void;
+  }): { proposeAfterSettle(taskId: string): Promise<void>; healthAfterSettle(): void } {
+    const { db, config, completeJson, selfImproveRoot, log } = input;
+    // ── 自我优化：结算之后看一次账本，提改动建议（只写账本 + 请示卡，绝不改源码）──
+    // 2026-11-25 用户要求「这个默认开」：能力默认开，开关仍在 config.self_improve.enabled，
+    // 但**出闸是硬的**：apply.ts 的黑名单（闸门/拒绝名单/账本/看门狗/selfimprove 自己）
+    // 一律拒绝，改配置也只能走请示卡等人点。提案上限 max_proposals_per_day（默认 2）。
+    let lastProposeAt = 0;
+    const proposeAfterSettle = async (taskId: string): Promise<void> => {
+      if (config.self_improve.enabled !== true) return;
+      // 到当天上限就不再调模型：不然每个任务结算都白花一次调用。
+      try {
+        if (proposalsToday(db) >= config.self_improve.max_proposals_per_day) return;
+      } catch {
+        return;
       }
-      for (const row of db
-        .prepare(
-          "select substr(intent,1,80) i, substr(coalesce(state_reason,''),1,160) r from tasks where state = 'failed' order by created_at desc limit 6",
-        )
-        .all() as Array<{ i: string; r: string }>) {
-        samples.push(`任务「${row.i}」没做成：${row.r || "账本没写原因"}`);
-      }
-      for (const row of db
-        .prepare("select payload_json p from events where type = 'user_feedback' order by seq desc limit 8")
-        .all() as Array<{ p: string }>) {
-        try {
-          const payload = JSON.parse(row.p) as { verdict?: string; note?: string; task_id?: string };
-          const verdict = payload.verdict === "good" ? "说这条做对了" : "说这条不对";
-          samples.push(`用户${verdict}${payload.note ? `：${String(payload.note).slice(0, 200)}` : "（没写原因）"}`);
-        } catch {
-          // 坏 JSON 当没这条
+      // 两次提案至少隔 10 分钟：连着结算三单就提三次会很吵。
+      if (Date.now() - lastProposeAt < 10 * 60 * 1000) return;
+      lastProposeAt = Date.now();
+      try {
+        // 证据三路（2026-11-25 用户要求「根据历史会话的问题和用户反馈改进」）：
+        //   1) 失败/中断的步骤（工具的原文报错）；
+        //   2) 没做成的任务（意图 + 账本给的终态原因）——很多失败根本没落步骤，只看步骤会漏光；
+        //   3) 用户反馈（对话里点「不对」写进来的 user_feedback）——用户说的比账本更准。
+        const samples: string[] = [];
+        for (const row of db
+          .prepare(
+            "select tool, status, substr(coalesce(error,''),1,160) e from steps where status in ('failed','interrupted') order by rowid desc limit 8",
+          )
+          .all() as Array<{ tool: string; status: string; e: string }>) {
+          samples.push(`步骤 ${row.tool} ${row.status}${row.e === "" ? "" : `：${row.e}`}`);
         }
+        for (const row of db
+          .prepare(
+            "select substr(intent,1,80) i, substr(coalesce(state_reason,''),1,160) r from tasks where state = 'failed' order by created_at desc limit 6",
+          )
+          .all() as Array<{ i: string; r: string }>) {
+          samples.push(`任务「${row.i}」没做成：${row.r || "账本没写原因"}`);
+        }
+        for (const row of db
+          .prepare("select payload_json p from events where type = 'user_feedback' order by seq desc limit 8")
+          .all() as Array<{ p: string }>) {
+          try {
+            const payload = JSON.parse(row.p) as { verdict?: string; note?: string; task_id?: string };
+            const verdict = payload.verdict === "good" ? "说这条做对了" : "说这条不对";
+            samples.push(`用户${verdict}${payload.note ? `：${String(payload.note).slice(0, 200)}` : "（没写原因）"}`);
+          } catch {
+            // 坏 JSON 当没这条
+          }
+        }
+        const outcome = await proposeImprovementsWithReason({
+          db,
+          metrics: collectMetrics(db),
+          samples,
+          complete: completeJson,
+          config,
+          // 出卡前验目标：改不了的提案不出卡（不让用户白点一次同意）。
+          root: selfImproveRoot,
+        });
+        if (outcome.proposals.length > 0) {
+          log("info", `自我优化：任务 ${taskId} 结算后提了 ${outcome.proposals.length} 条改动建议（等你在审批里点）`);
+        } else {
+          log("warn", `自我优化：这一轮没提（${outcome.reason}）`);
+        }
+      } catch (err) {
+        log("warn", `自我优化提案失败：${(err as Error).message}`);
       }
-      const outcome = await proposeImprovementsWithReason({
-        db,
-        metrics: collectMetrics(db),
-        samples,
-        complete: completeJson,
-        config,
-        // 出卡前验目标：改不了的提案不出卡（不让用户白点一次同意）。
-        root: selfImproveRoot,
-      });
-      if (outcome.proposals.length > 0) {
-        log("info", `自我优化：任务 ${taskId} 结算后提了 ${outcome.proposals.length} 条改动建议（等你在审批里点）`);
-      } else {
-        log("warn", `自我优化：这一轮没提（${outcome.reason}）`);
-      }
-    } catch (err) {
-      log("warn", `自我优化提案失败：${(err as Error).message}`);
-    }
-  };
+    };
 
-  // ── 自我优化：部署后健康回看（每天最多一次，只出卡不回滚）────────────────
-  // 与提案共用结算后的时机，但完全独立：不动 lastProposeAt 的语义。
-  let lastHealthAt = 0;
-  const healthAfterSettle = (): void => {
-    if (config.self_improve.enabled !== true) return;
-    if (Date.now() - lastHealthAt < 24 * 60 * 60 * 1000) return;
-    lastHealthAt = Date.now();
-    try {
-      const out = runHealthCheck(db, { logger: log });
-      if (out.due) log("info", `自我优化健康回看：${out.detail}`);
-    } catch (err) {
-      log("warn", `自我优化健康回看失败：${(err as Error).message}`);
-    }
-  };
+    // ── 自我优化：部署后健康回看（每天最多一次，只出卡不回滚）────────────────
+    // 与提案共用结算后的时机，但完全独立：不动 lastProposeAt 的语义。
+    let lastHealthAt = 0;
+    const healthAfterSettle = (): void => {
+      if (config.self_improve.enabled !== true) return;
+      if (Date.now() - lastHealthAt < 24 * 60 * 60 * 1000) return;
+      lastHealthAt = Date.now();
+      try {
+        const out = runHealthCheck(db, { logger: log });
+        if (out.due) log("info", `自我优化健康回看：${out.detail}`);
+      } catch (err) {
+        log("warn", `自我优化健康回看失败：${(err as Error).message}`);
+      }
+    };
+    return { proposeAfterSettle, healthAfterSettle };
+  }
+  const { proposeAfterSettle, healthAfterSettle } = installSelfImproveAfterSettle({
+    db,
+    config,
+    completeJson,
+    selfImproveRoot,
+    log,
+  });
 
   const agendaRecovery = agendaFeishu === undefined || !config.proactive.agenda.enabled
     ? undefined
@@ -1467,89 +1495,119 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     log("info", "主动监控已在本进程的另一个实例里为同一账本启动，这份跳过（避免重复轮询建重复任务）");
   }
 
-  // ── 快照回收：配置里 keepalive.snapshots_max_gb 早就写了，但一直没人执行 ──
-  // 2026-11-25 真机上快照目录长到 12 GB，C 盘只剩 10 MB，之后所有写动作全 ENOSPC。
-  // 口径：只删旧任务的快照目录，正在跑/排队的留着；账本里的历史行不动。
-  // 2026-11-27 补：上限不再只看配置。盘剩不到 1.5 GB 时按「腾到 2.5 GB」倒推预算——
-  // 那天 C 盘只剩 0.5 GB、keeper 把接新任务停了，快照 1.8 GB 却没到 5 GB 上限，一个都没删。
-  // 用异步版：快照目录 18 万个文件，同步遍历会把事件循环按住 15～29 秒，
-  // 网关上的手机轮询（/bridge/status）跟着超时。
-  let sweeping = false;
-  // 上一次走完全树之后记下来的占用。用它判断「要不要再走一遍」——
-  // 18 万个文件，哪怕异步走完也要一两分钟，libuv 的 4 个线程全占着，
-  // 网关期间的其它请求（手机轮询）就排队。所以：盘不紧、占用也没接近上限时，干脆不走。
-  let lastTotalBytes: number | null = null;
-  const sweepNow = async (reason: string): Promise<void> => {
-    if (sweeping) return; // 上一轮还没走完就别叠上去
-    sweeping = true;
-    try {
-      const live = listTasks(db, { state: ["running", "queued"] }).map((t) => t.id);
-      const configured = gbToBytes(config.keepalive.snapshots_max_gb);
-      const out = await sweepSnapshotsAsync({
-        root: snapshotsRoot,
-        configuredBytes: configured,
-        keepTaskIds: live,
-      });
-      lastTotalBytes = out.keptBytes;
-      if (out.limitBytes < configured) {
-        log(
-          "warn",
-          `盘紧（${reason}）：快照预算从 ${Math.round(configured / 1024 / 1024)} MB 压到 ` +
-            `${Math.round(out.limitBytes / 1024 / 1024)} MB（占用 ${Math.round(out.keptBytes / 1024 / 1024)} MB）`,
-        );
-      }
-      if (out.removed.length > 0) {
-        const freedMb = Math.round(out.freedBytes / 1024 / 1024);
-        appendEvent(db, {
-          type: "snapshots_reclaimed",
-          payload: {
-            removed: out.removed.length,
-            freed_mb: freedMb,
-            kept_mb: Math.round(out.keptBytes / 1024 / 1024),
-            limit_mb: Math.round(out.limitBytes / 1024 / 1024),
-          },
+  /** 快照回收 + agenda 保留定时器：只在主份起，全部 unref，stop() 清全部 timer。 */
+  function installMaintenance(input: {
+    db: LedgerDb;
+    config: DotCoreConfig;
+    paths: DotPaths;
+    snapshotsRoot: string;
+    isPrimary: boolean;
+    opts: DotCoreOptions;
+    runRetention: (reason: string) => void;
+    log: (level: "info" | "warn" | "error", msg: string) => void;
+  }): { stop(): void } {
+    const { db, config, snapshotsRoot, isPrimary, opts, runRetention, log } = input;
+    // ── 快照回收：配置里 keepalive.snapshots_max_gb 早就写了，但一直没人执行 ──
+    // 2026-11-25 真机上快照目录长到 12 GB，C 盘只剩 10 MB，之后所有写动作全 ENOSPC。
+    // 口径：只删旧任务的快照目录，正在跑/排队的留着；账本里的历史行不动。
+    // 2026-11-27 补：上限不再只看配置。盘剩不到 1.5 GB 时按「腾到 2.5 GB」倒推预算——
+    // 那天 C 盘只剩 0.5 GB、keeper 把接新任务停了，快照 1.8 GB 却没到 5 GB 上限，一个都没删。
+    // 用异步版：快照目录 18 万个文件，同步遍历会把事件循环按住 15～29 秒，
+    // 网关上的手机轮询（/bridge/status）跟着超时。
+    let sweeping = false;
+    // 上一次走完全树之后记下来的占用。用它判断「要不要再走一遍」——
+    // 18 万个文件，哪怕异步走完也要一两分钟，libuv 的 4 个线程全占着，
+    // 网关期间的其它请求（手机轮询）就排队。所以：盘不紧、占用也没接近上限时，干脆不走。
+    let lastTotalBytes: number | null = null;
+    const sweepNow = async (reason: string): Promise<void> => {
+      if (sweeping) return; // 上一轮还没走完就别叠上去
+      sweeping = true;
+      try {
+        const live = listTasks(db, { state: ["running", "queued"] }).map((t) => t.id);
+        const configured = gbToBytes(config.keepalive.snapshots_max_gb);
+        const out = await sweepSnapshotsAsync({
+          root: snapshotsRoot,
+          configuredBytes: configured,
+          keepTaskIds: live,
         });
-        log("info", `快照回收（${reason}）：删了 ${out.removed.length} 个任务目录，腾出 ${freedMb} MB`);
+        lastTotalBytes = out.keptBytes;
+        if (out.limitBytes < configured) {
+          log(
+            "warn",
+            `盘紧（${reason}）：快照预算从 ${Math.round(configured / 1024 / 1024)} MB 压到 ` +
+              `${Math.round(out.limitBytes / 1024 / 1024)} MB（占用 ${Math.round(out.keptBytes / 1024 / 1024)} MB）`,
+          );
+        }
+        if (out.removed.length > 0) {
+          const freedMb = Math.round(out.freedBytes / 1024 / 1024);
+          appendEvent(db, {
+            type: "snapshots_reclaimed",
+            payload: {
+              removed: out.removed.length,
+              freed_mb: freedMb,
+              kept_mb: Math.round(out.keptBytes / 1024 / 1024),
+              limit_mb: Math.round(out.limitBytes / 1024 / 1024),
+            },
+          });
+          log("info", `快照回收（${reason}）：删了 ${out.removed.length} 个任务目录，腾出 ${freedMb} MB`);
+        }
+      } catch (err) {
+        log("warn", `快照回收失败（不影响主流程）：${(err as Error).message}`);
+      } finally {
+        sweeping = false;
       }
-    } catch (err) {
-      log("warn", `快照回收失败（不影响主流程）：${(err as Error).message}`);
-    } finally {
-      sweeping = false;
+    };
+    /** 盘紧，或者上次量到的占用已经到上限八成：才值得再走一遍全树。 */
+    const worthSweeping = (): boolean => {
+      const free = freeBytesAt(snapshotsRoot);
+      if (free !== null && free < TIGHT_FREE_BYTES) return true;
+      const configured = gbToBytes(config.keepalive.snapshots_max_gb);
+      return lastTotalBytes !== null && lastTotalBytes >= configured * 0.8;
+    };
+    // 定时器也只在主份上起：两份各扫一遍 18 万个文件的快照目录，白白抢 IO。
+    const sweepTimer = isPrimary
+      ? setInterval(() => {
+          if (worthSweeping()) void sweepNow("定时巡检");
+        }, 30 * 60 * 1000)
+      : undefined;
+    (sweepTimer as { unref?: () => void } | undefined)?.unref?.();
+    // 启动后盘紧才立刻走一遍；盘宽裕就等定时那一轮，别在启动窗口里拖慢网关。
+    const sweepBoot = isPrimary
+      ? setTimeout(() => {
+          if (worthSweeping()) void sweepNow("启动巡检");
+        }, 15_000)
+      : undefined;
+    (sweepBoot as { unref?: () => void } | undefined)?.unref?.();
+    // 盘紧时不必等那半小时。量余量是 1 个系统调用，很便宜。
+    const tightTimer = isPrimary
+      ? setInterval(() => {
+          const free = freeBytesAt(snapshotsRoot);
+          if (free !== null && free < TIGHT_FREE_BYTES) void sweepNow("盘紧");
+        }, 5 * 60 * 1000)
+      : undefined;
+    (tightTimer as { unref?: () => void } | undefined)?.unref?.();
+    const retentionTimer = isPrimary
+      ? setInterval(() => runRetention("定时"), opts.retentionIntervalMs ?? 24 * 60 * 60 * 1000)
+      : undefined;
+    (retentionTimer as { unref?: () => void } | undefined)?.unref?.();
+    function maintenanceStop(): void {
+      if (retentionTimer !== undefined) clearInterval(retentionTimer);
+      if (sweepTimer !== undefined) clearInterval(sweepTimer);
+      if (sweepBoot !== undefined) clearTimeout(sweepBoot);
+      if (tightTimer !== undefined) clearInterval(tightTimer);
     }
-  };
-  /** 盘紧，或者上次量到的占用已经到上限八成：才值得再走一遍全树。 */
-  const worthSweeping = (): boolean => {
-    const free = freeBytesAt(snapshotsRoot);
-    if (free !== null && free < TIGHT_FREE_BYTES) return true;
-    const configured = gbToBytes(config.keepalive.snapshots_max_gb);
-    return lastTotalBytes !== null && lastTotalBytes >= configured * 0.8;
-  };
-  // 定时器也只在主份上起：两份各扫一遍 18 万个文件的快照目录，白白抢 IO。
-  const sweepTimer = isPrimary
-    ? setInterval(() => {
-        if (worthSweeping()) void sweepNow("定时巡检");
-      }, 30 * 60 * 1000)
-    : undefined;
-  (sweepTimer as { unref?: () => void } | undefined)?.unref?.();
-  // 启动后盘紧才立刻走一遍；盘宽裕就等定时那一轮，别在启动窗口里拖慢网关。
-  const sweepBoot = isPrimary
-    ? setTimeout(() => {
-        if (worthSweeping()) void sweepNow("启动巡检");
-      }, 15_000)
-    : undefined;
-  (sweepBoot as { unref?: () => void } | undefined)?.unref?.();
-  // 盘紧时不必等那半小时。量余量是 1 个系统调用，很便宜。
-  const tightTimer = isPrimary
-    ? setInterval(() => {
-        const free = freeBytesAt(snapshotsRoot);
-        if (free !== null && free < TIGHT_FREE_BYTES) void sweepNow("盘紧");
-      }, 5 * 60 * 1000)
-    : undefined;
-  (tightTimer as { unref?: () => void } | undefined)?.unref?.();
-  const retentionTimer = isPrimary
-    ? setInterval(() => runRetention("定时"), opts.retentionIntervalMs ?? 24 * 60 * 60 * 1000)
-    : undefined;
-  (retentionTimer as { unref?: () => void } | undefined)?.unref?.();
+    return { stop: maintenanceStop };
+  }
+  const maintenance = installMaintenance({
+    db,
+    config,
+    paths,
+    snapshotsRoot,
+    isPrimary,
+    opts,
+    runRetention,
+    log,
+  });
   const stopChannel = registerHookCompat(
     api,
     "gateway_stop",
@@ -1584,10 +1642,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       proactiveMonitor?.stop();
       proactiveLedgers.delete(paths.ledgerPath);
       heartbeat.stop();
-      if (retentionTimer !== undefined) clearInterval(retentionTimer);
-      if (sweepTimer !== undefined) clearInterval(sweepTimer);
-      if (sweepBoot !== undefined) clearTimeout(sweepBoot);
-      if (tightTimer !== undefined) clearInterval(tightTimer);
+      maintenance.stop();
       try {
         db.close();
       } catch {

@@ -151,6 +151,10 @@ interface BackgroundState {
   queue: StartQueue;
 }
 
+interface LogFn {
+  (level: "info" | "warn" | "error", message: string): void;
+}
+
 /**
  * delegate：把一块独立的活交给另一个工人（子任务）。
  *
@@ -2251,6 +2255,20 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     return text;
   }
 
+  /** runLoop 的子工人参数：父任务派出来的子工人工具表/步数/上下文都与父不同。 */
+  type RunLoopSub = {
+    isSub: boolean;
+    maxSteps?: number;
+    /** 后台编排：模型请求/回复、工具调用结束都算一次进展（background-stall 的口径）。 */
+    onProgress?: () => void;
+    /** 父任务给在跑子任务的引导消息；每轮模型请求前全部并入（message-steering）。 */
+    inbox?: { drain(): string[] };
+    /** subagent_stop 置位后，循环在下一轮开头退出。 */
+    isAborted?: () => boolean;
+    /** explore 只读代理：判档把一切写动作拒掉（工具表不额外裁剪，红线在提示词+判档双层）。 */
+    readOnlyJudge?: boolean;
+  };
+
   /**
    * 跑一条任务的工人循环。
    * `sub` 表示这次是「被父任务派出来的子工人」：工具表里没有 delegate（只到一层）、
@@ -2259,18 +2277,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   async function runLoop(
     task: TaskRow,
     extraSystemPrompt: string,
-    sub: {
-      isSub: boolean;
-      maxSteps?: number;
-      /** 后台编排：模型请求/回复、工具调用结束都算一次进展（background-stall 的口径）。 */
-      onProgress?: () => void;
-      /** 父任务给在跑子任务的引导消息；每轮模型请求前全部并入（message-steering）。 */
-      inbox?: { drain(): string[] };
-      /** subagent_stop 置位后，循环在下一轮开头退出。 */
-      isAborted?: () => boolean;
-      /** explore 只读代理：判档把一切写动作拒掉（工具表不额外裁剪，红线在提示词+判档双层）。 */
-      readOnlyJudge?: boolean;
-    } = { isSub: false },
+    sub: RunLoopSub = { isSub: false },
   ): Promise<{ status: "ok" | "error"; error?: string; text?: string }> {
     // 这一轮用的模型跟着任务档位走（外层 complete 只是缺省）。
     const complete = completeFor(task.profile);
@@ -2379,42 +2386,83 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     }
     /** 本 run 已经执行过（或短路返回过）的 subjectKey，避免同 run 内误短路。 */
     const executedThisRun = new Set<string>();
-    // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
-    // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
-    const explore = sub.readOnlyJudge === true;
-    // 方案 B：只有父工人走强制 delegate 模式；子工人仍是全手工具表。
-    const delegateOnly = mainDelegateOnly && !sub.isSub;
-    const baseDecls = sub.isSub ? (explore ? readOnlyDecls : toolDecls) : parentDecls;
-    const baseNames = sub.isSub ? (explore ? readOnlyNames : toolNames) : parentNames;
-    // 任务声明的可用工具白名单（2026-12-16 优化，审计第 2 条）：declared_json.allowed_tools
-    // 写了就只把这几只工具交给模型（工具目录跟着缩小），硬调名单外的工具在下面 dispatch 里再拒一次。
-    // 没声明 = 不限制（旧行为）。只读巡检的触发器声明 ["wecom","email","files"]，不给 bash。
-    // 方案 B：主工人强制 delegate 模式下父工人手里本来就没有真实手（只剩 delegate + 管理
-    // 工具 + 只读 recall/skillbook），allowed_tools 白名单只约束手，这里不适用——否则会把
-    // 父工人唯一的出口 delegate 也滤掉，活派不出去。
-    const allowedTools = delegateOnly ? null : declaredAllowedTools(task);
-    const decls =
-      allowedTools === null
-        ? baseDecls
-        : baseDecls.filter((d) => {
-            const n = toolDeclName(d);
-            return n !== null && allowedTools.includes(n);
-          });
-    const names = allowedTools === null ? baseNames : baseNames.filter((n) => allowedTools.includes(n));
-    const budget = sub.maxSteps ?? maxSteps;
-    const runHandDeps = explore
-      ? {
-          ...(deps.handDeps ?? {}),
-          judge: makeExploreJudge(deps.handDeps?.judge),
-        }
-      : deps.handDeps;
-    // 真手的判档在 hand.ts 的壳里、用的是建这只手时绑定的 deps；光换 practice 的 judge
-    // 挡不住 explore 调 exec/files 出第 4 档卡（2026-12-02 真机：两个调研子任务挂在待审批）。
-    // denyCode 用 read_only 而不是 denied：denied 在工人里算硬失败，子代理会直接收工；
-    // 只读代理应该换一种只读做法继续查（真机有子任务因 python -c 被拒就直接失败）。
-    const runHandOverrides = explore
-      ? { judge: makeExploreJudge(deps.handDeps?.judge), denyCode: "read_only" }
-      : undefined;
+    /** 本 run 的工具面、权限与判档策略（explore / delegateOnly / allowed_tools）。 */
+    function buildRunPolicy(input: {
+      task: TaskRow;
+      sub: RunLoopSub;
+      config: DotCoreConfig;
+      mainDelegateOnly: boolean;
+      maxSteps: number;
+      handDeps: LocalWorkerDeps["handDeps"];
+      surfaces: {
+        parentDecls: unknown[];
+        parentNames: string[];
+        toolDecls: unknown[];
+        toolNames: string[];
+        readOnlyDecls: unknown[];
+        readOnlyNames: string[];
+      };
+    }): {
+      explore: boolean;
+      delegateOnly: boolean;
+      decls: unknown[];
+      names: string[];
+      allowedTools: string[] | null;
+      budget: number;
+      runHandDeps: LocalWorkerDeps["handDeps"];
+      runHandOverrides: { judge: (input: GateInput) => TierVerdict; denyCode: "read_only" } | undefined;
+    } {
+      // explore 只读代理：工具面裁掉 desktop/browser/exec 等手，practice 的判档把
+      // tier ≥ 2 的写动作一律拒——读写闸门仍在 dot-core，红线在提示词+判档双层。
+      const explore = input.sub.readOnlyJudge === true;
+      // 方案 B：只有父工人走强制 delegate 模式；子工人仍是全手工具表。
+      const delegateOnly = input.mainDelegateOnly && !input.sub.isSub;
+      const baseDecls = input.sub.isSub
+        ? (explore ? input.surfaces.readOnlyDecls : input.surfaces.toolDecls)
+        : input.surfaces.parentDecls;
+      const baseNames = input.sub.isSub
+        ? (explore ? input.surfaces.readOnlyNames : input.surfaces.toolNames)
+        : input.surfaces.parentNames;
+      // 任务声明的可用工具白名单（2026-12-16 优化，审计第 2 条）：declared_json.allowed_tools
+      // 写了就只把这几只工具交给模型（工具目录跟着缩小），硬调名单外的工具在下面 dispatch 里再拒一次。
+      // 没声明 = 不限制（旧行为）。只读巡检的触发器声明 ["wecom","email","files"]，不给 bash。
+      // 方案 B：主工人强制 delegate 模式下父工人手里本来就没有真实手（只剩 delegate + 管理
+      // 工具 + 只读 recall/skillbook），allowed_tools 白名单只约束手，这里不适用——否则会把
+      // 父工人唯一的出口 delegate 也滤掉，活派不出去。
+      const allowedTools = delegateOnly ? null : declaredAllowedTools(input.task);
+      const decls =
+        allowedTools === null
+          ? baseDecls
+          : baseDecls.filter((d) => {
+              const n = toolDeclName(d);
+              return n !== null && allowedTools.includes(n);
+            });
+      const names = allowedTools === null ? baseNames : baseNames.filter((n) => allowedTools.includes(n));
+      const budget = input.sub.maxSteps ?? input.maxSteps;
+      const runHandDeps = explore
+        ? {
+            ...(input.handDeps ?? {}),
+            judge: makeExploreJudge(input.handDeps?.judge),
+          }
+        : input.handDeps;
+      // 真手的判档在 hand.ts 的壳里、用的是建这只手时绑定的 deps；光换 practice 的 judge
+      // 挡不住 explore 调 exec/files 出第 4 档卡（2026-12-02 真机：两个调研子任务挂在待审批）。
+      // denyCode 用 read_only 而不是 denied：denied 在工人里算硬失败，子代理会直接收工；
+      // 只读代理应该换一种只读做法继续查（真机有子任务因 python -c 被拒就直接失败）。
+      const runHandOverrides = explore
+        ? { judge: makeExploreJudge(input.handDeps?.judge), denyCode: "read_only" as const }
+        : undefined;
+      return { explore, delegateOnly, decls, names, allowedTools, budget, runHandDeps, runHandOverrides };
+    }
+    const { delegateOnly, decls, names, allowedTools, budget, runHandDeps, runHandOverrides } = buildRunPolicy({
+      task,
+      sub,
+      config: deps.config,
+      mainDelegateOnly,
+      maxSteps,
+      handDeps: deps.handDeps,
+      surfaces: { parentDecls, parentNames, toolDecls, toolNames, readOnlyDecls, readOnlyNames },
+    });
     // 已读清单进提示词：让模型知道「这些文件我已经读过」，不必也不敢再读一遍。
     // 这是 deepseek 的读→写切换关键：账本里它曾把同一批文件读 48 次都不敢动笔。
     const priorReadsNotice = (() => {
@@ -2743,32 +2791,51 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             spentTokens: 0,
           });
         } catch { /* 检查点模块不可用不影响 */ }
-        let turn: ModelTurn | null = null;
-        let callError: Error | null = null;
-        // 模型调用带重试（2026-11-30）：真机上同一批任务三次死在
-        // 「模型调用失败：This operation was aborted」——一次超时就把整个任务判死，
-        // 前十几步全白做。超时/网络抖动是瞬时的，重试一次往往就过去了。
-        // 只重试 timeout/unreachable；http 4xx（key 错、模型名错）重试没用，直接失败。
-        for (let attempt = 1; attempt <= MODEL_CALL_ATTEMPTS; attempt += 1) {
-          try {
-            turn = await complete({ messages, tools: decls });
-            callError = null;
-            break;
-          } catch (err) {
-            callError = err as Error;
-            const kind = err instanceof ModelPoolError ? err.kind : "unreachable";
-            const retryable = isRetryableModelError(err);
-            if (!retryable || attempt >= MODEL_CALL_ATTEMPTS) break;
-            log(
-              "warn",
-              `工人（${task.id}）第 ${step} 步模型调用失败（${kind}），第 ${attempt}/${MODEL_CALL_ATTEMPTS} 次重试：${callError.message}`,
-            );
-            await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+        /** 调模型 + 只重试瞬时错误（timeout/unreachable/429/502/503/504），4xx 直接失败。 */
+        async function requestTurnWithRetry(input: {
+          complete: ModelComplete;
+          messages: WorkerMessage[];
+          tools: unknown[];
+          taskId: string;
+          step: number;
+          log: LogFn;
+        }): Promise<{ ok: true; turn: ModelTurn } | { ok: false; error: string }> {
+          let turn: ModelTurn | null = null;
+          let callError: Error | null = null;
+          // 模型调用带重试（2026-11-30）：真机上同一批任务三次死在
+          // 「模型调用失败：This operation was aborted」——一次超时就把整个任务判死，
+          // 前十几步全白做。超时/网络抖动是瞬时的，重试一次往往就过去了。
+          // 只重试 timeout/unreachable；http 4xx（key 错、模型名错）重试没用，直接失败。
+          for (let attempt = 1; attempt <= MODEL_CALL_ATTEMPTS; attempt += 1) {
+            try {
+              turn = await input.complete({ messages: input.messages, tools: input.tools });
+              callError = null;
+              break;
+            } catch (err) {
+              callError = err as Error;
+              const kind = err instanceof ModelPoolError ? err.kind : "unreachable";
+              const retryable = isRetryableModelError(err);
+              if (!retryable || attempt >= MODEL_CALL_ATTEMPTS) break;
+              input.log(
+                "warn",
+                `工人（${input.taskId}）第 ${input.step} 步模型调用失败（${kind}），第 ${attempt}/${MODEL_CALL_ATTEMPTS} 次重试：${callError.message}`,
+              );
+              await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+            }
           }
+          if (turn === null) return { ok: false, error: `模型调用失败：${callError?.message ?? "未知错误"}` };
+          return { ok: true, turn };
         }
-        if (turn === null) {
-          return { status: "error", error: `模型调用失败：${callError?.message ?? "未知错误"}` };
-        }
+        const turnResult = await requestTurnWithRetry({
+          complete,
+          messages,
+          tools: decls,
+          taskId: task.id,
+          step,
+          log,
+        });
+        if (!turnResult.ok) return { status: "error", error: turnResult.error };
+        const turn = turnResult.turn;
         noteUsage(task.id, turn, activeModel);
         // 这一轮的 usage 可能刚把预算记满（onUsage → recordSpend 会暂停任务并 bump epoch），
         // 立刻查闸：不再执行本轮工具，不然旧 epoch 的工具调用会以 stale_writer 失败并掉补账。
@@ -2809,6 +2876,98 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         } else if (turn.text !== "") {
           messages.push({ role: "assistant", content: turn.text });
         }
+        /** 零动手收工打回判据（只管交付型任务，delegateOnly 下文案不同）。 */
+        function noActionFinishPushback(input: {
+          task: TaskRow;
+          config: DotCoreConfig;
+          delegateOnly: boolean;
+          actions: { real: number; write: number; delegated: boolean };
+          noAction: number;
+        }): { count: number; lastChance: boolean; eventType: string; message: string } | null {
+          if (
+            !input.config.dispatch.pushback_no_action ||
+            input.actions.real !== 0 ||
+            input.noAction >= NO_ACTION_PUSHBACK_LIMIT ||
+            !intentExpectsDeliverable(input.task.intent)
+          ) return null;
+          const count = input.noAction + 1;
+          const lastChance = count >= NO_ACTION_PUSHBACK_LIMIT;
+          return {
+            count,
+            lastChance,
+            eventType: "worker_pushback_no_action",
+            message: input.delegateOnly
+              ? lastChance
+                ? "（收工检查）你两次宣布完成，但本次任务至今没有派过任何子任务。最后一次机会：要么现在用 delegate 把活派给子工人（brief 写清 workspace、做什么、怎么验收），要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
+                : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作。你不能亲自执行，请现在用 delegate 把任务派给子工人（brief 写清 workspace、做什么、怎么验收），等子任务结论回来再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。"
+              : lastChance
+                ? "（收工检查）你两次宣布完成，但本次任务至今没有执行过任何动手操作。最后一次机会：要么现在真正动手把任务需要的步骤做完（写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop），做完再收工；要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
+                : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作——查资料、想思路不算动手，只把内容说在回话里也不算交付。请现在真正去做：写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop，做完任务需要的步骤再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。",
+          };
+        }
+        /** 全读不写收工打回判据：动了手但一次都没写，且任务有交付物可落。 */
+        function noWriteFinishPushback(input: {
+          task: TaskRow;
+          config: DotCoreConfig;
+          actions: { real: number; write: number; delegated: boolean };
+          noWrite: number;
+        }): { count: number; lastChance: boolean; eventType: string; message: string } | null {
+          if (
+            !input.config.dispatch.pushback_no_action ||
+            input.actions.real <= 0 ||
+            input.actions.write !== 0 ||
+            input.actions.delegated ||
+            input.noWrite >= NO_ACTION_PUSHBACK_LIMIT ||
+            !intentExpectsDeliverable(input.task.intent) ||
+            (workspaceFromDeclared(input.task) === null && !FILE_EXT_RE.test(input.task.intent))
+          ) return null;
+          const count = input.noWrite + 1;
+          return {
+            count,
+            lastChance: count >= NO_ACTION_PUSHBACK_LIMIT,
+            eventType: "worker_pushback_no_write",
+            message:
+              `（交付检查）你宣布完成，但到现在为止没有产生任何一次真实写入——${input.actions.real} 步动手全是读。` +
+              `任务要的交付物是写出来的文件：${input.task.intent.slice(0, 80)}。` +
+              "**不要再读任何文件了**，你已有的信息够写。现在就用 files 的 write 把整篇内容一次写全到声明的路径" +
+              "（传 overwrite=true 覆盖之前的骨架），每一节都要是真实内容，不许出现「待补」「占位」。写完再收工。",
+          };
+        }
+        /** 收工守门：零动手 / 全读不写两套打回条件，只返回决策，打回文案与事件落盘留调用侧。 */
+        function evaluateFinishGate(input: {
+          task: TaskRow;
+          text: string;
+          config: DotCoreConfig;
+          delegateOnly: boolean;
+          actions: { real: number; write: number; delegated: boolean };
+          pushbackCounts: { noAction: number; noWrite: number };
+        }):
+          | { kind: "allow" }
+          | {
+              kind: "pushback";
+              which: "noAction" | "noWrite";
+              count: number;
+              lastChance: boolean;
+              eventType: string;
+              message: string;
+            } {
+          const noAction = noActionFinishPushback({
+            task: input.task,
+            config: input.config,
+            delegateOnly: input.delegateOnly,
+            actions: input.actions,
+            noAction: input.pushbackCounts.noAction,
+          });
+          if (noAction !== null) return { kind: "pushback", which: "noAction", ...noAction };
+          const noWrite = noWriteFinishPushback({
+            task: input.task,
+            config: input.config,
+            actions: input.actions,
+            noWrite: input.pushbackCounts.noWrite,
+          });
+          if (noWrite !== null) return { kind: "pushback", which: "noWrite", ...noWrite };
+          return { kind: "allow" };
+        }
         if (turn.toolCalls.length === 0) {
           // 收工守门（2026-11-29）：一句「做完了」但全程没真正动过手 → 打回重做。
           // 2026-11-29 真机复盘：deepseek-v4.1-flash 有时不调工具就宣布完成，
@@ -2816,84 +2975,47 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           // 零动手收工守门只管交付型任务（2026-12-09 审查）：回复型/纯问答任务凭已有
           // 知识直接作答是正常收工，以前会被催两次「请现在真正去做：写文件用 files…」，
           // 与「不写文件」的原任务冲突，也算打断自辩。交付型不变：没动手就打回，上限 2 次。
-          if (
-            deps.config.dispatch.pushback_no_action &&
-            realActionCalls === 0 &&
-            noActionPushbacks < NO_ACTION_PUSHBACK_LIMIT &&
-            intentExpectsDeliverable(task.intent)
-          ) {
-            noActionPushbacks += 1;
-            const lastChance = noActionPushbacks >= NO_ACTION_PUSHBACK_LIMIT;
-            log(
-              "warn",
-              `工人（${task.id}）第 ${step} 步没动手就宣布完成，打回重做（第 ${noActionPushbacks}/${NO_ACTION_PUSHBACK_LIMIT} 次）：${turn.text.slice(0, 120)}`,
-            );
-            try {
-              appendEvent(deps.db, {
-                task_id: task.id,
-                type: "worker_pushback_no_action",
-                payload: {
-                  step,
-                  pushback: noActionPushbacks,
-                  limit: NO_ACTION_PUSHBACK_LIMIT,
-                  preview: turn.text.slice(0, 200),
-                },
-              });
-            } catch { /* 账本失败不影响对话 */ }
-            messages.push({
-              role: "user",
-              content: delegateOnly
-                ? lastChance
-                  ? "（收工检查）你两次宣布完成，但本次任务至今没有派过任何子任务。最后一次机会：要么现在用 delegate 把活派给子工人（brief 写清 workspace、做什么、怎么验收），要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
-                  : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作。你不能亲自执行，请现在用 delegate 把任务派给子工人（brief 写清 workspace、做什么、怎么验收），等子任务结论回来再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。"
-                : lastChance
-                  ? "（收工检查）你两次宣布完成，但本次任务至今没有执行过任何动手操作。最后一次机会：要么现在真正动手把任务需要的步骤做完（写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop），做完再收工；要么明确承认这确实是无需动手的任务（纯问答/纯分析），直接给结论收工，我会放行。"
-                  : "（收工检查）你宣布完成，但本次任务至今没有执行过任何动手操作——查资料、想思路不算动手，只把内容说在回话里也不算交付。请现在真正去做：写文件用 files 或 practice 的 write，跑命令用 exec，操作程序用 desktop，做完任务需要的步骤再收工。如果这个任务确实无需任何动手（纯问答/纯分析），就再次给出结论收工，我会放行。",
-            });
-            continue;
-          }
           // 全读不写守门（2026-11-30 真机 dogfooding 新发现）：读了一堆文件、一步
           // 都没写，然后一句「做完了」收工——结算按「写类步骤都成功或跳过」判，
           // 零写入天然满足，任务被判 done 但交付物根本不存在（task_0696 实测 148 步
-          // 全是 files 读）。任务意图明说要产出文件时打回让它真写；纯分析任务不拦。
-          // 结构条件（2026-12-09）：还要 declared_json 有工作区/路径或意图带扩展名，
-          // 交付物有处可落才允许打回；「直接回复/不写文件」类回复型任务（intentExpectsDeliverable
-          // 已按显式禁止判 false）直接跳过，不再逼工人自辩「成品在哪」。
-          if (
-            deps.config.dispatch.pushback_no_action &&
-            realActionCalls > 0 &&
-            writeActionCalls === 0 &&
-            !delegated &&
-            noWritePushbacks < NO_ACTION_PUSHBACK_LIMIT &&
-            intentExpectsDeliverable(task.intent) &&
-            (workspaceFromDeclared(task) !== null || FILE_EXT_RE.test(task.intent))
-          ) {
-            noWritePushbacks += 1;
-            log(
-              "warn",
-              `工人（${task.id}）第 ${step} 步只读未写就宣布完成（${realActionCalls} 步动手全是读），打回补交付（第 ${noWritePushbacks}/${NO_ACTION_PUSHBACK_LIMIT} 次）`,
-            );
+          // 全是 files 读）。结构条件（2026-12-09）：还要 declared_json 有工作区/路径或
+          // 意图带扩展名，交付物有处可落才允许打回；回复型任务直接跳过。
+          const gate = evaluateFinishGate({
+            task,
+            text: turn.text,
+            config: deps.config,
+            delegateOnly,
+            actions: { real: realActionCalls, write: writeActionCalls, delegated },
+            pushbackCounts: { noAction: noActionPushbacks, noWrite: noWritePushbacks },
+          });
+          if (gate.kind === "pushback") {
+            if (gate.which === "noAction") {
+              noActionPushbacks = gate.count;
+              log(
+                "warn",
+                `工人（${task.id}）第 ${step} 步没动手就宣布完成，打回重做（第 ${gate.count}/${NO_ACTION_PUSHBACK_LIMIT} 次）：${turn.text.slice(0, 120)}`,
+              );
+            } else {
+              noWritePushbacks = gate.count;
+              log(
+                "warn",
+                `工人（${task.id}）第 ${step} 步只读未写就宣布完成（${realActionCalls} 步动手全是读），打回补交付（第 ${gate.count}/${NO_ACTION_PUSHBACK_LIMIT} 次）`,
+              );
+            }
             try {
               appendEvent(deps.db, {
                 task_id: task.id,
-                type: "worker_pushback_no_write",
+                type: gate.eventType,
                 payload: {
                   step,
-                  pushback: noWritePushbacks,
+                  pushback: gate.count,
                   limit: NO_ACTION_PUSHBACK_LIMIT,
-                  real_actions: realActionCalls,
+                  ...(gate.which === "noWrite" ? { real_actions: realActionCalls } : {}),
                   preview: turn.text.slice(0, 200),
                 },
               });
             } catch { /* 账本失败不影响对话 */ }
-            messages.push({
-              role: "user",
-              content:
-                `（交付检查）你宣布完成，但到现在为止没有产生任何一次真实写入——${realActionCalls} 步动手全是读。` +
-                `任务要的交付物是写出来的文件：${task.intent.slice(0, 80)}。` +
-                "**不要再读任何文件了**，你已有的信息够写。现在就用 files 的 write 把整篇内容一次写全到声明的路径" +
-                "（传 overwrite=true 覆盖之前的骨架），每一节都要是真实内容，不许出现「待补」「占位」。写完再收工。",
-            });
+            messages.push({ role: "user", content: gate.message });
             continue;
           }
           // 收工前把还在跑的后台子任务收完（最多 15 分钟），终态通知并入收尾文本；
