@@ -117,14 +117,24 @@ function endsWithNewline(path: string): boolean {
   }
 }
 
-/** 追加一行 {key, at}；写入失败静默吞掉（记不下最多重推一次）。 */
+/** 真正追加一行；同 key 已在文件里则跳过（出口 store.add 与 push 推循环各登记一次时不写重复行）。 */
+function appendSeenLineIfNew(path: string, normalized: string, at: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  if (readSeenKeys(path).includes(normalized)) return;
+  const prefix = endsWithNewline(path) ? "" : "\n";
+  appendFileSync(path, prefix + JSON.stringify({ key: normalized, at }) + "\n", "utf8");
+}
+
+/**
+ * 追加一行 {key, at}；写入失败静默吞掉（记不下最多重推一次）。
+ * 落盘前查一次文件里是否已有该 key：同一 key 可能被出口 store.add 与 push 推循环各登记一次
+ * （2026-12-23 真机 push-e2e 实测同 key 2ms 内写两行），重复追加只污染 seen 文件。
+ */
 export function appendSeenKey(path: string, key: string, at: string = new Date().toISOString()): void {
   const normalized = normalizeSeenKey(key);
   if (normalized === "") return;
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    const prefix = endsWithNewline(path) ? "" : "\n";
-    appendFileSync(path, prefix + JSON.stringify({ key: normalized, at }) + "\n", "utf8");
+    appendSeenLineIfNew(path, normalized, at);
   } catch {
     /* 落盘失败不影响进程内去重 */
   }

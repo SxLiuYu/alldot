@@ -12,6 +12,7 @@ import test from "node:test";
 import { createOutbox } from "./outbox.ts";
 import {
   SeenFileStore,
+  appendSeenKey,
   legacySeenPathsFor,
   migrateSeenFile,
   normalizeSeenKey,
@@ -169,6 +170,17 @@ test("出口用统一 key 落盘：approval:<id> 重启不重推，旧裸 id 迁
     } finally {
       second.dispose();
     }
+  });
+});
+
+test("appendSeenKey 同 key 只落一行：出口 store.add 与 push 推循环重复登记不产生重复行", () => {
+  withDir((dir) => {
+    const path = join(dir, "state", "push-seen.jsonl");
+    const store = new SeenFileStore(path, []);
+    store.add("approval:apv_dup");
+    appendSeenKey(path, "approval:apv_dup");
+    appendSeenKey(path, "apv_dup");
+    assert.equal(lines(path).length, 1, "同 key 归一后只保留一行");
   });
 });
 

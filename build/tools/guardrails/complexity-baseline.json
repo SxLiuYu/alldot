@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-23T06:19:59.473Z",
+  "generatedAt": "2026-12-23T07:26:32.240Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -3621,6 +3621,7 @@
     "outbox/seen-store.ts::anon#4": 0,
     "outbox/seen-store.ts::anon#5": 0,
     "outbox/seen-store.ts::appendSeenKey": 2,
+    "outbox/seen-store.ts::appendSeenLineIfNew": 1,
     "outbox/seen-store.ts::defaultOutboxSeenPath": 0,
     "outbox/seen-store.ts::endsWithNewline": 2,
     "outbox/seen-store.ts::fileSignature": 1,
