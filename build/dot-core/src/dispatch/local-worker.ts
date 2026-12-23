@@ -1236,6 +1236,90 @@ export function closeBackgroundChild(
 }
 
 /**
+ * R1：单次 run 的计数器与判据承载。
+ * 状态按 run 建、绝不提到实例（见 runLoop 里「两张表不能提到实例上」的注释）——
+ * 工厂每次调用都开一份全新状态，结构性保证「跨 run 不累积」。
+ */
+interface RunBookkeeping {
+  /** true=本次 run 已经执行过（去重键已存在）。 */
+  markExecuted(dedupeKey: string): boolean;
+  wasExecuted(dedupeKey: string): boolean;
+  /** 只在第一次调用返回 true（之后不再重复提醒）。 */
+  markMidRunNudge(): boolean;
+  nudgeState(): boolean;
+  pushback(kind: "noAction" | "noWrite"): { count: number; lastChance: boolean };
+  pushbackCount(kind: "noAction" | "noWrite"): number;
+}
+
+function createRunBookkeeping(): RunBookkeeping {
+  const executedThisRun = new Set<string>();
+  let midRunNudgeDone = false;
+  let noActionPushbacks = 0;
+  let noWritePushbacks = 0;
+  return {
+    markExecuted(dedupeKey) {
+      if (executedThisRun.has(dedupeKey)) return true;
+      executedThisRun.add(dedupeKey);
+      return false;
+    },
+    wasExecuted(dedupeKey) {
+      return executedThisRun.has(dedupeKey);
+    },
+    markMidRunNudge() {
+      if (midRunNudgeDone) return false;
+      midRunNudgeDone = true;
+      return true;
+    },
+    nudgeState() {
+      return midRunNudgeDone;
+    },
+    pushback(kind) {
+      if (kind === "noAction") {
+        const count = noActionPushbacks + 1;
+        noActionPushbacks = count;
+        return { count, lastChance: count >= NO_ACTION_PUSHBACK_LIMIT };
+      }
+      const count = noWritePushbacks + 1;
+      noWritePushbacks = count;
+      return { count, lastChance: count >= NO_ACTION_PUSHBACK_LIMIT };
+    },
+    pushbackCount(kind) {
+      return kind === "noAction" ? noActionPushbacks : noWritePushbacks;
+    },
+  };
+}
+
+/**
+ * R9a：工具执行前的一票否决（方案 B 强制 delegate + 任务白名单）。
+ * 只返回「拒绝」判定；落账、喂回给模型、continue 由调用侧统一处理。
+ */
+function preExecutionRefusal(
+  call: ToolCallRequest,
+  input: {
+    isSub: boolean;
+    mainDelegateOnly: boolean;
+    names: string[];
+    allowedTools: string[] | null;
+  },
+): { code: "bad_action"; rule: "main_delegate_only" | "task_tool_whitelist"; text: string } | null {
+  if (!input.isSub && input.mainDelegateOnly && !input.names.includes(call.name)) {
+    return {
+      code: "bad_action",
+      rule: "main_delegate_only",
+      text: `主工人不能亲自执行：${call.name} 不在你的工具表里（可用的只有 ${input.names.join(" / ")}）。请改用 delegate 把这块活派给子工人。`,
+    };
+  }
+  if (input.allowedTools !== null && !input.allowedTools.includes(call.name)) {
+    return {
+      code: "bad_action",
+      rule: "task_tool_whitelist",
+      text: `本任务不允许使用 ${call.name}；只允许用：${input.allowedTools.join(" / ")}。请改用允许的工具。`,
+    };
+  }
+  return null;
+}
+
+/**
  * 造一个本机工人通道。形状与 `PluginRuntimeLike["subagent"]` 一致。
  */
 export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
@@ -2270,6 +2354,89 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   };
 
   /**
+   * R5：每步前置守卫与注入。
+   * 返回「停」（stall / 被停止）或「要注入的文案 + 日志行」；注入由调用侧推入 messages
+   * （messages 始终传数组引用、不复制）。隐藏：stall 转 needs-input、60% 催写/催收工
+   * 只插一次（book.markMidRunNudge）、子任务 inbox 排水文案、aborted 子/父两种文案。
+   */
+  function prepareStep(input: {
+    task: TaskRow;
+    step: number;
+    budget: number;
+    sub: RunLoopSub;
+    progressTracker: ProgressTracker | null;
+    writeActionCalls: number;
+    book: RunBookkeeping;
+  }):
+    | { stop: { status: "error"; error: string } }
+    | { inject: string[]; logLines: Array<{ level: "info" | "warn" | "error"; text: string }> } {
+    const { task, step, budget, sub, progressTracker, writeActionCalls, book } = input;
+    // 做事审查（B6）：每 5 步看一眼有没有新产物，连续 3 个窗口没推进就停下来问人。
+    // 不接 wrapUp：stall 是「这段没推进，需要人看一眼」，要可救，所以走
+    // [needs-input] → settle 的 needs-input 分支落 paused，不走 done/failed 终态。
+    if (progressTracker) {
+      const stall = progressTracker.checkAtStep(step);
+      if (stall !== null && stall.stop) {
+        log("warn", `工人（${task.id}）第 ${step} 步推进审查叫停：${stall.reason}`);
+        return { stop: { status: "error", error: `${NEEDS_INPUT_PREFIX} ${stall.reason}`.slice(0, 500) } };
+      }
+    }
+    const inject: string[] = [];
+    const logLines: Array<{ level: "info" | "warn" | "error"; text: string }> = [];
+    // 后台子任务治理（移植自 ZCode subagent：steering / 完成通知 / 停滞提醒）
+    if (sub.inbox !== undefined) {
+      for (const steer of sub.inbox.drain()) {
+        inject.push(`[父任务捎话] ${steer}`);
+        logLines.push({ level: "info", text: `子任务（${task.id}）收到父任务捎话：${steer.slice(0, 80)}` });
+      }
+    }
+    if (sub.isAborted?.() === true) {
+      if (sub.isSub === true) {
+        log("warn", `子任务（${task.id}）被父任务停止，循环退出`);
+        return { stop: { status: "error", error: "子任务被父任务停止" } };
+      }
+      log("warn", `工人（${task.id}）已被调度器取消，循环退出`);
+      return { stop: { status: "error", error: `工人（${task.id}）已被调度器取消` } };
+    }
+    sub.onProgress?.();
+    // 步数过半催笔（2026-11-30 第十二轮真机）：deepseek 探索欲强，74 步全在读、一次没写，
+    // 到上限才失败，产物根本没有。已有的「全读不写守门」只在模型宣布收工时触发，
+    // 它一直不收工就帮不上。这里在 60% 步数处插一条提醒，只一次，不强制不打断。
+    // 「催写落盘」只给真要交付物的任务：intentExpectsDeliverable 含显式禁止判定，
+    // 「直接回复/不写文件」类任务走下面的「给结论」分支，不插「落盘」逼工人自辩（2026-12-09）。
+    function maybeMidRunNudge(task: TaskRow, step: number, budget: number, sub: RunLoopSub, writeActionCalls: number, book: RunBookkeeping):
+      { inject: string; logLine: { level: "info" | "warn" | "error"; text: string } } | null {
+      if (book.nudgeState() || sub.isSub === true || writeActionCalls !== 0 || step < Math.ceil(budget * 0.6)) return null;
+      book.markMidRunNudge();
+      if (intentExpectsDeliverable(task.intent)) {
+        return {
+          inject:
+            `（进度提醒）已经用了 ${step}/${budget} 步，你到现在还没有写入任何交付物。` +
+            "别再扩大搜索范围了：**现在就用 files 的 write 把已经确认的内容写到声明的文件路径**，" +
+            "哪怕只写当前能确认的部分，之后再用 edit 补。先把东西落盘，再决定是否继续查。",
+          logLine: { level: "warn", text: `工人（${task.id}）第 ${step}/${budget} 步仍是零写入，提醒尽快动笔` },
+        };
+      }
+      // 纯分析/纯问答任务（2026-12-01 真机）：没有交付物可催，模型会一直
+      // 扩大范围读下去（一个分析任务读了 79 步还在继续）。这里提醒它
+      // 「材料够了就收工」，不强制，给结论即可。
+      return {
+        inject:
+          `（进度提醒）已经用了 ${step}/${budget} 步，读了这么多材料应该够回答了。` +
+          "别再扩大搜索范围：**现在就用一句话给出你的结论**——这个任务只要文字回答，" +
+          "没让你写文件。哪怕结论不完整也说清已知的部分，直接收工。",
+        logLine: { level: "warn", text: `工人（${task.id}）第 ${step}/${budget} 步仍在只读分析，提醒够用就收工` },
+      };
+    }
+    const nudge = maybeMidRunNudge(task, step, budget, sub, writeActionCalls, book);
+    if (nudge !== null) {
+      inject.push(nudge.inject);
+      logLines.push(nudge.logLine);
+    }
+    return { inject, logLines };
+  }
+
+  /**
    * 跑一条任务的工人循环。
    * `sub` 表示这次是「被父任务派出来的子工人」：工具表里没有 delegate（只到一层）、
    * 步数上限更小、结论要回给父任务。
@@ -2327,65 +2494,95 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // 文件又读一遍。deepseek 的倾向是「读够了才敢写」，不给它一份「已经读过什么」
     // 的账，它永远在重读。这里从账本把本任务历史成功的读取出来：新 run 里第一次
     // 再要读同一个文件时直接短路（把上次的结果原样喂回去），提示词里同时列出清单。
-    const priorReads = new Map<string, { label: string; resultRef: string; count: number }>();
-    if (!sub.isSub) {
-      try {
-        for (const s of listSteps(deps.db, task.id)) {
-          if (s.status !== "succeeded" || s.result_ref === null) continue;
-          const argsText = s.args_ref === null ? null : (() => {
-            try {
-              const art = getArtifact(deps.db, s.args_ref);
-              return art.found ? art.content : null;
-            } catch { return null; }
-          })();
+    /**
+     * R2：跨 run 已读账。从账本把本任务历史成功的读取捞出来；新 run 里第一次再要读
+     * 同一个文件时直接短路（把上次结果原样喂回去），提示词里同时列出清单。
+     * 隐藏信息：args artifact 的真实形状（真参数在嵌套 args 里）、渠道只读键、
+     * 只收读类动作、结果取不到时必须真执行（见 renderPriorReadReuse）。
+     */
+    function loadPriorReads(): Map<string, { label: string; resultRef: string; count: number }> {
+      const priorReads = new Map<string, { label: string; resultRef: string; count: number }>();
+      /** 从单条成功步骤解析「已读」判据；不匹配读类就返回 null。 */
+      function priorReadFromStep(s: { status: string; result_ref: string | null; args_ref: string | null; tool: string | null }, db: LedgerDb):
+        { label: string; matchKey: string; resultRef: string } | null {
+        if (s.status !== "succeeded" || s.result_ref === null) return null;
+        const argsText = s.args_ref === null ? null : (() => {
+          try {
+            const art = getArtifact(db, s.args_ref);
+            return art.found ? art.content : null;
+          } catch { return null; }
+        })();
+        const outerTool = typeof s.tool === "string" ? s.tool : "";
+        if (argsText === null) return null;
+        /** 从 args artifact 文本解析「动作/标签/匹配键」；不匹配读类就返回空 matchKey。 */
+        function parseStepReadArgs(argsText: string, outerTool: string): { action: string; label: string; matchKey: string } {
+          /** 文件读类动作的标签与匹配键（写动作不短路；键＝动作|路径，不复刻手内部 subject_key）。 */
+          function fileReadLabel(inner: Record<string, unknown>, action: string): { label: string; matchKey: string } {
+            const label =
+              (typeof inner["path"] === "string" && inner["path"]) ||
+              (typeof inner["pattern"] === "string" && inner["pattern"]) ||
+              (typeof inner["query"] === "string" && inner["query"]) ||
+              "(没写路径)";
+            // 只收文件读类动作；写动作不短路（overwrite 同一路径是正常操作）。
+            // 匹配键用「动作|路径」，不复刻手内部的 subject_key——实测手那边对 req
+            // 做过规范化，两边算出来的哈希对不上（2026-11-30 调试：同一动作三个不同哈希）。
+            if (["read", "list", "glob", "grep"].includes(action)) {
+              return { label, matchKey: `${action}|${label}` };
+            }
+            return { label, matchKey: "" };
+          }
           let action = "";
           let label = "";
           let matchKey = "";
-          const outerTool = typeof s.tool === "string" ? s.tool : "";
-          if (argsText !== null) {
-            try {
-              const outer = JSON.parse(argsText) as Record<string, unknown>;
-              // 账本里 args artifact 的形状是 {worker, tool, tool_call_id, step_no, args:{...}}：
-              // 真参数在嵌套的 args 里。2026-11-30 调试实测：直接读顶层 action 永远是空，
-              // 已读清单一条都收不到，短路永不命中。
-              const inner =
-                outer["args"] !== null && typeof outer["args"] === "object" && !Array.isArray(outer["args"])
-                  ? (outer["args"] as Record<string, unknown>)
-                  : outer;
-              action = typeof inner["action"] === "string" ? inner["action"].trim().toLowerCase() : "";
-              // 渠道手只读动作（2026-12-16 优化）：wecom/email/wechat/feishu 的同一个读跨轮复用，
-              // 键＝工具+动作+关键参数（见 channelReadKey）。之后在 dispatch 里短路，不重复查接口。
-              const channelActions = CHANNEL_READONLY_ACTIONS[outerTool];
-              if (channelActions !== undefined && channelActions.has(action) && outerTool !== "") {
-                matchKey = channelReadKey(outerTool, action, inner);
-                const brief = Object.keys(inner)
-                  .filter((k) => k !== "action" && k !== "limit")
-                  .sort()
-                  .map((k) => `${k}=${String(inner[k]).slice(0, 40)}`)
-                  .join(", ");
-                label = `${outerTool} ${action}${brief === "" ? "" : `（${brief}）`}`;
-              } else {
-                label =
-                  (typeof inner["path"] === "string" && inner["path"]) ||
-                  (typeof inner["pattern"] === "string" && inner["pattern"]) ||
-                  (typeof inner["query"] === "string" && inner["query"]) ||
-                  "(没写路径)";
-                // 只收文件读类动作；写动作不短路（overwrite 同一路径是正常操作）。
-                // 匹配键用「动作|路径」，不复刻手内部的 subject_key——实测手那边对 req
-                // 做过规范化，两边算出来的哈希对不上（2026-11-30 调试：同一动作三个不同哈希）。
-                if (["read", "list", "glob", "grep"].includes(action)) matchKey = `${action}|${label}`;
-              }
-            } catch { continue; }
-          }
-          if (matchKey === "") continue;
-          const cur = priorReads.get(matchKey);
-          if (cur === undefined) priorReads.set(matchKey, { label, resultRef: s.result_ref, count: 1 });
-          else cur.count += 1;
+          try {
+            const outer = JSON.parse(argsText) as Record<string, unknown>;
+            // 账本里 args artifact 的形状是 {worker, tool, tool_call_id, step_no, args:{...}}：
+            // 真参数在嵌套的 args 里。2026-11-30 调试实测：直接读顶层 action 永远是空，
+            // 已读清单一条都收不到，短路永不命中。
+            const inner =
+              outer["args"] !== null && typeof outer["args"] === "object" && !Array.isArray(outer["args"])
+                ? (outer["args"] as Record<string, unknown>)
+                : outer;
+            action = typeof inner["action"] === "string" ? inner["action"].trim().toLowerCase() : "";
+            // 渠道手只读动作（2026-12-16 优化）：wecom/email/wechat/feishu 的同一个读跨轮复用，
+            // 键＝工具+动作+关键参数（见 channelReadKey）。之后在 dispatch 里短路，不重复查接口。
+            const channelActions = CHANNEL_READONLY_ACTIONS[outerTool];
+            if (channelActions !== undefined && channelActions.has(action) && outerTool !== "") {
+              matchKey = channelReadKey(outerTool, action, inner);
+              const brief = Object.keys(inner)
+                .filter((k) => k !== "action" && k !== "limit")
+                .sort()
+                .map((k) => `${k}=${String(inner[k]).slice(0, 40)}`)
+                .join(", ");
+              label = `${outerTool} ${action}${brief === "" ? "" : `（${brief}）`}`;
+            } else {
+              const fl = fileReadLabel(inner, action);
+              label = fl.label;
+              matchKey = fl.matchKey;
+            }
+          } catch { /* 解析不了当作不匹配 */ }
+          return { action, label, matchKey };
         }
-      } catch { /* 账本读不到不影响干活 */ }
+        const parsed = parseStepReadArgs(argsText, outerTool);
+        if (parsed.matchKey === "") return null;
+        return { label: parsed.label, matchKey: parsed.matchKey, resultRef: s.result_ref };
+      }
+      if (!sub.isSub) {
+        try {
+          for (const s of listSteps(deps.db, task.id)) {
+            const info = priorReadFromStep(s, deps.db);
+            if (info === null) continue;
+            const cur = priorReads.get(info.matchKey);
+            if (cur === undefined) priorReads.set(info.matchKey, { label: info.label, resultRef: info.resultRef, count: 1 });
+            else cur.count += 1;
+          }
+        } catch { /* 账本读不到不影响干活 */ }
+      }
+      return priorReads;
     }
-    /** 本 run 已经执行过（或短路返回过）的 subjectKey，避免同 run 内误短路。 */
-    const executedThisRun = new Set<string>();
+    const priorReads = loadPriorReads();
+    /** 本 run 的计数器与判据承载：已读去重、过半催写、打回次数。按 run 建，绝不提到实例。 */
+    const book = createRunBookkeeping();
     /** 本 run 的工具面、权限与判档策略（explore / delegateOnly / allowed_tools）。 */
     function buildRunPolicy(input: {
       task: TaskRow;
@@ -2499,13 +2696,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // 收工守门计数：本 run 真正动手过几次（手/practice/委托给子工人），打回过几次。
     // 只认「执行了」：dot_recall / skillbook / tool_search 是查资料，不算动手。
     let realActionCalls = 0;
-    let noActionPushbacks = 0;
     // 有持久效果的动作（sideEffect ≠ safe：写文件、建目录、跑了会改东西的命令）。
     // 「全读不写收工」守门用：动了手但全是读，交付物多半没写出来。
     let writeActionCalls = 0;
-    let noWritePushbacks = 0;
-    /** 步数过半仍只读未写时，提醒一次催动笔（第十二轮 74 步全探测没写，到上限才失败）。 */
-    let midRunNudgeDone = false;
     // 本 run 委托过子工人：写入发生在子任务账本里，父任务的零写入不打回。
     let delegated = false;
     // 上一轮模型只要了「后台 delegate」：下一轮请求前多等一会儿终态通知，
@@ -2572,67 +2765,11 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
         // 循环里的 task 是旧快照，recordSpend 的暂停与 epoch bump 只有重读账本才看得见。
         const gate = taskGate(task.id);
         if (gate !== null) return gate;
-        // 做事审查（B6）：每 5 步看一眼有没有新产物，连续 3 个窗口没推进就停下来问人。
-        // 不接 wrapUp：stall 是「这段没推进，需要人看一眼」，要可救，所以走
-        // [needs-input] → settle 的 needs-input 分支落 paused，不走 done/failed 终态。
-        if (progressTracker) {
-          const stall = progressTracker.checkAtStep(step);
-          if (stall !== null && stall.stop) {
-            log("warn", `工人（${task.id}）第 ${step} 步推进审查叫停：${stall.reason}`);
-            return { status: "error", error: `${NEEDS_INPUT_PREFIX} ${stall.reason}`.slice(0, 500) };
-          }
-        }
-        // ── 后台子任务治理（移植自 ZCode subagent：steering / 完成通知 / 停滞提醒）──
-        if (sub.inbox !== undefined) {
-          for (const steer of sub.inbox.drain()) {
-            messages.push({ role: "user", content: `[父任务捎话] ${steer}` });
-            log("info", `子任务（${task.id}）收到父任务捎话：${steer.slice(0, 80)}`);
-          }
-        }
-        if (sub.isAborted?.() === true) {
-          if (sub.isSub === true) {
-            log("warn", `子任务（${task.id}）被父任务停止，循环退出`);
-            return { status: "error", error: "子任务被父任务停止" };
-          }
-          log("warn", `工人（${task.id}）已被调度器取消，循环退出`);
-          return { status: "error", error: `工人（${task.id}）已被调度器取消` };
-        }
-        sub.onProgress?.();
-        // 步数过半催笔（2026-11-30 第十二轮真机）：deepseek 探索欲强，74 步全在读、一次没写，
-        // 到上限才失败，产物根本没有。已有的「全读不写守门」只在模型宣布收工时触发，
-        // 它一直不收工就帮不上。这里在 60% 步数处插一条提醒，只一次，不强制不打断。
-        // 「催写落盘」只给真要交付物的任务：intentExpectsDeliverable 含显式禁止判定，
-        // 「直接回复/不写文件」类任务走下面的「给结论」分支，不插「落盘」逼工人自辩（2026-12-09）。
-        if (
-          !midRunNudgeDone &&
-          sub.isSub !== true &&
-          writeActionCalls === 0 &&
-          step >= Math.ceil(budget * 0.6)
-        ) {
-          midRunNudgeDone = true;
-          if (intentExpectsDeliverable(task.intent)) {
-            log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍是零写入，提醒尽快动笔`);
-            messages.push({
-              role: "user",
-              content:
-                `（进度提醒）已经用了 ${step}/${budget} 步，你到现在还没有写入任何交付物。` +
-                "别再扩大搜索范围了：**现在就用 files 的 write 把已经确认的内容写到声明的文件路径**，" +
-                "哪怕只写当前能确认的部分，之后再用 edit 补。先把东西落盘，再决定是否继续查。",
-            });
-          } else {
-            // 纯分析/纯问答任务（2026-12-01 真机）：没有交付物可催，模型会一直
-            // 扩大范围读下去（一个分析任务读了 79 步还在继续）。这里提醒它
-            // 「材料够了就收工」，不强制，给结论即可。
-            log("warn", `工人（${task.id}）第 ${step}/${budget} 步仍在只读分析，提醒够用就收工`);
-            messages.push({
-              role: "user",
-              content:
-                `（进度提醒）已经用了 ${step}/${budget} 步，读了这么多材料应该够回答了。` +
-                "别再扩大搜索范围：**现在就用一句话给出你的结论**——这个任务只要文字回答，" +
-                "没让你写文件。哪怕结论不完整也说清已知的部分，直接收工。",
-            });
-          }
-        }
+        // 每步前置守卫与注入：stall 转 needs-input、inbox 排水、aborted 退出、60% 催写/催收工。
+        const prep = prepareStep({ task, step, budget, sub, progressTracker, writeActionCalls, book });
+        if ("stop" in prep) return prep.stop;
+        for (const line of prep.logLines) log(line.level, line.text);
+        for (const m of prep.inject) messages.push({ role: "user", content: m });
         if (background !== null && background.runs.size > 0) {
           // 让刚完成/刚被停的子任务有机会落终态：给未定结局的子任务最多 50ms 收尾
           // （快子任务的整条链都是微任务+一两下 fs，远用不满）；没落完的留给下一次
@@ -2735,51 +2872,63 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           }
         }
         // ── 上下文预算治理（先便宜后贵）────────────────────────────────────────
-        const autoConfig = {
-          enabled: deps.config.context.autocompact_enabled,
-          contextWindow: deps.config.context.context_window,
-        };
-        if (deps.config.context.microcompact_enabled) {
-          // microcompact 阈值：配置给了绝对值就用它（0 = 自动算），否则 = auto 阈值的 90%。
-          // 2026-11-30 真机：自动算出的 ~77K 太高，历史涨到 39K 时旧结果一条没清，
-          // 每轮重发全部历史让 input 随步数线性涨。配置一个低阈值可把成本压住。
-          const autoThreshold = getAutoCompactThreshold(autoConfig);
-          const configured = deps.config.context.microcompact_threshold_tokens;
-          const microThreshold = configured > 0 ? configured : buildDefaultMicrocompactThreshold(autoThreshold);
-          const micro = maybeMicrocompactMessages({
-            messages,
-            config: { thresholdTokens: microThreshold },
-            resolveToolResultName: (message) => toolNameByCallId.get(message.tool_call_id ?? ""),
-          });
-          if (micro.decision.reason === "applied") {
-            for (let i = 0; i < messages.length; i += 1) messages[i] = micro.messages[i]!;
-            try {
-              appendEvent(deps.db, {
-                task_id: task.id,
-                type: "context_microcompacted",
-                payload: {
-                  step,
-                  cleared: micro.decision.clearedMessageCount ?? 0,
-                  saved_tokens: micro.decision.tokensSaved ?? 0,
-                },
+        // R6：micro→auto 阈值、失败熔断、就地替换 messages（数组引用不复制）。
+        async function contextBeforeRequest(step: number): Promise<void> {
+          const autoConfig = {
+            enabled: deps.config.context.autocompact_enabled,
+            contextWindow: deps.config.context.context_window,
+          };
+          // microcompact：清旧工具结果（便宜）。
+          function applyMicrocompact(): void {
+            if (deps.config.context.microcompact_enabled) {
+              // microcompact 阈值：配置给了绝对值就用它（0 = 自动算），否则 = auto 阈值的 90%。
+              // 2026-11-30 真机：自动算出的 ~77K 太高，历史涨到 39K 时旧结果一条没清，
+              // 每轮重发全部历史让 input 随步数线性涨。配置一个低阈值可把成本压住。
+              const autoThreshold = getAutoCompactThreshold(autoConfig);
+              const configured = deps.config.context.microcompact_threshold_tokens;
+              const microThreshold = configured > 0 ? configured : buildDefaultMicrocompactThreshold(autoThreshold);
+              const micro = maybeMicrocompactMessages({
+                messages,
+                config: { thresholdTokens: microThreshold },
+                resolveToolResultName: (message) => toolNameByCallId.get(message.tool_call_id ?? ""),
               });
-            } catch { /* 账本失败不影响对话继续 */ }
-            log("info", `工人（${task.id}）第 ${step} 步 microcompact：清 ${micro.decision.clearedMessageCount} 条旧工具结果，省约 ${micro.decision.tokensSaved} tokens`);
+              if (micro.decision.reason === "applied") {
+                for (let i = 0; i < messages.length; i += 1) messages[i] = micro.messages[i]!;
+                try {
+                  appendEvent(deps.db, {
+                    task_id: task.id,
+                    type: "context_microcompacted",
+                    payload: {
+                      step,
+                      cleared: micro.decision.clearedMessageCount ?? 0,
+                      saved_tokens: micro.decision.tokensSaved ?? 0,
+                    },
+                  });
+                } catch { /* 账本失败不影响对话继续 */ }
+                log("info", `工人（${task.id}）第 ${step} 步 microcompact：清 ${micro.decision.clearedMessageCount} 条旧工具结果，省约 ${micro.decision.tokensSaved} tokens`);
+              }
+            }
           }
-        }
-        const compactDecision = shouldAutoCompact({
-          messages,
-          config: autoConfig,
-          consecutiveFailures: consecutiveCompactFailures,
-        });
-        if (compactDecision.shouldCompact) {
-          if (await compactHistoryOnce(compactDecision, step)) {
-            consecutiveCompactFailures = 0;
-          } else {
-            consecutiveCompactFailures += 1;
-            log("warn", `工人（${task.id}）第 ${step} 步 auto compact 没拿到摘要（连续 ${consecutiveCompactFailures} 次），本轮继续用原历史`);
+          // auto compact：把历史换成摘要（贵）；失败连续熔断。
+          async function applyAutoCompact(): Promise<void> {
+            const compactDecision = shouldAutoCompact({
+              messages,
+              config: autoConfig,
+              consecutiveFailures: consecutiveCompactFailures,
+            });
+            if (compactDecision.shouldCompact) {
+              if (await compactHistoryOnce(compactDecision, step)) {
+                consecutiveCompactFailures = 0;
+              } else {
+                consecutiveCompactFailures += 1;
+                log("warn", `工人（${task.id}）第 ${step} 步 auto compact 没拿到摘要（连续 ${consecutiveCompactFailures} 次），本轮继续用原历史`);
+              }
+            }
           }
+          applyMicrocompact();
+          await applyAutoCompact();
         }
+        await contextBeforeRequest(step);
         // 长程任务检查点：每步保存进度，超时后可断点续跑。
         // 不写 status：已有检查点可能是调度器刚标的 timeout/paused，硬写 running 会把它抹掉。
         // checkpoint() 对新任务给默认 running，对已有任务保留原状态。
@@ -2986,17 +3135,17 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             config: deps.config,
             delegateOnly,
             actions: { real: realActionCalls, write: writeActionCalls, delegated },
-            pushbackCounts: { noAction: noActionPushbacks, noWrite: noWritePushbacks },
+            pushbackCounts: { noAction: book.pushbackCount("noAction"), noWrite: book.pushbackCount("noWrite") },
           });
           if (gate.kind === "pushback") {
             if (gate.which === "noAction") {
-              noActionPushbacks = gate.count;
+              book.pushback("noAction");
               log(
                 "warn",
                 `工人（${task.id}）第 ${step} 步没动手就宣布完成，打回重做（第 ${gate.count}/${NO_ACTION_PUSHBACK_LIMIT} 次）：${turn.text.slice(0, 120)}`,
               );
             } else {
-              noWritePushbacks = gate.count;
+              book.pushback("noWrite");
               log(
                 "warn",
                 `工人（${task.id}）第 ${step} 步只读未写就宣布完成（${realActionCalls} 步动手全是读），打回补交付（第 ${gate.count}/${NO_ACTION_PUSHBACK_LIMIT} 次）`,
@@ -3111,58 +3260,35 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
             log("info", `工人（${task.id}）第 ${step} 步把工具名 ${call.name} 认成 ${aliasTarget}`);
             call.name = aliasTarget;
           }
-          // 方案 B（主工人强制 delegate 模式）：父工人手里没有真实手，模型硬调工具表外的工具
-          // （比如自己喊 files/exec）就地拒掉——工具表裁剪只是「不给声明」，这里才是硬闸。
-          if (!sub.isSub && mainDelegateOnly && !names.includes(call.name)) {
-            const refuseText = `主工人不能亲自执行：${call.name} 不在你的工具表里（可用的只有 ${names.join(" / ")}）。请改用 delegate 把这块活派给子工人。`;
-            log("warn", `工人（${task.id}）第 ${step} 步在强制 delegate 模式下调了工具表外的工具 ${call.name}`);
+          // 工具执行前的一票否决（方案 B 强制 delegate + 任务白名单）。
+          // 工具表裁剪只是「不给声明」，这里才是硬闸；白名单硬调名单外的也就地拒掉。
+          const refusal = preExecutionRefusal(call, { isSub: sub.isSub, mainDelegateOnly, names, allowedTools });
+          if (refusal !== null) {
+            if (refusal.rule === "main_delegate_only") {
+              log("warn", `工人（${task.id}）第 ${step} 步在强制 delegate 模式下调了工具表外的工具 ${call.name}`);
+            } else {
+              log("warn", `工人（${task.id}）第 ${step} 步要了任务不允许的工具 ${call.name}（允许：${(allowedTools ?? []).join(",")}）`);
+            }
             recordCallStep(
               task,
               call,
               {
                 ok: false,
-                code: "bad_action",
-                text: refuseText,
+                code: refusal.code,
+                text: refusal.text,
                 taskId: task.id,
                 stepId: null,
                 approvalId: null,
                 tier: 1,
-                rule: "main_delegate_only",
+                rule: refusal.rule,
                 sideEffect: "safe",
                 resultRef: null,
                 snapshotRef: null,
               },
               step,
             );
-            lastResults.set(`${call.name}|${call.arguments}`, refuseText);
-            messages.push({ role: "tool", tool_call_id: call.id, content: refuseText });
-            continue;
-          }
-          // 任务声明的可用工具白名单（2026-12-16 优化）：模型硬调名单外的工具就地拒掉并回给模型，
-          // 不落成 task failed，也不算一步失败——只让它换允许的工具重来。
-          if (allowedTools !== null && !allowedTools.includes(call.name)) {
-            const refuseText = `本任务不允许使用 ${call.name}；只允许用：${allowedTools.join(" / ")}。请改用允许的工具。`;
-            log("warn", `工人（${task.id}）第 ${step} 步要了任务不允许的工具 ${call.name}（允许：${allowedTools.join(",")}）`);
-            recordCallStep(
-              task,
-              call,
-              {
-                ok: false,
-                code: "bad_action",
-                text: refuseText,
-                taskId: task.id,
-                stepId: null,
-                approvalId: null,
-                tier: 1,
-                rule: "task_tool_whitelist",
-                sideEffect: "safe",
-                resultRef: null,
-                snapshotRef: null,
-              },
-              step,
-            );
-            lastResults.set(`${call.name}|${call.arguments}`, refuseText);
-            messages.push({ role: "tool", tool_call_id: call.id, content: refuseText });
+            lastResults.set(`${call.name}|${call.arguments}`, refusal.text);
+            messages.push({ role: "tool", tool_call_id: call.id, content: refusal.text });
             continue;
           }
           const hand = handByName.get(call.name);
@@ -3273,7 +3399,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               log("warn", `工人（${task.id}）第 ${step} 步 ${who}：上步结果不可恢复，需重做，这次真执行`);
               return false;
             }
-            executedThisRun.add(dedupeKey);
+            book.markExecuted(dedupeKey);
             // 短路内容取自 artifacts 原文，和真正执行一样按不可信数据边界处理。
             // 注入侦测只记账不拦截。
             const wrappedPrior = wrapUntrusted(call.name, priorBody);
@@ -3303,7 +3429,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               const readAction = typeof readArgs["action"] === "string" ? readArgs["action"] : "";
               const readPath = typeof readArgs["path"] === "string" ? readArgs["path"] : "";
               const dedupeKey = `files|${call.arguments}`;
-              if ((readAction === "read" || readAction === "list") && readPath !== "" && !executedThisRun.has(dedupeKey)) {
+              if ((readAction === "read" || readAction === "list") && readPath !== "" && !book.wasExecuted(dedupeKey)) {
                 const prior = priorReads.get(`${readAction}|${readPath}`);
                 if (prior !== undefined && reusePriorRead(prior, dedupeKey, `files ${readAction} ${prior.label}`)) continue;
               }
@@ -3313,97 +3439,123 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
                 const cArgs = argsOf(call);
                 const cAction = typeof cArgs["action"] === "string" ? cArgs["action"].trim().toLowerCase() : "";
                 const dedupeKey = `${call.name}|${call.arguments}`;
-                if (channelActions.has(cAction) && !executedThisRun.has(dedupeKey)) {
+                if (channelActions.has(cAction) && !book.wasExecuted(dedupeKey)) {
                   const prior = priorReads.get(channelReadKey(call.name, cAction, cArgs));
                   if (prior !== undefined && reusePriorRead(prior, dedupeKey, prior.label)) continue;
                 }
               }
             }
           }
-          // 重复检测的键要抹掉「每轮都会变的数字」：模型会把 now 重新算一遍塞进参数，
-          // 于是同一个查询每次都差几秒，按原样比较永远看不出它在原地打转
-          // （2026-11-25 真机：飞书 events 连查 5 次，时间戳每次只差 3~5 秒）。
-          // 做法：≥10 位的整数（epoch 秒/毫秒）按小时归桶。
-          const digest = `${call.name}|${call.arguments.replace(/\b(\d{10,13})\b/g, (m) =>
-            String(Math.floor(Number(m) / 3600) * 3600),
-          )}`;
-          const repeat = (seenCalls.get(digest) ?? 0) + 1;
-          seenCalls.set(digest, repeat);        if (repeat >= REPEAT_LIMIT) {
-            // 两类打转必须分开命名，否则修法会被误导（2026-12-07 账本复核）：
-            // 这一条是「真调了同一个动作 REPEAT_LIMIT 次」，属严格打转；
-            // 另一类是模型一次工具都没调就收尾（账本 7 条自述打转里有 3 条），
-            // 那类得看 wrapUp 的自述，跟这里的重复计数毫无关系。
-            const detail = `[严格打转·重复动作] 同一个动作已经重复 ${repeat} 次（${call.name} ${call.arguments.slice(0, 120)}），结果没变`;
-            log("warn", `工人（${task.id}）打转，问一次收尾：${detail}`);
+          // R9c：重复守卫（原地打转）。同一调用第二次起不再真执行，到 REPEAT_LIMIT 判定打转。
+          function checkRepeatGuard(call: ToolCallRequest):
+            | { kind: "wrap-up"; repeat: number; detail: string; digest: string }
+            | { kind: "short-circuit"; repeat: number; text: string; digest: string }
+            | { kind: "run"; repeat: number; digest: string } {
+            // 重复检测的键要抹掉「每轮都会变的数字」：模型会把 now 重新算一遍塞进参数，
+            // 于是同一个查询每次都差几秒，按原样比较永远看不出它在原地打转
+            // （2026-11-25 真机：飞书 events 连查 5 次，时间戳每次只差 3~5 秒）。
+            // 做法：≥10 位的整数（epoch 秒/毫秒）按小时归桶。
+            const digest = `${call.name}|${call.arguments.replace(/\b(\d{10,13})\b/g, (m) =>
+              String(Math.floor(Number(m) / 3600) * 3600),
+            )}`;
+            const repeat = (seenCalls.get(digest) ?? 0) + 1;
+            seenCalls.set(digest, repeat);
+            if (repeat >= REPEAT_LIMIT) {
+              // 两类打转必须分开命名，否则修法会被误导（2026-12-07 账本复核）：
+              // 这一条是「真调了同一个动作 REPEAT_LIMIT 次」，属严格打转；
+              // 另一类是模型一次工具都没调就收尾（账本 7 条自述打转里有 3 条），
+              // 那类得看 wrapUp 的自述，跟这里的重复计数毫无关系。
+              const detail = `[严格打转·重复动作] 同一个动作已经重复 ${repeat} 次（${call.name} ${call.arguments.slice(0, 120)}），结果没变`;
+              log("warn", `工人（${task.id}）打转，问一次收尾：${detail}`);
+              return { kind: "wrap-up", repeat, detail, digest };
+            }
+            if (repeat >= 2) {
+              const before = lastResults.get(digest) ?? "（上一步没有正文）";
+              // 上一步回的是「上步结果不可恢复，需重做」且承诺过重新调用会真执行：
+              // 这次放行去执行（手侧 redoPending 会真做），否则重复拦截把重做堵死，
+              // 工人照做也永远撞「结果没变」（2026-12-09 审查：hand.ts 的重做分支端到端不可达）。
+              if (!before.includes("上步结果不可恢复")) {
+                log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 重复，没再执行`);
+                return {
+                  kind: "short-circuit",
+                  repeat,
+                  digest,
+                  text:
+                    `（这一步没有重复执行：同样的调用已经做过 ${repeat - 1} 次，结果没变）\n${before}\n` +
+                    `如果目标已经达到，就不要再调工具，直接用一句话说结果；否则换个做法。`,
+                };
+              }
+              log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 上步结果不可恢复，重复调用放行重做`);
+              return { kind: "run", repeat, digest };
+            }
+            return { kind: "run", repeat, digest };
+          }
+          const guard = checkRepeatGuard(call);
+          if (guard.kind === "wrap-up") {
             // 打转不等于没做成：真机上常见「mkdir 成功 → list 成功 → 又要 mkdir」。
             // 所以掐断工具，只让模型用一句话交代「做成了什么、还差什么」，按它自己的话判成败。
-            return await wrapUp(task, messages, detail, complete, activeModel);
+            return await wrapUp(task, messages, guard.detail, complete, activeModel);
           }
-          if (repeat >= 2) {
-            const before = lastResults.get(digest) ?? "（上一步没有正文）";
-            // 上一步回的是「上步结果不可恢复，需重做」且承诺过重新调用会真执行：
-            // 这次放行去执行（手侧 redoPending 会真做），否则重复拦截把重做堵死，
-            // 工人照做也永远撞「结果没变」（2026-12-09 审查：hand.ts 的重做分支端到端不可达）。
-            if (!before.includes("上步结果不可恢复")) {
-              messages.push({
-                role: "tool",
-                tool_call_id: call.id,
-                content:
-                  `（这一步没有重复执行：同样的调用已经做过 ${repeat - 1} 次，结果没变）\n${before}\n` +
-                  `如果目标已经达到，就不要再调工具，直接用一句话说结果；否则换个做法。`,
-              });
-              log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 重复，没再执行`);
-              continue;
-            }
-            log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 上步结果不可恢复，重复调用放行重做`);
+          if (guard.kind === "short-circuit") {
+            messages.push({ role: "tool", tool_call_id: call.id, content: guard.text });
+            continue;
           }
-          // Sentinel 权限检查：按服务粒度拦截不允许的操作（在闸门六档之前）
+          // R9d：Sentinel 权限检查 + 身份登记，合在一个 seam（安全边界一次看完）。
           // 2026-12-16 优化（审计第 5 条）：被 Sentinel 拒也当一次正常的「做不了」走下面的统一记账——
           // 落一条步骤、回给模型换做法、同一错误连续 5 次停下问人；不再只回一句话不落账。
-          let sentinelRefusal: string | null = null;
-          try {
-            const { getSentinel } = await import("../sentinel/index.ts");
-            const sentinel = getSentinel();
-            const verdict = sentinel.check(call.name, sentinelActionForCall(call.name, call.arguments));
-            if (!verdict.allowed) {
-              sentinelRefusal = verdict.reason ?? "权限策略不允许";
-            }
-          } catch { /* Sentinel 不可用时放行 */ }
           // 工人不是宿主会话，不会触发 before_tool_call 钩子，身份表里没有这次调用。
           // 手的第一步就是「取身份」，取不到一律 identity_missing（2026-11-25 真机就栽在这）。
           // 这里按宿主钩子的同一份形状补登记：只登记本次 toolCallId → 只能被取一次；
           // 归属写死成本任务，参数里的 task_id 改不了它（resolveTask 会拒不一致）。
-          const identityTable = deps.handDeps?.identity;
-          if (identityTable !== undefined && sentinelRefusal === null) {
+          async function authorizeCall(call: ToolCallRequest): Promise<{ outcome: HandOutcome } | null> {
+            let sentinelRefusal: string | null = null;
             try {
-              identityTable.remember(call.id, {
-                sessionKey: `task:${task.id}`,
-                taskId: task.id,
-                runEpoch: Number(task.run_epoch),
-              });
-            } catch (err) {
-              log("warn", `工人（${task.id}）第 ${step} 步身份登记失败：${(err as Error).message}`);
+              const { getSentinel } = await import("../sentinel/index.ts");
+              const sentinel = getSentinel();
+              const verdict = sentinel.check(call.name, sentinelActionForCall(call.name, call.arguments));
+              if (!verdict.allowed) {
+                sentinelRefusal = verdict.reason ?? "权限策略不允许";
+              }
+            } catch { /* Sentinel 不可用时放行 */ }
+            const identityTable = deps.handDeps?.identity;
+            if (identityTable !== undefined && sentinelRefusal === null) {
+              try {
+                identityTable.remember(call.id, {
+                  sessionKey: `task:${task.id}`,
+                  taskId: task.id,
+                  runEpoch: Number(task.run_epoch),
+                });
+              } catch (err) {
+                log("warn", `工人（${task.id}）第 ${step} 步身份登记失败：${(err as Error).message}`);
+              }
             }
+            if (sentinelRefusal !== null) {
+              log("warn", `工人（${task.id}）第 ${step} 步被 Sentinel 拒绝：${call.name}（${sentinelRefusal}）`);
+              // 用 bad_action 而不是 denied：denied 在 HARD_FAIL_CODES 里会立刻判任务失败，
+              // 这里给模型一次换做法的机会，连击到 5 次才停下问人（在下面统一处理）。
+              return {
+                outcome: {
+                  ok: false,
+                  code: "bad_action",
+                  text: `Sentinel 权限拒绝：${sentinelRefusal}。请联系用户调整权限策略。`,
+                  taskId: task.id,
+                  stepId: null,
+                  approvalId: null,
+                  tier: 1,
+                  rule: "sentinel",
+                  sideEffect: "safe",
+                  errorCode: "sentinel_denied",
+                  resultRef: null,
+                  snapshotRef: null,
+                },
+              };
+            }
+            return null;
           }
+          const auth = await authorizeCall(call);
           let outcome: HandOutcome;
-          if (sentinelRefusal !== null) {
-            log("warn", `工人（${task.id}）第 ${step} 步被 Sentinel 拒绝：${call.name}（${sentinelRefusal}）`);
-            // 用 bad_action 而不是 denied：denied 在 HARD_FAIL_CODES 里会立刻判任务失败，
-            // 这里给模型一次换做法的机会，连击到 5 次才停下问人（在下面统一处理）。
-            outcome = {
-              ok: false,
-              code: "bad_action",
-              text: `Sentinel 权限拒绝：${sentinelRefusal}。请联系用户调整权限策略。`,
-              taskId: task.id,
-              stepId: null,
-              approvalId: null,
-              tier: 1,
-              rule: "sentinel",
-              sideEffect: "safe",
-              errorCode: "sentinel_denied",
-              resultRef: null,
-              snapshotRef: null,
-            };
+          if (auth !== null) {
+            outcome = auth.outcome;
           } else {
             // 真正动手才算：practice 与各手；recall/skillbook 是查资料，不计入。
             if (call.name === PRACTICE_TOOL_NAME || hand !== undefined) realActionCalls += 1;
@@ -3479,7 +3631,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
               log("warn", `工人（${task.id}）第 ${step} 步 ${call.name} 的结果命中注入话术（${injectionHit}），已按数据边界处理`);
             }
           }
-          lastResults.set(digest, wrappedBody);
+          lastResults.set(guard.digest, wrappedBody);
           messages.push({ role: "tool", tool_call_id: call.id, content: wrappedBody });
           log(
             outcome.ok ? "info" : "warn",
