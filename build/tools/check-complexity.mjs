@@ -575,7 +575,8 @@ export function analyzeSourceFile(text) {
     }
   }
   const nameCounts = new Map();
-  let anonOrdinal = 0;
+  // 匿名函数按父函数作用域各自编号：在别的函数里增删箭头不会让后面所有匿名函数的键整体错位。
+  const anonByParent = new Map();
   const results = [];
   for (const fn of functions) {
     let name = fn.name;
@@ -589,12 +590,15 @@ export function analyzeSourceFile(text) {
       if (innermost) name = `${innermost.name}.${name}`;
     }
     if (!name) {
-      anonOrdinal += 1;
-      name = `anon#${anonOrdinal}`;
+      const parent = fn.parent ?? null;
+      const ord = (anonByParent.get(parent) ?? 0) + 1;
+      anonByParent.set(parent, ord);
+      name = parent === null ? `anon#${ord}` : `${parent.displayName ?? "anon"}/anon#${ord}`;
     }
     const seen = nameCounts.get(name) ?? 0;
     nameCounts.set(name, seen + 1);
     if (seen > 0) name = `${name}#${seen + 1}`;
+    fn.displayName = name;
     const children = childrenOf.get(fn) ?? [];
     const complexity = scoreFunction(code, fn, children);
     results.push({
@@ -833,7 +837,17 @@ export function selfTestComplexity() {
         message: `复杂度自测未全部拦到（新函数=${caughtNew}，存量=${caughtExisting}，try=${caughtTry}）：${texts}`,
       };
     }
-    return { ok: true, message: `复杂度自测通过：新函数上限、存量只减不增、try 计数棘轮都拦到（${third.errors.length} 条）` };
+    // 匿名函数键按父函数作用域编号：两个函数里各有一个匿名箭头，键应分别是 a/anon#1、b/anon#1。
+    const scoped = analyzeSourceFile(
+      [
+        "export function a(x: number) { return [x].map((v) => { if (v) return 1; return 0; }); }",
+        "export function b(x: number) { return [x].map((v) => { if (v) return 1; return 0; }); }",
+      ].join("\n"),
+    ).functions.map((f) => f.name);
+    if (!scoped.includes("a/anon#1") || !scoped.includes("b/anon#1")) {
+      return { ok: false, message: `复杂度自测：匿名函数键应按父函数作用域编号，实际 ${scoped.join(",")}` };
+    }
+    return { ok: true, message: `复杂度自测通过：新函数上限、存量只减不增、try 计数棘轮都拦到（${third.errors.length} 条）；匿名键按父作用域编号` };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
