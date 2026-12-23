@@ -1333,33 +1333,38 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   // 按档位挑模型：同一个模型只建一次客户端；测试注入 complete 时一律用注入的。
   const completesByModel = new Map<string, ModelComplete>();
   // 实际调用路径也过清单校验（B1）：坏 id 在这里就换回出厂值，池客户端拿到的 model 一定是好的。
-  const modelForDetailed = (profile: string | null | undefined) => {
-    const fallback = deps.model ?? DEFAULT_MODEL;
-    if (deps.complete !== undefined) {
-      return { model: fallback, tier: null, source: "injected" as const, invalid: [] as string[], invalidValues: {} as Record<string, string> };
-    }
-    // 三档映射优先读 ~/.allbot/dot/models.json（20 秒缓存），读不到回退出厂常量；
-    // 值不在 allbot.json 清单里 → 该档回退出厂值，档位名进 invalid。
-    return resolveProfileModelDetailed(profile ?? "balanced", {
-      fallback,
-      availableIds: "auto",
-      ...(deps.tierMapPath === undefined ? {} : { path: deps.tierMapPath }),
-      ...(deps.allbotConfigPath === undefined ? {} : { allbotPath: deps.allbotConfigPath }),
-    });
-  };
-  const modelFor = (profile: string | null | undefined): string => modelForDetailed(profile).model;
-  const completeFor = (profile: string | null | undefined): ModelComplete => {
-    if (deps.complete !== undefined) return deps.complete;
-    const fallback = deps.model ?? DEFAULT_MODEL;
-    const model = modelFor(profile);
-    if (model === fallback) return complete;
-    let picked = completesByModel.get(model);
-    if (picked === undefined) {
-      picked = createPoolModelComplete(deps.config, model, deps.poolEndpoint);
-      completesByModel.set(model, picked);
-    }
-    return picked;
-  };
+  function createModelRouter() {
+    // 按档位挑模型：同一个模型只建一次客户端；测试注入 complete 时一律用注入的。
+    const modelForDetailed = (profile: string | null | undefined) => {
+      const fallback = deps.model ?? DEFAULT_MODEL;
+      if (deps.complete !== undefined) {
+        return { model: fallback, tier: null, source: "injected" as const, invalid: [] as string[], invalidValues: {} as Record<string, string> };
+      }
+      // 三档映射优先读 ~/.allbot/dot/models.json（20 秒缓存），读不到回退出厂常量；
+      // 值不在 allbot.json 清单里 → 该档回退出厂值，档位名进 invalid。
+      return resolveProfileModelDetailed(profile ?? "balanced", {
+        fallback,
+        availableIds: "auto",
+        ...(deps.tierMapPath === undefined ? {} : { path: deps.tierMapPath }),
+        ...(deps.allbotConfigPath === undefined ? {} : { allbotPath: deps.allbotConfigPath }),
+      });
+    };
+    const modelFor = (profile: string | null | undefined): string => modelForDetailed(profile).model;
+    const completeFor = (profile: string | null | undefined): ModelComplete => {
+      if (deps.complete !== undefined) return deps.complete;
+      const fallback = deps.model ?? DEFAULT_MODEL;
+      const model = modelFor(profile);
+      if (model === fallback) return complete;
+      let picked = completesByModel.get(model);
+      if (picked === undefined) {
+        picked = createPoolModelComplete(deps.config, model, deps.poolEndpoint);
+        completesByModel.set(model, picked);
+      }
+      return picked;
+    };
+    return { detailed: modelForDetailed, modelFor, completeFor };
+  }
+  const { detailed: modelForDetailed, modelFor, completeFor } = createModelRouter();
   const maxSteps = deps.maxSteps ?? DEFAULT_MAX_STEPS;
   // D5b（N1）：后台队列的并行上限声明在闭包层——`runLoop` 的 `StartQueue`（收工 tail 也要用）
   // 与 `runDelegate` 的回执数字都取它，不能各自写死常量。
@@ -1382,83 +1387,88 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
   // skillbook 和 dot_recall 一样是只读工具，不是手（不判档、不落步骤）。
   const enableSkills = typeof deps.skillIndexPath === "string" && deps.skillIndexPath !== "";
   const skillCache: { index?: import("../skills/index.ts").SkillIndex | null } = {};
-  const skillbookDecl = enableSkills
-    ? {
+  // 三只手 + 练习手：模型看见的工具表由这里决定。
+  function buildToolSurface() {
+    const skillbookDecl = enableSkills
+      ? {
+          type: "function",
+          function: {
+            name: SKILLBOOK_TOOL_DEFINITION.name,
+            description: SKILLBOOK_TOOL_DEFINITION.description,
+            parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
+          },
+        }
+      : null;
+    const toolDecls: unknown[] = [
+      PRACTICE_TOOL_DECL,
+      ...(enableRecall ? [RECALL_TOOL_DECL] : []),
+      ...(skillbookDecl === null ? [] : [skillbookDecl]),
+      ...extraHands.map((hand) => ({
         type: "function",
-        function: {
-          name: SKILLBOOK_TOOL_DEFINITION.name,
-          description: SKILLBOOK_TOOL_DEFINITION.description,
-          parameters: SKILLBOOK_TOOL_DEFINITION.parameters,
-        },
-      }
-    : null;
-  const toolDecls: unknown[] = [
-    PRACTICE_TOOL_DECL,
-    ...(enableRecall ? [RECALL_TOOL_DECL] : []),
-    ...(skillbookDecl === null ? [] : [skillbookDecl]),
-    ...extraHands.map((hand) => ({
-      type: "function",
-      function: { name: hand.name, description: hand.description, parameters: hand.parameters },
-    })),
-  ];
-  const toolNames = [
-    PRACTICE_TOOL_NAME,
-    ...(enableRecall ? [RECALL_TOOL_NAME] : []),
-    ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
-    ...extraHands.map((hand) => hand.name),
-  ];
-  // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
-  // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
-  // 主工人强制 delegate 模式不挂 tool_search：它的目录含全部手，挂上等于把真实手泄露给主工人。
-  const toolSearchEnabled =
-    !mainDelegateOnly &&
-    shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
-  const toolSearchDecls = [...toolDecls, delegateToolDecl, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
-  /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
-  const parentDecls: unknown[] = mainDelegateOnly
-    ? [
-        // 方案 B：主工人只派活，不给任何真实手；只保留只读的 recall / skillbook。
-        ...(enableRecall ? [RECALL_TOOL_DECL] : []),
-        ...(skillbookDecl === null ? [] : [skillbookDecl]),
-        delegateToolDecl,
-        SUBAGENT_SEND_TOOL_DECL,
-        SUBAGENT_STOP_TOOL_DECL,
-      ]
-    : [
-        ...toolDecls,
-        delegateToolDecl,
-        SUBAGENT_SEND_TOOL_DECL,
-        SUBAGENT_STOP_TOOL_DECL,
-        ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
-      ];
-  const parentNames: string[] = mainDelegateOnly
-    ? [
-        ...(enableRecall ? [RECALL_TOOL_NAME] : []),
-        ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
-        DELEGATE_TOOL_NAME,
-        SUBAGENT_SEND_TOOL_NAME,
-        SUBAGENT_STOP_TOOL_NAME,
-      ]
-    : [
-        ...toolNames,
-        DELEGATE_TOOL_NAME,
-        SUBAGENT_SEND_TOOL_NAME,
-        SUBAGENT_STOP_TOOL_NAME,
-        ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
-      ];
-  /**
-   * explore 只读代理的工具面：与常规子工人同一套（含 files / exec 的真实手），
-   * 但判档换成只读包装——tier ≥ 2 的动作（写文件、mkdir、提交类）一律拒。
-   * 2026-11-29 dogfooding 修正：原来只给 practice/recall/skillbook，explore
-   * 连 docs 的 files read 都做不了，探查代理名存实亡。读动作（files read /
-   * rg / git status）是 1 档照常放行，写动作由包装判档拦下。
-   */
-  // explore 只读代理里不给 todo_rules：makeExploreJudge 会把 show 也判 deny，
-  // 手里的 adjustVerdict 降不回来；按设计「explore 里不要用」直接从工具面摘掉。
-  const readOnlyDecls: unknown[] = toolDecls.filter(
-    (t) => (t as { function?: { name?: string } }).function?.name !== TODO_RULES_TOOL_NAME,
-  );
-  const readOnlyNames: string[] = toolNames.filter((name) => name !== TODO_RULES_TOOL_NAME);
+        function: { name: hand.name, description: hand.description, parameters: hand.parameters },
+      })),
+    ];
+    const toolNames = [
+      PRACTICE_TOOL_NAME,
+      ...(enableRecall ? [RECALL_TOOL_NAME] : []),
+      ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
+      ...extraHands.map((hand) => hand.name),
+    ];
+    // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
+    // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
+    // 主工人强制 delegate 模式不挂 tool_search：它的目录含全部手，挂上等于把真实手泄露给主工人。
+    const toolSearchEnabled =
+      !mainDelegateOnly &&
+      shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
+    const toolSearchDecls = [...toolDecls, delegateToolDecl, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
+    /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
+    const parentDecls: unknown[] = mainDelegateOnly
+      ? [
+          // 方案 B：主工人只派活，不给任何真实手；只保留只读的 recall / skillbook。
+          ...(enableRecall ? [RECALL_TOOL_DECL] : []),
+          ...(skillbookDecl === null ? [] : [skillbookDecl]),
+          delegateToolDecl,
+          SUBAGENT_SEND_TOOL_DECL,
+          SUBAGENT_STOP_TOOL_DECL,
+        ]
+      : [
+          ...toolDecls,
+          delegateToolDecl,
+          SUBAGENT_SEND_TOOL_DECL,
+          SUBAGENT_STOP_TOOL_DECL,
+          ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
+        ];
+    const parentNames: string[] = mainDelegateOnly
+      ? [
+          ...(enableRecall ? [RECALL_TOOL_NAME] : []),
+          ...(enableSkills ? [SKILLBOOK_TOOL_NAME] : []),
+          DELEGATE_TOOL_NAME,
+          SUBAGENT_SEND_TOOL_NAME,
+          SUBAGENT_STOP_TOOL_NAME,
+        ]
+      : [
+          ...toolNames,
+          DELEGATE_TOOL_NAME,
+          SUBAGENT_SEND_TOOL_NAME,
+          SUBAGENT_STOP_TOOL_NAME,
+          ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
+        ];
+    /**
+     * explore 只读代理的工具面：与常规子工人同一套（含 files / exec 的真实手），
+     * 但判档换成只读包装——tier ≥ 2 的动作（写文件、mkdir、提交类）一律拒。
+     * 2026-11-29 dogfooding 修正：原来只给 practice/recall/skillbook，explore
+     * 连 docs 的 files read 都做不了，探查代理名存实亡。读动作（files read /
+     * rg / git status）是 1 档照常放行，写动作由包装判档拦下。
+     */
+    // explore 只读代理里不给 todo_rules：makeExploreJudge 会把 show 也判 deny，
+    // 手里的 adjustVerdict 降不回来；按设计「explore 里不要用」直接从工具面摘掉。
+    const readOnlyDecls: unknown[] = toolDecls.filter(
+      (t) => (t as { function?: { name?: string } }).function?.name !== TODO_RULES_TOOL_NAME,
+    );
+    const readOnlyNames: string[] = toolNames.filter((name) => name !== TODO_RULES_TOOL_NAME);
+    return { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, readOnlyDecls, readOnlyNames };
+  }
+  const { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, readOnlyDecls, readOnlyNames } = buildToolSurface();
   /**
    * 「换只手也没用」的硬失败：权限不够、被拒、要人接管、任务已经不在。
    * 遇到这些就别再试别的工具了 —— 2026-11-25 真机：飞书报没权限之后，

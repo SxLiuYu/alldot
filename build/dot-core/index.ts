@@ -353,176 +353,189 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   };
 
   // ── 5) 手：身份表 + 练习工具 + 内置工具治理 ──────────────────────────────
-  const identity = new IdentityTable();
-  const snapshotsRoot = opts.snapshotsRoot ?? join(paths.dotDir, "snapshots");
+  function installCoreHands(): {
+    identity: IdentityTable;
+    snapshotsRoot: string;
+    liveAutoApprove: ReturnType<typeof createLiveAutoApproveMaxTier>;
+    handDeps: HandDeps;
+    handTools: HandToolSpec[];
+    feishuCreds: ReturnType<typeof readFeishuCredsFromFile>;
+    agendaFeishu: FeishuHandLike | undefined;
+    governor: BuiltinGovernor;
+  } {
+    const identity = new IdentityTable();
+    const snapshotsRoot = opts.snapshotsRoot ?? join(paths.dotDir, "snapshots");
 
-  // 注册方式（2026-11-25 按评审复核 allbot 源码，别按直觉猜）：
-  //
-  // 1) `optional: true` **不是**「注册失败不影响加载」，而是「没进显式白名单就不给模型」：
-  //    C:/allbot-public/src/plugins/tools.ts:146-154 会对 optional 工具做
-  //    isOptionalToolAllowed 过滤，:38-55 在 allowlist 为空时直接返回 false；allowlist
-  //    只来自显式 tools.allow（src/agents/pi-tools.ts:561-571、src/gateway/tool-resolution.ts:82-92），
-  //    而 tools.profile=full 在 src/agents/tool-catalog.ts:345 是空策略。
-  //    所以给宿主 agent 用的两件（practice / dot_recall）用 optional: false，
-  //    只给本机工人用的四件（files / desktop / logged_browser / clean_browser）保持
-  //    optional: true —— 工人的工具表由 src/dispatch/local-worker.ts 自己拼，不经过这层过滤。
-  //
-  // 2) `api.registerTool` 本身不抛错（allbot-src/src/plugins/registry.ts:171-196），
-  //    真正会炸的是**构造工具**那一步（MCP 客户端起不来、配置读不到）。所以 try/catch
-  //    包住 make()：哪一件造不出来只少这一件，插件照样加载（插件掉线＝大脑、账本、闸门全没）。
-  const safeRegister = (
-    name: string,
-    make: () => Parameters<PluginApiLike["registerTool"]>[0],
-    opts: { optional?: boolean },
-    detail: string,
-  ): void => {
-    let tool: Parameters<PluginApiLike["registerTool"]>[0];
-    try {
-      tool = make();
-    } catch (err) {
-      log("warn", `${name} 造不出来（这件工具不可用，插件照常加载）：${(err as Error).message}`);
-      return;
-    }
-    try {
-      api.registerTool(tool, opts);
-      log("info", `已注册工具 ${name}（${detail}）`);
-    } catch (err) {
-      log("warn", `${name} 注册失败（不影响别的工具）：${(err as Error).message}`);
-    }
-  };
-
-  safeRegister(
-    PRACTICE_TOOL_NAME,
-    () => createPracticeTool({ db, config, identity, notify, snapshotsRoot, logger: log }),
-    { optional: false },
-    "练习文件夹三件事，走闸门 + 写前记账 + 快照",
-  );
-  registerIdentityHook(api, identity);
-  // dot_recall：A.10 第三类上下文（按编号取回）。只读账本，宿主侧过闸门落 1 档
-  // （src/hands/builtin.ts 的 gateInputFor → recallGateInput）；本机工人的工具表另有一份。
-  safeRegister(
-    RECALL_TOOL_NAME,
-    () => createRecallPluginTool(db, identity),
-    { optional: false },
-    "按编号取回步骤明细 / 快照说明（只读，1 档）",
-  );
-
-  // 另外四只手（文件 / 电脑 / 浏览器）注册成 optional 插件工具（只给本机工人用），
-  // 同时进工人的工具表；哪一只建不起来只少那一只。
-  // 自动同意档位要能改完马上生效（改 config.json 后最多 20 秒），不用为它重启网关。
-  const liveAutoApprove = createLiveAutoApproveMaxTier(configFile, config.approvals.auto_approve_max_tier);
-  // 模型审批员（用户口径 2026-12-16）：一般的执行、写操作由模型判断是否同意，只有不可逆、
-  // 影响大的操作才请用户批准。开关关着（默认）时 handDeps 不带 judgeApproval，行为与原来完全一致。
-  // 同一任务里同样的调用只问模型一次；键含完整参数和脚本内容（避免长命令截断串判、改了脚本还复用旧判定）；
-  // 模型没给出结论的不缓存；回答不合格时重问一次（retries: 1），仍没结论照旧请用户批准（2026-12-16 方案 P2）。
-  const poolJudge = createPoolModelComplete(config, config.approvals.model_judge_model, undefined, {
-    // 审批回答是一个短 JSON（实测约 60 token）；上限给 300，模型啰嗦时早点截住（2026-12-16 性能）。
-    maxTokens: 300,
-    timeoutMs: MODEL_JUDGE_TIMEOUT_MS,
-  });
-  const judgeMemo = new Map<string, ModelJudgeVerdict>();
-  const judgeApproval: ApprovalJudge | undefined = config.approvals.model_judge_enabled
-    ? async (req) => {
-        // 缓存键：任务/工具/动作/完整参数/脚本/内容摘录都进键（2026-12-16 评估：materials 也进键）。
-        const key = modelJudgeMemoKey(req);
-        const cached = judgeMemo.get(key);
-        if (cached !== undefined) return cached;
-        const verdict = await runModelJudge(
-          req,
-          async (prompt, timeoutMs) => {
-            const turn = await poolJudge({
-              messages: [{ role: "user", content: prompt }],
-              tools: [],
-              // 重试与原调用共用 25 秒总预算：每次用剩下的时间（2026-12-16 评估修）。
-              timeoutMs: timeoutMs ?? MODEL_JUDGE_TIMEOUT_MS,
-            });
-            // 模型审批的花费记到这个任务名下：账本里查得到每一次判断用了多少。
-            if (turn.usage !== undefined) {
-              try {
-                recordSpend(db, {
-                  task_id: req.taskId,
-                  model: "approval-judge",
-                  input_tokens: turn.usage.input_tokens,
-                  output_tokens: turn.usage.output_tokens,
-                });
-              } catch {
-                // 记不上不影响审批结论
-              }
-            }
-            return turn.text;
-          },
-          { retries: 1, budgetMs: MODEL_JUDGE_TIMEOUT_MS },
-        );
-        if (verdict !== null) {
-          if (judgeMemo.size >= 2000) judgeMemo.clear();
-          judgeMemo.set(key, verdict);
-        }
-        return verdict;
+    // 注册方式（2026-11-25 按评审复核 allbot 源码，别按直觉猜）：
+    //
+    // 1) `optional: true` **不是**「注册失败不影响加载」，而是「没进显式白名单就不给模型」：
+    //    C:/allbot-public/src/plugins/tools.ts:146-154 会对 optional 工具做
+    //    isOptionalToolAllowed 过滤，:38-55 在 allowlist 为空时直接返回 false；allowlist
+    //    只来自显式 tools.allow（src/agents/pi-tools.ts:561-571、src/gateway/tool-resolution.ts:82-92），
+    //    而 tools.profile=full 在 src/agents/tool-catalog.ts:345 是空策略。
+    //    所以给宿主 agent 用的两件（practice / dot_recall）用 optional: false，
+    //    只给本机工人用的四件（files / desktop / logged_browser / clean_browser）保持
+    //    optional: true —— 工人的工具表由 src/dispatch/local-worker.ts 自己拼，不经过这层过滤。
+    //
+    // 2) `api.registerTool` 本身不抛错（allbot-src/src/plugins/registry.ts:171-196），
+    //    真正会炸的是**构造工具**那一步（MCP 客户端起不来、配置读不到）。所以 try/catch
+    //    包住 make()：哪一件造不出来只少这一件，插件照样加载（插件掉线＝大脑、账本、闸门全没）。
+    const safeRegister = (
+      name: string,
+      make: () => Parameters<PluginApiLike["registerTool"]>[0],
+      opts: { optional?: boolean },
+      detail: string,
+    ): void => {
+      let tool: Parameters<PluginApiLike["registerTool"]>[0];
+      try {
+        tool = make();
+      } catch (err) {
+        log("warn", `${name} 造不出来（这件工具不可用，插件照常加载）：${(err as Error).message}`);
+        return;
       }
-    : undefined;
-  log(
-    "info",
-    judgeApproval === undefined
-      ? "模型审批：关（规则判不清的动作按原口径处理）"
-      : "模型审批：开（一般的执行/写操作由模型判断；不可逆、影响大或模型没结论的才请用户批准）",
-  );
-  const handDeps: HandDeps = {
-    db,
-    config,
-    identity,
-    notify,
-    snapshotsRoot,
-    logger: log,
-    liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses },
-    ...(judgeApproval === undefined ? {} : { judgeApproval }),
-  };
-  const handTools: HandToolSpec[] = [];
-  const feishuCreds = readFeishuCredsFromFile(paths.configPath);
-  const capturedHands = new Map<string, unknown>();
-  const handEnv: HandRuntimeEnv = { config, feishuCreds, todoRulesPath, captured: capturedHands };
-  const addHand = (reg: HandRegistration): void => {
-    const name = reg.name;
-    let spec: HandToolSpec;
-    try {
-      spec = toHandToolSpec(reg, handDeps, handEnv);
-    } catch (err) {
-      log("warn", `${name} 建不起来（这只手不可用，不影响别的工具）：${(err as Error).message}`);
-      return;
-    }
-    try {
-      api.registerTool(createHandTool(spec), { optional: true });
-      log("info", `已接上 ${name}（工人工具表 + optional 插件工具；走闸门 + 记账 + 单例锁）`);
-    } catch (err) {
-      log("warn", `${name} 插件工具没能注册（工人的工具表里仍有它）：${(err as Error).message}`);
-    }
-    handTools.push(spec);
-  };
-  registerHandsFromRegistry({ registry: handRegistrations(), handDeps, env: handEnv, log, addHand });
-  const agendaFeishuHand = capturedHands.get(FEISHU_TOOL_NAME) as ReturnType<typeof createFeishuHand> | undefined;
-  // 阶段 C：对外暴露的飞书查重/建日程手（桥恢复与 agenda handler 共用）。
-  // agendaFeishuHand 由 addHand 惰性创建，这里封一层 FeishuHandLike；没凭据时是 undefined，
-  // 桥会如实回 feishu_check_unavailable，派发器不注入 agendaHandler。
-  const agendaFeishu: FeishuHandLike | undefined = agendaFeishuHand === undefined ? undefined : {
-    run: async (req) => {
-      const raw = req as Record<string, unknown>;
-      const out = await agendaFeishuHand!.run({
-        taskId: req.taskId,
-        action: req.action,
-        params: req.params,
-        toolCallId: typeof raw["toolCallId"] === "string" ? raw["toolCallId"] : "",
-        forceManualApproval: raw["forceManualApproval"] === true,
-        ...(req.approval_detail === undefined ? {} : { approval_detail: req.approval_detail }),
-      });
-      return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data, approvalId: out.approvalId };
-    },
-  };
+      try {
+        api.registerTool(tool, opts);
+        log("info", `已注册工具 ${name}（${detail}）`);
+      } catch (err) {
+        log("warn", `${name} 注册失败（不影响别的工具）：${(err as Error).message}`);
+      }
+    };
 
-  const governor = registerBuiltinHooks(api, { db, config, notify, logger: log });
-  log("info", "已注册内置工具钩子（工人会话里每个工具都过闸门并记账；process/subagents 等直接拒）");
+    safeRegister(
+      PRACTICE_TOOL_NAME,
+      () => createPracticeTool({ db, config, identity, notify, snapshotsRoot, logger: log }),
+      { optional: false },
+      "练习文件夹三件事，走闸门 + 写前记账 + 快照",
+    );
+    registerIdentityHook(api, identity);
+    // dot_recall：A.10 第三类上下文（按编号取回）。只读账本，宿主侧过闸门落 1 档
+    // （src/hands/builtin.ts 的 gateInputFor → recallGateInput）；本机工人的工具表另有一份。
+    safeRegister(
+      RECALL_TOOL_NAME,
+      () => createRecallPluginTool(db, identity),
+      { optional: false },
+      "按编号取回步骤明细 / 快照说明（只读，1 档）",
+    );
 
-  // ── 6) 上下文：锚点 ─────────────────────────────────────────────────────
-  registerAnchorHook(api, { db, logger: log });
-  log("info", "已注册 before_prompt_build 锚点钩子（只管 task:* 工人会话）");
+    // 另外四只手（文件 / 电脑 / 浏览器）注册成 optional 插件工具（只给本机工人用），
+    // 同时进工人的工具表；哪一只建不起来只少那一只。
+    // 自动同意档位要能改完马上生效（改 config.json 后最多 20 秒），不用为它重启网关。
+    const liveAutoApprove = createLiveAutoApproveMaxTier(configFile, config.approvals.auto_approve_max_tier);
+    // 模型审批员（用户口径 2026-12-16）：一般的执行、写操作由模型判断是否同意，只有不可逆、
+    // 影响大的操作才请用户批准。开关关着（默认）时 handDeps 不带 judgeApproval，行为与原来完全一致。
+    // 同一任务里同样的调用只问模型一次；键含完整参数和脚本内容（避免长命令截断串判、改了脚本还复用旧判定）；
+    // 模型没给出结论的不缓存；回答不合格时重问一次（retries: 1），仍没结论照旧请用户批准（2026-12-16 方案 P2）。
+    const poolJudge = createPoolModelComplete(config, config.approvals.model_judge_model, undefined, {
+      // 审批回答是一个短 JSON（实测约 60 token）；上限给 300，模型啰嗦时早点截住（2026-12-16 性能）。
+      maxTokens: 300,
+      timeoutMs: MODEL_JUDGE_TIMEOUT_MS,
+    });
+    const judgeMemo = new Map<string, ModelJudgeVerdict>();
+    const judgeApproval: ApprovalJudge | undefined = config.approvals.model_judge_enabled
+      ? async (req) => {
+          // 缓存键：任务/工具/动作/完整参数/脚本/内容摘录都进键（2026-12-16 评估：materials 也进键）。
+          const key = modelJudgeMemoKey(req);
+          const cached = judgeMemo.get(key);
+          if (cached !== undefined) return cached;
+          const verdict = await runModelJudge(
+            req,
+            async (prompt, timeoutMs) => {
+              const turn = await poolJudge({
+                messages: [{ role: "user", content: prompt }],
+                tools: [],
+                // 重试与原调用共用 25 秒总预算：每次用剩下的时间（2026-12-16 评估修）。
+                timeoutMs: timeoutMs ?? MODEL_JUDGE_TIMEOUT_MS,
+              });
+              // 模型审批的花费记到这个任务名下：账本里查得到每一次判断用了多少。
+              if (turn.usage !== undefined) {
+                try {
+                  recordSpend(db, {
+                    task_id: req.taskId,
+                    model: "approval-judge",
+                    input_tokens: turn.usage.input_tokens,
+                    output_tokens: turn.usage.output_tokens,
+                  });
+                } catch {
+                  // 记不上不影响审批结论
+                }
+              }
+              return turn.text;
+            },
+            { retries: 1, budgetMs: MODEL_JUDGE_TIMEOUT_MS },
+          );
+          if (verdict !== null) {
+            if (judgeMemo.size >= 2000) judgeMemo.clear();
+            judgeMemo.set(key, verdict);
+          }
+          return verdict;
+        }
+      : undefined;
+    log(
+      "info",
+      judgeApproval === undefined
+        ? "模型审批：关（规则判不清的动作按原口径处理）"
+        : "模型审批：开（一般的执行/写操作由模型判断；不可逆、影响大或模型没结论的才请用户批准）",
+    );
+    const handDeps: HandDeps = {
+      db,
+      config,
+      identity,
+      notify,
+      snapshotsRoot,
+      logger: log,
+      liveSettings: { autoApproveMaxTier: liveAutoApprove, refreshDataClasses: liveAutoApprove.refreshDataClasses },
+      ...(judgeApproval === undefined ? {} : { judgeApproval }),
+    };
+    const handTools: HandToolSpec[] = [];
+    const feishuCreds = readFeishuCredsFromFile(paths.configPath);
+    const capturedHands = new Map<string, unknown>();
+    const handEnv: HandRuntimeEnv = { config, feishuCreds, todoRulesPath, captured: capturedHands };
+    const addHand = (reg: HandRegistration): void => {
+      const name = reg.name;
+      let spec: HandToolSpec;
+      try {
+        spec = toHandToolSpec(reg, handDeps, handEnv);
+      } catch (err) {
+        log("warn", `${name} 建不起来（这只手不可用，不影响别的工具）：${(err as Error).message}`);
+        return;
+      }
+      try {
+        api.registerTool(createHandTool(spec), { optional: true });
+        log("info", `已接上 ${name}（工人工具表 + optional 插件工具；走闸门 + 记账 + 单例锁）`);
+      } catch (err) {
+        log("warn", `${name} 插件工具没能注册（工人的工具表里仍有它）：${(err as Error).message}`);
+      }
+      handTools.push(spec);
+    };
+    registerHandsFromRegistry({ registry: handRegistrations(), handDeps, env: handEnv, log, addHand });
+    const agendaFeishuHand = capturedHands.get(FEISHU_TOOL_NAME) as ReturnType<typeof createFeishuHand> | undefined;
+    // 阶段 C：对外暴露的飞书查重/建日程手（桥恢复与 agenda handler 共用）。
+    // agendaFeishuHand 由 addHand 惰性创建，这里封一层 FeishuHandLike；没凭据时是 undefined，
+    // 桥会如实回 feishu_check_unavailable，派发器不注入 agendaHandler。
+    const agendaFeishu: FeishuHandLike | undefined = agendaFeishuHand === undefined ? undefined : {
+      run: async (req) => {
+        const raw = req as Record<string, unknown>;
+        const out = await agendaFeishuHand!.run({
+          taskId: req.taskId,
+          action: req.action,
+          params: req.params,
+          toolCallId: typeof raw["toolCallId"] === "string" ? raw["toolCallId"] : "",
+          forceManualApproval: raw["forceManualApproval"] === true,
+          ...(req.approval_detail === undefined ? {} : { approval_detail: req.approval_detail }),
+        });
+        return { ok: out.ok, code: out.code ?? out.errorCode, text: out.text, data: out.data, approvalId: out.approvalId };
+      },
+    };
+
+    const governor = registerBuiltinHooks(api, { db, config, notify, logger: log });
+    log("info", "已注册内置工具钩子（工人会话里每个工具都过闸门并记账；process/subagents 等直接拒）");
+
+    // ── 6) 上下文：锚点 ─────────────────────────────────────────────────────
+    registerAnchorHook(api, { db, logger: log });
+    log("info", "已注册 before_prompt_build 锚点钩子（只管 task:* 工人会话）");
+    return { identity, snapshotsRoot, liveAutoApprove, handDeps, handTools, feishuCreds, agendaFeishu, governor };
+  }
+  const { identity, snapshotsRoot, liveAutoApprove, handDeps, handTools, feishuCreds, agendaFeishu, governor } = installCoreHands();
 
   /** A.9 恢复协议：加载时校验 + 恢复，gateway_start 再兜一次；非主份跳过。 */
   function installRecoveryProtocol(input: {
