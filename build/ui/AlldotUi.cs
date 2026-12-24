@@ -842,7 +842,14 @@ namespace Alldot
         private readonly WebView2 view = new WebView2();
         private readonly Api api = new Api();
         private readonly System.Windows.Forms.Timer autoTimer = new System.Windows.Forms.Timer();
+        private readonly NotifyIcon tray = new NotifyIcon();
         private string bridgeDir;
+        private bool exiting;
+        private const int HotkeyId = 0x4311;
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         public MainForm()
         {
@@ -853,6 +860,16 @@ namespace Alldot
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(15, 17, 21);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            // Charlie 常驻托盘：关窗口只是藏起来，Ctrl+Alt+Space 随时唤起并聚焦输入框。
+            var trayMenu = new ContextMenuStrip();
+            trayMenu.Items.Add("显示 Charlie", null, (s, e) => ShowFromTray());
+            trayMenu.Items.Add("退出", null, (s, e) => { exiting = true; Close(); });
+            tray.Icon = Icon ?? SystemIcons.Application;
+            tray.Text = "Charlie";
+            tray.ContextMenuStrip = trayMenu;
+            tray.DoubleClick += (s, e) => ShowFromTray();
+            tray.Visible = true;
 
             view.Dock = DockStyle.Fill;
             Controls.Add(view);
@@ -867,6 +884,50 @@ namespace Alldot
             autoTimer.Start();
 
             Load += OnLoaded;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // MOD_ALT | MOD_CONTROL | MOD_NOREPEAT + VK_SPACE
+            RegisterHotKey(Handle, HotkeyId, 0x0002u | 0x0001u | 0x4000u, 0x20u);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotkeyId) ShowFromTray();
+            base.WndProc(ref m);
+        }
+
+        private void ShowFromTray()
+        {
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Show();
+            Activate();
+            BringToFront();
+            try
+            {
+                if (view.CoreWebView2 != null)
+                {
+                    view.CoreWebView2.ExecuteScriptAsync(
+                        "try{var el=document.getElementById('say');if(el){el.focus();}}catch(e){}");
+                }
+            }
+            catch { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!exiting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                try { tray.ShowBalloonTip(1500, "Charlie", "我还在，按 Ctrl+Alt+Space 叫我", ToolTipIcon.Info); } catch { }
+                return;
+            }
+            try { UnregisterHotKey(Handle, HotkeyId); } catch { }
+            tray.Visible = false;
+            base.OnFormClosing(e);
         }
 
         private async void OnLoaded(object sender, EventArgs e)
