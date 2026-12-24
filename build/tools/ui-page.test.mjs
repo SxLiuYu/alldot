@@ -149,10 +149,17 @@ function loadPage(router = baseRouter) {
     }
   }
 
+  const storage = new Map();
+  const localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
   const sandbox = {
     console,
     document: doc,
     navigator: {},
+    localStorage,
     chrome: { webview },
     Audio: FakeAudio,
     SpeechSynthesisUtterance: FakeUtterance,
@@ -320,6 +327,47 @@ test("桌面页：朗读走本机 TTS 接口，关掉本机 TTS 时回退浏览�
   await h.flush();
   assert.equal(h.spoken.at(-1)?.text, "查完了，一切正常", "浏览器语音通道回退");
   assert.equal(h.spoken.at(-1)?.lang, "zh-CN");
+});
+
+test("桌面页：开启自动朗读后，任务收工自动播报结论（含主动提醒），关掉不播", async () => {
+  const h = loadPage();
+  await h.flush();
+  h.elements.get("autoSpeak").checked = true;
+
+  let tasks = [{ id: "t1", intent: "早晚用药提醒", state: "running", source: "proactive" }];
+  const router = (call) => {
+    if (call.path === "/api/tasks") return { body: { ok: true, tasks } };
+    if (call.path === "/api/tasks/t1") return { body: { ok: true, conclusion: "该吃早药了" } };
+    return baseRouter(call);
+  };
+  h.setRouter(router);
+  await h.sandbox.loadTasks();
+  await h.flush();
+  assert.equal(h.spoken.length, 0, "还在跑不播报");
+
+  tasks = [{ id: "t1", intent: "早晚用药提醒", state: "done", source: "proactive" }];
+  await h.sandbox.loadTasks();
+  await h.flush();
+  assert.equal(h.spoken.at(-1)?.text, "该吃早药了", "收工后自动朗读结论");
+  const spokenAfterDone = h.spoken.length;
+
+  await h.sandbox.loadTasks();
+  await h.flush();
+  assert.equal(h.spoken.length, spokenAfterDone, "状态没变不重复播报");
+
+  h.elements.get("autoSpeak").checked = false;
+  tasks = [
+    { id: "t1", intent: "早晚用药提醒", state: "done", source: "proactive" },
+    { id: "t2", intent: "另一个任务", state: "running" },
+  ];
+  await h.sandbox.loadTasks();
+  tasks = [
+    { id: "t1", intent: "早晚用药提醒", state: "done", source: "proactive" },
+    { id: "t2", intent: "另一个任务", state: "done" },
+  ];
+  await h.sandbox.loadTasks();
+  await h.flush();
+  assert.equal(h.spoken.length, spokenAfterDone, "关掉自动朗读后不播报");
 });
 
 test("桌面页：有任务在跑时 2.5 秒轮询一次，全部收工后停止密轮询", async () => {

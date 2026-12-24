@@ -248,6 +248,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
       <option value="3">3 档及以下</option>
       <option value="4">4 档及以下</option>
     </select>
+    <label title="任务收工时自动朗读结论（包括定时/主动提醒）"><input type="checkbox" id="autoSpeak"> 自动朗读</label>
     <div class="optsDivider"></div>
     <div class="dcGroup" id="dcGroup">
       <label>数据</label>
@@ -658,10 +659,12 @@ function loadTasks() {
     // 状态变了就丢掉旧详情：以前 S.detail 只增不清，展开看过「过程」的任务收工后
     // 还在显示旧快照（工人结论、最后的结果都进不来）。
     var finished = [];
+    var freshDone = [];
     S.tasks.forEach(function (t) {
       if (prev[t.id] && prev[t.id] !== t.state) {
         delete S.detail[t.id];
         var wasActive = prev[t.id] === "running" || prev[t.id] === "queued" || prev[t.id] === "awaiting_approval" || prev[t.id] === "paused";
+        if (t.state === "done") freshDone.push(t);
         if ((t.state === "done" || t.state === "failed") && wasActive && t.source !== "proactive") finished.push(t);
       }
     });
@@ -669,6 +672,9 @@ function loadTasks() {
       hostNotify("Charlie", (finished[0].state === "done" ? "做完了：" : "没做成：") + String(finished[0].intent || "").slice(0, 80));
     } else if (finished.length > 1) {
       hostNotify("Charlie", "有 " + finished.length + " 件任务收工了");
+    }
+    if ($("autoSpeak") && $("autoSpeak").checked) {
+      for (var fd = 0; fd < freshDone.length; fd++) speakTask(freshDone[fd].id);
     }
     setLive(true, "正常");
     render();
@@ -1116,6 +1122,12 @@ $("say").addEventListener("keydown", function (e) {
 });
 $("say").addEventListener("input", autoGrow);
 $("btnOpts").onclick = function () { $("opts").classList.toggle("on"); };
+function loadAutoSpeak() {
+  try { $("autoSpeak").checked = localStorage.getItem("alldot_auto_speak") === "1"; } catch (e) {}
+}
+$("autoSpeak").onchange = function () {
+  try { localStorage.setItem("alldot_auto_speak", this.checked ? "1" : "0"); } catch (e) {}
+};
 $("useDesktop").onclick = function () { $("workspace").value = (window.__ALLDOT_HOME__ || "") + "/Desktop"; };
 
 /* 自动同意：读桥的 /settings（0=关，1..4=该档及以下不用人点）。
@@ -1278,6 +1290,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* 首屏 */
+loadAutoSpeak();
 loadVoiceStatus();
 loadAutoApprove();
 loadDataClasses();
