@@ -36,7 +36,7 @@ test("release notes：提取指定版本段，止于下一个版本标题", () =
 
 test("release notes：v 前缀被剥掉，notes 含版本标题与资产说明", () => {
   const notes = buildReleaseNotes(SAMPLE, "v0.3.0");
-  assert.match(notes, /^alldot v0\.3\.0/);
+  assert.match(notes, /^Charlie v0\.3\.0/);
   assert.match(notes, /## \[0\.3\.0\]/);
   assert.match(notes, /资产：完整分发包/);
 });

@@ -128,7 +128,7 @@ const STATE_LABEL: Record<string, string> = {
 
 export function buildDiagnostics(input: DiagnosticsInput): string {
   const lines: string[] = [];
-  lines.push("alldot 诊断");
+  lines.push("Charlie 诊断");
   lines.push(`版本：${input.version}`);
   lines.push(`生成：${input.now.toISOString()}`);
   lines.push(

@@ -441,7 +441,7 @@
           },
           "wechat_marker": {
             "type": "string",
-            "default": "alldot"
+            "default": "Charlie"
           },
           "poll_sec": {
             "type": "number",

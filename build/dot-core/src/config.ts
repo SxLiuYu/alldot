@@ -484,7 +484,7 @@ export function defaultConfig(): DotCoreConfig {
       feishu_webhook: "",
       wechat_python: "",
       wechat_script: "",
-      wechat_marker: "alldot",
+      wechat_marker: "Charlie",
       poll_sec: 10,
       approval_link_base: "",
       feishu_app_chat_id: "",

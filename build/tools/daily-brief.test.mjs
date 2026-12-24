@@ -41,7 +41,7 @@ function okLedger() {
   return {
     ok: true,
     error: "",
-    markdown: "# alldot 日报（最近 1 天，完整自然日）\n\n## 明细\n\n| 日期 | done |\n|---|---:|\n| 12-01 | 3 |\n\n合计：done 3。",
+    markdown: "# Charlie 日报（最近 1 天，完整自然日）\n\n## 明细\n\n| 日期 | done |\n|---|---:|\n| 12-01 | 3 |\n\n合计：done 3。",
     days: 1,
     data: {
       reportDate: LEDGER_DATE,
@@ -173,10 +173,10 @@ test("总报：账本 + 邮件都成功，两段 Markdown 都有，子 H1 全降
   assert.equal(data.mail.window.reportDate, MAIL_DATE);
 
   const md = data.markdown;
-  assert.match(md, /^# alldot 每日总报（2026-12-01）/m);
+  assert.match(md, /^# Charlie 每日总报（2026-12-01）/m);
   assert.match(md, /^## 任务与花费$/m);
   assert.match(md, /^## 邮件$/m);
-  assert.match(md, /^## alldot 日报（最近 1 天，完整自然日）$/m);
+  assert.match(md, /^## Charlie 日报（最近 1 天，完整自然日）$/m);
   assert.match(md, /^### 明细$/m);
   assert.match(md, /^## 邮件日报（2026-12-01 → 2026-12-02）$/m);
   assert.equal(md.match(/^# /gm)?.length, 1, "总报只保留一个 H1");
@@ -273,7 +273,7 @@ test("总报：--save 用 ledger.data.reportDate 命名，并写 daily-latest.md
   assert.equal(h.writes.length, 2);
   assert.equal(h.writes[0][0], join(dir, `${LEDGER_DATE}.md`));
   assert.equal(h.writes[1][0], join(dir, "daily-latest.md"));
-  assert.match(h.writes[0][1], /^# alldot 每日总报（2026-12-01）/);
+  assert.match(h.writes[0][1], /^# Charlie 每日总报（2026-12-01）/);
   assert.equal(h.writes[0][2], "utf8");
   assert.match(h.errors.join("\n"), /已保存/);
   // --json + --save 时 stdout 仍只有一条。
@@ -485,7 +485,7 @@ test("周报：--period week 标题为每周总报，window.days=7/period=week/�
   assert.equal(data.window.days, 7);
   assert.equal(data.window.startDate, "2026-11-25");
   assert.equal(data.window.endDate, LEDGER_DATE);
-  assert.match(data.markdown, /^# alldot 每周总报（2026-11-25 ~ 2026-12-01）$/m);
+  assert.match(data.markdown, /^# Charlie 每周总报（2026-11-25 ~ 2026-12-01）$/m);
   assert.equal(data.markdown.match(/^# /gm)?.length, 1, "周报仍只有一个 H1");
   // 账本/邮件/表格取数按 7 个完整自然日，与日报保持一致的逻辑。
   assert.deepEqual(h.calls.ledger[0][1], { days: 7, now: NOW, completeDays: true });
@@ -516,7 +516,7 @@ test("周报：跨月/跨年边界，reportDate=2026-01-02 时 start=2025-12-27"
   const data = parseSingleJsonOutput(h.logs);
   assert.equal(data.window.startDate, "2025-12-27");
   assert.equal(data.window.endDate, "2026-01-02");
-  assert.match(data.markdown, /^# alldot 每周总报（2025-12-27 ~ 2026-01-02）$/m);
+  assert.match(data.markdown, /^# Charlie 每周总报（2025-12-27 ~ 2026-01-02）$/m);
 });
 
 test("周报 --save：写 week-<start>_<end>.md + weekly-latest.md，不写日报文件", async () => {
@@ -534,7 +534,7 @@ test("周报 --save：写 week-<start>_<end>.md + weekly-latest.md，不写日�
   ]);
   assert.ok(!h.writes.some((w) => w[0].endsWith("daily-latest.md")), "周报不得写 daily-latest.md");
   assert.ok(!h.writes.some((w) => w[0] === join(dir, `${LEDGER_DATE}.md`)), "周报不得覆盖日报文件");
-  assert.match(h.writes[0][1], /^# alldot 每周总报（2026-11-25 ~ 2026-12-01）/);
+  assert.match(h.writes[0][1], /^# Charlie 每周总报（2026-11-25 ~ 2026-12-01）/);
   assert.equal(h.writes[0][2], "utf8");
   assert.match(h.errors.join("\n"), /已保存/);
   parseSingleJsonOutput(h.logs); // --json 单条输出仍成立
@@ -550,7 +550,7 @@ test("日报 --save：仍写 <reportDate>.md + daily-latest.md，不写周报文
     join(dir, "daily-latest.md"),
   ]);
   assert.ok(!h.writes.some((w) => w[0].endsWith("weekly-latest.md")), "日报不得写 weekly-latest.md");
-  assert.match(h.writes[0][1], /^# alldot 每日总报（2026-12-01）/);
+  assert.match(h.writes[0][1], /^# Charlie 每日总报（2026-12-01）/);
   const data = parseSingleJsonOutput(h.logs);
   assert.equal(data.window.period, "day");
   assert.equal(data.window.days, 1);
@@ -568,7 +568,7 @@ test("日报：--period day 与不写 --period 等价", async () => {
   const db = parseSingleJsonOutput(withoutFlag.logs);
   assert.deepEqual(da, db);
   assert.equal(da.window.period, "day");
-  assert.match(da.markdown, /^# alldot 每日总报（2026-12-01）/m);
+  assert.match(da.markdown, /^# Charlie 每日总报（2026-12-01）/m);
 });
 
 test("参数错误：--period month exit 2，不调任何 builder，不写 stdout", async () => {
@@ -599,7 +599,7 @@ test("周报：邮件失败/表格失败不致命，账本、邮件、表格三�
   assert.equal(data.ok, true);
   assert.equal(data.mail.ok, false);
   assert.equal(data.tables[0].ok, false);
-  assert.match(data.markdown, /^# alldot 每周总报（2026-11-25 ~ 2026-12-01）$/m);
+  assert.match(data.markdown, /^# Charlie 每周总报（2026-11-25 ~ 2026-12-01）$/m);
   assert.match(data.markdown, /^## 任务与花费$/m);
   assert.match(data.markdown, /合计：done 3/);
   assert.match(data.markdown, /^### 失败账号$/m);
@@ -712,7 +712,7 @@ test("周报：--period week --wechat 传 days=7 给 buildWechat，标题仍是�
   assert.equal(h.calls.wechat[0].args.days, 7);
   assert.equal(h.calls.wechat[0].now, NOW);
   const data = parseSingleJsonOutput(h.logs);
-  assert.match(data.markdown, /^# alldot 每周总报（2026-11-25 ~ 2026-12-01）$/m);
+  assert.match(data.markdown, /^# Charlie 每周总报（2026-11-25 ~ 2026-12-01）$/m);
   assert.match(data.markdown, /^## 微信$/m);
   assert.equal(data.markdown.match(/^# /gm)?.length, 1);
   assert.equal(data.window.days, 7);

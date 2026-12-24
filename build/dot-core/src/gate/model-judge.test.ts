@@ -61,7 +61,7 @@ test("提示词：写明容易误判的几类动作（电脑界面操作、手�
   assert.match(prompt, /付款、下单、转账、发送消息或邮件、删除或覆盖数据、登录或输入验证码/);
   assert.match(prompt, /不邀请其他人，判 approve/);
   assert.match(prompt, /取消已有日程、修改已有日程的时间或参与人、邀请其他人，判 ask_user/);
-  assert.match(prompt, /通过 alldot 发给用户本人，是普通的交付动作，判 approve/);
+  assert.match(prompt, /通过 Charlie 发给用户本人，是普通的交付动作，判 approve/);
   assert.match(prompt, /「规则闸门的初步判断」只供参考/);
 });
 

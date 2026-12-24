@@ -29,7 +29,7 @@ test("personalize：默认 profile", () => {
   const f = fixture();
   try {
     const p = f.store.get();
-    assert.equal(p.name, "Dot");
+    assert.equal(p.name, "Charlie");
     assert.equal(p.style, "friendly");
     assert.equal(p.language, "zh-CN");
   } finally {

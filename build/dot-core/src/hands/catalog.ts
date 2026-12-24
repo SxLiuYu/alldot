@@ -137,14 +137,23 @@ export function replyToolAllowed(
   return hand !== undefined && hand.readOnlyActions.includes(action);
 }
 
+const IDENTITY_TAIL = "飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。";
+
+/** 直答身份句：默认/Charlie 直接叫 Charlie；用户另起了名字就说「也就是 Charlie」。 */
+function replyIdentityLine(persona?: PersonaSegments | null): string {
+  if (persona === undefined || persona === null) return `你是 Charlie，${IDENTITY_TAIL}`;
+  const named = persona.name.trim().toLowerCase();
+  if (named === "" || named === "charlie" || named === "alldot") {
+    return `你是 Charlie（${persona.avatar}），${IDENTITY_TAIL}`;
+  }
+  return `你是 ${persona.name}（${persona.avatar}），也就是 Charlie；${IDENTITY_TAIL}`;
+}
+
 /** 提示词里的身份句注入（直答与工人共用；persona 的名字/头像合进各自角色句）。 */
 export function identityInjection(scope: HandScope, persona?: PersonaSegments | null): string[] {
   if (scope === "reply") {
-    // 2026-12-19：飞书/语音/手机共用这一句身份，承认是 alldot，别只绑飞书或自降成聊天助手。
-    const line =
-      persona === undefined || persona === null
-        ? "你是 alldot，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。"
-        : `你是 ${persona.name}（${persona.avatar}），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。`;
+    // 2026-12-19：飞书/语音/手机共用这一句身份，承认是 Charlie，别只绑飞书或自降成聊天助手。
+    const line = replyIdentityLine(persona);
     return persona === undefined || persona === null
       ? [line]
       : [...[line], ...persona.rest, "下面这些规矩优先于上面的风格要求，冲突时按规矩来。"];

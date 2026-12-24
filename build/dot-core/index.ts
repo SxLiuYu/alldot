@@ -1522,12 +1522,12 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
         } else if (!result.reachable) {
           log(
             "warn",
-            `模型池 system 透传自检没做成（不影响启动）：${result.problems.join("；")}。alldot 的 system 是否透传未确认；跑 node build/tools/check-pool-system.mjs 看详情`,
+            `模型池 system 透传自检没做成（不影响启动）：${result.problems.join("；")}。Charlie 的 system 是否透传未确认；跑 node build/tools/check-pool-system.mjs 看详情`,
           );
         } else {
           log(
             "warn",
-            `模型池 system 透传自检未通过：${result.problems.join("；")}。alldot 的 system 可能被 Agent2API 替换；跑 node build/tools/check-pool-system.mjs 看详情`,
+            `模型池 system 透传自检未通过：${result.problems.join("；")}。Charlie 的 system 可能被 Agent2API 替换；跑 node build/tools/check-pool-system.mjs 看详情`,
           );
         }
       })

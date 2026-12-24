@@ -68,7 +68,7 @@ test("日报：按日汇总任务/花费/新能力事件，成功率与失败原
 
     const report = buildDailyReport(ledger.dbPath, { days: 7, now });
     assert.equal(report.ok, true);
-    assert.match(report.markdown, /alldot 日报（最近 7 天）/);
+    assert.match(report.markdown, /Charlie 日报（最近 7 天）/);
     assert.match(report.markdown, /done 1 \/ failed 1/);
     assert.match(report.markdown, /成功率 50%/);
     assert.match(report.markdown, /注入话术命中 1 次/);
@@ -447,7 +447,7 @@ test("日报：非 --json 模式仍输出 markdown 和人类可读的保存/推�
       fetchImpl: okFetch,
     });
     assert.equal(result.exitCode, 0);
-    assert.match(ctx.logs.join("\n"), /alldot 日报/);
+    assert.match(ctx.logs.join("\n"), /Charlie 日报/);
     assert.match(ctx.logs.join("\n"), /已保存/);
     assert.match(ctx.logs.join("\n"), /飞书推送：已发/);
     assert.equal(ctx.errors.length, 0);
@@ -569,7 +569,7 @@ test("日报：--push-feishu 默认提交 notice 事件到 v2 事件端点", asy
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.kind, "notice");
     assert.equal(body.chatId, "oc_daily");
-    assert.match(body.text, /alldot 日报/);
+    assert.match(body.text, /Charlie 日报/);
     assert.match(ctx.errors.join("\n"), /飞书推送：已发/);
   } finally {
     ledger.cleanup();

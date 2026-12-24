@@ -18,7 +18,7 @@ export const DEVICE_LIMB_RE =
 /** 只读查询口吻（查/看/列/发我/状态/开着吗/连上没有…）：配合 DEVICE_LIMB_RE 把「把蓝牙列表发我」判成数据查询，不建任务。 */
 export const READ_ONLY_DATA_RE =
   /(查一下|查一查|查查|查下|看看|看一下|看下|列一下|列出|有什么|有哪些|有啥|状态|连上没有|连上没|连没连|开着没|开着吗|关着没|在线|离线|在哪|几个|多少|发我|发给我|告诉我|剩多少|什么设备|什么进程|什么区别)/;
-export const SELF_TASK_RE = /(任务|alldot)/i;
+export const SELF_TASK_RE = /(任务|alldot|charlie)/i;
 export const CORRECTION_RE =
   /(不是我的活|不用你办|跟你无关|跟你说一下|没事了|不用管|^\s*(?:不用|不用了|算了|先这样|别管了|知道了|好的|ok)\s*$)/i;
 export const CORRECTION_NOTICE_TEXT = "好，这句我不动。";

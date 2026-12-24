@@ -6,13 +6,13 @@
 <meta name="theme-color" content="#0f0f0f">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="alldot">
-<meta name="description" content="alldot 个人 AI 助手，远程派任务给电脑执行">
+<meta name="apple-mobile-web-app-title" content="Charlie">
+<meta name="description" content="Charlie 个人 AI 助手，远程派任务给电脑执行">
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="icon" href="icon-192.png" type="image/png">
 <meta name="mobile-web-app-capable" content="yes">
-<title>alldot — 个人 AI 助手</title>
+<title>Charlie — 个人 AI 助手</title>
 <style>
 :root {
   --bg: #0f0f0f;
@@ -952,7 +952,7 @@ body {
 
 <div class="sidebar">
   <div class="sidebar-header">
-    <h1>alldot</h1>
+    <h1>Charlie</h1>
     <p>个人 AI 助手 — 说一句话，它动手做</p>
   </div>
   <button class="new-task-btn" onclick="newTask()">+ 新任务</button>
@@ -961,7 +961,7 @@ body {
 
 <div class="main">
   <div class="chat-header">
-    <h2 id="chatTitle">alldot 主页</h2>
+    <h2 id="chatTitle">Charlie 主页</h2>
     <div class="header-right">
       <div class="badge" id="statusBadge" title="点开看体检面板">就绪</div>
       <button class="settings-btn" id="settingsBtn" onclick="toggleSettings()" title="设置">⚙</button>
@@ -1109,7 +1109,7 @@ function dotChatState() {
       return {
         level: 'locked',
         label: '电脑没配好钥匙',
-        title: '电脑上少了接入凭证，现在什么都不会执行，不是你操作错了。在电脑上重启 alldot 或重新生成凭证。',
+        title: '电脑上少了接入凭证，现在什么都不会执行，不是你操作错了。在电脑上重启 Charlie 或重新生成凭证。',
         sendAllowed: false,
       };
     }
@@ -1204,7 +1204,7 @@ function dotChatState() {
       if (i.status === 503 && (code === 'bridge_token_missing' || (body.token && body.token.configured === false))) {
         return {
           level: 'error',
-          text: '电脑上还没配好钥匙：少了接入凭证，现在什么都不会执行，不是你操作错了。等电脑上重启 alldot 或重新生成凭证后再试。',
+          text: '电脑上还没配好钥匙：少了接入凭证，现在什么都不会执行，不是你操作错了。等电脑上重启 Charlie 或重新生成凭证后再试。',
           action: { kind: 'reconnect', label: '重新连接' },
         };
       }
@@ -1234,7 +1234,7 @@ function dotChatState() {
       if (code === 'bridge_token_missing') {
         return {
           level: 'error',
-          text: '电脑上还没配好钥匙：少了接入凭证，现在什么都不会执行，不是你操作错了。等电脑上重启 alldot 或重新生成凭证后再试。',
+          text: '电脑上还没配好钥匙：少了接入凭证，现在什么都不会执行，不是你操作错了。等电脑上重启 Charlie 或重新生成凭证后再试。',
           action: { kind: 'reconnect', label: '重新连接' },
         };
       }
@@ -2143,7 +2143,7 @@ function newTask() {
   document.getElementById('messages').innerHTML = `
     <div class="message assistant">
       <div class="avatar">🤖</div>
-      <div class="bubble">你好！我是 alldot。先问一句，我直接回答；要我去电脑上动手，你说完点「让它去做」。<br><br>比如：<br>• 下载文件夹里有多少个 PDF？<br>• 把下载文件夹的 PDF 按月份归档<br>• 整理桌面文件<br>• 监控某个网页的变化</div>
+      <div class="bubble">你好！我是 Charlie。先问一句，我直接回答；要我去电脑上动手，你说完点「让它去做」。<br><br>比如：<br>• 下载文件夹里有多少个 PDF？<br>• 把下载文件夹的 PDF 按月份归档<br>• 整理桌面文件<br>• 监控某个网页的变化</div>
     </div>
   `;
 }

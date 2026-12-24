@@ -147,7 +147,7 @@ if (Test-Path -LiteralPath $ConfigPath) {
 Ensure-ConfigShape $config
 
 Write-Host ''
-Write-Host 'alldot 多邮箱接入向导' -ForegroundColor Cyan
+Write-Host 'Charlie 多邮箱接入向导' -ForegroundColor Cyan
 Write-Host '授权码不是网页登录密码。每个账号单独保存，可设置一个默认账号。'
 
 while ($true) {

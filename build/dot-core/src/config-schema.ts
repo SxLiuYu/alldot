@@ -360,7 +360,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         wechat_marker: {
           type: "string",
           default: D.notify.wechat_marker,
-          description: "发送前用来确认当前会话对不对的标记文字（默认 alldot）",
+          description: "发送前用来确认当前会话对不对的标记文字（默认 Charlie）",
         },
         poll_sec: {
           type: "number",

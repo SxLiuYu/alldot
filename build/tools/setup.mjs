@@ -243,7 +243,7 @@ function printNext(missing) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  console.log(args.check ? "── alldot 安装检查（只读）──" : "── alldot 一键初始化 ──");
+  console.log(args.check ? "── Charlie 安装检查（只读）──" : "── Charlie 一键初始化 ──");
   let ok = preflight();
   if (ok) ok = stepDotConfig(args.practiceRoot) && ok;
   if (ok) ok = stepAllbotConfig(args) && ok;

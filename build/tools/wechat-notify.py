@@ -32,7 +32,7 @@ def main() -> int:
         return 2
 
     text = str(payload.get("text") or "").strip()
-    marker = str(payload.get("marker") or "alldot").strip()
+    marker = str(payload.get("marker") or "Charlie").strip()
     if text == "":
         out(False, "text 为空")
         return 2

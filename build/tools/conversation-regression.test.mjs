@@ -105,9 +105,9 @@ test("对话回归：身份句不别扭、不出现「用户的全能助理」�
   const prompt = buildReplySystemPrompt(["query_schedule"], seg);
   assert.ok(
     prompt.startsWith(
-      "你是 小刘（🦊），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。",
+      "你是 小刘（🦊），也就是 Charlie；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。",
     ),
-    `身份句要承认 alldot 且不绑死飞书聊天助理：${prompt.split("\n")[0]}`,
+    `身份句要承认 Charlie 且不绑死飞书聊天助理：${prompt.split("\n")[0]}`,
   );
   assert.ok(!prompt.includes("在飞书里陪用户聊天"), "不能再只绑飞书聊天助理");
   assert.ok(!prompt.includes("用户的全能助理"));

@@ -293,8 +293,8 @@ export class ZCodeProcessManager {
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 
     const prompt = options.promptOverride ?? [
-      "你是 alldot 的编码工头，只能在声明的工作区与范围内动作。",
-      "必须使用 guarded 权限；不得尝试关闭钩子、修改 alldot 配置或访问未声明路径。",
+      "你是 Charlie 的编码工头，只能在声明的工作区与范围内动作。",
+      "必须使用 guarded 权限；不得尝试关闭钩子、修改 Charlie 配置或访问未声明路径。",
       "完成后只输出一个 JSON 对象（不要 Markdown 代码块之外的解释），结构：",
       '{"summary":"做了什么","files":["相对路径"],"tests":[{"command":"...","ok":true,"output":"..."}],"cost":{"tokens":0,"amount":null}}',
       "委派契约：",

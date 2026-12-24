@@ -20,7 +20,7 @@ public struct RECT { public int L,T,R,B; }
 '@
 
 $p = Get-Process alldot -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $p) { throw 'alldot 没在跑' }
+if (-not $p) { throw 'Charlie 没在跑' }
 $h = $p.MainWindowHandle
 [W.U]::SetWindowPos($h, [IntPtr]-1, 0,0,0,0, 0x0001 -bor 0x0002) | Out-Null
 [W.U]::SetForegroundWindow($h) | Out-Null

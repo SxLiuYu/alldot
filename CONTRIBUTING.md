@@ -1,6 +1,6 @@
 # 参与开发
 
-alldot 是一个本机运行的个人 AI 助手（allbot + ds-bot + ZCode 引擎合成）。仓库是 MIT 许可。
+Charlie 是一个本机运行的个人 AI 助手（allbot + ds-bot + ZCode 引擎合成）。仓库是 MIT 许可。
 
 ## 环境要求
 

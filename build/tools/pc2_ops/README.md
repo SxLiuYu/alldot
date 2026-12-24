@@ -1,6 +1,6 @@
 # pc2_ops：PC2（192.168.1.11）运维脚本
 
-PC2 运维脚本：chisel 隧道看门狗、把 `wifi_watch` 的 DNS 记录器部署到 PC2、按需启用 / 恢复 DNS 转发、OpenSky 语音前端（与 alldot 大脑桥对接）的计划任务与拉起脚本。
+PC2 运维脚本：chisel 隧道看门狗、把 `wifi_watch` 的 DNS 记录器部署到 PC2、按需启用 / 恢复 DNS 转发、OpenSky 语音前端（与 Charlie 大脑桥对接）的计划任务与拉起脚本。
 
 ## 文件
 
@@ -74,7 +74,7 @@ python -I C:\ProgramData\alldot\wifi_watch\report.py --db C:\ProgramData\alldot\
 
 ## OpenSky 语音前端（PC2）
 
-OpenSky 是桌面语音入口：本地 ASR（8178）识别语音，`opensky_brain_bridge.py`（18802）转给 alldot 大脑，回复再走大脑 TTS 播回桌面。PC2 上的文件位于 `C:\ProgramData\opensky-voice\`，脚本本目录有副本。
+OpenSky 是桌面语音入口：本地 ASR（8178）识别语音，`opensky_brain_bridge.py`（18802）转给 Charlie 大脑，回复再走大脑 TTS 播回桌面。PC2 上的文件位于 `C:\ProgramData\opensky-voice\`，脚本本目录有副本。
 
 ### 部署到 PC2
 

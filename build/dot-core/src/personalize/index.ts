@@ -38,7 +38,7 @@ export interface AgentProfile {
 }
 
 export const DEFAULT_PROFILE: AgentProfile = {
-  name: "Dot",
+  name: "Charlie",
   avatar: "🤖",
   style: "friendly",
   language: "zh-CN",

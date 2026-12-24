@@ -217,7 +217,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = JsonArgumentParser(description="alldot read-only table helper")
+    parser = JsonArgumentParser(description="charlie read-only table helper")
     parser.add_argument("--file", required=True, help="CSV/TSV/XLSX/XLSM 路径")
     parser.add_argument("--sheet", default=None, help="工作表名；xlsx 不写用第一个")
     parser.add_argument("--max-rows", type=int, default=200)

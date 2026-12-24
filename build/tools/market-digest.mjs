@@ -70,7 +70,7 @@ function compose(rows) {
   const t = new Date();
   const hh = String(t.getHours()).padStart(2, "0");
   const mm = String(t.getMinutes()).padStart(2, "0");
-  return `【alldot 行情】A股快照 ${hh}:${mm}\n${lines.join("\n")}\n口径：${mood}（科技两指数 vs 上证/创业板）。数据：新浪实时。`;
+  return `【Charlie 行情】A股快照 ${hh}:${mm}\n${lines.join("\n")}\n口径：${mood}（科技两指数 vs 上证/创业板）。数据：新浪实时。`;
 }
 
 /** 会话 id 从 dot 配置读；读不到报清晰错误，绝不硬编码真实 id。 */

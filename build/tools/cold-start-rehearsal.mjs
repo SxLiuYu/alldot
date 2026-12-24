@@ -74,7 +74,7 @@ const signature = (run) => ({
   tests: run.records.find((r) => r.name === "run-tests")?.testSummary,
   human: (() => {
     const text = readFileSync(join(outputDir, `run${run.runNumber}`, "accept-human.stdout.txt"), "utf8");
-    const line = text.split(/\r?\n/).find((x) => x.startsWith("alldot 一期离线验收：")) ?? "";
+    const line = text.split(/\r?\n/).find((x) => x.startsWith("Charlie 一期离线验收：")) ?? "";
     return line.replace(/，耗时 [0-9.]+s/, "");
   })(),
   checks: run.records.find((r) => r.name === "accept-json")?.json?.checks?.map((c) => ({ id: c.id, status: c.status })) ?? null,

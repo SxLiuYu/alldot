@@ -1929,7 +1929,7 @@ def cmd_send(args, account_name, account, default_name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="alldot email helper")
+    parser = argparse.ArgumentParser(description="charlie email helper")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="email.json 路径（默认 ~/.allbot/dot/email.json）")
     parser.add_argument("--account", default=None, help="账号键/provider/label；不写用 default 账号")
     parser.add_argument("--budget-ms", default=None,

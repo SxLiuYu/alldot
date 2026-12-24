@@ -220,7 +220,7 @@ export function buildDailyReport(dbPath, { days = 7, now = new Date(), completeD
     };
 
     const md = [];
-    md.push(`# alldot 日报（最近 ${days} 天${completeDays ? "，完整自然日" : ""}）`);
+    md.push(`# Charlie 日报（最近 ${days} 天${completeDays ? "，完整自然日" : ""}）`);
     md.push("");
     md.push("| 日期 | 新建 | done | failed | 运行中 | 排队 | 等人 | tokens | 压缩 | 后台子代理 |");
     md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");

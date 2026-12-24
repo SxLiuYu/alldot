@@ -258,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                             "id": "alldot-brain",
                             "object": "model",
                             "created": 0,
-                            "owned_by": "alldot",
+                            "owned_by": "charlie",
                         }
                     ],
                 },

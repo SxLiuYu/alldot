@@ -25,8 +25,8 @@ export function extractVersionSection(changelog, version) {
 export function buildReleaseNotes(changelog, tag) {
   const version = tag.replace(/^v/, "");
   const section = extractVersionSection(changelog, version);
-  if (section === null) return `alldot ${tag}\n\n完整变更见仓库 CHANGELOG.md。`;
-  return `alldot ${tag}\n\n${section}\n\n---\n\n资产：完整分发包（含便携 Node 24）、界面 exe、安装器。源码安装见 README。`;
+  if (section === null) return `Charlie ${tag}\n\n完整变更见仓库 CHANGELOG.md。`;
+  return `Charlie ${tag}\n\n${section}\n\n---\n\n资产：完整分发包（含便携 Node 24）、界面 exe、安装器。源码安装见 README。`;
 }
 
 function main() {

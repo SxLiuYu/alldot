@@ -100,6 +100,11 @@ export interface ProcessMessageInput {
   attachments?: UnifiedAttachment[];
 }
 
+function sameSelfName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return lower === "charlie" || lower === "alldot";
+}
+
 /** 该入口的历史分桶键（2026-12-24 前写入用；共享桶为空时回落读）。 */
 function legacyConversationKeys(input: ProcessMessageInput): string[] {
   if (input.endpointId !== undefined && isVoiceEntryChannel(input.channel)) {
@@ -192,9 +197,9 @@ export function createMessageRouter(deps: MessageRouterDeps): {
   };
   const identityText = (): string => {
     const name = personaName();
-    return name === "alldot"
-      ? "我是 alldot，飞书、语音、手机都是同一个大脑、同一本账。"
-      : `我是 alldot，平时也叫 ${name}，飞书、语音、手机都是同一个大脑、同一本账。`;
+    return sameSelfName(name)
+      ? "我是 Charlie，飞书、语音、手机都是同一个大脑、同一本账。"
+      : `我是 Charlie，平时也叫 ${name}，飞书、语音、手机都是同一个大脑、同一本账。`;
   };
 
   /** 动作词要建任务的判断：否定撤销句、整理思路（聊天）、设备只读查询都不建任务。 */

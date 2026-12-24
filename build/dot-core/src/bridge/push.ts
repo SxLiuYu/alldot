@@ -860,7 +860,7 @@ export function createFeishuWebhookSender(webhook: string, fetchImpl: typeof fet
  * helper 走 UIA 写输入框 + PostMessage 回车，不需要窗口可见（实测微信在别的
  * 虚拟桌面也能发）。helper 自己会校验当前会话，对不上就拒发，避免发错人。
  */
-export function createWechatSender(pythonExe: string, scriptPath: string, marker = "alldot"): PushSend {
+export function createWechatSender(pythonExe: string, scriptPath: string, marker = "Charlie"): PushSend {
   return (text) =>
     new Promise((resolve) => {
       let child: ReturnType<typeof spawn>;

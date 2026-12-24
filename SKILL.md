@@ -3,9 +3,9 @@ name: alldot
 description: 本机个人 AI 助手 alldot 的只读诊断与接入入口。用 status / doctor 检查桥 8799、网关、模型三档、keeper、配置与账本，排查部署与接入问题。
 ---
 
-# alldot Agent 入口
+# Charlie Agent 入口
 
-alldot 是跑在本机 Windows 上的个人 AI 助手：大脑 `dot-core`（TypeScript）由 18789 网关加载，桥服务监听 `127.0.0.1:8799`，SQLite 账本记录任务/步骤/审批，桌面手负责文件、浏览器、桌面操作。
+Charlie 是跑在本机 Windows 上的个人 AI 助手：大脑 `dot-core`（TypeScript）由 18789 网关加载，桥服务监听 `127.0.0.1:8799`，SQLite 账本记录任务/步骤/审批，桌面手负责文件、浏览器、桌面操作。
 
 本 Skill 只提供**只读诊断**入口，供外部 Agent 检查环境与排障。所有命令只连本机 127.0.0.1，不启停服务、不写文件、不调用有副作用接口，输出经脱敏（不打印 token、API key、webhook、chatId、请求体）。
 
@@ -63,7 +63,7 @@ ZCode 等 MCP 客户端配置方法与 schema 陷阱见 `docs/MCP-接入-ZCode.m
 
 ## 安装提示词（让我的 AI 安装）
 
-> 帮我在本机安装/检查 alldot：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
+> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
 
 前置：Windows 10/11 x64、Node 24+、本机已装 allbot 本体（`~/.allbot/allbot.json`）、一个 OpenAI 兼容 LLM API。详细安装路径见 `README.md` 与 `build/dot-core/安装说明.md`。
 

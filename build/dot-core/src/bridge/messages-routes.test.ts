@@ -751,7 +751,7 @@ test("统一消息入口：语音通道时间秒回出口语（不读日期括�
   }
 });
 
-test("统一消息入口：身份问句短路直答并带 persona 称呼（明确 alldot 同源），不调模型", async () => {
+test("统一消息入口：身份问句短路直答并带 persona 称呼（明确 Charlie 同源），不调模型", async () => {
   const h = await startHarness(okReply("不该走直答"), { profile: { name: "小刘", avatar: "🦊" } });
   try {
     for (const [i, text] of ["你是谁", "你是什么", "你叫什么名字"].entries()) {
@@ -761,10 +761,10 @@ test("统一消息入口：身份问句短路直答并带 persona 称呼（明�
       assert.equal(res.json.kind, "answer");
       assert.equal(
         res.json.text,
-        "我是 alldot，平时也叫 小刘，飞书、语音、手机都是同一个大脑、同一本账。",
+        "我是 Charlie，平时也叫 小刘，飞书、语音、手机都是同一个大脑、同一本账。",
         `${text} 应直接答`,
       );
-      assert.ok(res.json.text.includes("alldot"), "身份秒回要明确 alldot 同源");
+      assert.ok(res.json.text.includes("Charlie"), "身份秒回要明确 Charlie 同源");
     }
     assert.equal(h.replyCalls.length, 0, "身份问句不走模型");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 0, "身份问句不建任务");
@@ -775,7 +775,7 @@ test("统一消息入口：身份问句短路直答并带 persona 称呼（明�
   const defaultPersona = await startHarness(okReply("不该走直答"));
   try {
     const res = await sendMessage(defaultPersona, { message_id: "om_fast_who_default", text: "你是谁" });
-    assert.equal(res.json.text, "我是 alldot，平时也叫 Dot，飞书、语音、手机都是同一个大脑、同一本账。");
+    assert.equal(res.json.text, "我是 Charlie，飞书、语音、手机都是同一个大脑、同一本账。");
     assert.equal(defaultPersona.replyCalls.length, 0);
   } finally {
     await defaultPersona.cleanup();

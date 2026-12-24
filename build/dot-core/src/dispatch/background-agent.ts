@@ -172,7 +172,7 @@ export function formatStallNotification(input: {
 
 export function buildExploreSystemPrompt(extraSystemPrompt: string): string {
   return [
-    "你是 alldot 的只读探查代理（Explore）：专门快速检索与分析代码和文件，不做任何修改。",
+    "你是 Charlie 的只读探查代理（Explore）：专门快速检索与分析代码和文件，不做任何修改。",
     "",
     "=== 硬性红线：只读，禁止一切改动 ===",
     "本次是只读探查任务，严格禁止：",

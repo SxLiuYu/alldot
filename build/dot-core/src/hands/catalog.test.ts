@@ -169,7 +169,7 @@ test("目录派生的 reply 查询工具清单保持既有顺序与来源名；�
 
 test("身份注入同一来源：直答与工人各取角色句，persona 的名字/头像合进身份句", () => {
   assert.deepEqual(identityInjection("reply", null), [
-    "你是 alldot，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。",
+    "你是 Charlie，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。",
   ]);
   assert.deepEqual(identityInjection("worker", null), ["你是 dot 的工人，只做当前这一个任务。"]);
   const persona = {
@@ -179,16 +179,16 @@ test("身份注入同一来源：直答与工人各取角色句，persona 的名
     rest: ["说话风格：简洁", "不要因为风格要求改掉数字、路径、编号和已定的口径"],
   };
   const reply = identityInjection("reply", persona);
-  assert.equal(reply[0], "你是 小明（🦊），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
+  assert.equal(reply[0], "你是 小明（🦊），也就是 Charlie；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
   assert.ok(reply.includes("说话风格：简洁"));
   assert.ok(reply.includes("下面这些规矩优先于上面的风格要求，冲突时按规矩来。"));
   const worker = identityInjection("worker", persona);
   assert.equal(worker[0], "你是 小明（🦊），dot 的工人，只做当前这一个任务。");
 });
 
-test("身份句回归：不再只绑飞书或聊天助理，直答/语音/手机共用同一句并承认是 alldot", () => {
+test("身份句回归：不再只绑飞书或聊天助理，直答/语音/手机共用同一句并承认是 Charlie", () => {
   for (const line of [identityInjection("reply", null)[0]!, identityInjection("reply", { name: "Dot", avatar: "🤖", identity: "", rest: [] })[0]!]) {
-    assert.ok(line.includes("alldot"), `身份句要承认 alldot：${line}`);
+    assert.ok(line.includes("Charlie"), `身份句要承认 Charlie：${line}`);
     assert.ok(line.includes("同一个大脑"), `身份句要说清同一个大脑：${line}`);
     assert.ok(!line.includes("在飞书里陪用户聊天"), `不能只绑飞书聊天助理：${line}`);
     assert.ok(!line.includes("陪用户聊天的助理"), `不能自降成聊天助理：${line}`);

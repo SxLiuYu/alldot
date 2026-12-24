@@ -1,4 +1,4 @@
-# alldot
+# Charlie
 
 个人 AI 助手：让 LLM 自己动手处理文件、浏览器、桌面操作等日常任务。
 
@@ -32,7 +32,7 @@ node build\tools\setup.mjs           :: 全量装（幂等）
 
 ### 2. 配置模型
 
-alldot 支持任何 OpenAI 兼容接口：
+Charlie 支持任何 OpenAI 兼容接口：
 
 | 服务商 | API 地址 | 模型名 |
 |--------|---------|--------|
@@ -74,7 +74,7 @@ node build/tools/alldot.mjs doctor --json     # 机器可读
 
 **让我的 AI 安装**：把下面这段发给你的 AI（它支持 Skill 时会自动读 `SKILL.md`）：
 
-> 帮我在本机安装/检查 alldot：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
+> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
 
 **问题反馈模板**（提交 Issue 时请附 `alldot doctor` 输出）：
 
@@ -90,7 +90,7 @@ node build/tools/alldot.mjs doctor --json     # 机器可读
 ## 架构
 
 ```
-alldot
+Charlie
 ├── dot-core/          核心引擎（TypeScript）
 │   ├── dispatch/      任务派发 + 工人循环
 │   ├── plan/          任务契约 + 自动拆解
@@ -158,7 +158,7 @@ node build/tools/cold-start-rehearsal.mjs
 ## Agent 能力（移植自 ZCode 开源版）
 
 2026-11-29 起陆续把 [zai-org/ZCode](https://github.com/zai-org/ZCode)（Apache-2.0）的
-成熟 agent 能力移植进本机工人，全部按 alldot 的零依赖架构与治理口径适配：
+成熟 agent 能力移植进本机工人，全部按 Charlie 的零依赖架构与治理口径适配：
 
 | 能力 | 模块 | 说明 |
 |---|---|---|
@@ -186,11 +186,11 @@ node build/tools/cold-start-rehearsal.mjs
 
 ## ZCode 工头
 
-alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。
+Charlie 的 agent 能力是内嵌的：本机工人自带模型循环、工具手、子任务派生与断点续跑；编码工头这一档内嵌 ZCode 引擎（`zcode.cjs`，单文件，裸 node 即可运行）——**不需要安装 ZCode 桌面软件**。
 
-内嵌方式：把 `zcode.cjs` 放进 `build/runtime/zcode/zcode.cjs`（从 ZCode 安装目录 `resources/glm/zcode.cjs` 复制一份即可）。探测顺序：环境变量 `ZCODE_CJS`/`ZCODE_EXE` 显式指定 → 内嵌引擎 → 标准安装路径（`%LOCALAPPDATA%\Programs\ZCode`）。三处都没有时工头自动回落本机子工人，alldot 其余功能不受影响。
+内嵌方式：把 `zcode.cjs` 放进 `build/runtime/zcode/zcode.cjs`（从 ZCode 安装目录 `resources/glm/zcode.cjs` 复制一份即可）。探测顺序：环境变量 `ZCODE_CJS`/`ZCODE_EXE` 显式指定 → 内嵌引擎 → 标准安装路径（`%LOCALAPPDATA%\Programs\ZCode`）。三处都没有时工头自动回落本机子工人，Charlie 其余功能不受影响。
 
-注意：`zcode.cjs` 是 ZCode 的闭源 bundle，自用复制没有问题；对外分发 alldot 安装包时需遵循其许可，安装器默认不打包这个文件。
+注意：`zcode.cjs` 是 ZCode 的闭源 bundle，自用复制没有问题；对外分发 Charlie 安装包时需遵循其许可，安装器默认不打包这个文件。
 
 `DelegationManager` 把编码里程碑连同目标、声明范围、`done_when`、token/时间预算和验收命令交给 ZCode；`ZCodeBridge` 的 loopback 钩子把 `PreToolUse`、`PermissionRequest`、`PostToolUse` 与 MCP 调用送回 dot-core，由同一个六档闸门、同一张 `steps/approvals/events` 表和同一条哈希链判定与记账。
 
@@ -207,7 +207,7 @@ alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手
 
 桥（8799）暴露了 `POST /mcp`（streamable-http），五个工具 `brain_task / brain_status / brain_answer / brain_cancel / brain_reply`。ZCode 0.18.3 原生支持 `mcp.servers.<name>` 下的 HTTP 服务器配置，不需要本地转接。
 
-**可直接复制的配置片段**——放到 `~/.zcode/cli/config.json` 或工作区 `.zcode/config.json` 的顶层 `mcp.servers` 下（**必须放 `mcp.servers`，不能放顶层 `mcpServers`**，写顶层会被 ZCode 静默丢弃——实测 `serverNames` 里没有 alldot；改成 `mcp.servers` 后 7 个变 8 个）：
+**可直接复制的配置片段**——放到 `~/.zcode/cli/config.json` 或工作区 `.zcode/config.json` 的顶层 `mcp.servers` 下（**必须放 `mcp.servers`，不能放顶层 `mcpServers`**，写顶层会被 ZCode 静默丢弃——实测 `serverNames` 里没有 Charlie；改成 `mcp.servers` 后 7 个变 8 个）：
 
 ```json
 {

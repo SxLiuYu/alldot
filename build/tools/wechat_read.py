@@ -201,7 +201,7 @@ def run(directory: str, since: str, until: str, chats: Sequence[str], max_chats:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = JsonArgumentParser(description="alldot read-only WeChat history helper")
+    parser = JsonArgumentParser(description="charlie read-only WeChat history helper")
     parser.add_argument("--since", default="", help="起始日期 YYYY-MM-DD（含）")
     parser.add_argument("--until", default="", help="结束日期 YYYY-MM-DD（不含）")
     parser.add_argument("--chat", action="append", default=[], help="会话名，可重复；不写表示全部")

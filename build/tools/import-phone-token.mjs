@@ -114,7 +114,7 @@ export function main(argv = process.argv.slice(2)) {
     token_file: target,
     url: info.url,
     port: info.port,
-    next: "确保已执行 adb forward tcp:8765 tcp:8765；alldot 的 phone 手会读取这个 token 文件。",
+    next: "确保已执行 adb forward tcp:8765 tcp:8765；Charlie 的 phone 手会读取这个 token 文件。",
   };
   console.log(JSON.stringify(result, null, 2));
   return result;

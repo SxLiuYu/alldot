@@ -193,8 +193,8 @@ export function composeMarkdown({
   endDate = "",
 }) {
   const title = period === "week"
-    ? `# alldot 每周总报（${startDate} ~ ${endDate || reportDate}）`
-    : `# alldot 每日总报（${reportDate}）`;
+    ? `# Charlie 每周总报（${startDate} ~ ${endDate || reportDate}）`
+    : `# Charlie 每日总报（${reportDate}）`;
   const md = [title, "", "## 任务与花费", ""];
   if (ledger?.ok && ledger.markdown) md.push(demoteHeadings(ledger.markdown));
   else md.push(ledger?.error || "账本日报不可用。");

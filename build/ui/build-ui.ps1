@@ -99,7 +99,7 @@ if ($NoInstall) {
     exit 0
 }
 if (Get-Process alldot -ErrorAction SilentlyContinue) {
-    Write-Warning 'alldot 正在运行，跳过安装与快捷方式：先关掉窗口再重跑本脚本'
+    Write-Warning 'Charlie 正在运行，跳过安装与快捷方式：先关掉窗口再重跑本脚本'
     exit 0
 }
 $target = Join-Path $env:USERPROFILE 'alldot'
@@ -111,6 +111,6 @@ $ws = New-Object -ComObject WScript.Shell
 $lnk = $ws.CreateShortcut($lnkPath)
 $lnk.TargetPath = Join-Path $target 'alldot.exe'
 $lnk.WorkingDirectory = $target
-$lnk.Description = 'alldot 本地助手'
+$lnk.Description = 'Charlie 本地助手'
 $lnk.Save()
 Write-Host "已装到 $target，桌面快捷方式已刷新：$lnkPath"

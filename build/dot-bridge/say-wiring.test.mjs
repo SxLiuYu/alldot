@@ -47,7 +47,7 @@ test("传临时 store 改名字后，桥的 say 把新名字带进提示词", as
       "跑起来之后每一步都会记进账本，你随时可以在状态页看到它卡在哪一步、花了多少 token。";
     await say(longText);
     assert.equal(seen.length, 1);
-    assert.ok(seen[0].includes("你是 Dot（🤖）"), "默认名字要进提示词");
+    assert.ok(seen[0].includes("你是 Charlie（🤖）"), "默认名字要进提示词");
 
     // 同一个进程里改完 store，下一次改写立刻读到新名字（不重启）。
     store.update({ name: "小助手", avatar: "🦊" });

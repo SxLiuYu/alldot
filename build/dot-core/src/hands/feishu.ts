@@ -475,7 +475,7 @@ export function createFeishuHand(deps: HandDeps, opts: FeishuHandOptions = {}): 
             "① 打开飞书开放平台 open.feishu.cn → 开发者后台 → 找到这个应用（appId 见 ~/.allbot/allbot.json 的 channels.feishu）；" +
             "② 权限管理 → 搜上面列出的权限名（例如 im:chat:readonly）→ 申请开通对应权限；" +
             "③ 版本管理与发布 → 新建一个版本并发布，等管理员审核通过、应用更新生效；" +
-            "④ 回 alldot 重新派这条任务。没发布版本前，相关接口一律会被拒。",
+            "④ 回 Charlie 重新派这条任务。没发布版本前，相关接口一律会被拒。",
         );
       }
       throw new FeishuApiError("api_error", `飞书接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());

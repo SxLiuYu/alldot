@@ -218,7 +218,7 @@ test("GET /api/diagnostics：纯文本且 token/IP/端口/邮箱/用户目录全
     const json = (await res.json()) as Record<string, any>;
     assert.equal(json.ok, true);
     const text = String(json.text);
-    assert.match(text, /alldot 诊断/);
+    assert.match(text, /Charlie 诊断/);
     assert.match(text, /版本：9\.9\.9/);
     assert.match(text, /最近任务：/);
     assert.ok(text.includes(fx.seeded.taskId), "最近任务要带出账本里的任务");

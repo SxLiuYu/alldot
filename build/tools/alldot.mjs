@@ -47,7 +47,7 @@ const FILES = [
   { key: "zcodeBundled", label: "build/runtime/zcode/zcode.cjs（可选）", path: join(REPO_ROOT, "build", "runtime", "zcode", "zcode.cjs") },
 ];
 
-const HELP = `alldot —— Agent 一等入口（只读诊断）
+const HELP = `Charlie —— Agent 一等入口（只读诊断）
 
 用法：
   node build/tools/alldot.mjs status [--json] [--timeout-ms N]
@@ -356,7 +356,7 @@ function uptimeText(sec) {
 function printStatus(r) {
   const b = r.bridge;
   const gw = r.ports.find((p) => p.port === 18789);
-  console.log("alldot status（只读）");
+  console.log("Charlie status（只读）");
   console.log(`桥 ${BRIDGE_PORT}：${b.reachable ? "在线" : "不可达"}（HTTP ${b.httpStatus}${b.reachable ? `，${b.name ?? "dot-bridge"} ${b.version ?? ""}，运行 ${uptimeText(b.uptimeS)}` : `，${b.error}`}）`);
   console.log(`网关 18789：${gw?.listening ? `LISTENING PID ${gw.pid}` : "未监听"}；大脑在线：${b.brainOnline === null ? "未知" : b.brainOnline}`);
   if (r.models?.tiers) {
@@ -369,7 +369,7 @@ function printStatus(r) {
 }
 
 function printDoctor(r) {
-  console.log("alldot doctor（只读，输出已脱敏）");
+  console.log("Charlie doctor（只读，输出已脱敏）");
   console.log("[1] 运行环境");
   console.log(`  Node: ${r.environment.node}  系统: ${r.environment.os} (${r.environment.osVersion})`);
   console.log(`  探测时间: ${r.generatedAt}`);

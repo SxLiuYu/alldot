@@ -88,7 +88,7 @@ function buildPackageJson(fileCount) {
     {
       name: "alldot-governance-kernel",
       version: "0.1.0",
-      description: "六档权限闸门 + 哈希链账本 + 审批状态机 + 声明范围快照 —— alldot 的 agent 治理内核（可独立使用）",
+      description: "六档权限闸门 + 哈希链账本 + 审批状态机 + 声明范围快照 —— Charlie 的 agent 治理内核（可独立使用）",
       type: "module",
       license: "Apache-2.0",
       engines: { node: ">=22.5" },
@@ -104,7 +104,7 @@ function buildPackageJson(fileCount) {
 function buildKernelReadme(fileCount) {
   return `# alldot-governance-kernel
 
-alldot 的 agent 治理内核，从 [alldot](https://github.com/) 的 dot-core 中按导入闭包
+Charlie 的 agent 治理内核，从 [Charlie](https://github.com/) 的 dot-core 中按导入闭包
 原样组装（${fileCount} 个文件，未改一行逻辑）。零 npm 依赖，只用 node:sqlite / node:test /
 标准库；TypeScript 由 Node ≥22.5 的类型剥离直接运行。
 
@@ -149,11 +149,11 @@ import { GovernedExecutor } from "./src/runtime/execution.ts";
 
 - 这是约定式治理内核，不是沙箱：注入防御靠数据边界 + 系统规则
   （src/security/untrusted.ts），不做进程级隔离。
-- 计划/派发/渠道层不在本包——它们在 alldot 主仓库，依赖面完全不同。
+- 计划/派发/渠道层不在本包——它们在 Charlie 主仓库，依赖面完全不同。
 
 ## 出处
 
-- 从 alldot（dot-core）按导入闭包组装：node build/tools/pack-governance.mjs 可复现。
+- 从 Charlie（dot-core）按导入闭包组装：node build/tools/pack-governance.mjs 可复现。
 - 部分语义移植自 [zai-org/ZCode](https://github.com/zai-org/ZCode)（Apache-2.0），
   见各文件头说明。
 `;
@@ -190,9 +190,9 @@ function main() {
     [
       "# NOTICE",
       "",
-      "- 本包由 alldot 的 dot-core 按导入闭包组装（build/tools/pack-governance.mjs）。",
+      "- 本包由 Charlie 的 dot-core 按导入闭包组装（build/tools/pack-governance.mjs）。",
       "- 部分语义移植自 zai-org/ZCode（Apache-2.0），见各源文件头部说明。",
-      "- alldot 主仓库的方案文档（dot-合并方案-详细版/v2-定稿）是治理口径的判定权威。",
+      "- Charlie 主仓库的方案文档（dot-合并方案-详细版/v2-定稿）是治理口径的判定权威。",
     ].join("\n"),
     "utf8",
   );

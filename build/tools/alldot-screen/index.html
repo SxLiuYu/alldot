@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <meta name="format-detection" content="telephone=no">
-<title>alldot 大屏</title>
+<title>Charlie 大屏</title>
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; color: #e6edf3;
     font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; overflow: hidden; }
@@ -61,7 +61,7 @@
 <div id="app">
   <div id="top">
     <div id="right">
-      <div id="title">alldot 大屏</div>
+      <div id="title">Charlie 大屏</div>
       <div id="subtitle">PC2 · 192.168.1.11</div>
     </div>
     <div id="clock">--:--:--</div>
@@ -185,15 +185,15 @@
     busy = true;
     inp.value = "";
     addMsg("我", "user", text);
-    addMsg("alldot", "bot", "思考中…");
+    addMsg("Charlie", "bot", "思考中…");
     var log = $("log");
     var pending = log.lastChild;
     xhr("POST", "/api/send", { text: text }, function (err, d) {
       busy = false;
       if (pending && pending.parentNode) { pending.parentNode.removeChild(pending); }
-      if (err) { addMsg("alldot", "err", "发送失败：" + err.message); return; }
-      if (!d.ok) { addMsg("alldot", "err", d.error || "大脑没有回复"); return; }
-      addMsg("alldot", "bot", d.text);
+      if (err) { addMsg("Charlie", "err", "发送失败：" + err.message); return; }
+      if (!d.ok) { addMsg("Charlie", "err", d.error || "大脑没有回复"); return; }
+      addMsg("Charlie", "bot", d.text);
     });
   }
 

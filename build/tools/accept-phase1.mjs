@@ -48,7 +48,7 @@ if (options.json) {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 } else {
   const selected = options.only.length > 0 ? options.only : CHECK_DEFINITIONS.map(([id]) => id);
-  console.log(`alldot 一期离线验收：passed=${report.passed} skipped=${report.skipped} failed=${report.failed} total=${selected.length}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  console.log(`Charlie 一期离线验收：passed=${report.passed} skipped=${report.skipped} failed=${report.failed} total=${selected.length}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
   for (const check of report.checks) {
     console.log(`${check.status} ${check.id} ${check.name}`);
     console.log(`     ${check.evidence}`);

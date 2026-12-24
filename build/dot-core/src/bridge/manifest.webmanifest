@@ -1,8 +1,8 @@
 {
-  "name": "alldot — 个人 AI 助手",
-  "short_name": "alldot",
+  "name": "Charlie — 个人 AI 助手",
+  "short_name": "Charlie",
   "id": "./chat",
-  "description": "远程派任务给电脑上的 alldot，电脑自动操作浏览器、软件、文件",
+  "description": "远程派任务给电脑上的 Charlie，电脑自动操作浏览器、软件、文件",
   "start_url": "./chat",
   "scope": "./",
   "display": "standalone",

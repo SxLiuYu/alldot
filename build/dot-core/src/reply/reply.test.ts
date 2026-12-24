@@ -1633,7 +1633,7 @@ const SAMPLE_PERSONA = personaSegments({
 test("D8：persona 段拼在规矩之前，身份句带名字，末尾有「规矩优先」", () => {
   const system = buildReplySystemPrompt([], SAMPLE_PERSONA);
   const lines = system.split("\n");
-  assert.equal(lines[0], "你是 小明（🦊），也就是 alldot；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
+  assert.equal(lines[0], "你是 小明（🦊），也就是 Charlie；飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
   const ruleIndex = lines.indexOf("规矩：");
   const priorityIndex = lines.indexOf("下面这些规矩优先于上面的风格要求，冲突时按规矩来。");
   assert.ok(ruleIndex > 0, "要有「规矩：」");
@@ -1665,21 +1665,21 @@ test("D8：persona 缺省（不传 / null）时输出与改造前逐字一致", 
   );
   const plain = buildReplySystemPrompt(names);
   assert.ok(!plain.includes("下面这些规矩优先"));
-  assert.equal(plain.split("\n")[0], "你是 alldot，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
+  assert.equal(plain.split("\n")[0], "你是 Charlie，飞书、语音、手机只是入口，背后是同一个大脑、同一本账；直接回答这一句，像熟人说话。");
   assert.ok(plain.includes("口吻：先说结论"));
 });
 
 test("D8：默认 profile 的提示词只有一句「你是」", () => {
   const system = buildReplySystemPrompt([], personaSegments(DEFAULT_PROFILE));
   assert.equal(system.split("你是").length - 1, 1, "不能出现两句「你是」");
-  assert.ok(system.includes("你是 Dot（🤖），也就是 alldot；飞书、语音、手机只是入口"));
+  assert.ok(system.includes("你是 Charlie（🤖），飞书、语音、手机只是入口"));
 });
 
-test("2026-12-19 身份/禁词回归：承认 alldot，禁推责话术，动手事最开头【要办】", () => {
+test("2026-12-19 身份/禁词回归：承认 Charlie，禁推责话术，动手事最开头【要办】", () => {
   assert.ok(!REPLY_SYSTEM_PROMPT.includes("在飞书里陪用户聊天"), "身份句不能再绑死飞书聊天助理");
-  assert.ok(!REPLY_SYSTEM_PROMPT.includes("回复里不出现 alldot"), "alldot 不能留在禁词里");
+  assert.ok(!REPLY_SYSTEM_PROMPT.includes("回复里不出现 Charlie"), "Charlie 不能留在禁词里");
   assert.ok(REPLY_SYSTEM_PROMPT.includes("平时不主动讲内部架构"));
-  for (const banned of ["我只是 Dot", "看不到 alldot 大脑", "不是我在管", "我只是聊天助手"]) {
+  for (const banned of ["我只是 Charlie", "看不到 Charlie 大脑", "不是我在管", "我只是聊天助手"]) {
     assert.ok(REPLY_SYSTEM_PROMPT.includes(banned), `提示词要点名禁止推责话术：${banned}`);
   }
   assert.ok(REPLY_SYSTEM_PROMPT.includes("不要先解释「我这边看不到」"));

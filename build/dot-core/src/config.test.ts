@@ -249,7 +249,7 @@ test("notify 推送通道能被解析：空串合法、poll_sec 有范围、写�
       feishu_webhook: "",
       wechat_python: "D:/python.exe",
       wechat_script: " C:/helper.py ",
-      wechat_marker: "alldot",
+      wechat_marker: "Charlie",
       poll_sec: 15,
     },
   });

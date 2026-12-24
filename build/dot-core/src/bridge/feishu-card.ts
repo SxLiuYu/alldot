@@ -190,7 +190,7 @@ export async function answerApprovalViaBridge(input: {
       body: JSON.stringify({ id: input.approvalId, answer: input.decision, ...(input.by === undefined ? {} : { by: input.by }) }),
     });
   } catch (err) {
-    return { outcome: "error", title: "", detail: `没联系上 alldot，稍后再点一次（${(err as Error).message}）。` };
+    return { outcome: "error", title: "", detail: `没联系上 Charlie，稍后再点一次（${(err as Error).message}）。` };
   }
   let body: unknown = null;
   try {
@@ -215,7 +215,7 @@ export async function answerApprovalViaBridge(input: {
         title,
         detail: rec["fallback"] === true
           ? "已记下：同意，网关起来后才会继续。"
-          : "已记下：同意。alldot 接着往下做，做完会再推一条结果。",
+          : "已记下：同意。Charlie 接着往下做，做完会再推一条结果。",
       };
     if (decision === "reject")
       return { outcome: "rejected", title, detail: "已记下：拒绝。这一步不会执行。" };

@@ -1659,9 +1659,9 @@ test("/profile GET 返回当前 profile、路径与默认值", async () => {
     const r = await call(h, "GET", `${BRIDGE_ROUTE_BASE}/profile`);
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, true);
-    assert.equal(r.json.profile.name, "Dot");
+    assert.equal(r.json.profile.name, "Charlie");
     assert.equal(r.json.path, profilePath);
-    assert.equal(r.json.defaults.name, "Dot");
+    assert.equal(r.json.defaults.name, "Charlie");
     assert.equal(r.json.defaults.toneIntensity, 3);
   } finally {
     await h.cleanup();

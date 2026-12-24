@@ -114,7 +114,7 @@ $services = @(
        cmd = (Get-StartCmd 'xiaozhi_limb_cmd' ''); waitSec = 30 },
     @{ port = 8178;  name = 'OpenSky 本地识别（SenseVoice）'; kind = 'tcp'; log = 'opensky-asr.log'
        cmd = (Get-StartCmd 'opensky_asr_cmd' ''); waitSec = 30 },
-    @{ port = 18802; name = 'OpenSky 大脑桥（alldot）'; kind = 'tcp'; log = 'opensky-brain.log'
+    @{ port = 18802; name = 'OpenSky 大脑桥（Charlie）'; kind = 'tcp'; log = 'opensky-brain.log'
        cmd = (Get-StartCmd 'opensky_brain_cmd' ''); waitSec = 15 },
     @{ port = 0;     name = '飞书长连接（feishu-ws，卡片回调）'; kind = 'feishu-ws'; log = 'feishu-ws.log'
        cmd = ('node "' + (Join-Path $repoRoot 'build\tools\feishu-ws.mjs') + '"'); waitSec = 60 }
@@ -176,7 +176,7 @@ function Start-One($svc) {
     return $false
 }
 
-Write-Host ('alldot 服务盘点（{0}）：' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+Write-Host ('Charlie 服务盘点（{0}）：' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 $okCount = 0
 foreach ($svc in $services) {
     $alive = if ([string]$svc.kind -eq 'feishu-ws') { Test-FeishuWs } else { Test-Port ([int]$svc.port) }

@@ -508,11 +508,11 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   // 打印一行给启动器看（也方便命令行排查）
-  console.log(`[alldot] 界面已就绪 http://127.0.0.1:${PORT}/  账本：${LEDGER_PATH}`);
+  console.log(`[Charlie] 界面已就绪 http://127.0.0.1:${PORT}/  账本：${LEDGER_PATH}`);
   try {
     db();
   } catch (err) {
-    console.log(`[alldot] 账本打不开（${LEDGER_PATH}）：${err?.message ?? err}`);
+    console.log(`[Charlie] 账本打不开（${LEDGER_PATH}）：${err?.message ?? err}`);
   }
 });
 

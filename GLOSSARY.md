@@ -1,4 +1,4 @@
-# alldot
+# Charlie
 
 个人的唯一大脑：所有入口和肢体都把判断、记忆、审批和任务交给它。
 
@@ -10,7 +10,7 @@
 ### 名词（15 条）
 
 **大脑**:
-alldot：唯一拥有任务账本、记忆、审批规则和派发逻辑的部分。
+Charlie：唯一拥有任务账本、记忆、审批规则和派发逻辑的部分。
 - 所属目录：`build/dot-core`（`build/dot-core/src/ledger`、`build/dot-core/src/dispatch`、`build/dot-core/src/gate`、`build/dot-core/src/proactive`、`build/dot-core/src/memory`）
 - 同名不同义：模型池（3065 上的模型服务）只是被大脑调用的模型来源，不是大脑；网关是运行载体，不是判断主体
 - 代码规范名：`dot-core` 插件（`build/dot-core/package.json` 的 `pluginId: "dot-core"`）；账本 `LedgerDb`、任务 `TaskRow`、派发 `Dispatcher`
@@ -42,7 +42,7 @@ _Avoid_: 机器人, 应用, 客户端
 _Avoid_: 小脑, 分流器, 机器人逻辑
 
 **飞书 charlie 机器人**:
-alldot 的飞书入口，纯适配器：收消息、发消息、渲染卡片与附件，不做理解、不存历史、不建任务。
+Charlie 的飞书入口，纯适配器：收消息、发消息、渲染卡片与附件，不做理解、不存历史、不建任务。
 - 所属目录：`build/tools/feishu-ws.mjs`、`build/dot-core/src/bridge`（`feishu-transport.ts`、`feishu-card.ts`）
 - 同名不同义：飞书开放平台 API 与卡片回调（`handleApprovalCardAction`）是协议面，不是机器人身份
 - 代码规范名：`feishu` 通道（`build/dot-core/src/outbox/types.ts` 的 `OUTBOX_CHANNELS.feishu`）；`feishu-ws.mjs`
@@ -51,14 +51,14 @@ _Avoid_: 语音助手, charlie 语音助手, Charlie 项目, charlie 日历
 
 **言出**:
 手机上的 App，既是入口又是大脑的手。
-- 所属目录：`allbot-src/mobile`（包名 `com.wangzan101.mika`）；alldot 侧 `build/dot-core/src/hands/phone.ts`、`build/dot-core/src/hands/phone-task.ts`、`build/dot-core/src/reply/phone-query.ts`
+- 所属目录：`allbot-src/mobile`（包名 `com.wangzan101.mika`）；Charlie 侧 `build/dot-core/src/hands/phone.ts`、`build/dot-core/src/hands/phone-task.ts`、`build/dot-core/src/reply/phone-query.ts`
 - 同名不同义：`mika_*` 工具名是手机侧 MCP 工具，不是言出入口身份
 - 代码规范名：`phone`（只读手）、`phone_task`（任务手，`PHONE_TASK_TOOL_NAME`）、`query_phone`（直答只读工具）
 - scope note：指手机 App 时用；说具体手机能力时用 `phone` / `phone_task`
 _Avoid_: mika, 言出 APK, 内置助手
 
 **本机 MCP**:
-电脑上的手：alldot 的专用手、LocalMCP 总线、本机 ZCode。
+电脑上的手：Charlie 的专用手、LocalMCP 总线、本机 ZCode。
 - 所属目录：`build/dot-core/src/hands/localmcp.ts`、`build/dot-core/src/agents/zcode`
 - 同名不同义：手机言出的 MCP 服务（`build/dot-core/src/phone-mcp.ts`）不是本机 MCP
 - 代码规范名：`localmcp` 手（`LOCALMCP_TOOL_NAME = "localmcp"`）；其余本机手在 `build/dot-core/src/hands`
@@ -101,7 +101,7 @@ _Avoid_: 本地快答, 本地智能
 肢体不经过大脑就能做完的确定性动作（例如手机本地闹钟、快捷开关）；做完必须向大脑回报。
 - 所属目录：`allbot-src/mobile`（言出端本地执行）
 - 同名不同义：大脑的直答（`ReplyOutcome`）经过大脑，不是快路径；`phone` / `phone_task` 是大脑调用的手，不是快路径
-- 代码规范名：无统一导出（言出 Kotlin 侧本地执行；alldot 侧无对应类型）
+- 代码规范名：无统一导出（言出 Kotlin 侧本地执行；Charlie 侧无对应类型）
 - scope note：说肢体本地完成且要回报的确定性动作时用；说大脑给出的回答时用「直答」
 _Avoid_: 本地智能, 自治
 

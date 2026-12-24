@@ -29,7 +29,7 @@ test("行情脚本：提交 notice 事件到 v2 事件端点，请求体只含 k
       headers: { "content-type": "application/json" },
     });
   };
-  const text = "【alldot 行情】A股快照 10:30\n上证 3000.00 +0.50%";
+  const text = "【Charlie 行情】A股快照 10:30\n上证 3000.00 +0.50%";
   const chatId = await sendViaBridge(text, {
     homeDir: "/fake/home",
     readFile: fakeReadFile({ chatId: "oc_real_chat" }),

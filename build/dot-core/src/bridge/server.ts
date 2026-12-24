@@ -1400,7 +1400,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         ok: true,
         title: decision === "agree" ? "已同意" : "已拒绝",
         detail: decision === "agree"
-          ? "alldot 接着往下做了，做完会再推给你一条结果。"
+          ? "Charlie 接着往下做了，做完会再推给你一条结果。"
           : "这一步不会执行。任务会停下或按别的做法继续。",
       }));
       return;
