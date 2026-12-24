@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T17:41:55.040Z",
+  "generatedAt": "2026-12-24T17:47:34.452Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -4180,6 +4180,8 @@
     "reply/computer-query.ts::formatStatus/anon#4": 0,
     "reply/computer-query.ts::formatUptime": 2,
     "reply/computer-query.ts::formatWindow": 4,
+    "reply/computer-query.ts::formatWindows": 5,
+    "reply/computer-query.ts::formatWindows/anon#1": 2,
     "reply/computer-query.ts::isPlainObject": 2,
     "reply/computer-query.ts::isTimeoutError": 5,
     "reply/computer-query.ts::listLocalDir": 8,
@@ -4204,6 +4206,7 @@
     "reply/computer-query.ts::localStatus/anon#2": 0,
     "reply/computer-query.ts::localStatus/anon#3": 0,
     "reply/computer-query.ts::localWindow": 1,
+    "reply/computer-query.ts::localWindows": 0,
     "reply/computer-query.ts::parseArp": 8,
     "reply/computer-query.ts::parseBluetoothAdaptersFromPnputil": 12,
     "reply/computer-query.ts::parseBluetoothObject": 1,
@@ -4213,6 +4216,8 @@
     "reply/computer-query.ts::parsePowerObject": 4,
     "reply/computer-query.ts::parsePowerObject/anon#1": 2,
     "reply/computer-query.ts::parseTasklistCsv": 6,
+    "reply/computer-query.ts::parseWindowList": 2,
+    "reply/computer-query.ts::parseWindowList/anon#1": 0,
     "reply/computer-query.ts::parseWindowObject": 4,
     "reply/computer-query.ts::pc2BluetoothFrom": 1,
     "reply/computer-query.ts::pc2LanFrom": 24,
@@ -4253,6 +4258,7 @@
     "reply/computer-query.ts::truncateSummary": 1,
     "reply/computer-query.ts::uniqueStrings": 0,
     "reply/computer-query.ts::window": 0,
+    "reply/computer-query.ts::windows": 0,
     "reply/email-query.ts::accountLabel": 4,
     "reply/email-query.ts::anon#1": 0,
     "reply/email-query.ts::anon#2": 0,

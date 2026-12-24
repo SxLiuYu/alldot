@@ -58,7 +58,7 @@ test("query_computer：工具定义只读，动作与 host 枚举正确", () => 
   const runner = createComputerQueryToolRunner({ execFile: makeExec(() => ({ stdout: "", stderr: "" })).execFile });
   const { name, props } = toolDefProps(runner);
   assert.equal(name, COMPUTER_QUERY_TOOL_NAME);
-  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power"]);
+  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power", "windows"]);
   assert.deepEqual(props["host"]?.enum, ["local", "pc2"]);
   const json = JSON.stringify(runner.tools);
   assert.ok(!json.includes("exec"), "工具定义里不能带任意命令动作");
@@ -631,4 +631,46 @@ test("本机 power：电池百分比/接电源/空闲/开机时长，无电池�
   const pc2 = await runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "pc2", action: "power" }));
   assert.match(pc2, /^电脑查询失败：PC2 只支持/);
   assert.equal(calls.length, 2, "PC2 拒绝不启动命令");
+});
+
+test("本机 windows：列出可见窗口、query 过滤、limit、坏结果与 PC2 拒绝", async () => {
+  const windows = [
+    { pid: "4242", title: "记事本 - 备忘", process: "notepad.exe" },
+    { pid: "5151", title: "Chrome - 文档", process: "chrome.exe" },
+    { pid: "6262", title: "另一个 Chrome 窗口", process: "chrome.exe" },
+    { pid: "7373", title: "命令提示符", process: "cmd.exe" },
+  ];
+  let mode: "ok" | "bad" | "empty" = "ok";
+  const { calls, execFile } = makeExec((file, args) => {
+    assert.equal(file, "powershell");
+    assert.ok(String(args[args.length - 1] ?? "").includes("EnumWindows"), "固定 PowerShell 窗口枚举脚本");
+    if (mode === "bad") return { stdout: "not-json", stderr: "" };
+    if (mode === "empty") return { stdout: "[]", stderr: "" };
+    return { stdout: JSON.stringify(windows), stderr: "" };
+  });
+  const runner = createComputerQueryToolRunner({
+    execFile,
+    home: mkdtempSync(join(tmpdir(), "cq-home-")),
+    localCacheTtlMs: 0,
+  });
+  const run = (args: Record<string, unknown>) =>
+    runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "windows", ...args }));
+  const all = await run({});
+  assert.ok(all.includes("本机可见窗口（共 4 个）："), all);
+  assert.ok(all.includes("- 记事本 - 备忘 [notepad.exe]（PID 4242）"), all);
+  const filtered = await run({ query: "chrome" });
+  assert.ok(filtered.includes("匹配「chrome」2 个，共 4 个"), filtered);
+  assert.ok(filtered.includes("Chrome - 文档") && filtered.includes("另一个 Chrome 窗口"), filtered);
+  assert.ok(!filtered.includes("命令提示符"), filtered);
+  const limited = await run({ query: "chrome", limit: 1 });
+  assert.ok(limited.includes("还有 1 个"), limited);
+  const none = await run({ query: "edge" });
+  assert.ok(none.includes("没有匹配「edge」的窗口（共 4 个）"), none);
+  mode = "empty";
+  assert.ok((await run({})).includes("没找到带标题的可见窗口"), "空列表");
+  mode = "bad";
+  assert.match(await run({}), /^电脑查询失败：窗口列表结果读不懂/);
+  const pc2 = await runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "pc2", action: "windows" }));
+  assert.match(pc2, /^电脑查询失败：PC2 只支持/);
+  assert.equal(calls.length, 6, "PC2 拒绝不启动命令");
 });

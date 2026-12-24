@@ -21,7 +21,7 @@ import { basename, isAbsolute, join, resolve as resolvePath, sep } from "node:pa
 import type { ReplyToolRunner } from "./index.ts";
 
 export const COMPUTER_QUERY_TOOL_NAME = "query_computer";
-export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power"] as const;
+export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power", "windows"] as const;
 export const COMPUTER_HOSTS = ["local", "pc2"] as const;
 export const COMPUTER_MAX_LIMIT = 20;
 export const COMPUTER_MAX_SUMMARY_CHARS = 1500;
@@ -38,8 +38,8 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search/power；" +
-      "dir 需 path；window/clipboard/power 只支持本机；search 需 query（文件名关键词），可选 path 缩到某个白名单目录；" +
+      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search/power/windows；" +
+      "dir 需 path；window/clipboard/power/windows 只支持本机；windows 列可见窗口（可选 query 过滤标题/进程/PID）；search 需 query（文件名关键词），可选 path 缩到某个白名单目录；" +
       "limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
     parameters: {
       type: "object",
@@ -463,6 +463,54 @@ function formatPower(info: PowerInfo): string {
   return lines.join("\n");
 }
 
+/** 本机可见顶层窗口列表（只读；EnumWindows + IsWindowVisible + GetWindowText，进程名缓存）。 */
+const PS_WINDOWS_LOCAL = [
+  "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Add-Type @'",
+  "using System;",
+  "using System.Collections.Generic;",
+  "using System.Runtime.InteropServices;",
+  "using System.Text;",
+  "public class CQWins {",
+  "  public delegate bool EnumProc(IntPtr h, IntPtr l);",
+  "  [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumProc f, IntPtr l);",
+  "  [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h);",
+  "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int c);",
+  "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);",
+  "  public static List<string> List() {",
+  "    var res = new List<string>();",
+  "    EnumWindows((h, l) => {",
+  "      if (!IsWindowVisible(h)) return true;",
+  "      var sb = new StringBuilder(512);",
+  "      if (GetWindowText(h, sb, 512) <= 0) return true;",
+  "      uint pid; GetWindowThreadProcessId(h, out pid);",
+  "      string title = sb.ToString().Replace(\"|\", \" \").Replace(\"\\r\", \" \").Replace(\"\\n\", \" \");",
+  "      res.Add(pid + \"|\" + title);",
+  "      return true;",
+  "    }, IntPtr.Zero);",
+  "    return res;",
+  "  }",
+  "}",
+  "'@",
+  "$cache = @{}",
+  "$out = @()",
+  "foreach ($line in [CQWins]::List()) {",
+  "  $sep = $line.IndexOf('|')",
+  "  $pidStr = $line.Substring(0, $sep)",
+  "  $title = $line.Substring($sep + 1)",
+  "  $proc = ''",
+  "  if ($cache.ContainsKey($pidStr)) { $proc = $cache[$pidStr] }",
+  "  else {",
+  "    $p = Get-Process -Id ([int]$pidStr) -ErrorAction SilentlyContinue",
+  "    if ($p) { $proc = $p.ProcessName + '.exe' }",
+  "    $cache[$pidStr] = $proc",
+  "  }",
+  "  $out += @{ pid = $pidStr; title = $title; process = $proc }",
+  "}",
+  "ConvertTo-Json -InputObject @($out) -Compress",
+].join("\n");
+
 function parseWindowObject(obj: Record<string, unknown>): WindowInfo {
   const pidRaw = obj["pid"];
   return {
@@ -484,6 +532,44 @@ function formatWindow(info: WindowInfo, query: string): string {
     `- 标题：${title}`,
     `- 进程：${proc}（PID ${pid}）`,
   ];
+  return lines.join("\n");
+}
+
+function parseWindowList(stdout: string): WindowInfo[] {
+  const text = stdout.trim();
+  if (text === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ComputerFailure("窗口列表结果读不懂。");
+  }
+  return asArray(parsed).filter(isPlainObject).map((o) => parseWindowObject(o));
+}
+
+function formatWindows(list: WindowInfo[], query: string, limit: number, total: number): string {
+  const q = query.trim();
+  const lower = q.toLowerCase();
+  const matched = lower === "" ? list : list.filter((w) =>
+    w.title.toLowerCase().includes(lower) || w.process.toLowerCase().includes(lower) || w.pid.toLowerCase() === lower
+  );
+  if (matched.length === 0) {
+    return q === ""
+      ? "本机可见窗口：没找到带标题的可见窗口。"
+      : `本机可见窗口：没有匹配「${q.slice(0, 30)}」的窗口（共 ${total} 个）。`;
+  }
+  const shown = matched.slice(0, limit);
+  const lines = [
+    q === ""
+      ? `本机可见窗口（共 ${total} 个）：`
+      : `本机可见窗口（匹配「${q.slice(0, 30)}」${matched.length} 个，共 ${total} 个）：`,
+  ];
+  for (const w of shown) {
+    const proc = w.process === "" ? "未知" : w.process;
+    const pid = w.pid === "" ? "未知" : w.pid;
+    lines.push(`- ${w.title === "" ? "（无标题）" : w.title} [${proc}]（PID ${pid}）`);
+  }
+  if (matched.length > shown.length) lines.push(`…（还有 ${matched.length - shown.length} 个）`);
   return lines.join("\n");
 }
 
@@ -1048,6 +1134,12 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return finalize(formatWindow(parseWindowObject(obj), query));
   }
 
+  async function localWindows(query: string, limit: number): Promise<string> {
+    const stdout = await runLocalPowerShell(PS_WINDOWS_LOCAL, "窗口列表");
+    const list = parseWindowList(stdout);
+    return finalize(formatWindows(list, query, limit, list.length));
+  }
+
   async function localPower(): Promise<string> {
     const stdout = await runLocalPowerShell(PS_POWER_LOCAL, "电源");
     const obj = parseJsonObjectFromStdout(stdout);
@@ -1248,6 +1340,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     window: (a) => localWindow(a.query),
     clipboard: () => localClipboard(),
     power: () => localPower(),
+    windows: async (a) => localWindows(a.query, a.limit),
     search: async (a) => localSearch(a.query, a.pathArg, a.limit),
   };
 
@@ -1283,7 +1376,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
       if (host !== "local" && host !== "pc2") return failureText("host 只能是 local 或 pc2。");
       const action = typeof raw["action"] === "string" ? raw["action"].trim().toLowerCase() : "";
       if (!(COMPUTER_READONLY_ACTIONS as readonly string[]).includes(action)) {
-        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard/search/power。");
+        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard/search/power/windows。");
       }
       const query = typeof raw["query"] === "string" ? raw["query"].trim().slice(0, 80) : "";
       const pathArg = typeof raw["path"] === "string" ? raw["path"].trim().slice(0, 400) : "";
