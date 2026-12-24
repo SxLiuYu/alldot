@@ -321,6 +321,47 @@ test("proactive：web_change 的 lastHash 持久化，重启后接着比", async
   } finally { f.cleanup(); }
 });
 
+test("proactive：web_change keywords 命中正文才触发，不命中推进基线不派任务", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-web-kw-"));
+  let body = "<html>旧闻 v1</html>";
+  const fired: string[] = [];
+  const fetchImpl = (async () => ({
+    ok: true,
+    status: 200,
+    text: async () => body,
+  })) as unknown as typeof fetch;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { fetchImpl },
+  );
+  try {
+    monitor.add({
+      name: "网页关键词", type: "web_change", enabled: true,
+      condition: { url: "https://example.com/news", keywords: ["降息", "CPI"] },
+      taskTemplate: "网页命中关键词", cooldownSec: 0,
+    });
+    await monitor.tick(); // 基线 v1
+    assert.equal(fired.length, 0);
+    body = "<html>今日 cpi 数据</html>";
+    await monitor.tick();
+    assert.deepEqual(fired, ["网页关键词"], "命中关键词（不区分大小写）要触发一次");
+    await monitor.tick();
+    assert.equal(fired.length, 1, "同一版本不重复触发");
+    body = "<html>无关公告</html>";
+    await monitor.tick();
+    assert.equal(fired.length, 1, "正文变了但没命中关键词不触发");
+    body = "<html>央行宣布降息</html>";
+    await monitor.tick();
+    assert.equal(fired.length, 2, "后续命中关键词要再次触发");
+    await monitor.tick();
+    assert.equal(fired.length, 2, "同一版本不重复触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 // ── email 触发器（2026-12-01 补）────────────────────────────────────────────
 

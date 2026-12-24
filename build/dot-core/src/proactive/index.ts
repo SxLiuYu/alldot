@@ -58,7 +58,7 @@ export interface Trigger {
     url?: string;
     /** email: 要监控的文件夹（默认 INBOX）。 */
     folder?: string;
-    /** email: 只看主题/发件人命中任一关键词的邮件（不区分大小写；不填=全部）。不命中的记为已见，不派任务。 */
+    /** email / web_change: 只看命中任一关键词才触发（不区分大小写；不填=全部）。email 匹配主题/发件人，web_change 匹配归一化正文。 */
     keywords?: string[];
     /** port_watch: 要探测的主机（默认 127.0.0.1）与端口；expect 默认 "open"，实际不符就触发。 */
     host?: string;
@@ -265,8 +265,8 @@ function defaultProbePort(host: string, port: number, timeoutMs = 1500): Promise
   });
 }
 
-/** email 触发器的关键词列表（去空、小写）；非数组或空数组返回 []。 */
-function emailKeywords(raw: unknown): string[] {
+/** email / web_change 触发器的关键词列表（去空、小写）；非数组或空数组返回 []。 */
+function keywordsOf(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim().toLowerCase());
 }
@@ -553,7 +553,7 @@ export class ProactiveMonitor {
         this.save();
         return noTrigger;
       }
-      const picked = pickFreshEmails(current, seen, emailKeywords(trigger.condition.keywords));
+      const picked = pickFreshEmails(current, seen, keywordsOf(trigger.condition.keywords));
       this.markSkippedSeen(trigger, picked.skipped, seen);
       const fresh = picked.fresh;
       if (fresh.length === 0) return noTrigger;
@@ -679,56 +679,8 @@ export class ProactiveMonitor {
       case "schedule":
         return this.checkScheduleTrigger(trigger);
 
-      case "web_change": {
-        const url = trigger.condition.url;
-        if (!url) return noTrigger;
-        let res: Response;
-        try {
-          res = await this.doFetch(url, { signal: AbortSignal.timeout(this.fetchTimeoutMs) });
-        } catch { return noTrigger; }
-        if (!res.ok) return noTrigger;
-        const rawBody = await res.text();
-        const body = normalizeWebBody(rawBody, { ignoreSelectors: this.webIgnoreSelectors });
-        const hash = createHash("sha256").update(body).digest("hex");
-        const previousBody = trigger.lastBody;
-        if (trigger.lastHash === undefined) {
-          // 首次抓取只记基线不触发：刚加的触发器不该立刻派一个任务。
-          // 基线也要等本轮检查成功才算数，这里没有事件要落盘，直接提交。
-          trigger.lastHash = hash;
-          trigger.lastBody = body;
-          this.save();
-          return noTrigger;
-        }
-        if (trigger.lastHash === hash) return noTrigger;
-        const event: SourceEventInput = {
-          kind: "web",
-          triggerId: trigger.id,
-          sourceKey: `web:${url}`,
-          occurredAt: new Date().toISOString(),
-          url,
-          body,
-          // 完整原始正文单独带过去，提取用归一化的 body，原文按 hash 存档可取回。
-          fullBody: rawBody,
-          rawBodyBytes: Buffer.byteLength(rawBody, "utf8"),
-          rawBodyTruncated: false,
-          previousBody,
-          diff: previousBody === undefined ? body : diffWeb(previousBody, body),
-        };
-        // 基线只在来源事件保存成功后推进：保存失败下轮仍以 old hash 比对，重新触发。
-        return {
-          fired: true,
-          newEmails: [],
-          sourceEvents: [event],
-          uids: [],
-          initialFailedIndices: [],
-          commit: (failed) => {
-            if (failed.includes(0)) return;
-            trigger.lastHash = hash;
-            trigger.lastBody = body;
-            this.save();
-          },
-        };
-      }
+      case "web_change":
+        return await this.checkWebChangeTrigger(trigger);
 
       case "port_watch":
         return await this.checkPortWatch(trigger);
@@ -742,5 +694,69 @@ export class ProactiveMonitor {
       default:
         return noTrigger;
     }
+  }
+
+  /** web_change：正文哈希变化且命中 keywords（如有）才触发；不命中推进基线不派任务。 */
+  private async checkWebChangeTrigger(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const url = trigger.condition.url;
+    if (!url) return noTrigger;
+    let res: Response;
+    try {
+      res = await this.doFetch(url, { signal: AbortSignal.timeout(this.fetchTimeoutMs) });
+    } catch { return noTrigger; }
+    if (!res.ok) return noTrigger;
+    const rawBody = await res.text();
+    const body = normalizeWebBody(rawBody, { ignoreSelectors: this.webIgnoreSelectors });
+    const hash = createHash("sha256").update(body).digest("hex");
+    const previousBody = trigger.lastBody;
+    if (trigger.lastHash === undefined) {
+      // 首次抓取只记基线不触发：刚加的触发器不该立刻派一个任务。
+      // 基线也要等本轮检查成功才算数，这里没有事件要落盘，直接提交。
+      trigger.lastHash = hash;
+      trigger.lastBody = body;
+      this.save();
+      return noTrigger;
+    }
+    if (trigger.lastHash === hash) return noTrigger;
+    const keywords = keywordsOf(trigger.condition.keywords);
+    if (keywords.length > 0 && !keywords.some((kw) => body.toLowerCase().includes(kw))) {
+      // 正文变了但没命中关键词：推进基线避免每轮重抓重算，不派任务。
+      trigger.lastHash = hash;
+      trigger.lastBody = body;
+      this.save();
+      return noTrigger;
+    }
+    const event: SourceEventInput = {
+      kind: "web",
+      triggerId: trigger.id,
+      sourceKey: `web:${url}`,
+      occurredAt: new Date().toISOString(),
+      url,
+      body,
+      // 完整原始正文单独带过去，提取用归一化的 body，原文按 hash 存档可取回。
+      fullBody: rawBody,
+      rawBodyBytes: Buffer.byteLength(rawBody, "utf8"),
+      rawBodyTruncated: false,
+      previousBody,
+      diff: previousBody === undefined ? body : diffWeb(previousBody, body),
+    };
+    // 基线只在来源事件保存成功后推进：保存失败下轮仍以 old hash 比对，重新触发。
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [event],
+      uids: [],
+      initialFailedIndices: [],
+      commit: (failed) => {
+        if (failed.includes(0)) return;
+        trigger.lastHash = hash;
+        trigger.lastBody = body;
+        this.save();
+      },
+    };
   }
 }
