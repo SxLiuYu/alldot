@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES, DEFAULT_DISK_MIN_FREE_GB } from "./index.ts";
+import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, parseDailyTimes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES, DEFAULT_DISK_MIN_FREE_GB } from "./index.ts";
 
 function fixture(): { monitor: ProactiveMonitor; fired: string[]; dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "proactive-test-"));
@@ -816,4 +816,46 @@ test("disk_watch：探针抛错不触发，默认阈值 2 GB", async () => {
     monitor.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("schedule.dailyAt：每天固定时刻只触发一次，模板插值 {{time}}", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-dailyat-"));
+  const fired: string[] = [];
+  let now = new Date(2026, 11, 25, 9, 0, 0, 0);
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    { now: () => now },
+  );
+  try {
+    monitor.add({
+      name: "吃药提醒", type: "schedule", enabled: true,
+      condition: { dailyAt: ["09:00", "21:00"] },
+      taskTemplate: "该做 {{time}} 计划了（{{date}}）",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 1);
+    assert.ok(fired[0].includes("该做 09:00 计划了（2026-12-25）"), fired[0]);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "同一分钟不重复触发");
+    now = new Date(2026, 11, 25, 9, 1, 0, 0);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "过点不补触发");
+    now = new Date(2026, 11, 25, 21, 0, 0, 0);
+    await monitor.tick();
+    assert.equal(fired.length, 2);
+    assert.ok(fired[1].includes("21:00"), fired[1]);
+    now = new Date(2026, 11, 26, 9, 0, 0, 0);
+    await monitor.tick();
+    assert.equal(fired.length, 3, "次日同一时刻可再触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedule.dailyAt：非法时刻被丢弃", () => {
+  assert.deepEqual(parseDailyTimes(["09:00", "9:00", "25:00", "21:30", "09:00", 42]), ["09:00", "21:30"]);
+  assert.deepEqual(parseDailyTimes("09:00"), []);
 });

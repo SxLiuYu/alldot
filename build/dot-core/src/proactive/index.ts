@@ -63,6 +63,8 @@ export interface Trigger {
     path?: string;
     /** schedule: cron 表达式（简化：每 N 分钟）。 */
     everyMinutes?: number;
+    /** schedule: 按本地时间每天固定时刻触发（HH:MM 数组，如 ["09:00","21:00"]）；给了就忽略 everyMinutes。 */
+    dailyAt?: string[];
     /** web_change: 要监控的 URL。 */
     url?: string;
     /** email: 要监控的文件夹（默认 INBOX）。 */
@@ -391,6 +393,35 @@ export async function fetchTencentStockQuotes(
 /** stock_watch 的模板插值：hits 是命中说明（外部行情名/数字），包不可信边界。 */
 export function interpolateStockTemplate(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("stock/hits", vars["hits"] ?? ""));
+}
+
+/** 无状态触发器统一用的空 commit（不推进游标）。 */
+function noopCommit(): void {}
+
+/** 解析每天固定时刻（HH:MM，24 小时制）；非法项丢弃，去重。 */
+export function parseDailyTimes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(typeof item === "string" ? item.trim() : "");
+    if (m === null) continue;
+    const hhmm = `${m[1]}:${m[2]}`;
+    if (!out.includes(hhmm)) out.push(hhmm);
+  }
+  return out;
+}
+
+function localSlotOf(now: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+/** dailyAt 模板插值：只替换本地时间 {{time}} / {{date}}，不涉及外部数据。 */
+export function interpolateScheduleTemplate(template: string, now: Date): string {
+  const slot = localSlotOf(now);
+  const date = slot.slice(0, 10);
+  const time = slot.slice(11);
+  return template.replace(/\{\{\s*time\s*\}\}/g, () => time).replace(/\{\{\s*date\s*\}\}/g, () => date);
 }
 
 /** disk_watch 默认阈值：剩余空间低于 2 GB 才提醒。 */
@@ -827,6 +858,35 @@ export class ProactiveMonitor {
     
   }
 
+  /** schedule 分派：写了 dailyAt 走每天固定时刻，否则按 everyMinutes。 */
+  private checkScheduleByRule(trigger: Trigger): CheckResult {
+    const times = parseDailyTimes(trigger.condition.dailyAt);
+    if (times.length > 0) return this.checkDailyAtTrigger(trigger, times);
+    return this.checkScheduleTrigger(trigger);
+  }
+
+  /** schedule.dailyAt：本地时间 HH:MM 命中且同一分钟没触发过才触发；模板支持 {{time}}/{{date}}。 */
+  private checkDailyAtTrigger(trigger: Trigger, times: readonly string[]): CheckResult {
+    const none: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: noopCommit,
+    };
+    const now = this.now();
+    const slot = localSlotOf(now);
+    const hhmm = slot.slice(11);
+    if (!times.includes(hhmm)) return none;
+    if (trigger.lastFired !== undefined && localSlotOf(new Date(trigger.lastFired)) === slot) return none;
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateScheduleTemplate(trigger.taskTemplate, now),
+      commit: noopCommit,
+    };
+  }
+
   /** schedule：按 everyMinutes（钳到下限）判断是否到点；首次直接算。 */
   private checkScheduleTrigger(trigger: Trigger): CheckResult {
     const none: CheckResult = {
@@ -899,7 +959,7 @@ export class ProactiveMonitor {
     void fired;
     const handlers: Partial<Record<TriggerType, (t: Trigger) => CheckResult | Promise<CheckResult>>> = {
       file_change: (t) => this.checkFileChangeTrigger(t),
-      schedule: (t) => this.checkScheduleTrigger(t),
+      schedule: (t) => this.checkScheduleByRule(t),
       web_change: (t) => this.checkWebChangeTrigger(t),
       port_watch: (t) => this.checkPortWatch(t),
       process_watch: (t) => this.checkProcessWatch(t),
