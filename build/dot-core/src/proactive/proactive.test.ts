@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, parseDailyTimes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES, DEFAULT_DISK_MIN_FREE_GB } from "./index.ts";
+import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, parseDailyTimes, parseOnceAt, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES, DEFAULT_DISK_MIN_FREE_GB } from "./index.ts";
 
 function fixture(): { monitor: ProactiveMonitor; fired: string[]; dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "proactive-test-"));
@@ -924,4 +924,47 @@ test("http_watch：expectStatus 指定状态码，不符才触发", async () => 
     monitor.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("schedule.onceAt：到点只触发一次并自动停用，过点补触发，模板用目标时刻", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-onceat-"));
+  const fired: string[] = [];
+  let now = new Date(2026, 11, 25, 9, 59, 0, 0);
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    { now: () => now },
+  );
+  try {
+    monitor.add({
+      name: "交电费", type: "schedule", enabled: true,
+      condition: { onceAt: "2026-12-25 10:00" },
+      taskTemplate: "交电费（{{date}} {{time}}）",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0, "未到点不触发");
+    now = new Date(2026, 11, 25, 10, 30, 0, 0);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "过点补触发一次");
+    assert.equal(fired[0], "交电费（2026-12-25 10:00）", "模板用目标时刻");
+    const row = monitor.list()[0];
+    assert.equal(row?.enabled, false, "触发后自动停用");
+    assert.equal(row?.condition.onceFired, true);
+    now = new Date(2026, 11, 25, 10, 31, 0, 0);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "停用后不再触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedule.onceAt：解析 ISO 带时区与本地格式，非法/溢出返回 null", () => {
+  assert.equal(parseOnceAt("2026-12-26T10:00:00+08:00"), Date.parse("2026-12-26T10:00:00+08:00"));
+  assert.equal(parseOnceAt("2026-12-26 10:00"), new Date(2026, 11, 26, 10, 0, 0, 0).getTime());
+  assert.equal(parseOnceAt("2026-02-31 10:00"), null);
+  assert.equal(parseOnceAt("2026-12-26 25:00"), null);
+  assert.equal(parseOnceAt("not-a-date"), null);
+  assert.equal(parseOnceAt(12345), null);
 });

@@ -66,6 +66,10 @@ export interface Trigger {
     everyMinutes?: number;
     /** schedule: 按本地时间每天固定时刻触发（HH:MM 数组，如 ["09:00","21:00"]）；给了就忽略 everyMinutes。 */
     dailyAt?: string[];
+    /** schedule: 一次性触发时刻（ISO 带时区或本地「YYYY-MM-DD HH:MM」）；过点补触发一次后自动停用。 */
+    onceAt?: string;
+    /** schedule: onceAt 是否已触发过（防重复；触发成功后置 true 并停用）。 */
+    onceFired?: boolean;
     /** web_change: 要监控的 URL。 */
     url?: string;
     /** email: 要监控的文件夹（默认 INBOX）。 */
@@ -426,6 +430,31 @@ export function parseDailyTimes(raw: unknown): string[] {
 function localSlotOf(now: Date): string {
   const pad = (n: number): string => String(n).padStart(2, "0");
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+function localDateTimeMs(m: RegExpExecArray): number | null {
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const h = Number(m[4]);
+  const mi = Number(m[5]);
+  const s = m[6] === undefined ? 0 : Number(m[6]);
+  const dt = new Date(y, mo - 1, d, h, mi, s, 0);
+  if (!Number.isFinite(dt.getTime())) return null;
+  const sameDate = dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d;
+  const sameTime = dt.getHours() === h && dt.getMinutes() === mi;
+  return sameDate && sameTime ? dt.getTime() : null;
+}
+
+/** 解析一次性触发时刻：本地「YYYY-MM-DD HH:MM[:SS]」或带时区 ISO；非法/溢出（如 2 月 31 日）返回 null。 */
+export function parseOnceAt(raw: unknown): number | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (text === "") return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+  if (m !== null) return localDateTimeMs(m);
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 /** dailyAt 模板插值：只替换本地时间 {{time}} / {{date}}，不涉及外部数据。 */
@@ -870,6 +899,41 @@ export class ProactiveMonitor {
     
   }
 
+  /** schedule 总入口：onceAt 一次性 → dailyAt 每天固定时刻 → everyMinutes。 */
+  private checkScheduleDispatch(trigger: Trigger): CheckResult {
+    if (trigger.condition.onceAt !== undefined) return this.checkOnceAtTrigger(trigger);
+    return this.checkScheduleByRule(trigger);
+  }
+
+  /** schedule.onceAt：到点（或过点）触发一次，成功后停用并记 onceFired；模板时间用目标时刻。 */
+  private checkOnceAtTrigger(trigger: Trigger): CheckResult {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: noopCommit,
+    };
+    if (trigger.condition.onceFired === true) return noTrigger;
+    const at = parseOnceAt(trigger.condition.onceAt);
+    if (at === null) return noTrigger;
+    if (this.now().getTime() < at) return noTrigger;
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateScheduleTemplate(trigger.taskTemplate, new Date(at)),
+      commit: this.onceFireCommit(trigger),
+    };
+  }
+
+  private onceFireCommit(trigger: Trigger): (failedIndices: number[]) => void {
+    return () => {
+      trigger.enabled = false;
+      trigger.condition.onceFired = true;
+      this.save();
+    };
+  }
+
   /** schedule 分派：写了 dailyAt 走每天固定时刻，否则按 everyMinutes。 */
   private checkScheduleByRule(trigger: Trigger): CheckResult {
     const times = parseDailyTimes(trigger.condition.dailyAt);
@@ -971,7 +1035,7 @@ export class ProactiveMonitor {
     void fired;
     const handlers: Partial<Record<TriggerType, (t: Trigger) => CheckResult | Promise<CheckResult>>> = {
       file_change: (t) => this.checkFileChangeTrigger(t),
-      schedule: (t) => this.checkScheduleByRule(t),
+      schedule: (t) => this.checkScheduleDispatch(t),
       web_change: (t) => this.checkWebChangeTrigger(t),
       port_watch: (t) => this.checkPortWatch(t),
       process_watch: (t) => this.checkProcessWatch(t),
