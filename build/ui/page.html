@@ -639,9 +639,22 @@ function stepsHtml(id) {
 function loadTasks() {
   return api("/api/tasks").then(function (r) {
     if (!r.body || !r.body.ok) { setLive(false, "读不到账本"); return; }
+    var firstLoad = S.tasksLoaded !== true;
+    S.tasksLoaded = true;
     var prev = {};
     (S.tasks || []).forEach(function (t) { prev[t.id] = t.state; });
     S.tasks = r.body.tasks || [];
+    var freshProactive = [];
+    if (!firstLoad) {
+      S.tasks.forEach(function (t) {
+        if (!prev[t.id] && t.source === "proactive") freshProactive.push(t);
+      });
+    }
+    if (freshProactive.length === 1) {
+      hostNotify("Charlie 主动提醒", String(freshProactive[0].intent || "").slice(0, 100));
+    } else if (freshProactive.length > 1) {
+      hostNotify("Charlie 主动提醒", "有 " + freshProactive.length + " 条主动提醒");
+    }
     // 状态变了就丢掉旧详情：以前 S.detail 只增不清，展开看过「过程」的任务收工后
     // 还在显示旧快照（工人结论、最后的结果都进不来）。
     var finished = [];
@@ -649,7 +662,7 @@ function loadTasks() {
       if (prev[t.id] && prev[t.id] !== t.state) {
         delete S.detail[t.id];
         var wasActive = prev[t.id] === "running" || prev[t.id] === "queued" || prev[t.id] === "awaiting_approval" || prev[t.id] === "paused";
-        if ((t.state === "done" || t.state === "failed") && wasActive) finished.push(t);
+        if ((t.state === "done" || t.state === "failed") && wasActive && t.source !== "proactive") finished.push(t);
       }
     });
     if (finished.length === 1) {

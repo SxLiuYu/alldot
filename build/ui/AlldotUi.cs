@@ -298,6 +298,7 @@ namespace Alldot
             m["badSteps"] = bad == null ? 0 : Num(bad, "c");
             m["createdAt"] = Str(row, "created_at");
             m["updatedAt"] = Str(row, "updated_at");
+            m["source"] = Str(row, "source");
             return m;
         }
 
@@ -378,7 +379,7 @@ namespace Alldot
             if (limit < 1) limit = 100;
             if (limit > 300) limit = 300;
             var list = new List<object>();
-            foreach (var r in db.Query("select id, intent, state, state_reason, profile, spent_tokens, budget_tokens, created_at, updated_at from tasks order by created_at desc limit ?", limit))
+            foreach (var r in db.Query("select id, intent, state, state_reason, profile, spent_tokens, budget_tokens, created_at, updated_at, source from tasks order by created_at desc limit ?", limit))
                 list.Add(TaskRow(r));
             var m = Map();
             m["ok"] = true;
