@@ -30,6 +30,7 @@
  */
 
 import {
+  acquireLock,
   claimTask,
   appendEvent,
   closeOrphanedExecutingApprovals,
@@ -65,6 +66,8 @@ import type { DotCoreConfig } from "../config.ts";
 import type { PluginRuntimeLike, SubagentRuntimeLike, SubagentWaitResultLike } from "../plugin-api.ts";
 import { buildWorkerPrompt } from "./prompt.ts";
 import { checkRootAllowed } from "../hands/files.ts";
+import { declaredWorkspaceOfValue, parseTaskDeclared } from "../task-declared.ts";
+import { zcodeRunningWorkspaces } from "./zcode-running.ts";
 import {
   TIMEOUT_REASON,
   NEEDS_INPUT_PREFIX,
@@ -194,6 +197,16 @@ function formatVerifyResult(result: ReturnType<typeof verifyLedger>): DispatchVe
 }
 
 
+/** P0.3 工作区互斥资源名：声明了工作区的写任务串行；declared.readonly === true 豁免（只读可并发）。 */
+function workspaceLeaseResource(task: TaskRow): string | null {
+  const declared = parseTaskDeclared(task);
+  if (declared["readonly"] === true) return null;
+  const ws = declaredWorkspaceOfValue(declared);
+  if (ws === null) return null;
+  const norm = ws.replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase();
+  return norm === "" ? null : `workspace:${norm}`;
+}
+
 export class Dispatcher {
   private readonly db: LedgerDb;
   private readonly config: DotCoreConfig;
@@ -206,6 +219,8 @@ export class Dispatcher {
   private readonly afterSettle: ((input: { taskId: string; outcome: SettleOutcome }) => Promise<unknown>) | null;
   private readonly lockKey: string | null;
   private readonly agendaHandler: DispatcherDeps["agendaHandler"];
+  /** P0.3：执行中的任务占的工作区互斥锁（taskId → resource）。 */
+  private readonly workspaceLocks = new Map<string, string>();
   private readonly recoverAgendaSideEffects: DispatcherDeps["recoverAgendaSideEffects"];
 
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -368,28 +383,18 @@ export class Dispatcher {
         if (claimed.length >= cfg.max_concurrent) break;
         const workerId = randomId("worker");
         const sessionKey = `task:${candidate.id}`;
-        const claim = claimTask(this.db, candidate.id, {
-          workerId,
-          sessionKey,
-          lockTtlMs: cfg.lock_ttl_ms,
-        });
-        if (!claim.claimed || claim.task === null) {
-          this.log(
-            "info",
-            `任务 ${candidate.id} 没领到（${claim.reason}${claim.heldBy === null ? "" : `，锁在 ${claim.heldBy.workerId} 手里`}）`,
-          );
-          continue;
-        }
+        const claimedTask = this.claimCandidate(candidate, workerId, sessionKey, cfg.lock_ttl_ms);
+        if (claimedTask === null) continue;
         claimed.push(candidate.id);
         // .catch() 兜底：runWorker 同步抛错时（如 buildWorkerPrompt 炸了），
         // Promise.all 不该因此 reject——那会让 finally 立刻清掉 ticking，
         // 下一轮 tick 在本轮工人还没跑完时就进来，绕过 max_concurrent
         // （2026-11-26 真机：6 个任务在同一秒被 claim，max_concurrent=3）。
         jobs.push(
-          this.runWorker(claim.task, workerId, subagent).catch((err: unknown) => ({
-            taskId: claim.task!.id,
+          this.runWorker(claimedTask, workerId, subagent).catch((err: unknown) => ({
+            taskId: claimedTask.id,
             workerId,
-            sessionKey: `task:${claim.task!.id}`,
+            sessionKey: `task:${claimedTask.id}`,
             runId: null,
             outcome: "failed" as const,
             state: null,
@@ -966,6 +971,64 @@ export class Dispatcher {
     return revived;
   }
 
+  /** P0.3：领一个候选任务（task 锁 + 工作区互斥锁）；没领到记日志返回 null。 */
+  private claimCandidate(candidate: TaskRow, workerId: string, sessionKey: string, lockTtlMs: number): TaskRow | null {
+    const wsResource = workspaceLeaseResource(candidate);
+    if (wsResource !== null) {
+      const held = getLock(this.db, wsResource);
+      if (held !== null && held.task_id !== candidate.id) {
+        this.log("info", `任务 ${candidate.id} 先不派：工作区正在跑任务 ${held.task_id}（${wsResource}）`);
+        return null;
+      }
+    }
+    const claim = claimTask(this.db, candidate.id, { workerId, sessionKey, lockTtlMs });
+    if (!claim.claimed || claim.task === null) {
+      this.log(
+        "info",
+        `任务 ${candidate.id} 没领到（${claim.reason}${claim.heldBy === null ? "" : `，锁在 ${claim.heldBy.workerId} 手里`}）`,
+      );
+      return null;
+    }
+    if (wsResource !== null) {
+      const wsLock = acquireLock(this.db, wsResource, { taskId: claim.task.id, workerId, ttlMs: lockTtlMs });
+      if (!wsLock.acquired) {
+        // 极小概率竞态：把任务放回队列，下一轮再领。
+        requeueTask(this.db, claim.task.id, { reason: "工作区互斥锁被占", bumpEpoch: false, expect: ["running"] });
+        this.releaseTaskLocks(claim.task.id, workerId);
+        return null;
+      }
+      this.workspaceLocks.set(claim.task.id, wsResource);
+      this.warnIfZcodeRunning(claim.task.id, wsResource);
+    }
+    return claim.task;
+  }
+
+  /** ZCode running 工作区只读标黄：只提示，不拦任务、不抢 ZCode 的锁。 */
+  private warnIfZcodeRunning(taskId: string, resource: string): void {
+    const ws = resource.slice("workspace:".length);
+    if (zcodeRunningWorkspaces().includes(ws)) {
+      this.log("warn", `任务 ${taskId} 的工作区 ${ws} 上有 ZCode 任务正在运行（只读标黄，不拦）`);
+    }
+  }
+
+  /** 放任务锁 + 工作区锁（没有工作区锁就只放任务锁）。 */
+  private releaseTaskLocks(taskId: string, workerId: string): void {
+    try {
+      releaseLock(this.db, `task:${taskId}`, { taskId, workerId });
+    } catch (err) {
+      this.log("warn", `任务 ${taskId} 放锁失败：${(err as Error).message}`);
+    }
+    const ws = this.workspaceLocks.get(taskId);
+    if (ws !== undefined) {
+      this.workspaceLocks.delete(taskId);
+      try {
+        releaseLock(this.db, ws, { taskId, workerId });
+      } catch {
+        // 放锁失败下一轮会过期
+      }
+    }
+  }
+
   private renew(taskId: string, workerId: string): void {
     const ok = renewLock(
       this.db,
@@ -976,6 +1039,16 @@ export class Dispatcher {
     if (!ok) {
       // 锁没续上（被别人接管/已过期）：照旧把这一轮走完，但留痕；恢复协议会按 epoch 兜底。
       this.log("warn", `任务 ${taskId} 的锁续租失败（锁可能已被接管）`);
+    }
+    this.renewWorkspaceLock(taskId, workerId);
+  }
+
+  /** 续租工作区锁（没有工作区锁的任务直接跳过）。 */
+  private renewWorkspaceLock(taskId: string, workerId: string): void {
+    const ws = this.workspaceLocks.get(taskId);
+    if (ws === undefined) return;
+    if (!renewLock(this.db, ws, { taskId, workerId }, this.config.dispatch.lock_ttl_ms)) {
+      this.log("warn", `任务 ${taskId} 的工作区锁续租失败（${ws}）`);
     }
   }
 
@@ -1437,11 +1510,7 @@ export class Dispatcher {
       bumpEpoch: false,
       expect: ["running"],
     });
-    try {
-      releaseLock(this.db, `task:${taskId}`, { taskId, workerId });
-    } catch {
-      // 放锁失败下一轮会过期
-    }
+    this.releaseTaskLocks(taskId, workerId);
     try {
       upsertWorker(this.db, {
         id: workerId,
@@ -1529,11 +1598,7 @@ export class Dispatcher {
       }
     }
 
-    try {
-      releaseLock(this.db, `task:${taskId}`, { taskId, workerId });
-    } catch (err) {
-      this.log("warn", `任务 ${taskId} 放锁失败：${(err as Error).message}`);
-    }
+    this.releaseTaskLocks(taskId, workerId);
 
     try {
       upsertWorker(this.db, {

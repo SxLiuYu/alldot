@@ -39,6 +39,7 @@ import {
   requeueTask,
   setTaskState,
   acquireLock,
+  releaseLock,
   verifyLedger,
   type LedgerDb,
 } from "../ledger/index.ts";
@@ -190,6 +191,57 @@ test("认领：任务锁被别的工人拿着时不领，状态保持 queued", (
 });
 
 // ── 2. 一次完整的派发 ──────────────────────────────────────────────────────
+
+test("工作区互斥：同 workspace 写任务同时只跑一个，完成后放锁下一个才领（P0.3）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const wsResource = "workspace:c:/users/test/ws-lease";
+    const first = createTask(t.db, { intent: "改项目文件 A", source: "test" });
+    const second = createTask(t.db, { intent: "改项目文件 B", source: "test" });
+    for (const id of [first, second]) {
+      t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: "C:/Users/test/ws-lease" }), id);
+    }
+    const held = acquireLock(t.db, wsResource, { taskId: "task_other", workerId: "w-other", ttlMs: 60_000 });
+    assert.equal(held.acquired, true);
+
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 3 }), fake);
+    const blocked = await dispatcher.tickOnce();
+    assert.equal(blocked.claimed.length, 0, "工作区被别人占着，先不领");
+    assert.equal(getTask(t.db, first)?.state, "queued");
+    assert.equal(fake.calls.length, 0);
+
+    releaseLock(t.db, wsResource, { taskId: "task_other", workerId: "w-other" });
+    const run = await dispatcher.tickOnce();
+    assert.equal(run.claimed.length, 1, "同 workspace 只领一个");
+    assert.equal(getLock(t.db, wsResource), null, "任务结束后工作区锁要释放");
+    const rest = await dispatcher.tickOnce();
+    assert.equal(rest.claimed.length, 1, "剩下的那个下一轮被领");
+    assert.equal(fake.calls.length, 2);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("工作区互斥：declared.readonly=true 的只读任务不受工作区锁拦（P0.3）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const wsResource = "workspace:c:/users/test/ws-ro";
+    const ro = createTask(t.db, { intent: "只读巡检这个工作区", source: "test" });
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: "C:/Users/test/ws-ro", readonly: true }), ro);
+    acquireLock(t.db, wsResource, { taskId: "task_other", workerId: "w-other", ttlMs: 60_000 });
+
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 3 }), fake);
+    const report = await dispatcher.tickOnce();
+    assert.deepEqual(report.claimed, [ro]);
+    assert.equal(fake.calls.length, 1);
+  } finally {
+    t.cleanup();
+  }
+});
 
 test("派发：参数正确、全成功才 done、放锁、worker 行收尾", async () => {
   const t = makeTempDb();
