@@ -400,6 +400,43 @@ test("proactive：email 新 UID 才触发，模板已插值，同一封不重复
   } finally { f.cleanup(); }
 });
 
+test("proactive：email 触发器 keywords 只派命中主题/发件人的邮件，不命中的记已见不反复扫", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-email-kw-"));
+  const fired: string[] = [];
+  let current: Array<{ uid: string; subject: string; from: string; date: string }> = [];
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    { listUnreadEmails: async () => current.map((m) => ({ ...m })) },
+  );
+  try {
+    monitor.add({
+      name: "重要邮件", type: "email", enabled: true,
+      condition: { folder: "INBOX", keywords: ["boss@x.com", "合同"] },
+      taskTemplate: "新邮件 {{uid}} {{subject}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick(); // 空基线
+    current = [
+      { uid: "2", subject: "日常通知", from: "news@x.com", date: "Tue" },
+      { uid: "3", subject: "合同待签", from: "hr@x.com", date: "Wed" },
+      { uid: "4", subject: "周报", from: "boss@x.com", date: "Thu" },
+    ];
+    await monitor.tick();
+    assert.equal(fired.length, 2, "只派命中关键词或发件人的两封");
+    assert.ok(fired.some((text) => text.includes("合同待签")));
+    assert.ok(fired.some((text) => text.includes("周报")));
+    assert.ok(!fired.some((text) => text.includes("日常通知")));
+    const seen = monitor.list()[0]?.condition.seenUids ?? [];
+    assert.ok(seen.includes("2"), "不命中的也记为已见");
+    await monitor.tick();
+    assert.equal(fired.length, 2, "同一批不重复派");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("proactive：email 12 封新邮件邮箱不删改，连续 tick 全部补派且每封只派一次", async () => {
   const f = emailFixture([]);
   try {

@@ -56,6 +56,8 @@ export interface Trigger {
     url?: string;
     /** email: 要监控的文件夹（默认 INBOX）。 */
     folder?: string;
+    /** email: 只看主题/发件人命中任一关键词的邮件（不区分大小写；不填=全部）。不命中的记为已见，不派任务。 */
+    keywords?: string[];
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -200,6 +202,31 @@ export interface SourceEventInput {
 export function interpolateTemplate(template: string, vars: Record<string, string>): string {
   const safe = (key: string): string => wrapUntrusted(`email/${key}`, vars[key] ?? "");
   return template.replace(/\{\{\s*(uid|subject|from|date)\s*\}\}/g, (_m, key: string) => safe(key));
+}
+
+/** email 触发器的关键词列表（去空、小写）；非数组或空数组返回 []。 */
+function emailKeywords(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim().toLowerCase());
+}
+
+/** 从当前未读里挑出新 UID：命中 keywords（主题/发件人）的进 fresh，不命中的进 skipped（记已见用）。 */
+function pickFreshEmails(
+  current: EmailSeen[],
+  seen: Set<string>,
+  keywords: string[],
+): { fresh: EmailSeen[]; skipped: EmailSeen[] } {
+  const freshAll = current.filter((m) => !seen.has(String(m.uid)) && String(m.uid) !== "");
+  if (keywords.length === 0) return { fresh: freshAll, skipped: [] };
+  const fresh: EmailSeen[] = [];
+  const skipped: EmailSeen[] = [];
+  for (const m of freshAll) {
+    const hay = `${m.subject ?? ""}
+${m.from ?? ""}`.toLowerCase();
+    if (keywords.some((kw) => hay.includes(kw))) fresh.push(m);
+    else skipped.push(m);
+  }
+  return { fresh, skipped };
 }
 
 export class ProactiveMonitor {
@@ -434,6 +461,84 @@ export class ProactiveMonitor {
       }
     }
   }
+  /** keywords 不命中的新邮件记为已见并落盘，避免每轮反复扫描。 */
+  private markSkippedSeen(trigger: Trigger, skipped: EmailSeen[], seen: Set<string>): void {
+    if (skipped.length === 0) return;
+    for (const m of skipped) seen.add(String(m.uid));
+    trigger.condition.seenUids = [...seen];
+    this.save();
+  }
+
+  private async checkEmailTrigger(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+      if (this.listUnreadEmails === undefined) return noTrigger;
+      const folder = typeof trigger.condition.folder === "string" && trigger.condition.folder.trim() !== ""
+        ? trigger.condition.folder.trim()
+        : undefined;
+      let current: EmailSeen[];
+      try {
+        current = await this.listUnreadEmails(folder);
+      } catch { return noTrigger; }
+      const seen = new Set(trigger.condition.seenUids ?? []);
+      if (trigger.condition.emailBaselined !== true) {
+        // 首次运行只记基线：历史未读不派任务。
+        trigger.condition.emailBaselined = true;
+        trigger.condition.seenUids = current.map((m) => String(m.uid));
+        this.save();
+        return noTrigger;
+      }
+      const picked = pickFreshEmails(current, seen, emailKeywords(trigger.condition.keywords));
+      this.markSkippedSeen(trigger, picked.skipped, seen);
+      const fresh = picked.fresh;
+      if (fresh.length === 0) return noTrigger;
+      // 只把本轮真正要派发的这几封记为已见；其余 UID 不记，下一轮继续派。
+      // 之前把全部 fresh 都写进 seenUids 再 slice(0,5)，第 6 封起永久丢失。
+      const newEmails = fresh.slice(0, EMAIL_TRIGGER_MAX_PER_TICK);
+      const sourceEvents: SourceEventInput[] = [];
+      const initialFailedIndices: number[] = [];
+      for (const m of newEmails) {
+        let body = [m.subject, m.from, m.date].filter(Boolean).join("\n");
+        if (this.fetchEmailBody !== undefined) {
+          try {
+            body = await this.fetchEmailBody(m.uid);
+          } catch {
+            // 取正文失败：这封不建任务、不推进 UID，下轮重试，避免漏掉正文里的会议时间。
+            initialFailedIndices.push(sourceEvents.length);
+          }
+        }
+        sourceEvents.push({
+          kind: "email",
+          triggerId: trigger.id,
+          sourceKey: `email:${folder ?? "INBOX"}:${m.uid}`,
+          occurredAt: new Date().toISOString(),
+          subject: m.subject,
+          from: m.from,
+          body,
+          rawBodyBytes: Buffer.byteLength(body, "utf8"),
+          rawBodyTruncated: false,
+        });
+      }
+      // UID 只在对应来源事件保存并建任务成功后推进；失败的那几封留在 seen 之外，下轮重试。
+      return {
+        fired: true,
+        newEmails,
+        sourceEvents,
+        uids: newEmails.map((m) => String(m.uid)),
+        initialFailedIndices,
+        commit: (failed) => {
+          newEmails.forEach((m, i) => {
+            if (!failed.includes(i)) seen.add(String(m.uid));
+          });
+          trigger.condition.seenUids = [...seen];
+          this.save();
+        },
+      };
+    
+  }
+
   private async checkCondition(trigger: Trigger): Promise<CheckResult> {
     const noTrigger: CheckResult = {
       fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
@@ -516,68 +621,8 @@ export class ProactiveMonitor {
         };
       }
 
-      case "email": {
-        if (this.listUnreadEmails === undefined) return noTrigger;
-        const folder = typeof trigger.condition.folder === "string" && trigger.condition.folder.trim() !== ""
-          ? trigger.condition.folder.trim()
-          : undefined;
-        let current: EmailSeen[];
-        try {
-          current = await this.listUnreadEmails(folder);
-        } catch { return noTrigger; }
-        const seen = new Set(trigger.condition.seenUids ?? []);
-        if (trigger.condition.emailBaselined !== true) {
-          // 首次运行只记基线：历史未读不派任务。
-          trigger.condition.emailBaselined = true;
-          trigger.condition.seenUids = current.map((m) => String(m.uid));
-          this.save();
-          return noTrigger;
-        }
-        const fresh = current.filter((m) => !seen.has(String(m.uid)) && String(m.uid) !== "");
-        if (fresh.length === 0) return noTrigger;
-        // 只把本轮真正要派发的这几封记为已见；其余 UID 不记，下一轮继续派。
-        // 之前把全部 fresh 都写进 seenUids 再 slice(0,5)，第 6 封起永久丢失。
-        const newEmails = fresh.slice(0, EMAIL_TRIGGER_MAX_PER_TICK);
-        const sourceEvents: SourceEventInput[] = [];
-        const initialFailedIndices: number[] = [];
-        for (const m of newEmails) {
-          let body = [m.subject, m.from, m.date].filter(Boolean).join("\n");
-          if (this.fetchEmailBody !== undefined) {
-            try {
-              body = await this.fetchEmailBody(m.uid);
-            } catch {
-              // 取正文失败：这封不建任务、不推进 UID，下轮重试，避免漏掉正文里的会议时间。
-              initialFailedIndices.push(sourceEvents.length);
-            }
-          }
-          sourceEvents.push({
-            kind: "email",
-            triggerId: trigger.id,
-            sourceKey: `email:${folder ?? "INBOX"}:${m.uid}`,
-            occurredAt: new Date().toISOString(),
-            subject: m.subject,
-            from: m.from,
-            body,
-            rawBodyBytes: Buffer.byteLength(body, "utf8"),
-            rawBodyTruncated: false,
-          });
-        }
-        // UID 只在对应来源事件保存并建任务成功后推进；失败的那几封留在 seen 之外，下轮重试。
-        return {
-          fired: true,
-          newEmails,
-          sourceEvents,
-          uids: newEmails.map((m) => String(m.uid)),
-          initialFailedIndices,
-          commit: (failed) => {
-            newEmails.forEach((m, i) => {
-              if (!failed.includes(i)) seen.add(String(m.uid));
-            });
-            trigger.condition.seenUids = [...seen];
-            this.save();
-          },
-        };
-      }
+      case "email":
+        return await this.checkEmailTrigger(trigger);
 
       default:
         return noTrigger;
