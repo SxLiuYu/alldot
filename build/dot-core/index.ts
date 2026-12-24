@@ -91,6 +91,7 @@ import { ProactiveMonitor, type CalendarEventSeen, type SourceEventInput, type T
 import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { runPendingDigest } from "./src/proactive/pending-digest.ts";
+import { runWeeklyDigest } from "./src/proactive/weekly-digest.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
 import { wireInspectionConfirmAfterSettle } from "./src/proactive/inspection-confirm.ts";
 import { lastConclusion } from "./src/bridge/push.ts";
@@ -849,6 +850,35 @@ function toUnreadEmailRow(m: Record<string, unknown>): { uid: string; subject: s
   };
 }
 
+type DigestLog = (level: "info" | "warn" | "error", msg: string) => void;
+
+/** 需要你清单 + 每周复盘的定时推送器：每轮巡检调一次，到点由 runPendingDigest / runWeeklyDigest 自己判定。 */
+function createDigestTicker(input: {
+  db: LedgerDb;
+  dotDir: string;
+  chatId: string;
+  listUnreadEmails?: () => Promise<readonly { subject: string; from: string }[]>;
+  log: DigestLog;
+}): () => Promise<void> {
+  const chatId = input.chatId.trim();
+  const notices = chatId === "" ? {} : { sendNotice: (text: string) => submitToOutbox({ kind: "notice", chatId, text }) };
+  const pendingStatePath = join(input.dotDir, "state", "pending-digest.json");
+  const weeklyStatePath = join(input.dotDir, "state", "weekly-digest.json");
+  const writeLog = (line: string): void => input.log("info", line);
+  return async () => {
+    const pending = await runPendingDigest({
+      db: input.db,
+      statePath: pendingStatePath,
+      ...(input.listUnreadEmails === undefined ? {} : { listUnreadEmails: input.listUnreadEmails }),
+      ...notices,
+      log: writeLog,
+    });
+    if (pending.status === "sent") writeLog(`需要你清单推送完成（任务 ${pending.taskId}）`);
+    const weekly = runWeeklyDigest({ db: input.db, statePath: weeklyStatePath, ...notices, log: writeLog });
+    if (weekly.status === "sent") writeLog(`每周复盘推送完成（任务 ${weekly.taskId}）`);
+  };
+}
+
 interface ProactiveMonitorInstallInput {
   db: LedgerDb;
   config: DotCoreConfig;
@@ -989,20 +1019,13 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
     }));
   }
 
-  const digestStatePath = join(paths.dotDir, "state", "pending-digest.json");
-  const digestChatId = config.notify.feishu_app_chat_id.trim();
-  async function onPendingDigestTick(): Promise<void> {
-    const result = await runPendingDigest({
-      db,
-      statePath: digestStatePath,
-      listUnreadEmails: () => listUnreadEmails(),
-      ...(digestChatId === ""
-        ? {}
-        : { sendNotice: (text: string) => submitToOutbox({ kind: "notice", chatId: digestChatId, text }) }),
-      log: (line) => log("info", line),
-    });
-    if (result.status === "sent") log("info", `需要你清单推送完成（任务 ${result.taskId}）`);
-  }
+  const onPendingDigestTick = createDigestTicker({
+    db,
+    dotDir: paths.dotDir,
+    chatId: config.notify.feishu_app_chat_id,
+    listUnreadEmails,
+    log,
+  });
 
   monitor = new ProactiveMonitor(
     onTrigger,
