@@ -44,7 +44,7 @@ import {
   resolveDotPaths,
   type DotPaths,
 } from "./src/bridge/index.ts";
-import { configureOutboxHost } from "./src/bridge/outbox-host.ts";
+import { configureOutboxHost, submitToOutbox } from "./src/bridge/outbox-host.ts";
 import {
   assertStartup,
   configPathIn,
@@ -90,6 +90,7 @@ import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
 import { ProactiveMonitor, type CalendarEventSeen, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
 import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
+import { runPendingDigest } from "./src/proactive/pending-digest.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
 import { wireInspectionConfirmAfterSettle } from "./src/proactive/inspection-confirm.ts";
 import { lastConclusion } from "./src/bridge/push.ts";
@@ -988,12 +989,28 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
     }));
   }
 
+  const digestStatePath = join(paths.dotDir, "state", "pending-digest.json");
+  const digestChatId = config.notify.feishu_app_chat_id.trim();
+  async function onPendingDigestTick(): Promise<void> {
+    const result = await runPendingDigest({
+      db,
+      statePath: digestStatePath,
+      listUnreadEmails: () => listUnreadEmails(),
+      ...(digestChatId === ""
+        ? {}
+        : { sendNotice: (text: string) => submitToOutbox({ kind: "notice", chatId: digestChatId, text }) }),
+      log: (line) => log("info", line),
+    });
+    if (result.status === "sent") log("info", `需要你清单推送完成（任务 ${result.taskId}）`);
+  }
+
   monitor = new ProactiveMonitor(
     onTrigger,
     join(paths.dotDir, "triggers.json"),
     {
       onSuggestTick,
       onHeartbeatCheck,
+      onPendingDigestTick,
       log: (line) => log("info", line),
       webIgnoreSelectors: config.proactive.agenda.diffIgnoreSelectors,
       onSourceEvent: config.proactive.agenda.enabled ? onSourceEvent : undefined,
