@@ -19,7 +19,8 @@ import { decideApproval, getTask, listApprovals, listSteps, migrate, setTaskStat
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig } from "../config.ts";
 import type { McpHttpResponse, McpTransport } from "../mcp/client.ts";
-import { createDesktopHand, DESKTOP_TOOL_MAP } from "./desktop.ts";
+import { createDesktopHand, DESKTOP_TOOL_MAP, isDesktopReadOnly, normalizeDesktopAction } from "./desktop.ts";
+import { clampClipboardChars, mediaVirtualKey, volumePressPlan } from "./native-desktop.ts";
 import { createBuiltinGovernor } from "./builtin.ts";
 import type { HandDeps } from "./hand.ts";
 import { peekHandLock } from "./singleton.ts";
@@ -458,4 +459,71 @@ test("拿不到控制权（CONTROL_UNAVAILABLE）：错误码 control_unavailabl
   } finally {
     f.cleanup();
   }
+});
+
+test("系统控制：clipboard_get 只读直接做，clipboard_set / volume / media 走第 4 档出卡并过滤参数", async () => {
+  const f = makeFixture();
+  try {
+    const taskId = createTask(f.deps.db, { intent: "调一下电脑" });
+    const { transport, calls } = makeDesktopTransport(() => ({ content: [{ type: "text", text: "ok" }] }));
+    const hand = createDesktopHand(f.deps, { transport });
+
+    const got = await hand.run({ action: "clipboard_get", params: { max_chars: 120, junk: "丢掉" }, taskId });
+    assert.equal(got.ok, true, got.text);
+    assert.equal(got.tier, 1);
+    assert.equal(got.rule, "desktop_readonly");
+    const getCall = calls.find((c) => c.name === DESKTOP_TOOL_MAP.clipboard_get);
+    assert.ok(getCall !== undefined);
+    assert.deepEqual(getCall?.args, { max_chars: 120 }, "只留白名单参数");
+
+    for (const [action, params] of [
+      ["clipboard_set", { text: "你好", junk: "丢掉" }],
+      ["volume", { delta: -10, junk: "丢掉" }],
+      ["media", { key: "play_pause", junk: "丢掉" }],
+    ] as const) {
+      const asked = await hand.run({ action, params, taskId });
+      assert.equal(asked.ok, false, `${action} 应先出请示卡`);
+      assert.equal(asked.code, "awaiting_approval", `${action} 走第 4 档`);
+      assert.equal(asked.tier, 4);
+      assert.ok(asked.approvalId !== null);
+      assert.equal(listApprovals(f.deps.db).length >= 1, true);
+      assert.equal(decideApproval(f.deps.db, asked.approvalId ?? "", { decision: "approved", decidedBy: "cli" }), true);
+      const done = await hand.run({ action, params, taskId });
+      assert.equal(done.ok, true, done.text);
+      const mapped = DESKTOP_TOOL_MAP[action];
+      const call = calls.find((c) => c.name === mapped);
+      assert.ok(call !== undefined, `${action} 应调 ${mapped}`);
+      const expected = action === "clipboard_set" ? { text: "你好" } : action === "volume" ? { delta: -10 } : { key: "play_pause" };
+      assert.deepEqual(call?.args, expected, `${action} 参数应按白名单透传`);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("系统控制：动作别名、只读属性和纯函数解析", () => {
+  assert.equal(normalizeDesktopAction("clipboard_get"), "clipboard_get");
+  assert.equal(normalizeDesktopAction("剪贴板"), null, "只认英文动作名");
+  assert.equal(normalizeDesktopAction("clipboard-read"), "clipboard_get");
+  assert.equal(normalizeDesktopAction("Clipboard Set"), "clipboard_set");
+  assert.equal(normalizeDesktopAction("sound"), "volume");
+  assert.equal(normalizeDesktopAction("media-key"), "media");
+  assert.equal(isDesktopReadOnly("clipboard_get"), true);
+  assert.equal(isDesktopReadOnly("clipboard_set"), false);
+  assert.equal(isDesktopReadOnly("volume"), false);
+  assert.equal(isDesktopReadOnly("media"), false);
+
+  assert.deepEqual(volumePressPlan(-10), { key: "down", presses: 5 });
+  assert.deepEqual(volumePressPlan(3), { key: "up", presses: 2 });
+  assert.equal(volumePressPlan(0), null);
+  assert.deepEqual(volumePressPlan(1000), { key: "up", presses: 50 }, "连按次数封顶");
+  assert.equal(volumePressPlan(Number.NaN), null);
+  assert.equal(mediaVirtualKey("play_pause"), 0xb3);
+  assert.equal(mediaVirtualKey("Next"), 0xb0);
+  assert.equal(mediaVirtualKey("prev"), 0xb1);
+  assert.equal(mediaVirtualKey("stop"), 0xb2);
+  assert.equal(mediaVirtualKey("fly"), null);
+  assert.equal(clampClipboardChars(undefined), 2000);
+  assert.equal(clampClipboardChars(99999), 8000);
+  assert.equal(clampClipboardChars(0), 1);
 });

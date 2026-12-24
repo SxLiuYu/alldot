@@ -5,11 +5,13 @@
  * 写前记账 → ControlStatus/动作 → 记结果。这里只提供差异面：
  *
  * - 动作枚举（中文报错、英文动作名）：
- *   status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor
+ *   status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor /
+ *   clipboard_get / clipboard_set / volume / media
  * - 映射到 Windows-MCP 工具：
- *   ControlStatus / Snapshot / Screenshot / App / Click / Type / Shortcut / Scroll / Move / Wait / WaitFor
- * - 只读动作（status / snapshot / screenshot / wait / waitfor）落第 1 档直接执行并记账；
- *   app / click / type / key / scroll / move 由 judge.ts 的 desktop 规则落第 4 档每次问，
+ *   ControlStatus / Snapshot / Screenshot / App / Click / Type / Shortcut / Scroll / Move / Wait / WaitFor；
+ *   clipboard_get / clipboard_set / volume / media 走原生 PowerShell（NATIVE_HANDLERS）
+ * - 只读动作（status / snapshot / screenshot / wait / waitfor / clipboard_get）落第 1 档直接执行并记账；
+ *   app / click / type / key / scroll / move / clipboard_set / volume / media 由 judge.ts 的 desktop 规则落第 4 档每次问，
  *   手不许自己放行。
  * - 受保护程序（config.desktop.human_only_apps，默认 Weixin/WeChat）命中交给闸门的
  *   0b 条直接 6 档；判断同时看进程名、app 参数和**窗口标题**。
@@ -25,7 +27,7 @@
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { setTaskState } from "../ledger/index.ts";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
-import { NATIVE_HANDLERS } from "./native-desktop.ts";
+import { NATIVE_HANDLERS, NATIVE_ONLY_TOOLS, type NativeResult } from "./native-desktop.ts";
 import {
   runHandShell,
   type HandActResult,
@@ -49,6 +51,10 @@ export const DESKTOP_ACTIONS = [
   "move",
   "wait",
   "waitfor",
+  "clipboard_get",
+  "clipboard_set",
+  "volume",
+  "media",
 ] as const;
 export type DesktopAction = (typeof DESKTOP_ACTIONS)[number];
 
@@ -59,6 +65,7 @@ export const DESKTOP_READONLY_ACTIONS: readonly DesktopAction[] = Object.freeze(
   "screenshot",
   "wait",
   "waitfor",
+  "clipboard_get",
 ]);
 
 /** 动作 → Windows-MCP 工具名。 */
@@ -74,6 +81,10 @@ export const DESKTOP_TOOL_MAP: Readonly<Record<DesktopAction, string>> = Object.
   move: "Move",
   wait: "Wait",
   waitfor: "WaitFor",
+  clipboard_get: "ClipboardGet",
+  clipboard_set: "ClipboardSet",
+  volume: "Volume",
+  media: "Media",
 });
 
 /** 每个动作允许透传给 Windows-MCP 的参数键（白名单；其余丢掉）。 */
@@ -89,10 +100,14 @@ const DESKTOP_ARG_KEYS: Readonly<Record<DesktopAction, readonly string[]>> = Obj
   move: ["x", "y"],
   wait: ["seconds", "ms", "duration"],
   waitfor: ["text", "element", "condition", "timeout", "seconds"],
+  clipboard_get: ["max_chars"],
+  clipboard_set: ["text"],
+  volume: ["delta", "toggle_mute", "mute"],
+  media: ["key", "media_key"],
 });
 
 export const DESKTOP_ACTION_HELP =
-  "动作不支持：只认 status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor（英文动作名）";
+  "动作不支持：只认 status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor / clipboard_get / clipboard_set / volume / media（英文动作名）";
 
 const ACTION_ALIASES: Readonly<Record<string, DesktopAction>> = Object.freeze({
   status: "status",
@@ -117,6 +132,16 @@ const ACTION_ALIASES: Readonly<Record<string, DesktopAction>> = Object.freeze({
   sleep: "wait",
   waitfor: "waitfor",
   wait_for: "waitfor",
+  clipboard_get: "clipboard_get",
+  clipboard_read: "clipboard_get",
+  clipboard: "clipboard_get",
+  clipboard_set: "clipboard_set",
+  clipboard_write: "clipboard_set",
+  paste: "clipboard_set",
+  volume: "volume",
+  sound: "volume",
+  media: "media",
+  media_key: "media",
 });
 
 export function normalizeDesktopAction(action: unknown): DesktopAction | null {
@@ -280,6 +305,18 @@ class DesktopControlUnavailableError extends Error {
   }
 }
 
+/** 原生实现失败后的处理：剪贴板/音量/媒体键没有 MCP 版本，直接报错；其余返回兜底占位。 */
+function nativeFailureEntry(
+  nat: NativeResult,
+  mcpName: string,
+  step: DesktopStep,
+): { action: DesktopAction; tool: string; params: Record<string, unknown>; result: unknown } {
+  if (NATIVE_ONLY_TOOLS.has(mcpName)) {
+    throw new DesktopMcpError(`${mcpName} 失败：${nat.detail ?? "原生执行失败"}`);
+  }
+  return { action: step.action, tool: `${mcpName}(native-fallback)`, params: step.params, result: nat.detail ?? "" };
+}
+
 /** 把 Windows-MCP 的错误正文翻成我们自己的错误类型：USER_CONTROL 要停下来等人，不是失败。 */
 function desktopErrorFrom(mcpName: string, detail: unknown): Error {
   const text = typeof detail === "string" ? detail : JSON.stringify(detail ?? "");
@@ -434,7 +471,7 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
         return {
           tier: 1,
           rule: "desktop_readonly",
-          reason: "电脑上的只读动作（状态/快照/截图/等待），放行记账",
+          reason: "电脑上的只读动作（状态/快照/截图/等待/读剪贴板），放行记账",
           handling: "allow",
           sideEffect: "safe",
           judgeNeeded: false,
@@ -524,8 +561,8 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
             }
             continue;
           }
-          // 原生失败：记日志但不抛，走 MCP 兜底
-          done.push({ action: step.action, tool: `${mcpName}(native-fallback)`, params: step.params, result: nat.detail ?? "" });
+          // 原生失败：剪贴板/音量/媒体键没有 MCP 版本，直接报错；其余记日志走 MCP 兜底
+          done.push(nativeFailureEntry(nat, mcpName, step));
         }
         const res = await ctx.client.callTool(mcpName, step.params);
         if (!res.ok) throw desktopErrorFrom(mcpName, res.detail);

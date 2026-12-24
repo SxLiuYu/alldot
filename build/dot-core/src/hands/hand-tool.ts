@@ -33,8 +33,12 @@ export {
 
 export const DESKTOP_TOOL_DESCRIPTION = [
   "操作这台电脑的桌面：status 读状态、snapshot 读界面结构、screenshot 截图、app 切换/打开程序、",
-  "click 点击、type 输入、key 按键、scroll 滚动、move 移动鼠标、wait 等待、waitfor 等元素出现。",
-  "只读动作直接做；点击、输入、切窗口这类会先出请示卡等人点同意。人一动鼠标键盘，手立刻停下交还人手。",
+  "click 点击、type 输入、key 按键、scroll 滚动、move 移动鼠标、wait 等待、waitfor 等元素出现、",
+  "clipboard_get 读剪贴板（params.max_chars 可选，默认 2000）、clipboard_set 写剪贴板（params.text）、",
+  "volume 调音量（params.delta 相对百分点，负=调小、正=调大；params.toggle_mute=true 切换静音）、",
+  "media 发媒体键（params.key=play_pause/next/prev/stop）。",
+  "只读动作（含 clipboard_get）直接做；点击、输入、切窗口、写剪贴板、调音量、媒体键这类会先出请示卡等人点同意。",
+  "人一动鼠标键盘，手立刻停下交还人手。",
   "微信不要用这只手点（自绘界面点不准）；要发/读微信走 wechat 那只手。",
 ].join("");
 
@@ -263,7 +267,7 @@ export const FILES_TOOL_PARAMETERS: Record<string, unknown> = {
 
 export const DESKTOP_TOOL_PARAMETERS = parametersFor(
   DESKTOP_ACTIONS,
-  "status/snapshot/screenshot 只读；app/click/type/key/scroll/move/wait/waitfor 是动作",
+  "status/snapshot/screenshot/clipboard_get 只读；app/click/type/key/scroll/move/clipboard_set/volume/media 是动作；clipboard_get 可带 max_chars，clipboard_set 要 text，volume 用 delta 或 toggle_mute，media 用 key",
 );
 export const WECHAT_TOOL_PARAMETERS = parametersFor(
   ["status", "list", "chats", "messages", "read", "history", "open", "send", "commit", "screenshot"],
