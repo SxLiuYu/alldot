@@ -34,7 +34,8 @@ export type TriggerType =
   | "process_watch"
   | "calendar_soon"
   | "stock_watch"
-  | "disk_watch";
+  | "disk_watch"
+  | "http_watch";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -90,6 +91,8 @@ export interface Trigger {
     /** disk_watch: 要盯的盘/目录（默认用户主目录所在盘）；minFreeGb 剩余空间低于多少 GB 就触发（默认 2）。 */
     diskPath?: string;
     minFreeGb?: number;
+    /** http_watch: 期望的 HTTP 状态码（默认要求 2xx）；不符或连不上就触发。url 复用上面的 url 字段。 */
+    expectStatus?: number;
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -397,6 +400,15 @@ export function interpolateStockTemplate(template: string, vars: Record<string, 
 
 /** 无状态触发器统一用的空 commit（不推进游标）。 */
 function noopCommit(): void {}
+
+/** http_watch 模板插值：{{hits}} 是命中说明（URL/状态码），包不可信边界。 */
+export function interpolateHttpTemplate(template: string, hits: string): string {
+  return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("http/hits", hits));
+}
+
+function parseExpectStatus(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : null;
+}
 
 /** 解析每天固定时刻（HH:MM，24 小时制）；非法项丢弃，去重。 */
 export function parseDailyTimes(raw: unknown): string[] {
@@ -967,6 +979,7 @@ export class ProactiveMonitor {
       calendar_soon: (t) => this.checkCalendarSoon(t),
       stock_watch: (t) => this.checkStockWatch(t),
       disk_watch: (t) => this.checkDiskWatch(t),
+      http_watch: (t) => this.checkHttpWatch(t),
     };
     const handler = handlers[trigger.type];
     if (handler === undefined) return noTrigger;
@@ -1142,6 +1155,41 @@ export class ProactiveMonitor {
       initialFailedIndices: [],
       renderedTemplate: interpolateDiskTemplate(trigger.taskTemplate, hit),
       commit: () => {},
+    };
+  }
+
+  /** http_watch：连不上/超时或状态码不符期望就触发（失败判定，失败原因走模板 {{hits}}）。 */
+  private async checkHttpWatch(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: noopCommit,
+    };
+    const url = trigger.condition.url;
+    if (!url) return noTrigger;
+    const expected = parseExpectStatus(trigger.condition.expectStatus);
+    let res: Response;
+    try {
+      res = await this.doFetch(url, { method: "GET", signal: AbortSignal.timeout(this.fetchTimeoutMs) });
+    } catch {
+      return this.httpWatchHit(trigger, `${url} 连不上或超时`);
+    }
+    // 只关心状态码：不读正文，但要取消流，否则连接会被占住。
+    void res.body?.cancel().catch(noopCommit);
+    if (expected !== null && res.status === expected) return noTrigger;
+    if (expected === null && res.ok) return noTrigger;
+    const want = expected === null ? "2xx" : String(expected);
+    return this.httpWatchHit(trigger, `${url} 返回 HTTP ${res.status}（期望 ${want}）`);
+  }
+
+  private httpWatchHit(trigger: Trigger, hit: string): CheckResult {
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateHttpTemplate(trigger.taskTemplate, hit),
+      commit: noopCommit,
     };
   }
 }

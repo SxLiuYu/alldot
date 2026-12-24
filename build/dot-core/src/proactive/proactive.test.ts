@@ -859,3 +859,69 @@ test("schedule.dailyAt：非法时刻被丢弃", () => {
   assert.deepEqual(parseDailyTimes(["09:00", "9:00", "25:00", "21:30", "09:00", 42]), ["09:00", "21:30"]);
   assert.deepEqual(parseDailyTimes("09:00"), []);
 });
+
+test("http_watch：连不上/超时触发，2xx 不触发，模板走不可信边界", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-http-"));
+  const fired: string[] = [];
+  let mode: "down" | "ok" | "bad" = "down";
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    {
+      fetchImpl: (async () => {
+        if (mode === "down") throw new Error("ECONNREFUSED");
+        if (mode === "bad") return new Response("x", { status: 503 });
+        return new Response("ok", { status: 200 });
+      }) as typeof fetch,
+    },
+  );
+  try {
+    monitor.add({
+      name: "官网可用性", type: "http_watch", enabled: true,
+      condition: { url: "https://example.com/health" },
+      taskTemplate: "网站告警：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 1);
+    assert.ok(fired[0].includes("https://example.com/health 连不上或超时"), fired[0]);
+    assert.ok(fired[0].includes("http/hits"));
+    mode = "ok";
+    await monitor.tick();
+    assert.equal(fired.length, 1, "2xx 不触发");
+    mode = "bad";
+    await monitor.tick();
+    assert.equal(fired.length, 2);
+    assert.ok(fired[1].includes("返回 HTTP 503（期望 2xx）"), fired[1]);
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("http_watch：expectStatus 指定状态码，不符才触发", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-http2-"));
+  const fired: string[] = [];
+  let status = 201;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { fetchImpl: (async () => new Response("ok", { status })) as typeof fetch },
+  );
+  try {
+    monitor.add({
+      name: "建单接口", type: "http_watch", enabled: true,
+      condition: { url: "https://example.com/api", expectStatus: 201 },
+      taskTemplate: "接口异常：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0, "201 命中期望不触发");
+    status = 204;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "期望 201 实际 204 触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
