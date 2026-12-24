@@ -4344,7 +4344,7 @@ test("任务开工注入：界面刚删的偏好不许再进工人提示词（�
  * 下面两条 brief 是账本里真实失败的 intent 原文（state_reason=workspace_missing），
  * 不用桌面/文档这类可推断路径自造样本。
  */
-test("explore 兜底工作区：账本里真实失败的 intent 不再 workspace_missing", async () => {
+test("子任务兜底工作区（explore/general）：账本里真实失败的 intent 不再 workspace_missing", async () => {
   const f = fixture();
   const wsRoot = mkdtempSync(join(tmpdir(), "dot-explore-ws-"));
   try {
@@ -4357,6 +4357,8 @@ test("explore 兜底工作区：账本里真实失败的 intent 不再 workspace
       "只读调研任务：列出工作区内 build/tools 目录下的所有 .mjs 文件名（只要文件名，不要读内容）。做完请回报：找到的 .mjs 文件清单（按字母序），以及总数。如果目录不存在或没有 .mjs 文件，如实说明。",
       "只读调研任务：统计工作区内 build/tools/wechat_read.py 这个文件的总行数（用 wc -l 之类的只读命令，不要修改文件）。做完请回报：确切行数；如果文件不存在，如实说明路径情况。",
     ];
+    const agents = ["explore", "explore", "general"] as const;
+    const allBriefs = [...briefs, "只读调研任务：统计工作区内 build/tools/wechat_read.py 这个文件的总行数（general 子任务也要拿到兜底工作区）。"];
     const childToolResults: string[] = [];
     let parentTurns = 0;
     const childTurns = new Map<string, number>();
@@ -4367,16 +4369,16 @@ test("explore 兜底工作区：账本里真实失败的 intent 不再 workspace
         if (parentTurns === 1) {
           return {
             text: "",
-            toolCalls: briefs.map((brief, i) => ({
+            toolCalls: allBriefs.map((brief, i) => ({
               id: `p${i}`,
               name: "delegate",
-              arguments: JSON.stringify({ brief, agent: "explore" }),
+              arguments: JSON.stringify({ brief, agent: agents[i] ?? "explore" }),
             })),
           };
         }
         return { text: "收工", toolCalls: [] };
       }
-      const brief = [...messages].reverse().find((m) => m.role === "user" && briefs.includes(m.content))?.content ?? "";
+      const brief = [...messages].reverse().find((m) => m.role === "user" && allBriefs.includes(m.content))?.content ?? "";
       const turn = (childTurns.get(brief) ?? 0) + 1;
       childTurns.set(brief, turn);
       childToolResults.push(...messages.filter((m) => m.role === "tool").map((m) => m.content));
@@ -4405,10 +4407,10 @@ test("explore 兜底工作区：账本里真实失败的 intent 不再 workspace
     const result = await rt.waitForRun({ runId, timeoutMs: 15_000 });
     assert.equal(result.status, "ok", String(result.error ?? ""));
     const children = f.db.db.prepare("SELECT id, declared_json, state FROM tasks WHERE parent_id = ?").all(parentId) as Array<{ id: string; declared_json: string; state: string }>;
-    assert.equal(children.length, 2, "两个 explore 子任务都要建出来");
+    assert.equal(children.length, 3, "两个 explore + 一个 general 子任务都要建出来");
     for (const child of children) {
       const declared = JSON.parse(child.declared_json) as { workspace?: string };
-      assert.equal(declared.workspace, wsRoot, "explore 子任务要拿到配置的兜底工作区");
+      assert.equal(declared.workspace, wsRoot, "子任务要拿到配置的兜底工作区（explore/general 一视同仁）");
       assert.equal(child.state, "done", `子任务不该再因 workspace_missing 失败：${child.state}`);
     }
     assert.equal(

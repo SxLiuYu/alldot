@@ -1508,11 +1508,11 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
     delete declared["contract"];
     const ws = typeof args["workspace"] === "string" ? args["workspace"].trim() : "";
     if (ws !== "") declared["workspace"] = ws;
-    // explore 子任务的兜底根（2026-12-07）：父任务 declared={} 时子任务继承到空声明，
-    // exec/files 全部 workspace_missing（账本 16 条只读调研就这么死的）。不猜路径：
+    // 子任务兜底根（2026-12-07，2026-12-25 扩到所有子任务）：父任务 declared={} 时子任务继承到空声明，
+    // exec/files 全部 workspace_missing（账本 16 条只读调研 + 4 条 general 子任务就这么死的）。不猜路径：
     // 只在配置显式给了 dispatch.default_workspace 时注入，且必须过 files 手同一道
     // checkRootAllowed 白名单——配置写成 c:\windows 这种直接拒绝派单，不静默放行。
-    if (agentType === "explore" && !hasDeclaredWorkspace(declared)) {
+    if (!hasDeclaredWorkspace(declared)) {
       const fallback = deps.config.dispatch.default_workspace;
       if (typeof fallback === "string" && fallback.trim() !== "") {
         const check = checkRootAllowed(fallback);

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T23:30:17.117Z",
+  "generatedAt": "2026-12-24T23:40:57.019Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -1823,7 +1823,7 @@
     "dispatch/local-worker.ts::resolveTimeout": 0,
     "dispatch/local-worker.ts::resumePromptForTask": 5,
     "dispatch/local-worker.ts::run": 10,
-    "dispatch/local-worker.ts::runDelegate": 123,
+    "dispatch/local-worker.ts::runDelegate": 122,
     "dispatch/local-worker.ts::runLoop": 1,
     "dispatch/local-worker.ts::runMemoryPostProcess": 0,
     "dispatch/local-worker.ts::runMemoryPostProcessWithMode": 3,
