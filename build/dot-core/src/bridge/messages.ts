@@ -7,7 +7,7 @@
  * 文案在 message-format.ts，幂等落盘在 message-state.ts。
  */
 
-import { createMessageRouter, normalizeAttachments } from "./message-router.ts";
+import { createMessageRouter, normalizeAttachments, type ProcessMessageInput } from "./message-router.ts";
 import { readState, writeState, STATE_TTL_MS } from "./message-state.ts";
 import { bodyRecord, optionalString } from "./message-entry-helpers.ts";
 import type {
@@ -43,6 +43,43 @@ export { stripMarkdownForFeishu, buildFallbackNoticeText } from "./message-forma
 export { findTaskByShort, listCancelCandidates } from "./message-tasks.ts";
 export { normalizeAttachments } from "./message-router.ts";
 
+interface ParsedMessageBody {
+  body: Record<string, unknown>;
+  text: string;
+  messageId: string;
+}
+
+function parseMessageBody(rawBody: unknown):
+  | { ok: true; value: ParsedMessageBody }
+  | { ok: false; result: UnifiedMessageResult } {
+  const body = bodyRecord(rawBody);
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (text === "") {
+    return {
+      ok: false,
+      result: {
+        status: 400,
+        body: { ok: false, error: "bad_text", message: "text 必填，且要是非空字符串", text: "" },
+      },
+    };
+  }
+  const messageId = typeof body.message_id === "string" ? body.message_id.trim() : "";
+  if (messageId === "" || messageId.length > 512) {
+    return {
+      ok: false,
+      result: {
+        status: 400,
+        body: { ok: false, error: "bad_message_id", message: "message_id 必填，且要是非空字符串（≤512 字）", text: "" },
+      },
+    };
+  }
+  return { ok: true, value: { body, text, messageId } };
+}
+
+function assignDefined<T extends object, K extends keyof T>(target: T, key: K, value: T[K] | undefined): void {
+  if (value !== undefined) target[key] = value;
+}
+
 /**
  * 创建统一消息入口处理器。返回 handle(body) → { status, body }。
  * 幂等：同一 message_id 第二次调用直接返回第一次的响应，不重复调直答/写账本。
@@ -55,21 +92,9 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
   const inFlight = new Map<string, Promise<UnifiedMessageResult>>();
 
   async function handle(rawBody: unknown): Promise<UnifiedMessageResult> {
-    const body = bodyRecord(rawBody);
-    const text = typeof body.text === "string" ? body.text.trim() : "";
-    const messageId = typeof body.message_id === "string" ? body.message_id.trim() : "";
-    if (text === "") {
-      return {
-        status: 400,
-        body: { ok: false, error: "bad_text", message: "text 必填，且要是非空字符串", text: "" },
-      };
-    }
-    if (messageId === "" || messageId.length > 512) {
-      return {
-        status: 400,
-        body: { ok: false, error: "bad_message_id", message: "message_id 必填，且要是非空字符串（≤512 字）", text: "" },
-      };
-    }
+    const parsed = parseMessageBody(rawBody);
+    if (!parsed.ok) return parsed.result;
+    const { body, text, messageId } = parsed.value;
     const channel = optionalString(body.channel) ?? "feishu";
     const userId = optionalString(body.user_id);
     const sessionId = optionalString(body.session_id);
@@ -88,18 +113,15 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     if (running !== undefined) return running;
 
     const task = (async (): Promise<UnifiedMessageResult> => {
-      const out = await router.processMessage({
-        text,
-        channel,
-        messageId,
-        ...(userId === undefined ? {} : { userId }),
-        ...(sessionId === undefined ? {} : { sessionId }),
-        ...(endpointId === undefined ? {} : { endpointId }),
-        ...(conversationId === undefined ? {} : { conversationId }),
-        ...(voiceSessionId === undefined ? {} : { voiceSessionId }),
-        ...(voiceDelivery === undefined ? {} : { voiceDelivery }),
-        ...(attachments.length === 0 ? {} : { attachments }),
-      });
+      const input: ProcessMessageInput = { text, channel, messageId };
+      assignDefined(input, "userId", userId);
+      assignDefined(input, "sessionId", sessionId);
+      assignDefined(input, "endpointId", endpointId);
+      assignDefined(input, "conversationId", conversationId);
+      assignDefined(input, "voiceSessionId", voiceSessionId);
+      assignDefined(input, "voiceDelivery", voiceDelivery);
+      if (attachments.length > 0) input.attachments = attachments;
+      const out = await router.processMessage(input);
       try {
         const entries = readState(deps.statePath, log);
         entries[messageId] = { at: Date.now(), status: out.status, body: out.body };

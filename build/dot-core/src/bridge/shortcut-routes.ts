@@ -129,6 +129,19 @@ function oneLine(value: string): string {
 }
 
 function parseStatusJson(raw: string): string | null {
+  const rec = parseJsonRecord(raw);
+  if (rec === null) return null;
+  // /bridge/v1/status 的真实键名：card / task.card / cards[] / tasks[].card / tasks[].intent / approvals[].title。
+  const card = statusCardLine(rec);
+  if (card !== null) return oneLine(card);
+  const message = firstString(rec.message);
+  if (rec.ok === false && message !== null) return oneLine(message);
+  const parts = statusSummaryParts(rec);
+  if (parts.length > 0) return oneLine(parts.join("；"));
+  return "现在没有在跑的任务，也没有待批的事。";
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> | null {
   let obj: unknown;
   try {
     obj = JSON.parse(raw) as unknown;
@@ -136,20 +149,22 @@ function parseStatusJson(raw: string): string | null {
     return null;
   }
   if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
-  const rec = obj as Record<string, unknown>;
-  // /bridge/v1/status 的真实键名：card / task.card / cards[] / tasks[].card / tasks[].intent / approvals[].title。
-  const cards = Array.isArray(rec.cards)
-    ? rec.cards.filter((c): c is string => typeof c === "string" && c.trim() !== "")
-    : [];
-  const card = firstString(rec.card)
-    ?? firstString(asRecord(rec.task).card)
-    ?? (cards.length > 0 ? cards.map((c) => oneLine(c)).join("；") : null)
-    ?? firstString(firstRecord(rec.tasks).card);
-  if (card !== null) return oneLine(card);
-  const message = firstString(rec.message);
-  if (rec.ok === false && message !== null) return oneLine(message);
-  const parts = statusSummaryParts(rec);
-  return parts.length > 0 ? oneLine(parts.join("；")) : "现在没有在跑的任务，也没有待批的事。";
+  return obj as Record<string, unknown>;
+}
+
+function statusCardLine(rec: Record<string, unknown>): string | null {
+  const direct = firstString(rec.card);
+  if (direct !== null) return direct;
+  const fromTask = firstString(asRecord(rec.task).card);
+  if (fromTask !== null) return fromTask;
+  const cards = nonEmptyStringCards(rec.cards);
+  if (cards.length > 0) return cards.map((c) => oneLine(c)).join("；");
+  return firstString(firstRecord(rec.tasks).card);
+}
+
+function nonEmptyStringCards(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((c): c is string => typeof c === "string" && c.trim() !== "");
 }
 
 function firstRecord(value: unknown): Record<string, unknown> {

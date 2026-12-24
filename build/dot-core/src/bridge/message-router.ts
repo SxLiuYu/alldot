@@ -128,6 +128,21 @@ interface TaskSourceMeta {
   attachments: UnifiedAttachment[];
 }
 
+/** source_ref 带用户/会话键：任务侧据此读同一份共享近期对话（src/conversation）；
+ * 语音入口带 endpoint_id/conversation_id/voice_delivery，任务结果由出口回投到对应端点。
+ * 附件把飞书 image_key/file_key 带给任务侧，工人可用飞书手读取/下载/发送。 */
+function buildTaskSourceRef(meta: TaskSourceMeta): Record<string, unknown> {
+  const sourceRef: Record<string, unknown> = { via: "dot-bridge", channel: meta.channel };
+  if (meta.userId !== undefined) sourceRef.user_id = meta.userId;
+  if (meta.sessionId !== undefined) sourceRef.session_id = meta.sessionId;
+  if (meta.endpointId !== undefined) sourceRef.endpoint_id = meta.endpointId;
+  if (meta.conversationId !== undefined) sourceRef.conversation_id = meta.conversationId;
+  if (meta.voiceSessionId !== undefined) sourceRef.voice_session_id = meta.voiceSessionId;
+  if (meta.voiceDelivery !== undefined) sourceRef.voice_delivery = meta.voiceDelivery;
+  if (meta.attachments.length > 0) sourceRef.attachments = meta.attachments;
+  return sourceRef;
+}
+
 export function createMessageRouter(deps: MessageRouterDeps): {
   processMessage: (input: ProcessMessageInput) => Promise<UnifiedMessageResult>;
 } {
@@ -214,17 +229,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     meta: TaskSourceMeta,
   ): Promise<UnifiedMessageResult> {
     const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
-    // source_ref 带用户/会话键：任务侧据此读同一份共享近期对话（src/conversation）；
-    // 语音入口带 endpoint_id/conversation_id/voice_delivery，任务结果由出口回投到对应端点。
-    // 附件把飞书 image_key/file_key 带给任务侧，工人可用飞书手读取/下载/发送。
-    const sourceRef: Record<string, unknown> = { via: "dot-bridge", channel: meta.channel };
-    if (meta.userId !== undefined) sourceRef.user_id = meta.userId;
-    if (meta.sessionId !== undefined) sourceRef.session_id = meta.sessionId;
-    if (meta.endpointId !== undefined) sourceRef.endpoint_id = meta.endpointId;
-    if (meta.conversationId !== undefined) sourceRef.conversation_id = meta.conversationId;
-    if (meta.voiceSessionId !== undefined) sourceRef.voice_session_id = meta.voiceSessionId;
-    if (meta.voiceDelivery !== undefined) sourceRef.voice_delivery = meta.voiceDelivery;
-    if (meta.attachments.length > 0) sourceRef.attachments = meta.attachments;
+    const sourceRef = buildTaskSourceRef(meta);
     const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
