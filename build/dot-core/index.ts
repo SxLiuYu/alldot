@@ -87,7 +87,7 @@ import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatc
 import { checkPoolSystemAtStartup } from "./src/dispatch/pool-system-check.ts";
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
-import { ProactiveMonitor, type CalendarEventSeen, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
+import { ProactiveMonitor, type CalendarEventSeen, type FailedTaskSeen, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
 import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { runPendingDigest } from "./src/proactive/pending-digest.ts";
@@ -1001,6 +1001,21 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
     return unreadEmailRows(out["messages"] as Array<Record<string, unknown>>);
   }
 
+  async function listFailedTasks(): Promise<FailedTaskSeen[]> {
+    const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
+    const rows = db
+      .prepare(
+        "SELECT id, intent, state_reason, updated_at FROM tasks WHERE parent_id IS NULL AND state = 'failed' AND updated_at >= ? ORDER BY updated_at ASC LIMIT 30",
+      )
+      .all(since) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      taskId: String(r["id"] ?? ""),
+      intent: String(r["intent"] ?? ""),
+      reason: String(r["state_reason"] ?? ""),
+      updatedAt: String(r["updated_at"] ?? ""),
+    }));
+  }
+
   let upcomingLister: ReturnType<typeof createFeishuUpcomingLister> | null = null;
   async function listUpcomingEvents(withinMinutes: number): Promise<CalendarEventSeen[]> {
     if (upcomingLister === null) {
@@ -1040,6 +1055,7 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
       fetchEmailBody,
       listUnreadEmails,
       listUpcomingEvents,
+      listFailedTasks,
     },
   );
   monitor.start(config.proactive.poll_interval_ms);

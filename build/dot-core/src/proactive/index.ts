@@ -35,7 +35,8 @@ export type TriggerType =
   | "calendar_soon"
   | "stock_watch"
   | "disk_watch"
-  | "http_watch";
+  | "http_watch"
+  | "task_failed";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -97,6 +98,10 @@ export interface Trigger {
     minFreeGb?: number;
     /** http_watch: 期望的 HTTP 状态码（默认要求 2xx）；不符或连不上就触发。url 复用上面的 url 字段。 */
     expectStatus?: number;
+    /** task_failed: 已提醒过的失败根任务 ID（最多留 100 个，防同一失败重复提醒）。 */
+    seenFailedIds?: string[];
+    /** task_failed: 是否已记过基线（首次只记最近失败，不把历史失败弹成提醒）。 */
+    failedBaselined?: boolean;
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -210,6 +215,8 @@ export interface ProactiveMonitorOptions {
   fetchStockQuotes?: (symbols: string[]) => Promise<StockQuote[]>;
   /** disk_watch 用：返回指定盘/目录剩余 GB（测试注入）；不传用 fs.statfsSync。 */
   diskFreeGb?: (path: string) => number;
+  /** task_failed 用：列最近失败的根任务；不传＝task_failed 一律不触发。 */
+  listFailedTasks?: () => Promise<FailedTaskSeen[]>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -230,6 +237,14 @@ export interface StockQuote {
   name: string;
   price: number;
   changePct: number;
+}
+
+/** task_failed 探针返回的一条最近失败根任务。 */
+export interface FailedTaskSeen {
+  taskId: string;
+  intent: string;
+  reason: string;
+  updatedAt: string;
 }
 
 /** calendar_soon 探针返回的一条日程。 */
@@ -404,6 +419,15 @@ export function interpolateStockTemplate(template: string, vars: Record<string, 
 
 /** 无状态触发器统一用的空 commit（不推进游标）。 */
 function noopCommit(): void {}
+
+function compactText(raw: unknown, max: number): string {
+  return String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** task_failed 模板插值：{{hits}} 是失败任务清单（摘要/原因），包不可信边界。 */
+export function interpolateTaskFailedTemplate(template: string, hits: string): string {
+  return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("task_failed/hits", hits));
+}
 
 /** http_watch 模板插值：{{hits}} 是命中说明（URL/状态码），包不可信边界。 */
 export function interpolateHttpTemplate(template: string, hits: string): string {
@@ -1061,6 +1085,7 @@ export class ProactiveMonitor {
       stock_watch: (t) => this.checkStockWatch(t),
       disk_watch: (t) => this.checkDiskWatch(t),
       http_watch: (t) => this.checkHttpWatch(t),
+      task_failed: (t) => this.checkTaskFailed(t),
     };
     const handler = handlers[trigger.type];
     if (handler === undefined) return noTrigger;
@@ -1271,6 +1296,56 @@ export class ProactiveMonitor {
       initialFailedIndices: [],
       renderedTemplate: interpolateHttpTemplate(trigger.taskTemplate, hit),
       commit: noopCommit,
+    };
+  }
+
+  /** task_failed：最近失败的根任务里没提醒过的就触发（首次只记基线；同一失败只提醒一次）。 */
+  private async checkTaskFailed(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: noopCommit,
+    };
+    const list = this.opts.listFailedTasks;
+    if (list === undefined) return noTrigger;
+    let rows: FailedTaskSeen[];
+    try {
+      rows = await list();
+    } catch {
+      return noTrigger;
+    }
+    const seen = new Set((trigger.condition.seenFailedIds ?? []).map(String));
+    if (trigger.condition.failedBaselined !== true) {
+      trigger.condition.failedBaselined = true;
+      trigger.condition.seenFailedIds = rows.map((r) => String(r.taskId)).slice(-100);
+      this.save();
+      return noTrigger;
+    }
+    const fresh = rows.filter((r) => r.taskId !== "" && !seen.has(String(r.taskId))).slice(0, 5);
+    if (fresh.length === 0) return noTrigger;
+    const hits = fresh
+      .map((r) => `#${this.shortTaskId(r.taskId)} ${compactText(r.intent, 60)}${r.reason === "" ? "" : `（${compactText(r.reason, 80)}）`}`)
+      .join("；");
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateTaskFailedTemplate(trigger.taskTemplate, hits),
+      commit: this.taskFailedCommit(trigger, fresh.map((r) => String(r.taskId))),
+    };
+  }
+
+  private shortTaskId(id: string): string {
+    return id.startsWith("task_") ? id.slice(5, 13) : id.slice(0, 8);
+  }
+
+  private taskFailedCommit(trigger: Trigger, ids: string[]): (failedIndices: number[], triggerFailed?: boolean) => void {
+    return (_failed, triggerFailed) => {
+      if (triggerFailed === true) return;
+      const seen = trigger.condition.seenFailedIds ?? [];
+      trigger.condition.seenFailedIds = [...new Set([...seen, ...ids])].slice(-100);
+      this.save();
     };
   }
 }

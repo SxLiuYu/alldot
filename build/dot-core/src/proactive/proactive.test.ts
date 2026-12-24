@@ -1002,3 +1002,47 @@ test("schedule.onceAt：onTrigger 抛错不消费，下一轮成功才停用", a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("task_failed：首次记基线不弹，新失败任务提醒一次并渲染，模板走不可信边界", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-taskfail-"));
+  const fired: string[] = [];
+  let rows = [{ taskId: "task_old1234", intent: "旧任务", reason: "旧原因", updatedAt: "2026-12-25T00:00:00.000Z" }];
+  let fail = false;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => {
+      if (fail) throw new Error("建任务失败");
+      fired.push(trigger.taskTemplate);
+    },
+    join(dir, "triggers.json"),
+    { listFailedTasks: async () => rows },
+  );
+  try {
+    monitor.add({
+      name: "失败提醒", type: "task_failed", enabled: true,
+      condition: {},
+      taskTemplate: "有任务失败：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0, "首次只记基线");
+    const baseline = monitor.list()[0]?.condition;
+    assert.equal(baseline?.failedBaselined, true);
+    assert.deepEqual(baseline?.seenFailedIds, ["task_old1234"]);
+    rows = [...rows, { taskId: "task_new5678", intent: "整理报表", reason: "步还没收工", updatedAt: "2026-12-25T01:00:00.000Z" }];
+    fail = true;
+    await monitor.tick();
+    assert.equal(fired.length, 0);
+    assert.deepEqual(monitor.list()[0]?.condition.seenFailedIds, ["task_old1234"], "失败不消费");
+    fail = false;
+    await monitor.tick();
+    assert.equal(fired.length, 1);
+    assert.ok(fired[0].includes("#new5678 整理报表（步还没收工）"), fired[0]);
+    assert.ok(fired[0].includes("task_failed/hits"));
+    assert.deepEqual(monitor.list()[0]?.condition.seenFailedIds, ["task_old1234", "task_new5678"]);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "同一失败不重复提醒");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
