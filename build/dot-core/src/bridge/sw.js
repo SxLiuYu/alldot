@@ -10,7 +10,7 @@
  *   版本号，忘了升就出现「代码改了、手机上还是旧页面」，实测踩过一次。
  * - 图标和 manifest 走缓存优先、后台更新，它们几乎不改。
  */
-const CACHE = 'alldot-shell-v2';
+const CACHE = 'alldot-shell-v3';
 const BASE = new URL('./', self.location.href).pathname.replace(/\/$/, '');
 const CHAT = BASE + '/chat';
 const SHELL = ['/chat', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'].map((p) => BASE + p);

@@ -35,6 +35,7 @@ import {
   negatedActionNotice,
 } from "./message-intent.ts";
 import { DEFAULT_PROFILE } from "../personalize/index.ts";
+import { SHARED_CONVERSATION_KEY, isVoiceEntryChannel, voiceConversationKey } from "../conversation/index.ts";
 import {
   attachmentNotice,
   buildFallbackNoticeText,
@@ -91,7 +92,35 @@ export interface ProcessMessageInput {
   messageId: string;
   userId?: string;
   sessionId?: string;
+  /** 语音端稳定标识；有它时语音近期对话按 channel + endpointId + conversationId 隔离。 */
+  endpointId?: string;
+  conversationId?: string;
+  voiceSessionId?: string;
+  voiceDelivery?: string;
   attachments?: UnifiedAttachment[];
+}
+
+/** 该入口的历史分桶键（2026-12-24 前写入用；共享桶为空时回落读）。 */
+function legacyConversationKeys(input: ProcessMessageInput): string[] {
+  if (input.endpointId !== undefined && isVoiceEntryChannel(input.channel)) {
+    return [voiceConversationKey(input.channel, input.endpointId, input.conversationId)];
+  }
+  const keys: string[] = [];
+  for (const candidate of [input.userId, input.sessionId]) {
+    if (candidate !== undefined && candidate !== "" && !keys.includes(candidate)) keys.push(candidate);
+  }
+  return keys;
+}
+
+interface TaskSourceMeta {
+  channel: string;
+  userId?: string;
+  sessionId?: string;
+  endpointId?: string;
+  conversationId?: string;
+  voiceSessionId?: string;
+  voiceDelivery?: string;
+  attachments: UnifiedAttachment[];
 }
 
 export function createMessageRouter(deps: MessageRouterDeps): {
@@ -177,20 +206,25 @@ export function createMessageRouter(deps: MessageRouterDeps): {
 
   async function createTaskFromText(
     text: string,
-    meta: { channel: string; userId?: string; sessionId?: string; attachments: UnifiedAttachment[] },
+    meta: TaskSourceMeta,
   ): Promise<UnifiedMessageResult> {
     const intent = text.replace(/\s+/g, " ").trim().slice(0, 500);
     // source_ref 带用户/会话键：任务侧据此读同一份共享近期对话（src/conversation）；
+    // 语音入口带 endpoint_id/conversation_id/voice_delivery，任务结果由出口回投到对应端点。
     // 附件把飞书 image_key/file_key 带给任务侧，工人可用飞书手读取/下载/发送。
     const sourceRef: Record<string, unknown> = { via: "dot-bridge", channel: meta.channel };
     if (meta.userId !== undefined) sourceRef.user_id = meta.userId;
     if (meta.sessionId !== undefined) sourceRef.session_id = meta.sessionId;
+    if (meta.endpointId !== undefined) sourceRef.endpoint_id = meta.endpointId;
+    if (meta.conversationId !== undefined) sourceRef.conversation_id = meta.conversationId;
+    if (meta.voiceSessionId !== undefined) sourceRef.voice_session_id = meta.voiceSessionId;
+    if (meta.voiceDelivery !== undefined) sourceRef.voice_delivery = meta.voiceDelivery;
     if (meta.attachments.length > 0) sourceRef.attachments = meta.attachments;
     const created = await deps.invoke({ method: "POST", path: "/tasks", body: { intent, source_ref: sourceRef } });
     if (created.status === 201 && created.body.ok === true) {
       const taskId = typeof created.body.task_id === "string" ? created.body.task_id : undefined;
       // 受理回执按入口通道决定：飞书仍静默（结果由出口统一发）；
-      // 语音入口不轮询、不收出口消息，同步回一句短确认让用户知道被听见了。
+      // 语音入口同步回一句短确认让用户知道被听见了，任务结果由出口/收件箱按来源投递。
       const ack = VOICE_VIA.has(meta.channel)
         ? { text: VOICE_TASK_ACK_TEXT }
         : { text: "", silent: true as const };
@@ -219,26 +253,30 @@ export function createMessageRouter(deps: MessageRouterDeps): {
   async function processMessage(input: ProcessMessageInput): Promise<UnifiedMessageResult> {
     const { text, channel, messageId } = input;
     const attachments = input.attachments ?? [];
-    // 共享近期对话：按用户聚合（有 user_id 用 user_id，否则 session_id，再否则 channel）。
-    // 旧飞书历史按 chatId 迁入，若 user_id 下还没有历史则回落到 session_id 读同一段（并续写在它上面）。
-    const keys: string[] = [];
-    for (const candidate of [input.userId, input.sessionId]) {
-      if (candidate !== undefined && candidate !== "" && !keys.includes(candidate)) keys.push(candidate);
-    }
-    const primaryKey = keys[0] ?? channel;
-    let readKey = primaryKey;
+    // 共享近期对话（2026-12-24 起所有入口共享一份：哪端说的，其他端下一次对话都能当上下文）。
+    // 读：优先共享桶 shared，空时回落该入口的旧分桶键（历史过渡用）；写：一律写共享桶。
+    const keys = [SHARED_CONVERSATION_KEY, ...legacyConversationKeys(input)];
     const voiceChannel = VOICE_VIA.has(channel);
+    const taskMeta: TaskSourceMeta = {
+      channel,
+      ...(input.userId === undefined ? {} : { userId: input.userId }),
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      ...(input.endpointId === undefined ? {} : { endpointId: input.endpointId }),
+      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+      ...(input.voiceSessionId === undefined ? {} : { voiceSessionId: input.voiceSessionId }),
+      ...(input.voiceDelivery === undefined ? {} : { voiceDelivery: input.voiceDelivery }),
+      attachments,
+    };
     let recentConversation = "";
     if (deps.conversation !== undefined) {
       // 语音通道（2026-12-20 提速）：只读最近 VOICE_CONVERSATION_TURNS 轮、总长上限更小，省 prompt tokens。
       const convLimits = voiceChannel
         ? { turns: VOICE_CONVERSATION_TURNS, maxChars: VOICE_CONVERSATION_MAX_CHARS }
         : undefined;
-      for (const key of keys.length > 0 ? keys : [primaryKey]) {
+      for (const key of keys) {
         try {
           const ctx = deps.conversation.context(key, convLimits);
           if (ctx !== "") {
-            readKey = key;
             recentConversation = ctx;
             break;
           }
@@ -285,12 +323,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     //    「帮我整理一下思路」是聊天/梳理，仍走直答；设备只读查询（查电脑/蓝牙/局域网/手机/小智）
     //    即使带「发我」「发」也走直答只读工具，不建任务。
     if (wantsActionTask(text)) {
-      return createTaskFromText(text, {
-        channel,
-        ...(input.userId === undefined ? {} : { userId: input.userId }),
-        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-        attachments,
-      });
+      return createTaskFromText(text, taskMeta);
     }
 
     // 6) 确定性问句（时间/日期/星期/身份）：整句只问这一件事就短路直答，不调模型、不建任务。
@@ -329,36 +362,21 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     } catch (err) {
       log(`直答异常：${String(err).slice(0, 160)}`);
       if (wantsActionTask(text)) {
-        return createTaskFromText(text, {
-          channel,
-          ...(input.userId === undefined ? {} : { userId: input.userId }),
-          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-          attachments,
-        });
+        return createTaskFromText(text, taskMeta);
       }
       return answer(buildFallbackNoticeText({}));
     }
     if (!outcome.ok) {
       log(`直答未成功 error=${outcome.error} status=${outcome.status}`);
       if (wantsActionTask(text)) {
-        return createTaskFromText(text, {
-          channel,
-          ...(input.userId === undefined ? {} : { userId: input.userId }),
-          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-          attachments,
-        });
+        return createTaskFromText(text, taskMeta);
       }
       return answer(buildFallbackNoticeText(outcome));
     }
     const replyText = outcome.reply.trim();
     // 8) 直答模型识别出要动手办的事（【要办】）才建任务；允许最前面带一小段说明。
     if (isTaskHandoffReply(replyText)) {
-      return createTaskFromText(text, {
-        channel,
-        ...(input.userId === undefined ? {} : { userId: input.userId }),
-        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-        attachments,
-      });
+      return createTaskFromText(text, taskMeta);
     }
     const answerText = stripMarkdownForFeishu(replyText);
     // 语音通道（ESP32 / OpenSky）：不读表情/括号报错原文，超长按句界截断。
@@ -366,7 +384,7 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     // 成功的直答记一轮共享近期对话（直答与任务都能再读到）；写失败不影响回复。
     if (deps.conversation !== undefined) {
       try {
-        deps.conversation.append(readKey, text, spokenText);
+        deps.conversation.append(SHARED_CONVERSATION_KEY, text, spokenText);
       } catch (err) {
         log(`写共享近期对话失败（不影响回复）：${String(err).slice(0, 120)}`);
       }

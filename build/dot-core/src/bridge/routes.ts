@@ -55,6 +55,8 @@ import { lastConclusion } from "./push.ts";
 import { submitToOutbox } from "./outbox-host.ts";
 import { OUTBOX_EVENT_KINDS, type OutboxEvent } from "../outbox/types.ts";
 import { createUnifiedMessageEntry, type InternalInvoke } from "./messages.ts";
+import { planIosAction } from "./ios-action.ts";
+import { ackPhoneResults, listPhoneResults } from "./phone-results.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
 import { setDataClasses, type DataClassMode } from "../gate/types.ts";
@@ -152,6 +154,9 @@ export const BRIDGE_V2_ENDPOINTS = {
   approvalDecide: `${BRIDGE_V2_BASE}/approvals/:id/decide`,
   reply: `${BRIDGE_V2_BASE}/reply`,
   messages: `${BRIDGE_V2_BASE}/messages`,
+  iosAction: `${BRIDGE_V2_BASE}/ios/action`,
+  phoneResults: `${BRIDGE_V2_BASE}/phone/results`,
+  phoneResultsAck: `${BRIDGE_V2_BASE}/phone/results/ack`,
   notify: `${BRIDGE_V2_BASE}/notify`,
   outboxEvents: `${BRIDGE_V2_BASE}/outbox/events`,
   settings: `${BRIDGE_V2_BASE}/settings`,
@@ -226,6 +231,41 @@ const COST_SUMMARY_MAX_DAYS = 90;
 const COST_SUMMARY_INTENT_CHARS = 80;
 const COST_SUMMARY_CONCLUSION_CHARS = 260;
 
+/** 模块级分派 v2 专项路由，避免主处理函数分支继续膨胀。返回 true 表示已处理。 */
+interface V2EarlyHandlers {
+  outboxEvent: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+  iosAction: (req: IncomingMessage, res: ServerResponse, db: LedgerDb) => Promise<void>;
+  phoneResults: (res: ServerResponse, routeUrl: URL, db: LedgerDb) => Promise<void>;
+  phoneResultsAck: (req: IncomingMessage, res: ServerResponse, db: LedgerDb) => Promise<void>;
+}
+
+async function dispatchV2Early(
+  v2Key: V2RouteKey | null,
+  method: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  routeUrl: URL,
+  db: LedgerDb,
+  handlers: V2EarlyHandlers,
+): Promise<boolean> {
+  if (v2Key === null) return false;
+  const spec: Record<string, { allow: string; run: () => Promise<void> }> = {
+    outboxEvents: { allow: "POST", run: () => handlers.outboxEvent(req, res) },
+    iosAction: { allow: "POST", run: () => handlers.iosAction(req, res, db) },
+    phoneResults: { allow: "GET", run: () => handlers.phoneResults(res, routeUrl, db) },
+    phoneResultsAck: { allow: "POST", run: () => handlers.phoneResultsAck(req, res, db) },
+  };
+  const entry = spec[v2Key];
+  if (entry === undefined) return false;
+  if (method !== entry.allow) {
+    res.writeHead(405, { Allow: entry.allow, "Content-Length": "0" });
+    res.end();
+    return true;
+  }
+  await entry.run();
+  return true;
+}
+
 export interface BridgeRouteDeps {
   /** dot-core 的账本连接；传函数时每次请求现取。 */
   db: LedgerDb | (() => LedgerDb);
@@ -299,6 +339,12 @@ export interface BridgeRouteDeps {
   messagesStatePath?: string;
   /** 共享近期对话文件；默认 <dot>/state/conversation.json（测试传临时路径）。 */
   conversationPath?: string;
+  /** Stardive × alldot 手机动作规划（/ios/action）：视觉模型调用注入（测试用；不传走全局 fetch）。 */
+  iosActionFetch?: typeof fetch;
+  /** 优先视觉模型 id（不传读环境变量 DOT_IOS_ACTION_MODEL，再默认 qwen3.5-plus）。 */
+  iosActionModel?: string;
+  /** 视觉模型调用超时（毫秒，默认 30000）。 */
+  iosActionTimeoutMs?: number;
   now?: () => Date;
 }
 
@@ -316,6 +362,15 @@ interface RouteApi {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** 路径参数解码；非法编码返回 null（调用方回 400 bad_key）。 */
+function decodePathKey(raw: string | undefined): string | null {
+  try {
+    return decodeURIComponent(raw ?? "");
+  } catch {
+    return null;
+  }
 }
 
 async function taskSummary(
@@ -934,6 +989,60 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     }
     submitToOutbox(body as unknown as OutboxEvent);
     sendJson(res, 202, { accepted: true });
+  }
+
+  /**
+   * Stardive × alldot 手机屏幕动作规划：POST /dot/bridge/v2/ios/action（非流式 JSON）。
+   * 校验入参 → 找 allbot.json 里的视觉模型 → 调 OpenAI 兼容 chat/completions → 回动作行纯文本。
+   * 不记 key / 截图 / 完整提示词；账本只记一条脱敏事件，记不进去也不挡响应。
+   */
+  async function handleIosAction(req: IncomingMessage, res: ServerResponse, db: LedgerDb): Promise<void> {
+    const raw = await readJsonBody(req);
+    const outcome = await planIosAction({
+      body: raw,
+      configPath: allbotConfigPath,
+      ...(deps.iosActionModel === undefined ? {} : { modelOverride: deps.iosActionModel }),
+      ...(deps.iosActionFetch === undefined ? {} : { fetchImpl: deps.iosActionFetch }),
+      ...(deps.iosActionTimeoutMs === undefined ? {} : { timeoutMs: deps.iosActionTimeoutMs }),
+    });
+    if (outcome.event !== undefined) {
+      try {
+        appendEvent(db, { type: "ios_action_planned", task_id: null, payload: outcome.event });
+      } catch (err) {
+        console.warn(`[iOS 动作规划] 记事件失败：${errorText(err).slice(0, 120)}`);
+      }
+    }
+    sendJson(res, outcome.status, outcome.body);
+  }
+
+  /** GET /dot/bridge/v2/phone/results?endpoint_id=…&limit=… —— 手机拉取未确认的终态任务结果。 */
+  async function handlePhoneResults(res: ServerResponse, routeUrl: URL, db: LedgerDb): Promise<void> {
+    const endpointId = (routeUrl.searchParams.get("endpoint_id") ?? "").trim();
+    if (endpointId === "") {
+      sendJson(res, 400, { ok: false, error: "bad_endpoint", message: "endpoint_id 必填" });
+      return;
+    }
+    const rawLimit = routeUrl.searchParams.get("limit");
+    const limit = rawLimit === null || rawLimit.trim() === "" ? undefined : Number(rawLimit);
+    const events = listPhoneResults(db, endpointId, limit);
+    sendJson(res, 200, { ok: true, endpoint_id: endpointId, events });
+  }
+
+  /** POST /dot/bridge/v2/phone/results/ack —— { endpoint_id, ids } 幂等确认已播报。 */
+  async function handlePhoneResultsAck(
+    req: IncomingMessage,
+    res: ServerResponse,
+    db: LedgerDb,
+  ): Promise<void> {
+    const body = bodyRecord(await readJsonBody(req));
+    const endpointId = typeof body["endpoint_id"] === "string" ? body["endpoint_id"].trim() : "";
+    const rawIds = Array.isArray(body["ids"]) ? body["ids"] : body["task_ids"];
+    if (endpointId === "" || !Array.isArray(rawIds)) {
+      sendJson(res, 400, { ok: false, error: "bad_ack", message: "endpoint_id 和 ids 数组必填" });
+      return;
+    }
+    const ids = rawIds.filter((item): item is string => typeof item === "string");
+    sendJson(res, 200, { ok: true, acked: ackPhoneResults(db, endpointId, ids) });
   }
 
   /**
@@ -1629,6 +1738,33 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     if (raw === undefined) return undefined;
     if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
     return Math.max(10, Math.floor(raw));
+  }
+
+  /** 触发器子路径（/triggers/:key/state 与 /triggers/:key）：命中就处理并回 true。 */
+  async function handleTriggerSubRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rest: string,
+  ): Promise<boolean> {
+    const stateMatch = /^\/triggers\/([^/]+)\/state$/.exec(rest);
+    if (stateMatch !== null) {
+      const key = decodePathKey(stateMatch[1]);
+      if (key === null) {
+        sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
+        return true;
+      }
+      await handleTriggerState(req, res, key);
+      return true;
+    }
+    const itemMatch = /^\/triggers\/([^/]+)$/.exec(rest);
+    if (itemMatch === null) return false;
+    const key = decodePathKey(itemMatch[1]);
+    if (key === null) {
+      sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
+      return true;
+    }
+    await handleTriggerDelete(req, res, key);
+    return true;
   }
 
   async function handleTriggers(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -2667,15 +2803,13 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
 
     try {
       const db = dbOf();
-      if (v2Key === "outboxEvents") {
-        if (method !== "POST") {
-          res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
-          res.end();
-          return true;
-        }
-        await handleOutboxEvent(req, res);
-        return true;
-      }
+      const early = await dispatchV2Early(v2Key, method, req, res, routeUrl, db, {
+        outboxEvent: handleOutboxEvent,
+        iosAction: handleIosAction,
+        phoneResults: handlePhoneResults,
+        phoneResultsAck: handlePhoneResultsAck,
+      });
+      if (early) return true;
       if (v2Key === "task") {
         await handleStatus(req, res, routeUrl, db);
         return true;
@@ -2750,30 +2884,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
         await handleTriggers(req, res);
         return true;
       }
-      const triggerState = /^\/triggers\/([^/]+)\/state$/.exec(rest);
-      if (triggerState !== null) {
-        let key: string;
-        try {
-          key = decodeURIComponent(triggerState[1] ?? "");
-        } catch {
-          sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
-          return true;
-        }
-        await handleTriggerState(req, res, key);
-        return true;
-      }
-      const triggerItem = /^\/triggers\/([^/]+)$/.exec(rest);
-      if (triggerItem !== null) {
-        let key: string;
-        try {
-          key = decodeURIComponent(triggerItem[1] ?? "");
-        } catch {
-          sendJson(res, 400, { ok: false, error: "bad_key", message: "触发器名字解码失败" });
-          return true;
-        }
-        await handleTriggerDelete(req, res, key);
-        return true;
-      }
+      if (await handleTriggerSubRoute(req, res, rest)) return true;
       if (rest === "/models") {
         await handleModels(req, res);
         return true;

@@ -3,12 +3,15 @@
 
 OpenSky 的 CustomGateway 会 POST {baseUrl}/chat/completions（带截图与 tools），
 本进程只取最后一条 user 文本转给 alldot 统一入口 POST /bridge/messages
-（channel=opensky，session_id=opensky-desktop），把大脑返回的 text 包成
-OpenAI chat.completion 回给 OpenSky。所有业务判断仍在大脑。
+（channel=opensky，endpoint_id 默认按机器名 opensky-<hostname>，conversation_id 默认 voice-main），
+把大脑返回的 text 包成 OpenAI chat.completion 回给 OpenSky。所有业务判断仍在大脑。
 
 启动：python -I -u -X utf8 build/tools/opensky_brain_bridge.py
 环境变量：
   OPENSKY_BRIDGE_HOST/PORT  监听（默认 127.0.0.1:18802）
+  OPENSKY_ENDPOINT_ID       端点标识（默认 opensky-<本机名>；OPENSKY_SESSION_ID 作为兼容别名）
+  OPENSKY_CONVERSATION_ID   对话线程（默认 voice-main）
+  OPENSKY_VOICE_DELIVERY    任务结果投递：inbox 或 feishu（默认 feishu）
   DOT_BRIDGE_BASE           dot-bridge 地址（默认 http://127.0.0.1:8799）
   DOT_BRIDGE_TOKEN_FILE     桥 token 文件（默认 ~/.allbot/dot/bridge-token）
   DOT_BRIDGE_API            桥版本：v2（默认，经 8799 转发 /bridge/v2/messages）/
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -47,7 +51,33 @@ def bridge_messages_path() -> str:
     return bridge_client.versioned_path("/bridge/v2/messages", BRIDGE_API)
 
 
-SESSION_ID = os.environ.get("OPENSKY_SESSION_ID", "opensky-desktop")
+def default_endpoint_id(env: dict[str, str] | None = None) -> str:
+    """本机 / PC2 各用一个端点标识，避免两台机器的对话历史串在一起；环境变量可显式覆盖。"""
+    source = os.environ if env is None else env
+    explicit = str(source.get("OPENSKY_ENDPOINT_ID") or source.get("OPENSKY_SESSION_ID") or "").strip()
+    if explicit:
+        return explicit
+    host = "".join(ch for ch in socket.gethostname().lower() if ch.isalnum() or ch == "-").strip("-")
+    return f"opensky-{host}" if host else "opensky-desktop"
+
+
+def resolve_conversation_id(env: dict[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    explicit = str(source.get("OPENSKY_CONVERSATION_ID") or "").strip()
+    return explicit or "voice-main"
+
+
+def resolve_voice_delivery(env: dict[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    value = str(source.get("OPENSKY_VOICE_DELIVERY") or "").strip().lower()
+    return value if value in ("inbox", "feishu") else "feishu"
+
+
+ENDPOINT_ID = default_endpoint_id()
+# 旧变量名保留给外部脚本/旧测试；大脑侧隔离只认 endpoint_id（session_id 仅作兼容字段）。
+SESSION_ID = ENDPOINT_ID
+CONVERSATION_ID = resolve_conversation_id()
+VOICE_DELIVERY = resolve_voice_delivery()
 BRAIN_TIMEOUT_S = float(os.environ.get("OPENSKY_BRAIN_TIMEOUT_S", "85"))
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -110,8 +140,11 @@ def _ask_brain(text: str) -> tuple[str, str]:
     """返回 (reply_text, error_reason)。error_reason 为空表示大脑正常返回。"""
     body = {
         "channel": "opensky",
-        "session_id": SESSION_ID,
-        "user_id": "desktop",
+        "endpoint_id": ENDPOINT_ID,
+        "conversation_id": CONVERSATION_ID,
+        "voice_delivery": VOICE_DELIVERY,
+        # 兼容旧大脑：没有 endpoint_id 支持时仍按 session_id 隔离；新大脑只认 endpoint_id
+        "session_id": ENDPOINT_ID,
         "message_id": f"osky-{uuid.uuid4().hex}",
         "text": text,
     }
@@ -207,7 +240,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("/health", "/v1/health"):
-            self._send(200, {"status": "ok", "brain": BRIDGE_BASE})
+            self._send(200, {
+                "status": "ok",
+                "brain": BRIDGE_BASE,
+                "endpoint_id": ENDPOINT_ID,
+                "conversation_id": CONVERSATION_ID,
+                "voice_delivery": VOICE_DELIVERY,
+            })
             return
         if path == "/v1/models":
             self._send(
@@ -282,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"brain error after {took*1000:.0f}ms: {err}")
             self._send(200, _completion(f"大脑这边出了点问题：{err}", model))
             return
-        log(f"ok in {took*1000:.0f}ms q={text[:40]!r} reply={len(reply)} chars")
+        log(f"ok in {took*1000:.0f}ms q_chars={len(text)} reply={len(reply)} chars")
         self._send(200, _completion(reply, model))
 
 

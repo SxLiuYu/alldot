@@ -1,0 +1,73 @@
+{
+  "description": "\"Open the calculator\", 800 ms of silence, \"and add two plus two\", then 3 s of silence, with the low-latency endpoint settings; then the end-of-stream frame.",
+  "startRequest": {
+    "audio_format": "pcm_s16le",
+    "enable_endpoint_detection": true,
+    "endpoint_latency_adjustment_level": 2,
+    "endpoint_sensitivity": 0.3,
+    "language_hints": [
+      "en"
+    ],
+    "max_endpoint_delay_ms": 1500,
+    "model": "stt-rt-v6",
+    "num_channels": 1,
+    "sample_rate": 16000
+  },
+  "speechEndMs": 3435,
+  "controlMessagesSent": [
+    {
+      "t": 6706,
+      "text": "<empty text frame>"
+    }
+  ],
+  "received": [
+    {
+      "t": 309,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":0,\"total_audio_proc_ms\":0}"
+    },
+    {
+      "t": 1301,
+      "text": "{\"tokens\":[{\"text\":\"Open\",\"start_ms\":120,\"end_ms\":180,\"confidence\":1,\"is_final\":false}],\"final_audio_proc_ms\":0,\"total_audio_proc_ms\":1080}"
+    },
+    {
+      "t": 1341,
+      "text": "{\"tokens\":[{\"text\":\"Open\",\"start_ms\":120,\"end_ms\":180,\"confidence\":1,\"is_final\":false},{\"text\":\" the\",\"start_ms\":300,\"end_ms\":360,\"confidence\":0.992,\"is_final\":false}],\"final_audio_proc_ms\":0,\"total_audio_proc_ms\":1200}"
+    },
+    {
+      "t": 1479,
+      "text": "{\"tokens\":[{\"text\":\"Open\",\"start_ms\":120,\"end_ms\":180,\"confidence\":1,\"is_final\":true},{\"text\":\" the\",\"start_ms\":300,\"end_ms\":360,\"confidence\":0.992,\"is_final\":true},{\"text\":\" cal\",\"start_ms\":540,\"end_ms\":600,\"confidence\":0.995,\"is_final\":true},{\"text\":\"cul\",\"start_ms\":660,\"end_ms\":720,\"confidence\":1,\"is_final\":true},{\"text\":\"ator\",\"start_ms\":780,\"end_ms\":840,\"confidence\":1,\"is_final\":true},{\"text\":\".\",\"start_ms\":840,\"end_ms\":840,\"confidence\":1,\"is_final\":true},{\"text\":\"\\u003cend\\u003e\",\"start_ms\":0,\"end_ms\":0,\"confidence\":1,\"is_final\":true}],\"final_audio_proc_ms\":1320,\"total_audio_proc_ms\":1320}"
+    },
+    {
+      "t": 2521,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":1320,\"total_audio_proc_ms\":2400}"
+    },
+    {
+      "t": 3396,
+      "text": "{\"tokens\":[{\"text\":\" And\",\"start_ms\":2160,\"end_ms\":2220,\"confidence\":1,\"is_final\":false}],\"final_audio_proc_ms\":1320,\"total_audio_proc_ms\":3120}"
+    },
+    {
+      "t": 3423,
+      "text": "{\"tokens\":[{\"text\":\" And\",\"start_ms\":2160,\"end_ms\":2220,\"confidence\":1,\"is_final\":false},{\"text\":\" add\",\"start_ms\":2340,\"end_ms\":2400,\"confidence\":0.999,\"is_final\":false}],\"final_audio_proc_ms\":1320,\"total_audio_proc_ms\":3240}"
+    },
+    {
+      "t": 3586,
+      "text": "{\"tokens\":[{\"text\":\" And\",\"start_ms\":2160,\"end_ms\":2220,\"confidence\":1,\"is_final\":true},{\"text\":\" add\",\"start_ms\":2340,\"end_ms\":2400,\"confidence\":0.999,\"is_final\":true},{\"text\":\" 2\",\"start_ms\":2580,\"end_ms\":2640,\"confidence\":0.998,\"is_final\":true},{\"text\":\" plus\",\"start_ms\":2820,\"end_ms\":2880,\"confidence\":0.96,\"is_final\":true},{\"text\":\" 2\",\"start_ms\":2940,\"end_ms\":3000,\"confidence\":1,\"is_final\":true},{\"text\":\".\",\"start_ms\":3000,\"end_ms\":3000,\"confidence\":0.995,\"is_final\":true},{\"text\":\"\\u003cend\\u003e\",\"start_ms\":0,\"end_ms\":0,\"confidence\":1,\"is_final\":true}],\"final_audio_proc_ms\":3480,\"total_audio_proc_ms\":3480}"
+    },
+    {
+      "t": 4656,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":3480,\"total_audio_proc_ms\":4560}"
+    },
+    {
+      "t": 5660,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":3480,\"total_audio_proc_ms\":5520}"
+    },
+    {
+      "t": 6796,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":3480,\"total_audio_proc_ms\":6600}"
+    },
+    {
+      "t": 7014,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":6634,\"total_audio_proc_ms\":6634,\"finished\":true}"
+    }
+  ]
+}

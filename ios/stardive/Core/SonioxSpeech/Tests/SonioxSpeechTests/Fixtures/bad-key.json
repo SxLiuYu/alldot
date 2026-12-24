@@ -1,0 +1,25 @@
+{
+  "description": "A connection with an invalid API key; the start request was accepted by the handshake and refused in a message.",
+  "startRequest": {
+    "audio_format": "pcm_s16le",
+    "language_hints": [
+      "en"
+    ],
+    "model": "stt-rt-v6",
+    "num_channels": 1,
+    "sample_rate": 16000
+  },
+  "speechEndMs": 2371,
+  "controlMessagesSent": [
+    {
+      "t": 294,
+      "text": "<empty text frame>"
+    }
+  ],
+  "received": [
+    {
+      "t": 526,
+      "text": "{\"tokens\":[],\"final_audio_proc_ms\":0,\"total_audio_proc_ms\":0,\"error_code\":401,\"error_type\":\"unauthenticated\",\"error_message\":\"Incorrect API key provided. You can get an API key at https://console.soniox.com\",\"more_info\":\"https://soniox.com/docs/api-reference/errors#unauthenticated\",\"request_id\":\"ae04125e-6155-41bc-b708-25bf8a1ceb98\"}"
+    }
+  ]
+}

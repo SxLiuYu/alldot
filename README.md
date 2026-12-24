@@ -62,6 +62,31 @@ alldot 支持任何 OpenAI 兼容接口：
 
 也可以通过桥 API（MCP 协议）派发任务，适合接入机器人/IM。
 
+### 4. Agent 入口与诊断
+
+给外部 AI Agent 的根级入口见 [SKILL.md](SKILL.md)。两条只读命令（不启停服务、不输出密钥，输出可直接贴聊天或 `--json` 给机器）：
+
+```bash
+node build/tools/alldot.mjs status            # 桥 8799、网关、模型三档、手机接入、语音
+node build/tools/alldot.mjs doctor            # 分节诊断；有严重问题时退出码 1
+node build/tools/alldot.mjs doctor --json     # 机器可读
+```
+
+**让我的 AI 安装**：把下面这段发给你的 AI（它支持 Skill 时会自动读 `SKILL.md`）：
+
+> 帮我在本机安装/检查 alldot：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
+
+**问题反馈模板**（提交 Issue 时请附 `alldot doctor` 输出）：
+
+```text
+期望行为：
+实际行为：
+复现步骤：
+请附 doctor 输出（node build/tools/alldot.mjs doctor，已脱敏）：
+```
+
+`doctor` 只做只读探测，输出里不含 token / API key / webhook / chatId；若某节读不到会明确写「读不到」或「跳过」，不会编数。
+
 ## 架构
 
 ```
@@ -214,6 +239,7 @@ alldot 的 agent 能力是内嵌的：本机工人自带模型循环、工具手
 - [CHANGELOG.md](CHANGELOG.md) —— 版本变化记录
 - [SECURITY.md](SECURITY.md) —— 漏洞报告方式与安全边界
 - [docs/INDEX.md](docs/INDEX.md) —— 设计与实测文档索引
+- [docs/ios-adaptation.md](docs/ios-adaptation.md) —— iPhone 安装 PWA、快捷指令配方与能力边界
 
 ## License
 

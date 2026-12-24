@@ -182,6 +182,42 @@ class TestDeployWifiWatch(unittest.TestCase):
         self.assertNotIn("token", self.text.lower())
 
 
+class TestOpenSkyScripts(unittest.TestCase):
+    def test_expected_files(self):
+        for name in (
+            "setup-tasks.ps1",
+            "setup-opensky-task.ps1",
+            "start-asr.ps1",
+            "start-shim.ps1",
+            "start-opensky-test.ps1",
+            "apply-update.ps1",
+            "test-shim.py",
+        ):
+            with self.subTest(name=name):
+                path = HERE / name
+                self.assertTrue(path.is_file(), f"missing {path}")
+                self.assertGreater(path.stat().st_size, 0)
+
+    def test_shim_uses_pc2_session_and_brain_bridge(self):
+        text = read("start-shim.ps1")
+        self.assertIn("OPENSKY_ENDPOINT_ID = 'opensky-pc2'", text)
+        self.assertIn("opensky_brain_bridge.py", text)
+        self.assertIn("relay.sxliuyu.bond/dot", text)
+
+    def test_local_frontend_script(self):
+        text = (HERE.parent / "opensky-frontend.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("dot-up.ps1", text)
+        self.assertIn("-Only 8178", text)
+        self.assertIn("-Only 18802", text)
+        self.assertIn("Opensky.exe", text)
+
+    def test_readme_documents_opensky(self):
+        text = read("README.md")
+        self.assertIn("OpenSky 语音前端（PC2）", text)
+        self.assertIn("opensky-frontend.ps1", text)
+        self.assertIn("OPENSKY_ENDPOINT_ID=opensky-pc2", text)
+
+
 class TestReadme(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

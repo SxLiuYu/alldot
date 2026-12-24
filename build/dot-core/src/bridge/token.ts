@@ -100,9 +100,19 @@ export function tokenFromRequest(req: IncomingMessage, url: URL): string | null 
   return null;
 }
 
-/** 状态页用 ?token= 进来时种 Cookie，后续 /artifact 链接不用再带 token。 */
-export function tokenCookie(token: string): string {
-  return `dot_bridge_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`;
+/** 主屏 Web App / 浏览器会话 Cookie：30 天 + Secure + SameSite=Lax（详见 docs/ios-adaptation.md）。
+ *  secure=false 仅用于局域网 http 调试；公网经 relay https 进来时服务端传 true。 */
+export function tokenCookie(token: string, secure = true): string {
+  return `dot_bridge_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure ? "; Secure" : ""}`;
+}
+
+/** 请求是否来自 HTTPS（含反代 X-Forwarded-Proto）或本机安全上下文。 */
+export function isSecureTokenRequest(req: IncomingMessage): boolean {
+  const proto = req.headers["x-forwarded-proto"];
+  if (typeof proto === "string" && proto.split(",")[0]?.trim().toLowerCase() === "https") return true;
+  if ((req.socket as { encrypted?: boolean }).encrypted === true) return true;
+  const host = typeof req.headers.host === "string" ? req.headers.host.split(":")[0] : "";
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
 // ────────────────────────────────────────────────────────────────────────────

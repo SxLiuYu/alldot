@@ -1,0 +1,227 @@
+/* Stardive 简体中文界面文案。键为英文原文。 */
+
+/* 主界面 */
+"Stardive" = "Stardive";
+"Settings" = "设置";
+"Tap Talk, then leave the app and speak." = "点「开始说话」，然后离开本 App 说话。";
+"Actions" = "动作";
+"Automatic" = "自动";
+"Voice input" = "语音输入";
+"OpenRouter · Live (alpha)" = "OpenRouter · 实时（alpha）";
+"OpenRouter · After a pause" = "OpenRouter · 停顿后转写";
+"Stop the session to change models." = "停止会话后才能切换模型。";
+"Automatic uses Soniox when a key is available, otherwise Apple Speech." = "自动模式：有 Soniox 密钥时用 Soniox，否则用 Apple 语音识别。";
+"Apple Speech uses on-device recognition when available." = "Apple 语音识别在可用时使用端侧识别。";
+"Live transcription with your Soniox key." = "用你的 Soniox 密钥实时转写。";
+"Live audio goes to OpenRouter. Requires Realtime access and bills while connected." = "实时音频会发送到 OpenRouter，需要 Realtime 权限并在连接期间计费。";
+"OpenRouter transcribes each command after you pause. Use the Stop button for an immediate stop." = "OpenRouter 会在你停顿后转写每条指令。需要立即停止请点「停止」。";
+"Talk" = "开始说话";
+"Stop" = "停止";
+"Cancel" = "取消";
+"Stopping…" = "正在停止…";
+"Idle" = "空闲";
+"Starting" = "正在启动";
+"Listening" = "正在聆听";
+"Locked" = "已锁定";
+"Mic paused" = "麦克风已暂停";
+"Pairing" = "配对中";
+"Done" = "完成";
+"Unlock the iPhone first." = "请先解锁 iPhone。";
+"Waiting for microphone input." = "正在等待麦克风输入。";
+"Allow the pairing request notification from the runner." = "请允许来自 runner 的配对请求。";
+"Charlie failed" = "Charlie 出错";
+"Charlie" = "Charlie";
+
+/* 设置 */
+"API Keys" = "API 密钥";
+"Keys are stored in this iPhone’s Keychain." = "密钥保存在这台 iPhone 的钥匙串里。";
+"Models" = "模型";
+"Skip action countdowns" = "跳过动作倒计时";
+"Skip action countdowns?" = "跳过动作倒计时？";
+"Skip Countdowns" = "跳过倒计时";
+"Stardive can send messages, post, make payments, or delete items immediately, even if it misunderstands you. You won’t have time to cancel. This stays on until you turn it off." = "Stardive 可能会在你来不及取消的情况下立刻发消息、发布内容、付款或删除项目，即使它误解了你的意思。这个开关会一直生效，直到你手动关闭。";
+"Safety" = "安全";
+"Actions run without a countdown. Turn this off to restore the time to cancel." = "动作执行前不再倒计时。关闭此开关可恢复取消时间。";
+"By default, Stardive gives you three seconds to cancel actions it identifies as risky." = "默认情况下，Stardive 对判定为有风险的动作会给你 3 秒取消时间。";
+"Diagnostics" = "诊断";
+"Recent taps" = "最近点击";
+"Base URL" = "基础地址（Base URL）";
+"Bridge token or invite link" = "桥令牌或邀请链接";
+"Save" = "保存";
+"Saved in Keychain" = "已保存到钥匙串";
+"Not configured. Requests stay on the phone." = "未配置。请求只在手机上处理。";
+"Test Connection" = "测试连接";
+"Say “问言出 …”, “让言出 …”, “跟言出说 …”, “言出 …” or “Charlie …” to ask the Charlie brain; answers are read aloud. The token is kept in this iPhone’s Keychain. Once saved, it is also the default action brain (POST /bridge/v2/ios/action), so no OpenRouter key is needed. Without a token every request stays on the phone." = "说「问言出 …」「让言出 …」「跟言出说 …」「言出 …」或「Charlie …」即可询问 Charlie 大脑，回答会朗读出来。令牌保存在这台 iPhone 的钥匙串里。保存后它同时也是默认动作模型（POST /bridge/v2/ios/action），不需要 OpenRouter 密钥。没有令牌时所有请求都留在手机上处理。";
+"Enter a valid http(s) base URL." = "请输入有效的 http(s) 基础地址。";
+"Add a bridge token first." = "请先填写桥令牌。";
+"Bridge is online" = "桥服务在线";
+"Bridge did not answer /health" = "桥服务没有响应 /health";
+"OK" = "好";
+"Couldn’t save the token. Try again." = "令牌保存失败，请重试。";
+"Enter the bridge token or its invite link." = "请输入桥令牌或邀请链接。";
+"That link has no token parameter. Paste the full invite link (…?token=…) or the token itself." = "该链接没有 token 参数。请粘贴完整的邀请链接（…?token=…）或令牌本身。";
+"No recent taps" = "暂无点击记录";
+"Newest first. Each attempted tap shows the target, screen coordinates and age of the screen used to choose it. Up to 20 entries stay in memory until the app quits." = "最新在前。每次尝试的点击会显示目标、屏幕坐标以及选择它时屏幕的年龄。最多在内存中保留 20 条，App 退出后清空。";
+"Clear tap history" = "清空点击记录";
+"Actions and voice input" = "动作与语音输入";
+"Optional live transcription" = "可选的实时转写";
+"Saved" = "已保存";
+"Add" = "添加";
+"New API key" = "新 API 密钥";
+"Paste API key" = "粘贴 API 密钥";
+"Enter a single key without spaces." = "请输入单个密钥，不要包含空格。";
+"Save Replacement" = "保存替换密钥";
+"Save Key" = "保存密钥";
+"Cancel Replacement" = "取消替换";
+"Replace Key" = "替换密钥";
+"API Key" = "API 密钥";
+"The saved key stays in use until you save its replacement." = "在你保存替换密钥之前，已保存的密钥会继续使用。";
+"OpenRouter powers actions and can also transcribe your voice." = "OpenRouter 用于动作模型，也可以转写你的语音。";
+"Soniox transcribes as you speak. Without a key, Automatic uses Apple Speech." = "Soniox 会在你说话时实时转写。没有密钥时，「自动」使用 Apple 语音识别。";
+"Checks the key with %@ without sending audio or screenshots." = "只向 %@ 校验密钥，不会发送音频或截图。";
+"Get API key from %@" = "从 %@ 获取 API 密钥";
+"Remove Key" = "移除密钥";
+"Couldn’t read the key. Reopen Settings and try again." = "读取密钥失败，请重新打开设置再试。";
+"Remove %@ key?" = "移除 %@ 密钥？";
+"Remove" = "移除";
+"Couldn’t remove the key. Try again." = "移除密钥失败，请重试。";
+"This deletes the key from this iPhone. It won’t revoke it at %@." = "这只会从这台 iPhone 删除密钥，不会在 %@ 端吊销它。";
+"Keychain" = "钥匙串";
+"Couldn’t save the key. Try again." = "密钥保存失败，请重试。";
+"Connection successful. Key accepted." = "连接成功，密钥有效。";
+"Access denied. Check the key and its permissions." = "访问被拒绝，请检查密钥及其权限。";
+"Too many requests. Try again later." = "请求过多，请稍后再试。";
+"Couldn’t verify this key. Try again later." = "无法验证该密钥，请稍后再试。";
+"Couldn’t connect. Check your internet connection." = "无法连接，请检查网络连接。";
+"Point" = "点按";
+" s old" = " 秒前";
+
+/* 动作模型选择 */
+"Catalog unavailable. Retry" = "模型目录不可用，重试";
+"Showing cached prices. Retry" = "正在显示缓存价格，重试";
+"Action Model" = "动作模型";
+"Search models or providers" = "搜索模型或服务商";
+"Routing" = "路由";
+"Provider" = "服务商";
+"Default (%@)" = "默认（%@）";
+"Model default" = "模型默认";
+"Reasoning" = "推理强度";
+"Automatic · %@" = "自动 · %@";
+"This provider overrides routing. Choose “Use routing preference” to reset it." = "指定服务商会覆盖路由设置。选择「使用路由偏好」可重置。";
+"Ultra Fast may cost more. Falls back to priority, then standard endpoints." = "「极速」可能更贵，会依次回退到优先和标准端点。";
+"Tries Modal Fast, Fireworks Ultrafast, then Particle Fast. These tiers can cost more." = "依次尝试 Modal Fast、Fireworks Ultrafast、Particle Fast，这些档位可能更贵。";
+"Tries OpenAI Fast before standard. Priority pricing may apply." = "优先尝试 OpenAI Fast，再回退到标准端点，可能按优先价格计费。";
+"Prefers the lowest response latency." = "优先选择响应延迟最低的端点。";
+"Off" = "关闭";
+"Extra high" = "超高";
+"Minimal" = "最低";
+"Low" = "低";
+"Medium" = "中";
+"High" = "高";
+"Max" = "最高";
+"DeepSeek first, then GPT if needed" = "优先 DeepSeek，必要时回退到 GPT";
+"OpenRouter base prices per 1M tokens. Images and provider rates can change the total." = "OpenRouter 基础价格（每 100 万 token）。图片和服务商费率会影响最终价格。";
+"Results · USD per 1M tokens" = "结果 · 美元/百万 token";
+"Favorites" = "收藏";
+"Recommended" = "推荐";
+"All Models" = "全部模型";
+"Updating OpenRouter models…" = "正在更新 OpenRouter 模型列表…";
+"%@  ·  %@ in  /  %@ out" = "%@  ·  输入 %@ / 输出 %@";
+"Unpin" = "取消固定";
+"Pin" = "固定";
+
+/* 服务商选择 */
+"Use routing preference" = "使用路由偏好";
+"Choosing a provider overrides routing for this model. If it’s unavailable, OpenRouter won’t try another provider. Rates are USD per 1M tokens." = "指定服务商会覆盖该模型的路由设置。如果该服务商不可用，OpenRouter 不会尝试其他服务商。费率为美元/百万 token。";
+"Loading providers…" = "正在加载服务商…";
+"Providers unavailable. Retry" = "服务商列表不可用，重试";
+"Search providers or tiers" = "搜索服务商或档位";
+"%@ in  /  %@ out" = "输入 %@ / 输出 %@";
+"Default" = "标准";
+"Priority" = "优先";
+"Ultra Fast" = "极速";
+"Fastest response" = "最快响应";
+"Fastest generation" = "最快生成";
+"Cheapest" = "最便宜";
+"Apple Speech" = "Apple 语音识别";
+"Soniox Realtime" = "Soniox 实时";
+
+/* 会话与错误 */
+"Microphone access was denied." = "麦克风访问被拒绝。";
+"Speech recognition access was denied." = "语音识别访问被拒绝。";
+"Speech recognition is not available for this language." = "该语言不支持语音识别。";
+"Add an OpenRouter API key or a Charlie bridge token in Settings to start." = "请在设置中添加 OpenRouter API 密钥或 Charlie 桥令牌后再开始。";
+"Missing %@ API key. Add it in Settings, fill the Charlie bridge token, or choose another model." = "缺少 %@ API 密钥。请在设置中添加，或填写 Charlie 桥令牌，或换一个模型。";
+"Live Activities are turned off for Stardive." = "Stardive 的实时活动已关闭。";
+"Microphone interrupted. Tap Talk to start again." = "麦克风被中断，请点「开始说话」重新开始。";
+"No microphone audio. Check your input device and tap Talk again." = "没有麦克风声音，请检查输入设备后再点「开始说话」。";
+"Could not restart the microphone. %@" = "无法重启麦克风：%@";
+"No usable microphone input is available." = "没有可用的麦克风输入。";
+"The Charlie base URL isn’t valid." = "Charlie 基础地址无效。";
+"The Charlie bridge sent a reply that couldn’t be read." = "Charlie 桥返回了无法解析的回复。";
+"Charlie bridge sent a reply that couldn’t be read." = "Charlie 桥返回了无法解析的回复。";
+"Charlie bridge returned HTTP %lld." = "Charlie 桥返回 HTTP %lld。";
+"Charlie bridge returned HTTP %lld" = "Charlie 桥返回 HTTP %lld";
+"Charlie bridge declined the request." = "Charlie 桥拒绝了请求。";
+"Charlie didn’t answer in time." = "Charlie 没有及时响应。";
+"No network connection to Charlie." = "无法连接到 Charlie（无网络）。";
+"Couldn’t reach the Charlie bridge." = "无法连接 Charlie 桥。";
+"Charlie returned no action" = "Charlie 没有返回动作";
+"Varies" = "浮动";
+
+/* Agent 循环状态 */
+"Model Error" = "模型错误";
+"Phone Error" = "手机错误";
+"Step Limit" = "步数上限";
+"Unknown error" = "未知错误";
+"Tapping" = "正在点击";
+"Typing" = "正在输入";
+"Entering" = "正在回车";
+"Scrolling" = "正在滚动";
+"Going Home" = "回到主屏";
+"Opening %@" = "正在打开 %@";
+"Waiting" = "等待中";
+"Confirming" = "请确认";
+"Answering" = "正在回答";
+"Thinking" = "思考中";
+"Stopped" = "已停止";
+"Cancelled" = "已取消";
+
+/* Runner 错误 */
+"Not paired with the iCTRL runner: pair first, then approve the request on the phone." = "尚未与 iCTRL runner 配对：请先配对，然后在手机上批准请求。";
+"Pairing was denied on the phone: %@" = "手机端拒绝了配对：%@";
+"Pairing is not available right now (%@); try again in %lld s." = "暂时无法配对（%@），请 %lld 秒后再试。";
+"The runner refused the request (%@): %@" = "runner 拒绝了请求（%@）：%@";
+"The iCTRL runner is not reachable: %@" = "无法连接 iCTRL runner：%@";
+"The runner reported an error (%lld): %@" = "runner 返回错误（%lld）：%@";
+"The runner did not answer %@ within %@ s; it may still complete it." = "runner 在 %@ 秒内没有响应 %@，操作可能仍会完成。";
+"The runner rejected the request with HTTP %lld (%@): %@" = "runner 拒绝了请求（HTTP %lld，%@）：%@";
+"The runner's reply could not be read: %@" = "无法解析 runner 的回复：%@";
+"The phone is locked, so no app can be opened until it is unlocked." = "手机已锁定，解锁后才能打开 App。";
+"There is no element %lld on screen; the last look listed %lld." = "屏幕上没有编号 %lld 的元素；上次看到 %lld 个。";
+"%@ is handled by the agent loop, not performed on the phone." = "%@ 由 Agent 循环处理，不在手机上执行。";
+
+/* 动作模型错误 */
+"Rate limited (HTTP 429)%@: %@" = "请求过于频繁（HTTP 429）%@：%@";
+", retry after %lld s" = "，请在 %lld 秒后重试";
+"HTTP %lld: %@" = "HTTP %lld：%@";
+"No complete reply within %lld s" = "%lld 秒内没有完整回复";
+"Network error: %@" = "网络错误：%@";
+"Bad reply: %@" = "回复异常：%@";
+
+/* OpenRouter 语音 */
+"Start a new speech session with 16 kHz audio." = "请用 16 kHz 音频开始新的语音会话。";
+"No pause detected for 30 seconds. Try a shorter command in a quieter place." = "30 秒内没有检测到停顿。请在更安静的环境下说短一点的指令。";
+"Transcription fell behind. Start a new session." = "转写速度跟不上，请开始新会话。";
+"OpenRouter denied access. Live speech requires Realtime access. Try a non-live model." = "OpenRouter 拒绝访问。实时语音需要 Realtime 权限，请尝试非实时模型。";
+"OpenRouter transcription failed (HTTP %lld). Check your key, credits and model access." = "OpenRouter 转写失败（HTTP %lld），请检查密钥、余额和模型权限。";
+"OpenRouter returned an invalid transcription." = "OpenRouter 返回了无效的转写结果。";
+"OpenRouter speech disconnected. Check your connection and model access." = "OpenRouter 语音连接已断开，请检查网络和模型权限。";
+
+/* App Intents 与实时活动 */
+"Start Stardive" = "开始 Stardive";
+"Start listening so you can tell your iPhone what to do." = "开始聆听，让你可以直接告诉 iPhone 要做什么。";
+"Stop Stardive" = "停止 Stardive";
+"Cancel Stardive Action" = "取消 Stardive 动作";
+"Say what you want done." = "说出你想让手机做的事。";
+"Cancel (%lld)" = "取消（%lld）";

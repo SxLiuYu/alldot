@@ -1,0 +1,99 @@
+name: build-stardive-fork
+
+# 只在手动触发或 main 更新时跑：用带 Xcode 27 的 macOS 27 arm64 runner 出未签名 IPA。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos|iphonesimulator" || true
+
+      - name: Test Swift packages
+        run: |
+          set -e
+          swift test --package-path Core/ActionModels
+          swift test --package-path Core/AgentLoop
+          swift test --package-path Core/RunnerClient --filter FakeRunnerTests
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build app tests (compile only)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -project Stardive.xcodeproj \
+            -scheme Stardive \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/DerivedDataTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build-for-testing | tee build/xcodebuild-tests.log | tail -60
+
+      - name: Build unsigned app (Release, iphoneos)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -project Stardive.xcodeproj \
+            -scheme Stardive \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee build/xcodebuild.log | tail -60
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name 'Stardive.app' -print -quit)"
+          if [ -z "$APP" ]; then
+            echo "Stardive.app not found"
+            find build/DerivedData/Build/Products -maxdepth 2 -type d || true
+            exit 1
+          fi
+          rm -rf build/Payload build/Stardive-alldot-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/Stardive.app
+          # 未签名产物里不留签名残留
+          find build/Payload/Stardive.app -name '_CodeSignature' -type d -prune -exec rm -rf {} +
+          find build/Payload/Stardive.app -name 'embedded.mobileprovision' -delete
+          # 确认扩展在 PlugIns 里
+          ls -la build/Payload/Stardive.app build/Payload/Stardive.app/PlugIns 2>/dev/null || true
+          (cd build && zip -qry Stardive-alldot-unsigned.ipa Payload)
+          ls -lh build/Stardive-alldot-unsigned.ipa
+          shasum -a 256 build/Stardive-alldot-unsigned.ipa | tee build/Stardive-alldot-unsigned.sha256
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stardive-alldot-unsigned
+          path: |
+            build/Stardive-alldot-unsigned.ipa
+            build/Stardive-alldot-unsigned.sha256
+          if-no-files-found: error

@@ -678,3 +678,52 @@ test("doneCardsHtml/runningCardsHtml：空列表回空串，intent 与结论摘�
   assert.match(run, /已花 1,234 token/);
   assert.match(CS.runningCardsHtml([{ taskId: "task_r2", intent: "x" }], {}), /已花 —/);
 });
+
+/* ── iOS 独立验收 P1：令牌提取、401 副作用与轮询守卫 ───────────────── */
+
+test("extractToken：粘贴无 token 的网址返回空，不把整条 URL 当令牌", () => {
+  const srcStart = html.indexOf("function isTokenLink(raw)");
+  const srcEnd = html.indexOf("function stripTokenFromUrl()");
+  assert.ok(srcStart > 0 && srcEnd > srcStart, "chat.html 要有 isTokenLink/extractToken");
+  const { extractToken, isTokenLink } = new Function(
+    "location",
+    html.slice(srcStart, srcEnd) + "\nreturn { extractToken, isTokenLink };",
+  )({ href: "https://relay.sxliuyu.bond/dot/chat" }) as {
+    extractToken(raw: string): string;
+    isTokenLink(raw: string): boolean;
+  };
+  assert.equal(extractToken("https://relay.sxliuyu.bond/dot/chat"), "");
+  assert.equal(extractToken("https://relay.sxliuyu.bond/dot/chat?token="), "");
+  assert.equal(extractToken("https://relay.sxliuyu.bond/dot/chat?foo=1"), "");
+  assert.equal(extractToken("https://relay.sxliuyu.bond/dot/chat?token=abc123"), "abc123");
+  assert.equal(extractToken("  abc123  "), "abc123");
+  assert.equal(extractToken(""), "");
+  assert.equal(isTokenLink("https://relay.sxliuyu.bond/dot/chat"), true);
+});
+
+test("登录与轮询：?token= 先裸校验再落盘；错误链接保留「链接令牌不对」；401 停轮询且入口守卫", () => {
+  const ensureStart = html.indexOf("async function ensureAuth()");
+  const ensureEnd = html.indexOf("async function loadVoiceStatus()");
+  assert.ok(ensureStart > 0 && ensureEnd > ensureStart);
+  const ensure = html.slice(ensureStart, ensureEnd);
+  const verifyAt = ensure.indexOf("await verifyBridgeToken(queryToken)");
+  assert.ok(verifyAt > 0, "queryToken 必须走裸 fetch 校验");
+  assert.ok(verifyAt < ensure.indexOf("localStorage.setItem"), "验证成功后才写 localStorage");
+  assert.ok(!ensure.includes("authFetch('/api/token')"), "校验不能触发全局 401 副作用");
+  assert.match(ensure, /链接令牌不对/);
+  const badLinkAt = ensure.indexOf("showLogin('链接令牌不对");
+  const genericAt = ensure.indexOf("showLogin('这台设备还没登录");
+  assert.ok(badLinkAt > 0 && genericAt > badLinkAt, "错误 ?token= 分支要有明确提示");
+  assert.ok(ensure.slice(badLinkAt, genericAt).includes("return;"), "错误 ?token= 分支立即返回，不覆盖成通用文案");
+  assert.match(html, /链接里没有 token/);
+
+  assert.match(html, /function showLogin\(reason\)[\s\S]*?stopAuthedLoops\(\)/);
+  for (const fn of ["refreshApprovals", "loadTaskList", "refreshDoctor", "refreshCost"]) {
+    const start = html.indexOf(`async function ${fn}()`);
+    assert.ok(start > 0, fn);
+    assert.match(html.slice(start, start + 160), /if \(loginVisible \|\| !bridgeToken\) return;/, `${fn} 入口守卫`);
+  }
+  const foreground = html.slice(html.indexOf("function refreshOnForeground()"), ensureStart);
+  assert.match(foreground, /refreshCost\(\)/);
+  assert.match(foreground, /refreshDone\(\)/);
+});

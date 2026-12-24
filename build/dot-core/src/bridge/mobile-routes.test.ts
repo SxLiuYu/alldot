@@ -146,34 +146,52 @@ test("POST /api/voice/speech 回 MP3 与引擎头，超长文本回 413", async 
   }
 });
 
-test("PWA 资源：manifest / sw / 图标可取，且要鉴权", async () => {
+test("PWA 资源：manifest / sw / 图标免鉴权可取（外壳不含业务数据）", async () => {
   const { service, dir } = setup();
   const { url } = await service.start();
   try {
-    const auth = { "x-dot-bridge-token": "mobile-test-token" };
-    const manifest = await fetch(`${url}/manifest.webmanifest`, { headers: auth });
+    const manifest = await fetch(`${url}/manifest.webmanifest`);
     assert.equal(manifest.status, 200);
     assert.match(manifest.headers.get("content-type") ?? "", /manifest/);
     const m = (await manifest.json()) as { name: string; display: string; start_url: string };
     assert.equal(m.display, "standalone");
     assert.equal(m.start_url, "./chat");
 
-    const sw = await fetch(`${url}/sw.js`, { headers: auth });
+    const sw = await fetch(`${url}/sw.js`);
     assert.equal(sw.status, 200);
     assert.match(sw.headers.get("content-type") ?? "", /javascript/);
     assert.match(await sw.text(), /alldot-shell/);
 
     for (const icon of ["/icon-192.png", "/icon-512.png"]) {
-      const r = await fetch(`${url}${icon}`, { headers: auth });
+      const r = await fetch(`${url}${icon}`);
       assert.equal(r.status, 200);
       assert.match(r.headers.get("content-type") ?? "", /image\/png/);
       assert.ok((new Uint8Array(await r.arrayBuffer())).byteLength > 100);
     }
+  } finally {
+    await service.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    // 鉴权没被绕过：不带 token 全部 401
-    for (const p of ["/manifest.webmanifest", "/sw.js", "/icon-192.png"]) {
-      assert.equal((await fetch(`${url}${p}`)).status, 401);
+test("业务接口鉴权未变弱：无 token 一律 401", async () => {
+  const { service, dir } = setup();
+  const { url } = await service.start();
+  try {
+    for (const p of ["/api/token", "/api/approvals", "/api/voice/status", "/api/shortcut/status", "/"]) {
+      assert.equal((await fetch(`${url}${p}`)).status, 401, `${p} 必须鉴权`);
     }
+    assert.equal((await fetch(`${url}/mcp`, { method: "POST", body: "{}" })).status, 401);
+    assert.equal((await fetch(`${url}/bridge/v2/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    })).status, 401);
+    assert.equal((await fetch(`${url}/api/shortcut/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "你好" }),
+    })).status, 401);
   } finally {
     await service.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -197,20 +215,32 @@ test("GET /health 报接入与语音状态", async () => {
   }
 });
 
-test("GET /chat：带 token 200，不带 token 401", async () => {
+test("GET /chat：免鉴权 200 外壳，不含 token；?token= 正确才种 30 天 Secure Cookie", async () => {
   const { service, dir } = setup();
   const { url } = await service.start();
   try {
-    const ok = await fetch(`${url}/chat`, { headers: { "x-dot-bridge-token": "mobile-test-token" } });
+    const ok = await fetch(`${url}/chat`);
     assert.equal(ok.status, 200);
     assert.match(ok.headers.get("content-type") ?? "", /text\/html/);
     const html = await ok.text();
     assert.ok(html.includes("dot:chat-state (begin)"), "页面要有可测的标记块");
     assert.ok(html.includes("dot:chat-state (end)"));
     assert.ok(html.includes("brain_reply"), "页面默认走只回答通道");
+    assert.ok(html.includes("loginOverlay"), "壳里要有登录页");
+    assert.ok(!html.includes("mobile-test-token"), "静态壳不能含 token");
 
-    const noAuth = await fetch(`${url}/chat`);
-    assert.equal(noAuth.status, 401);
+    const withToken = await fetch(`${url}/chat?token=mobile-test-token`);
+    assert.equal(withToken.status, 200);
+    const cookie = withToken.headers.get("set-cookie") ?? "";
+    assert.match(cookie, /dot_bridge_token=mobile-test-token/);
+    assert.match(cookie, /HttpOnly/);
+    assert.match(cookie, /Secure/);
+    assert.match(cookie, /SameSite=Lax/);
+    assert.match(cookie, /Max-Age=2592000/);
+
+    const wrongToken = await fetch(`${url}/chat?token=wrong-token`);
+    assert.equal(wrongToken.status, 200);
+    assert.equal(wrongToken.headers.get("set-cookie"), null, "错误 ?token= 不能种 Cookie");
   } finally {
     await service.stop();
     rmSync(dir, { recursive: true, force: true });

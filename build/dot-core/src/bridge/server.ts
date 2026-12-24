@@ -89,12 +89,13 @@ import { resolveDotPaths, type DotPathOptions, type DotPaths } from "./paths.ts"
 import {
   GatewayTokenCache,
   TokenCache,
+  isSecureTokenRequest,
   tokenCookie,
   tokenFromRequest,
   tokensEqual,
   type TokenState,
 } from "./token.ts";
-import { admissionFromKeep, type BridgeToolContext } from "./tools.ts";
+import { admissionFromKeep, callBrainTool, type BridgeToolContext } from "./tools.ts";
 import {
   BrainClient,
   BrainHttpError,
@@ -102,6 +103,13 @@ import {
   DEFAULT_TIMEOUT_MS,
 } from "./upstream.ts";
 import { readApproval, readArtifact, readLedgerView } from "./view.ts";
+import {
+  buildShortcutGatewayBody,
+  formatShortcutStatus,
+  mapShortcutAskResponse,
+  parseShortcutAsk,
+  parseShortcutStatusTaskId,
+} from "./shortcut-routes.ts";
 import { getApproval, openLedger, type DecidedBy } from "../ledger/index.ts";
 import { createVoiceUpstream, voiceStatus, type VoiceConfig, type VoiceUpstream } from "./voice.ts";
 import { createLocalVoiceUpstream } from "./local-voice.ts";
@@ -425,6 +433,52 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     }
   }
 
+  /** 快捷指令只调现有网关统一消息入口；不另建任务状态。 */
+  async function gatewayJson(
+    targetPath: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: unknown }> {
+    const gatewayToken = currentGatewayToken();
+    if (gatewayToken === null || gatewayToken === "") {
+      return { status: 503, body: { ok: false, error: "gateway_token_missing", message: "读不到网关 token" } };
+    }
+    let bridgeTokenForGateway = "";
+    try {
+      bridgeTokenForGateway = readFileSync(paths.tokenPath, "utf8").trim();
+    } catch {
+      /* 转发头带空值，网关自己会拒 */
+    }
+    const gateway = (process.env.DOT_GATEWAY_URL ?? "http://127.0.0.1:18789").replace(/\/$/, "");
+    try {
+      const upstream = await (opts.fetchImpl ?? fetch)(
+        `${gateway}${bridgeUpstreamPath(targetPath)}`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(opts.forwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS),
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${gatewayToken}`,
+            "x-dot-bridge-token": bridgeTokenForGateway,
+          },
+          body: JSON.stringify(body),
+        },
+      );
+      const text = await upstream.text();
+      let parsed: unknown = {};
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        parsed = { ok: false, error: "bad_gateway_json", message: "大脑返回不是合法 JSON" };
+      }
+      return { status: upstream.status, body: parsed };
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      return timedOut
+        ? { status: 504, body: { ok: false, error: "gateway_timeout", message: "大脑（网关 18789）转发超时" } }
+        : { status: 503, body: { ok: false, error: "gateway_unreachable", message: `大脑（网关 18789）没起或不通：${(err as Error).message}` } };
+    }
+  }
+
   function currentGatewayToken(): string | null {
     if (fixedGatewayToken !== undefined) return fixedGatewayToken;
     return (gatewayCache as GatewayTokenCache).get().token;
@@ -553,6 +607,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     res: ServerResponse,
     tokenState: TokenState,
     setCookie: boolean,
+    secureCookie: boolean,
   ): Promise<void> {
     await probeBrain(tokenState.token);
     const generatedNow = now();
@@ -575,12 +630,51 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       version,
     });
     if (setCookie && tokenState.token !== null) {
-      res.setHeader("Set-Cookie", tokenCookie(tokenState.token));
+      res.setHeader("Set-Cookie", tokenCookie(tokenState.token, secureCookie));
     }
     sendHtml(res, 200, html);
   }
 
-  /** PWA 静态资源：manifest / service worker / 图标。只在鉴权通过后提供。 */
+  const PWA_SHELL_PATHS = new Set([
+    "/chat", "/manifest.webmanifest", "/sw.js", "/icon-192.png", "/icon-512.png",
+  ]);
+
+  /** 免鉴权 PWA 外壳命中时返回 true；只发静态 HTML/资源，不带业务数据。 */
+  function handlePwaShell(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    tokenState: TokenState,
+    secureCookie: boolean,
+  ): boolean {
+    const path = url.pathname;
+    if (!PWA_SHELL_PATHS.has(path)) return false;
+    const method = req.method ?? "GET";
+    if (method !== "GET" && method !== "HEAD") {
+      sendEmpty(res, 405, { Allow: "GET, HEAD" });
+      return true;
+    }
+    if (path !== "/chat") {
+      handlePwaAsset(res, path.slice(1));
+      return true;
+    }
+    const chatPath = fileURLToPath(new URL("./chat.html", import.meta.url));
+    try {
+      const html = readFileSync(chatPath, "utf8");
+      // 只有 ?token= 带来的候选确实等于桥 token 才种 Cookie；
+      // 否则随便一个 ?token=wrong 就能拿到有效 Cookie（原实现的安全漏洞）。
+      const queryToken = url.searchParams.get("token");
+      if (queryToken !== null && tokenState.token !== null && tokensEqual(queryToken, tokenState.token)) {
+        res.setHeader("Set-Cookie", tokenCookie(tokenState.token, secureCookie));
+      }
+      sendChatHtml(res, 200, html);
+    } catch {
+      sendChatHtml(res, 404, "<h1>chat.html not found</h1>");
+    }
+    return true;
+  }
+
+  /** PWA 静态资源：manifest / service worker / 图标。只含外壳，不含业务数据或 token，免鉴权。 */
   function handlePwaAsset(res: ServerResponse, name: string): void {
     const contentTypes: Record<string, string> = {
       "manifest.webmanifest": "application/manifest+json; charset=utf-8",
@@ -668,7 +762,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
    * 本设备靠响应体 + Set-Cookie 自动换成新的，不会把自己锁在外面。
    * 旧值备份成 bridge-token.bak-<时间>，留最近 5 份，写坏了能手工还原。
    */
-  function handleTokenRotate(res: ServerResponse): void {
+  function handleTokenRotate(res: ServerResponse, secureCookie: boolean): void {
     if (fixedToken !== null) {
       sendJson(res, 400, {
         ok: false,
@@ -704,7 +798,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       });
       return;
     }
-    res.setHeader("Set-Cookie", tokenCookie(next));
+    res.setHeader("Set-Cookie", tokenCookie(next, secureCookie));
     sendJson(res, 200, {
       ok: true,
       token: next,
@@ -1487,6 +1581,84 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
     sendJson(res, 200, { ok: true, sent });
   }
 
+  async function handleShortcutAsk(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let raw: unknown;
+    try {
+      raw = await readJsonBody(req, 16_384);
+    } catch (err) {
+      if (err instanceof HttpError && err.code === "bad_json") {
+        const msg = "请求体不是合法 JSON";
+        sendJson(res, 400, { ok: false, error: "bad_json", message: msg, text: msg, spoken: msg, task_id: null });
+        return;
+      }
+      throw err;
+    }
+    const parsed = parseShortcutAsk(raw);
+    if (!parsed.ok) {
+      sendJson(res, 400, parsed.response);
+      return;
+    }
+    const gateway = await gatewayJson("/v2/messages", buildShortcutGatewayBody(parsed.value));
+    const mapped = mapShortcutAskResponse(gateway.status, gateway.body);
+    sendJson(res, mapped.status, mapped.body);
+  }
+
+  async function handleShortcutStatus(
+    req: IncomingMessage,
+    res: ServerResponse,
+    tokenState: TokenState,
+  ): Promise<void> {
+    if (tokenState.token === null) {
+      rejectLockedDown(res, tokenState);
+      return;
+    }
+    const rawTaskId = parseShortcutStatusTaskId(parseRequestUrl(req).searchParams.get("task_id"));
+    if (rawTaskId === "__too_long__") {
+      const msg = "task_id 过长";
+      sendJson(res, 400, { ok: false, error: "bad_task_id", message: msg, text: msg, spoken: msg, task_id: null });
+      return;
+    }
+    const result = await callBrainTool(
+      "brain_status",
+      rawTaskId === null ? {} : { task_id: rawTaskId },
+      toolContext(tokenState.token),
+    );
+    const raw = result.content[0]?.type === "text" ? result.content[0].text : "";
+    const spoken = formatShortcutStatus(raw, rawTaskId ?? undefined);
+    if (result.isError === true) {
+      sendJson(res, 502, { ok: false, error: "brain_status_failed", message: spoken, text: spoken, spoken, task_id: null });
+      return;
+    }
+    sendText(res, 200, spoken);
+  }
+
+  /** 快捷指令路由在鉴权门之后注册；鉴权完全复用上面的 token 校验。 */
+  async function handleShortcutRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    method: string,
+    tokenState: TokenState,
+  ): Promise<boolean> {
+    if (path === "/api/shortcut/ask") {
+      if (method !== "POST") {
+        sendEmpty(res, 405, { Allow: "POST" });
+        return true;
+      }
+      await handleShortcutAsk(req, res);
+      return true;
+    }
+    if (path === "/api/shortcut/status") {
+      if (method !== "GET") {
+        sendEmpty(res, 405, { Allow: "GET" });
+        return true;
+      }
+      await handleShortcutStatus(req, res, tokenState);
+      return true;
+    }
+    return false;
+  }
+
   async function handleMcp(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1716,6 +1888,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
+    // PWA 外壳（/chat 与静态资源）：只含静态 HTML/CSS/JS，不返回任何业务数据或 token。
+    // iOS 主屏 Web App 与 Safari 的存储分区隔离，装上主屏后 start_url 不带 token；
+    // 免鉴权返回壳，前端再展示登录页并把 token 存进自己的 localStorage（T1）。
+    // /api/*、/mcp、/bridge/*、/artifact/*、/ 一律仍在下面的鉴权门之后。
+    const secureCookie = isSecureTokenRequest(req);
+    if (handlePwaShell(req, res, url, tokenState, secureCookie)) return;
+
     if (tokenState.token === null) {
       rejectLockedDown(res, tokenState);
       return;
@@ -1794,7 +1973,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         sendEmpty(res, 405, { Allow: "POST" });
         return;
       }
-      handleTokenRotate(res);
+      handleTokenRotate(res, secureCookie);
       return;
     }
 
@@ -1807,16 +1986,11 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
-    // PWA 外壳资源（manifest / sw / 图标）：装到手机主屏后能全屏、有图标、离线秒开。
-    if (path === "/manifest.webmanifest" || path === "/sw.js" ||
-        path === "/icon-192.png" || path === "/icon-512.png") {
-      if (method !== "GET" && method !== "HEAD") {
-        sendEmpty(res, 405, { Allow: "GET" });
-        return;
-      }
-      handlePwaAsset(res, path.slice(1));
-      return;
+    if (path === "/api/shortcut/ask" || path === "/api/shortcut/status") {
+      if (await handleShortcutRoute(req, res, path, method, tokenState)) return;
     }
+
+    // PWA 外壳资源已在鉴权门之前处理（见上方）。
 
     if (path === "/api/voice/status") {
       if (method !== "GET") {
@@ -1868,34 +2042,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       return;
     }
 
-    if (path === "/chat") {
-      if (method !== "GET" && method !== "HEAD") {
-        sendEmpty(res, 405, { Allow: "GET" });
-        return;
-      }
-      // Web 聊天界面。2026-11-26 修：原来用 new URL(...).pathname 在 Windows 中文路径
-      // 上会变成 /C:/Users/user/Documents/%E7%A0%94...，readFileSync 找不到 → /chat 404。
-      // fileURLToPath 才是正确的 URL→本地路径转换。
-      const chatPath = fileURLToPath(new URL("./chat.html", import.meta.url));
-      try {
-        const html = readFileSync(chatPath, "utf8");
-        if (url.searchParams.get("token") !== null) {
-          res.setHeader("Set-Cookie", tokenCookie(tokenState.token));
-        }
-        sendChatHtml(res, 200, html);
-      } catch {
-        sendChatHtml(res, 404, "<h1>chat.html not found</h1>");
-      }
-      return;
-    }
-
     if (path === "/") {
       if (method !== "GET" && method !== "HEAD") {
         sendEmpty(res, 405, { Allow: "GET" });
         return;
       }
-      const cameFromQuery = url.searchParams.get("token") !== null;
-      await handleStatusPage(res, tokenState, cameFromQuery);
+      const cameFromQuery = url.searchParams.get("token") !== null && healthAuthenticated;
+      await handleStatusPage(res, tokenState, cameFromQuery, secureCookie);
       return;
     }
 

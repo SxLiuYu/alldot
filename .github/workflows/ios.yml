@@ -1,0 +1,35 @@
+name: ios-build-check
+
+# 只手动触发：不随 push 跑，避免消耗 macOS 分钟数。
+# 注意：本 workflow 尚未在真实 macOS runner 上跑过；首次运行可能暴露 Swift 编译错误。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator-build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      # 免签、模拟器架构，只验证能编译；产物不能装真机。
+      - name: Build for iOS Simulator (no signing)
+        run: |
+          xcodebuild \
+            -project ios/Mika.xcodeproj \
+            -scheme Mika \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            build

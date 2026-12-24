@@ -73,6 +73,11 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
     const channel = optionalString(body.channel) ?? "feishu";
     const userId = optionalString(body.user_id);
     const sessionId = optionalString(body.session_id);
+    const endpointId = optionalString(body.endpoint_id);
+    const conversationId = optionalString(body.conversation_id);
+    const voiceSessionId = optionalString(body.voice_session_id);
+    const deliveryRaw = optionalString(body.voice_delivery)?.toLowerCase();
+    const voiceDelivery = deliveryRaw === "inbox" || deliveryRaw === "feishu" ? deliveryRaw : undefined;
     const attachments = normalizeAttachments(body.attachments);
 
     const cached = readState(deps.statePath, log)[messageId];
@@ -89,6 +94,10 @@ export function createUnifiedMessageEntry(deps: UnifiedMessageDeps): {
         messageId,
         ...(userId === undefined ? {} : { userId }),
         ...(sessionId === undefined ? {} : { sessionId }),
+        ...(endpointId === undefined ? {} : { endpointId }),
+        ...(conversationId === undefined ? {} : { conversationId }),
+        ...(voiceSessionId === undefined ? {} : { voiceSessionId }),
+        ...(voiceDelivery === undefined ? {} : { voiceDelivery }),
         ...(attachments.length === 0 ? {} : { attachments }),
       });
       try {

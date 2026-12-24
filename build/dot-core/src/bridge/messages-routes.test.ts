@@ -311,7 +311,7 @@ test("统一消息入口：直答失败只返回一条文本，不建任务", as
   }
 });
 
-test("统一消息入口：直答上下文带共享近期对话，跨轮续得上且按用户隔离", async () => {
+test("统一消息入口：直答上下文带共享近期对话，跨轮续得上且跨入口共享", async () => {
   const answers = ["第一答", "第二答", "别人的答"];
   let index = 0;
   const varyingReply: Reply = async () => {
@@ -340,7 +340,7 @@ test("统一消息入口：直答上下文带共享近期对话，跨轮续得�
     assert.ok(ctx.includes("问：第一句"), "直答上下文要看得到上一轮用户原话");
     assert.ok(ctx.includes("答：第一答"), "直答上下文要看得到上一轮回答");
 
-    // 另一个用户不带这个用户的近期对话。
+    // 2026-12-24 起所有入口共享同一份近期对话：另一个用户/入口也带着前面的对话。
     const other = await sendMessage(h, {
       message_id: "om_conv_3",
       user_id: "user_2",
@@ -349,18 +349,91 @@ test("统一消息入口：直答上下文带共享近期对话，跨轮续得�
     });
     assert.equal(other.json.text, "别人的答");
     const otherCtx = h.replyCalls[2]?.context ?? "";
-    assert.equal(otherCtx.includes("第一句"), false, "不同用户不串历史");
+    assert.ok(otherCtx.includes("第一句"), "不同用户/入口也要看到前面的对话");
 
     // 共享对话落在大脑状态文件里，按用户聚合。
     const saved = JSON.parse(readFileSync(join(h.dir, "state", "conversation.json"), "utf8")) as {
       users?: Array<{ userId: string; turns: Array<{ user: string; reply: string }> }>;
     };
     const users = saved.users ?? [];
-    const u1 = users.find((u) => u.userId === "user_1");
-    assert.ok(u1 !== undefined, "user_1 的对话要落盘");
-    assert.equal(u1.turns.length, 2);
-    assert.equal(u1.turns[0]?.user, "第一句");
-    assert.ok(users.some((u) => u.userId === "user_2"));
+    const shared = users.find((u) => u.userId === "shared");
+    assert.ok(shared !== undefined, "共享桶 shared 要落盘");
+    assert.equal(shared.turns.length, 3);
+    assert.equal(shared.turns[0]?.user, "第一句");
+    assert.equal(shared.turns[2]?.user, "别人问");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("所有入口共享近期对话：channel/endpoint_id/conversation_id 不同也能续上上下文", async () => {
+  const h = await startHarness(okReply("答"));
+  try {
+    await sendMessage(h, {
+      message_id: "om_ep_1", channel: "opensky", endpoint_id: "opensky-a", conversation_id: "voice-main",
+      user_id: "desktop", session_id: "opensky-a", text: "电脑A第一句",
+    });
+    await sendMessage(h, {
+      message_id: "om_ep_2", channel: "opensky", endpoint_id: "opensky-b", conversation_id: "voice-main",
+      user_id: "desktop", session_id: "opensky-b", text: "电脑B第一句",
+    });
+    assert.ok(h.replyCalls[1]?.context?.includes("电脑A第一句"), "不同端点也共享同一份近期对话");
+
+    await sendMessage(h, {
+      message_id: "om_ep_3", channel: "phone", endpoint_id: "ios-stardive-1", conversation_id: "main",
+      user_id: "ios", session_id: "phone-1", text: "手机问一句",
+    });
+    const phoneCtx = h.replyCalls[2]?.context ?? "";
+    assert.ok(phoneCtx.includes("问：电脑A第一句"), "手机端看得到电脑端说过的话");
+    assert.ok(phoneCtx.includes("问：电脑B第一句"), "手机端看得到另一台电脑说过的话");
+
+    await sendMessage(h, {
+      message_id: "om_ep_4", channel: "feishu", user_id: "ou_user_1", session_id: "oc_chat_1", text: "飞书问一句",
+    });
+    const feishuCtx = h.replyCalls[3]?.context ?? "";
+    assert.ok(feishuCtx.includes("问：手机问一句"), "飞书端看得到手机端说过的话");
+
+    const saved = JSON.parse(readFileSync(h.conversationPath, "utf8")) as {
+      users?: Array<{ userId: string; turns: Array<{ user: string; reply: string }> }>;
+    };
+    const shared = saved.users?.find((u) => u.userId === "shared");
+    assert.ok(shared !== undefined, "落盘键应为共享键 shared");
+    assert.equal(shared.turns.some((t) => t.user === "手机问一句"), true);
+    assert.equal(saved.users?.length, 1, "只写共享桶，不再分桶");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("语音建任务 source_ref 带端点身份，任务侧读共享近期对话", async () => {
+  const h = await startHarness(okReply("先前回答"));
+  try {
+    const first = await sendMessage(h, {
+      message_id: "om_ep_task_1", channel: "opensky", endpoint_id: "opensky-a", conversation_id: "voice-main",
+      voice_session_id: "vs_1", voice_delivery: "inbox", user_id: "desktop", text: "邮箱里有什么重要邮件",
+    });
+    assert.equal(first.json.kind, "answer");
+    const taskRes = await sendMessage(h, {
+      message_id: "om_ep_task_2", channel: "opensky", endpoint_id: "opensky-a", conversation_id: "voice-main",
+      voice_session_id: "vs_1", voice_delivery: "inbox", user_id: "desktop", text: "帮我发邮件给老板",
+    });
+    assert.equal(taskRes.json.kind, "task");
+    const tasks = listTasks(h.db, { limit: 10 });
+    assert.equal(tasks.length, 1);
+    const sourceRef = JSON.parse(tasks[0]?.source_ref ?? "null") as Record<string, unknown>;
+    assert.equal(sourceRef.channel, "opensky");
+    assert.equal(sourceRef.endpoint_id, "opensky-a");
+    assert.equal(sourceRef.conversation_id, "voice-main");
+    assert.equal(sourceRef.voice_session_id, "vs_1");
+    assert.equal(sourceRef.voice_delivery, "inbox");
+    assert.equal(sourceRef.user_id, "desktop");
+    assert.equal(h.replyCalls.length, 1, "动作类直接建任务，不额外调直答");
+    const taskContext = conversationContextForTask(tasks[0]?.source_ref ?? null, {
+      path: h.conversationPath,
+      env: { ...process.env, DOT_CONVERSATION_FILE: h.conversationPath },
+    });
+    assert.ok(taskContext.includes("问：邮箱里有什么重要邮件"), "任务侧读得到共享近期对话");
+    assert.ok(taskContext.includes("答：先前回答"));
   } finally {
     await h.cleanup();
   }
@@ -823,7 +896,7 @@ test("统一消息入口：语音通道建任务回一句短确认；飞书仍�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, "收到，办完在飞书告诉你", "语音入口建任务回一句短确认");
+    assert.equal(voice.json.text, "收到，办完告诉你", "语音入口建任务回一句短确认");
     assert.equal(voice.json.silent, undefined, "语音回执不能静默，否则什么也听不到");
     assert.equal(voice.json.text.includes("【要办】"), false, "不能念【要办】标记");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1, "语音也照常建任务");
@@ -834,7 +907,7 @@ test("统一消息入口：语音通道建任务回一句短确认；飞书仍�
       channel: "opensky",
     });
     assert.equal(opensky.json.kind, "task");
-    assert.equal(opensky.json.text, "收到，办完在飞书告诉你", "动作类语音也回同一句确认");
+    assert.equal(opensky.json.text, "收到，办完告诉你", "动作类语音也回同一句确认");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 2, "动作类仍建任务");
 
     const feishu = await sendMessage(h, {
@@ -882,7 +955,7 @@ test("统一消息入口：语音说「打开电视」按动作词直接建任�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, "收到，办完在飞书告诉你");
+    assert.equal(voice.json.text, "收到，办完告诉你");
     assert.equal(voice.json.silent, undefined);
     assert.equal(h.replyCalls.length, 0, "动作词直接建任务，不先调直答");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
@@ -900,7 +973,7 @@ test("统一消息入口：语音直答回【要办】也建任务，只回一�
       channel: "xiaozhi",
     });
     assert.equal(voice.json.kind, "task");
-    assert.equal(voice.json.text, "收到，办完在飞书告诉你");
+    assert.equal(voice.json.text, "收到，办完告诉你");
     assert.equal(voice.json.silent, undefined);
     assert.equal(h.replyCalls.length, 1, "没命中动作词的句子走直答，直答回【要办】再建任务");
     assert.equal(listTasks(h.db, { limit: 10 }).length, 1);
@@ -932,7 +1005,7 @@ test("建任务返回形状按入口通道区分：飞书空文本带 silent，�
     delete feishuBody.task_id;
     delete voiceBody.task_id;
     assert.deepEqual(feishuBody, { ok: true, kind: "task", text: "", silent: true }, "飞书形状钉死");
-    assert.deepEqual(voiceBody, { ok: true, kind: "task", text: "收到，办完在飞书告诉你" }, "语音形状钉死");
+    assert.deepEqual(voiceBody, { ok: true, kind: "task", text: "收到，办完告诉你" }, "语音形状钉死");
   } finally {
     await h.cleanup();
   }

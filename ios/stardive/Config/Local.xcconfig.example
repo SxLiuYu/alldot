@@ -1,0 +1,6 @@
+// Copy to Config/Local.xcconfig and fill in. That file is not tracked.
+//
+// DEVELOPMENT_TEAM is your Apple developer team identifier. The runner build finds it for you:
+// after `make ipa` in vendor/iCTRL it is in vendor/iCTRL/Config/Local.xcconfig.
+DEVELOPMENT_TEAM = ABCDE12345
+STARDIVE_BUNDLE_PREFIX = com.yourname

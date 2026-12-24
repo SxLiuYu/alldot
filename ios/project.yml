@@ -1,0 +1,63 @@
+name: Mika
+
+# 用 XcodeGen 生成 Mika.xcodeproj：
+#   brew install xcodegen
+#   cd ios && xcodegen generate
+# 生成后再用 Xcode 打开 ios/Mika.xcodeproj，或按 ios/README.md 用 xcodebuild 编译。
+# 本文件不含任何签名证书、团队 ID 或 token；免签模拟器构建可用 CODE_SIGNING_ALLOWED=NO。
+
+options:
+  bundleIdPrefix: com.suoshou.yide
+  deploymentTarget:
+    iOS: "17.0"
+  generateEmptyDirectories: true
+  setLastUpgradeCheck: "1500"
+
+settings:
+  base:
+    PRODUCT_NAME: Mika
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    CODE_SIGN_STYLE: Automatic
+    # 免费个人账号或 CI 免签构建时留空；有付费账号可在本地 Xcode 里选团队，不要提交 TEAM ID 到仓库。
+    DEVELOPMENT_TEAM: ""
+    ENABLE_PREVIEWS: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+    CLANG_ENABLE_MODULES: YES
+
+targets:
+  Mika:
+    type: application
+    platform: iOS
+    sources:
+      - path: Mika
+        excludes:
+          - App/Info.plist
+          - App/Mika.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.suoshou.yide.ios
+        INFOPLIST_FILE: Mika/App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Mika/App/Mika.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        # 隐私清单（Apple 2024 起要求声明 UserDefaults 等 API 使用理由）
+        # 若 XcodeGen 未自动复制，可在 Xcode 的 Build Phases -> Copy Bundle Resources 中确认。
+
+schemes:
+  Mika:
+    build:
+      targets:
+        Mika: [build, run, test, profile, analyze, archive]
+    run:
+      config: Debug
+    test:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

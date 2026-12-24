@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "Stardive";
+"NSMicrophoneUsageDescription" = "Stardive listens for your spoken instructions while a session is running.";
+"NSSpeechRecognitionUsageDescription" = "Stardive turns your speech into instructions on this iPhone.";

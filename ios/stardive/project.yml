@@ -1,0 +1,92 @@
+name: Stardive
+options:
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+packages:
+  StardiveProtocol:
+    path: Core/StardiveProtocol
+  RunnerClient:
+    path: Core/RunnerClient
+  ActionModels:
+    path: Core/ActionModels
+  AgentLoop:
+    path: Core/AgentLoop
+  SonioxSpeech:
+    path: Core/SonioxSpeech
+# The signing team and the bundle prefix come from Config/Local.xcconfig, which is not tracked.
+configFiles:
+  Debug: Config/Stardive.xcconfig
+  Release: Config/Stardive.xcconfig
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "7"
+targets:
+  Stardive:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    dependencies:
+      - target: StardiveWidgets
+      - package: StardiveProtocol
+      - package: RunnerClient
+      - package: ActionModels
+      - package: AgentLoop
+      - package: SonioxSpeech
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Stardive
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: Stardive listens for your spoken instructions while a session is running.
+        NSSpeechRecognitionUsageDescription: Stardive turns your speech into instructions on this iPhone.
+        NSSupportsLiveActivities: true
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STARDIVE_BUNDLE_PREFIX).stardive
+        TARGETED_DEVICE_FAMILY: "1"
+  StardiveTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [AppTests]
+    dependencies:
+      - target: Stardive
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(STARDIVE_BUNDLE_PREFIX).stardive.tests
+  StardiveWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [Widgets, Shared]
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Stardive
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STARDIVE_BUNDLE_PREFIX).stardive.widgets
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: true
+schemes:
+  Stardive:
+    build:
+      targets:
+        Stardive: all
+    run:
+      config: Debug
+    test:
+      targets: [StardiveTests]

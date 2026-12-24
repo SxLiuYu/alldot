@@ -1,12 +1,15 @@
 # pc2_ops：PC2（192.168.1.11）运维脚本
 
-三件事：给 chisel 反向隧道加看门狗（断线自动拉起）、把 `wifi_watch` 的 DNS 记录器部署到 PC2、按需启用 / 恢复 DNS 转发。
+PC2 运维脚本：chisel 隧道看门狗、把 `wifi_watch` 的 DNS 记录器部署到 PC2、按需启用 / 恢复 DNS 转发、OpenSky 语音前端（与 alldot 大脑桥对接）的计划任务与拉起脚本。
 
 ## 文件
 
 - `chisel-watchdog.ps1`：检查 chisel 进程和到 `relay.sxliuyu.bond:443` 的连接；不在或断开就 `schtasks /Run /TN alldot-pc2-chisel`。默认循环（健康每 60s 一次，失败按 10s/30s/60s 退避），`-Once` 只跑一次。日志追加到 `C:\ProgramData\alldot\pc2-ops\chisel-watchdog.log`（时间 / 动作 / 结果，不记录 token）。
 - `install-chisel-watchdog.ps1`：注册计划任务 `alldot-pc2-chisel-watchdog`（开机启动 + 每 5 分钟，默认 SYSTEM 最高权限，`-CurrentUser` 改为当前用户最高权限）。`-Uninstall` 删除任务。需要管理员。
 - `deploy-wifi-watch.ps1`：复制 `build/tools/wifi_watch/` 到 `C:\ProgramData\alldot\wifi_watch\`；`-Start` 后台启动 dns_logger；`-EnableDnsProxy` 加 portproxy 53->5353 和防火墙规则；`-Restore` 删除并停服务。默认 dry-run，加 `-Apply` 才执行。
+- `setup-tasks.ps1` / `setup-opensky-task.ps1`：注册 PC2 上 OpenSky 的三个计划任务（ASR、大脑桥 shim、OpenSky 前端）。
+- `start-asr.ps1` / `start-shim.ps1`：循环拉起本地 SenseVoice ASR（8178）和 OpenSky 大脑桥（18802）；`start-shim.ps1` 固定 `OPENSKY_ENDPOINT_ID=opensky-pc2`，避免和本机对话历史串线。
+- `start-opensky-test.ps1` / `apply-update.ps1` / `test-shim.py`：OpenSky 语音链路测试、更新包替换和 shim 冒烟测试。
 - `test_pc2_ops.py`：静态检查，`unittest`，只读文件不碰系统。
 
 ## 本机测试
@@ -67,6 +70,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy-wifi-watch.ps1 -Ena
 
 ```powershell
 python -I C:\ProgramData\alldot\wifi_watch\report.py --db C:\ProgramData\alldot\wifi_watch\wifi_watch.db --hours 24
+```
+
+## OpenSky 语音前端（PC2）
+
+OpenSky 是桌面语音入口：本地 ASR（8178）识别语音，`opensky_brain_bridge.py`（18802）转给 alldot 大脑，回复再走大脑 TTS 播回桌面。PC2 上的文件位于 `C:\ProgramData\opensky-voice\`，脚本本目录有副本。
+
+### 部署到 PC2
+
+把本目录里的 OpenSky 相关脚本，以及仓库最新的 `build/tools/opensky_brain_bridge.py`、`build/tools/bridge_client.py` 复制到 PC2 的 `C:\ProgramData\opensky-voice\`（覆盖同名文件），然后以管理员 PowerShell 注册计划任务：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\opensky-voice\setup-tasks.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\opensky-voice\setup-opensky-task.ps1
+Get-ScheduledTask -TaskName 'alldot-pc2-opensky*' | Format-Table TaskName,State
+```
+
+验证大脑桥和 ASR：
+
+```powershell
+curl.exe --noproxy '*' http://127.0.0.1:18802/health
+Get-NetTCPConnection -LocalPort 8178,18802 -State Listen | Format-Table LocalPort,OwningProcess
+```
+
+`start-shim.ps1` 已固定 `OPENSKY_ENDPOINT_ID=opensky-pc2`；未设置时 `opensky_brain_bridge.py` 默认用 `opensky-<本机名>`，所以本机和 PC2 的对话历史不会混在一起。
+
+### 本机启动
+
+本机 OpenSky 通过 `dot-up.ps1` 的 8178 / 18802 两项拉起后台服务，再用 `opensky-frontend.ps1` 启动桌面前端：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/tools/opensky-frontend.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File build/tools/opensky-frontend.ps1 -Check
+powershell -NoProfile -ExecutionPolicy Bypass -File build/tools/opensky-frontend.ps1 -Stop
 ```
 
 ## 回滚

@@ -38,6 +38,7 @@ body {
   background: var(--bg);
   color: var(--text);
   height: 100vh;
+  height: 100dvh; /* iOS Safari 地址栏/键盘不把输入框挤出屏幕 */
   display: flex;
   overflow: hidden;
 }
@@ -420,12 +421,12 @@ body {
     flex: 0 0 auto;
     max-height: 116px;
   }
-  .sidebar-header { padding: 10px 14px; }
+  .sidebar-header { padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; }
   .sidebar-header h1 { font-size: 16px; }
   .sidebar-header p, .new-task-btn { display: none; }
   .task-list { display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px; }
   .task-item { flex: 0 0 auto; min-width: 120px; max-width: 180px; margin-bottom: 0; padding: 6px 10px; }
-  .chat-header { padding: 10px 14px; }
+  .chat-header { padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; }
   .messages { padding: 14px; gap: 12px; }
   .message { max-width: 92%; }
   .avatar { width: 30px; height: 30px; font-size: 14px; }
@@ -886,6 +887,50 @@ body {
   .messages { max-height: 38vh; }
 }
 
+/* 登录浮层：主屏 PWA 与 Safari 存储隔离，装上主屏后需要粘贴一次令牌 */
+#loginOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(20px + env(safe-area-inset-top, 0px)) 20px calc(20px + env(safe-area-inset-bottom, 0px));
+}
+#loginOverlay[hidden] { display: none; }
+.login-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 22px 18px;
+}
+.login-card h2 { font-size: 20px; margin-bottom: 10px; }
+.login-card p { font-size: 14px; color: var(--text2); line-height: 1.6; margin-bottom: 16px; }
+.login-card input {
+  width: 100%;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 16px; /* 防 iOS 自动放大 */
+}
+.login-card button {
+  width: 100%;
+  min-height: 46px;
+  margin-top: 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent2);
+  color: white;
+  font-size: 16px;
+  cursor: pointer;
+}
+.login-error { min-height: 20px; margin-top: 10px; color: var(--error); font-size: 13px; }
+
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -894,6 +939,16 @@ body {
 </style>
 </head>
 <body>
+
+<div id="loginOverlay" hidden>
+  <div class="login-card">
+    <h2>连接言出</h2>
+    <p>把电脑上的专属链接（<code>.../dot/chat?token=...</code>）或桥令牌粘贴到这里。令牌只存在这台设备的浏览器里，不会显示在网址或历史记录中。</p>
+    <input id="loginToken" type="password" placeholder="粘贴专属链接或桥令牌" autocomplete="off" spellcheck="false" autocapitalize="off" onkeydown="if(event.key==='Enter')submitLogin()">
+    <button type="button" onclick="submitLogin()">登录</button>
+    <div class="login-error" id="loginError"></div>
+  </div>
+</div>
 
 <div class="sidebar">
   <div class="sidebar-header">
@@ -1062,7 +1117,7 @@ function dotChatState() {
       return {
         level: 'expired',
         label: '登录过期了',
-        title: '这台设备记住的口令不对或已换过，需要重新打开你的专属链接。页面自己修不好。',
+        title: '这台设备记住的口令不对或已换过，需要到登录页粘贴专属链接。页面自己修不好。',
         sendAllowed: false,
       };
     }
@@ -1156,7 +1211,7 @@ function dotChatState() {
       if (i.status === 401 || code === 'unauthorized') {
         return {
           level: 'error',
-          text: '登录过期了：这台设备记住的口令不对或已换过，需要重新打开你的专属链接。页面自己修不好。',
+          text: '登录过期了：这台设备记住的口令不对或已换过，需要到登录页粘贴专属链接。页面自己修不好。',
           action: { kind: 'reauth', label: '重新登录' },
         };
       }
@@ -1314,7 +1369,7 @@ function dotChatState() {
     const body = i.body || {};
     const message = body.message || i.message || '';
     if (i.networkError) return '没连上电脑：这次没修成，电脑那边什么都没变。';
-    if (i.status === 401 || body.error === 'unauthorized') return '登录过期了，改不了电脑上的东西。重新打开你的专属链接。';
+    if (i.status === 401 || body.error === 'unauthorized') return '登录过期了，改不了电脑上的东西。到登录页粘贴专属链接。';
     if (i.status === 403 || body.error === 'access_denied') return '这台设备进不来，改不了电脑上的东西。连回家里的 Wi-Fi 再试。';
     if (i.status === 503 || body.error === 'bridge_token_missing') return '电脑上还没配好钥匙，什么都执行不了。';
     if (i.status === 404 || i.status === 405) return '电脑上的版本还没有「一键修」这个接口，只能手动处理。';
@@ -1454,7 +1509,7 @@ function dotChatState() {
     const code = body.error || i.errorCode || '';
     const message = body.message || i.message || '';
     if (i.networkError) return '没连上电脑：这条审批还挂着，网络回来再点一次。';
-    if (i.status === 401 || code === 'unauthorized') return '登录过期了，批不了。重新打开你的专属链接。';
+    if (i.status === 401 || code === 'unauthorized') return '登录过期了，批不了。到登录页粘贴专属链接。';
     if (i.status === 403 || code === 'access_denied') return '这台设备进不来，批不了。连回家里的 Wi-Fi 再试。';
     if (i.status === 503) return '电脑上还没配好钥匙，现在什么都执行不了。';
     if (i.status >= 500) return '电脑那边出了点问题（HTTP ' + i.status + '）。这条还在，稍后再点。';
@@ -1485,7 +1540,7 @@ function dotChatState() {
     const i = input || {};
     const body = i.body || {};
     if (i.networkError) return '没记上：没连上电脑，回头再点一次。';
-    if (i.status === 401 || body.error === 'unauthorized') return '没记上：登录过期了，重新打开专属链接。';
+    if (i.status === 401 || body.error === 'unauthorized') return '没记上：登录过期了，到登录页粘贴专属链接。';
     if (i.status === 403) return '没记上：这台设备进不来。';
     if (i.status === 404) return '没记上：电脑上还没有这条反馈接口。';
     if (i.status >= 500) return '没记上：电脑那边出错了（HTTP ' + i.status + '），回头再点一次。';
@@ -1698,7 +1753,13 @@ const CHAT_TIMEOUT_MS = 70000;
 let bridgeToken = '';
 let currentTaskId = null;
 let isProcessing = false;
-let voiceState = { upstream: false, asr: 'browser', tts: 'browser' };
+let voiceState = { enabled: false, upstream: false, asr: 'browser', tts: 'browser',
+  limits: { max_asr_seconds: 58, max_tts_chars: 450 } };
+let recordingMime = 'audio/webm';
+let recordingTimer = null;
+let audioUnlocked = false;
+let appInitialized = false;
+let loginVisible = false;
 let mediaRecorder = null;
 let audioChunks = [];
 let recordingStartedAt = 0;
@@ -1725,6 +1786,151 @@ let detailTaskId = null;
 let detailTimer = null;
 let detailBusy = false;
 let detailLast = null;
+
+// 本地免费引擎（edge-tts + whisper）没配 key 时 asr/tts 为 'local'，仍走服务端接口。
+function voiceAsrAvailable() {
+  return voiceState.enabled && voiceState.asr !== 'browser';
+}
+function voiceTtsAvailable() {
+  return voiceState.enabled && voiceState.tts !== 'browser';
+}
+
+// iOS Safari 要求音频播放发生在用户手势里：首次点发送/麦克风/朗读时放一段静音源解锁。
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try {
+    const a = new Audio();
+    a.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+    a.volume = 0;
+    const p = a.play();
+    if (p && typeof p.catch === 'function') p.catch(function () { audioUnlocked = false; });
+  } catch (e) { /* 不支持就静默降级 */ }
+}
+
+function isTokenLink(raw) {
+  const text = String(raw || '').trim();
+  return /^https?:\/\//i.test(text) || /[?&#]token=/.test(text);
+}
+
+function extractToken(raw) {
+  const text = String(raw || '').trim();
+  if (text === '') return '';
+  // 链接里没有 token 就返回空，绝不把整条 URL 当 token 存进 localStorage。
+  if (isTokenLink(text)) {
+    try {
+      const u = new URL(text, location.href);
+      const q = u.searchParams.get('token');
+      return q && q.trim() ? q.trim() : '';
+    } catch (e) { return ''; }
+  }
+  return text;
+}
+
+function stripTokenFromUrl() {
+  try {
+    const u = new URL(location.href);
+    if (!u.searchParams.has('token')) return;
+    u.searchParams.delete('token');
+    history.replaceState(null, '', u.pathname + u.search + u.hash);
+  } catch (e) { /* 不影响主流程 */ }
+}
+
+function stopAuthedLoops() {
+  authedLoopsStarted = false;
+  for (const t of [doctorTimer, approvalTimer, costTimer, homeListTimer, doneTimer, detailTimer]) {
+    if (t !== null) clearInterval(t);
+  }
+  doctorTimer = null;
+  approvalTimer = null;
+  costTimer = null;
+  homeListTimer = null;
+  doneTimer = null;
+  detailTimer = null;
+}
+
+function showLogin(reason) {
+  loginVisible = true;
+  bridgeToken = '';
+  stopAuthedLoops();
+  const box = document.getElementById('loginOverlay');
+  const input = document.getElementById('loginToken');
+  const err = document.getElementById('loginError');
+  if (box) box.hidden = false;
+  if (input) input.value = '';
+  if (err) err.textContent = reason || '';
+  setTimeout(function () { if (input) input.focus(); }, 0);
+}
+
+function onAuthExpired() {
+  if (loginVisible) return;
+  localStorage.removeItem('dot-bridge-token');
+  showLogin('令牌失效或已轮换，请重新粘贴专属链接或新令牌。');
+}
+
+/** 裸 fetch 校验令牌，不经过 authFetch，401 时不触发 onAuthExpired 抹掉已有登录。 */
+async function verifyBridgeToken(token) {
+  try {
+    const headers = token ? { 'x-dot-bridge-token': token } : {};
+    const r = await fetch(BASE + '/api/token', {
+      headers: headers,
+      credentials: 'same-origin',
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    return data && data.ok !== false && data.token ? data.token : (token || null);
+  } catch (e) { return null; }
+}
+
+async function finishAuth() {
+  loginVisible = false;
+  const box = document.getElementById('loginOverlay');
+  if (box) box.hidden = true;
+  await loadVoiceStatus();
+  startAuthedLoops();
+}
+
+async function submitLogin() {
+  const input = document.getElementById('loginToken');
+  const raw = input ? input.value : '';
+  const token = extractToken(raw);
+  const err = document.getElementById('loginError');
+  if (!token) {
+    if (err) {
+      err.textContent = isTokenLink(raw)
+        ? '链接里没有 token，请粘贴带 ?token= 的专属链接或桥令牌。'
+        : '没读到令牌，请粘贴完整专属链接或桥令牌。';
+    }
+    return;
+  }
+  unlockAudio();
+  const verified = await verifyBridgeToken(token);
+  if (!verified) {
+    if (input) input.value = '';
+    if (err) err.textContent = '链接令牌不对，请检查后重新粘贴。';
+    return;
+  }
+  localStorage.setItem('dot-bridge-token', verified);
+  bridgeToken = verified;
+  const box = document.getElementById('loginOverlay');
+  if (box) box.hidden = true;
+  if (input) input.value = '';
+  stripTokenFromUrl();
+  await finishAuth();
+}
+
+/** 所有带令牌的请求统一走这里：补头，401 时弹登录页，避免静默失败。 */
+async function authFetch(path, opts) {
+  const o = opts || {};
+  const headers = Object.assign({}, o.headers || {});
+  if (bridgeToken) headers['x-dot-bridge-token'] = bridgeToken;
+  const resp = await fetch(BASE + path, Object.assign({}, o, {
+    headers: headers,
+    credentials: 'same-origin',
+  }));
+  if (resp.status === 401) onAuthExpired();
+  return resp;
+}
 
 async function probeService() {
   try {
@@ -1807,49 +2013,111 @@ function reconnectService() {
   probeService();
 }
 
-// 初始化：token、语音状态
+// 初始化：登录态、语音状态、轮询与前台刷新。init 只做一次，登录成功后走 ensureAuth。
 async function init() {
-  // 先显示启动中，再后台探测；页面不用等网关。
+  if (appInitialized) return;
+  appInitialized = true;
   applyServiceState(serviceState);
   startProbeTimer();
   probeService();
-  // 服务端已实现 GET /api/token（此前前端在调但服务端没有，token 只能手填）。
-  // 若从 ?token= 进来，Cookie 已由服务端种下；这里拿到 token 后存一份给 fetch 用。
-  try {
-    const resp = await fetch(BASE + '/api/token', { credentials: 'same-origin' });
-    if (resp.ok) {
-      const data = await resp.json();
-      bridgeToken = data.token || '';
-      if (data.access && data.access !== 'loopback') {
-        window.__accessMode = data.access;
-        const badge = document.getElementById('statusBadge');
-        if (badge) badge.title = '手机接入：' +
-          ({lan:'局域网', tunnel:'穿透', relay:'中继'}[data.access] || data.access);
-      }
-    }
-  } catch (e) { /* 下面兜底 */ }
-  if (!bridgeToken) bridgeToken = localStorage.getItem('dot-bridge-token') || '';
 
-  // 探语音：上游可用就启用按钮，否则录音走浏览器 Web Speech。
-  try {
-    const r = await fetch(BASE + '/api/voice/status');
-    if (r.ok) {
-      const v = await r.json();
-      voiceState.upstream = v.enabled && v.key_present;
-      voiceState.asr = v.asr || 'browser';
-      voiceState.tts = v.tts || 'browser';
-    }
-  } catch (e) { /* 保持浏览器兜底 */ }
-  document.getElementById('micBtn').disabled = false;
-  if (voiceState.upstream) {
-    document.getElementById('inputHint').textContent =
-      '语音已接百度（点麦克风说话） · Enter 发送 · 默认只回答，想让它动手点「让它去做」';
-  }
-
-  // 徽章点开体检面板
   const badge = document.getElementById('statusBadge');
   if (badge) badge.addEventListener('click', function () { toggleDoctorPanel(); });
 
+  // iOS 切后台会冻结定时器，回到前台立刻刷一次，不等 15/30 秒轮询。
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') refreshOnForeground();
+  });
+  window.addEventListener('pageshow', function (e) {
+    if (e.persisted) refreshOnForeground();
+  });
+  const input = document.getElementById('input');
+  if (input) input.addEventListener('focusin', function () { keepInputVisible(); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      if (document.activeElement === input) keepInputVisible();
+    });
+  }
+
+  await ensureAuth();
+}
+
+function keepInputVisible() {
+  const input = document.getElementById('input');
+  if (input) setTimeout(function () { input.scrollIntoView({ block: 'nearest' }); }, 120);
+}
+
+function refreshOnForeground() {
+  if (loginVisible || !bridgeToken) return;
+  probeService();
+  refreshApprovals();
+  loadTaskList();
+  refreshDoctor();
+  refreshCost();
+  refreshDone();
+}
+
+async function ensureAuth() {
+  // ?token= 先用裸 fetch 验证通过才落 localStorage；失败保留旧 token，不让 401 副作用抹掉登录。
+  const queryToken = extractToken(new URLSearchParams(location.search).get('token') || '');
+  if (queryToken) {
+    const savedToken = localStorage.getItem('dot-bridge-token') || '';
+    const verifiedQuery = await verifyBridgeToken(queryToken);
+    stripTokenFromUrl();
+    if (verifiedQuery) {
+      bridgeToken = verifiedQuery;
+      localStorage.setItem('dot-bridge-token', verifiedQuery);
+      await finishAuth();
+      return;
+    }
+    const verifiedSaved = await verifyBridgeToken(savedToken);
+    if (verifiedSaved) {
+      bridgeToken = verifiedSaved;
+      localStorage.setItem('dot-bridge-token', verifiedSaved);
+      await finishAuth();
+      appendMessage('error', '链接令牌不对，已保留这台设备原来的登录。');
+      return;
+    }
+    bridgeToken = '';
+    showLogin('链接令牌不对，请重新粘贴专属链接或新令牌。');
+    return;
+  }
+  // 没有 ?token= 时按 Cookie / localStorage 恢复登录；同样避免 401 全局副作用。
+  const savedToken = await verifyBridgeToken(localStorage.getItem('dot-bridge-token') || '');
+  const cookieToken = await verifyBridgeToken(null);
+  const verified = savedToken || cookieToken;
+  if (verified) {
+    bridgeToken = verified;
+    localStorage.setItem('dot-bridge-token', verified);
+    await finishAuth();
+    return;
+  }
+  showLogin('这台设备还没登录：粘贴电脑上的专属链接或桥令牌。');
+}
+
+async function loadVoiceStatus() {
+  try {
+    const r = await authFetch('/api/voice/status');
+    if (r.ok) {
+      const v = await r.json();
+      voiceState.enabled = v.enabled === true;
+      voiceState.asr = v.asr || 'browser';
+      voiceState.tts = v.tts || 'browser';
+      voiceState.limits = v.limits || voiceState.limits;
+      voiceState.upstream = voiceState.enabled && (voiceState.asr !== 'browser' || voiceState.tts !== 'browser');
+    }
+  } catch (e) { /* 保持浏览器兜底 */ }
+  document.getElementById('micBtn').disabled = false;
+  if (voiceTtsAvailable()) {
+    document.getElementById('inputHint').textContent =
+      '语音已接（点麦克风说话） · Enter 发送 · 默认只回答，想让它动手点「让它去做」';
+  }
+}
+
+let authedLoopsStarted = false;
+function startAuthedLoops() {
+  if (authedLoopsStarted) return;
+  authedLoopsStarted = true;
   // 体检每 30 秒一次，待批每 15 秒一次；两者互不影响聊天主流程。
   refreshDoctor();
   doctorTimer = setInterval(refreshDoctor, 30000);
@@ -1857,9 +2125,6 @@ async function init() {
   approvalTimer = setInterval(refreshApprovals, 15000);
 
   // 主页三块数据：成本 60 秒一轮、在跑的 30 秒一轮、最近做完 60 秒一轮。
-  // 失败只写原因，靠这些轮询自动再试，不放「手动载入」按钮。
-  // 「最近做完」首屏跟着成本数据一起画（refreshCost 拿到数会接着调 refreshDone），
-  // 不等 60 秒定时器，免得骨架一摆一分钟。
   void refreshCost().then(() => refreshDone());
   costTimer = setInterval(refreshCost, 60000);
   homeListTimer = setInterval(loadTaskList, 30000);
@@ -1869,8 +2134,6 @@ async function init() {
   document.querySelectorAll('#quickEntries .entry-btn').forEach(function (b) {
     b.addEventListener('click', function () { openSettingsTo(b.getAttribute('data-entry')); });
   });
-
-  // 任务列表等服务就绪后再拉（probeService 里会调），这里不再直接拉。
 }
 
 function newTask() {
@@ -1914,11 +2177,13 @@ function bridgePath(path, search) {
   return path.replace('/v2/', '/');
 }
 
-function bridgeFetch(path, opts) {
+async function bridgeFetch(path, opts) {
   const o = opts || {};
   const headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
   if (bridgeToken) headers['x-dot-bridge-token'] = bridgeToken;
-  return fetch(BASE + bridgePath(path), Object.assign({ credentials: 'same-origin', headers: headers }, o));
+  const resp = await fetch(BASE + bridgePath(path), Object.assign({ credentials: 'same-origin', headers: headers }, o));
+  if (resp.status === 401 && typeof onAuthExpired === 'function') onAuthExpired();
+  return resp;
 }
 /* dot:bridge-api (end) */
 
@@ -2184,7 +2449,27 @@ async function deployPatch(id) {
   refreshSettings();
 }
 
-/* ── 语音：上游优先，浏览器 Web Speech 兜底 ── */
+/* ── 语音：服务端 local/upstream 优先，浏览器 Web Speech 兜底 ── */
+
+function pickRecorderMime() {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+  for (let i = 0; i < candidates.length; i++) {
+    if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(candidates[i])) {
+      return candidates[i];
+    }
+  }
+  return '';
+}
+
+function voiceFilename(mime) {
+  return /mp4|m4a|aac/i.test(mime || '') ? 'voice.m4a' : 'voice.webm';
+}
+
+function maxRecordingSeconds() {
+  const max = Number(voiceState.limits && voiceState.limits.max_asr_seconds);
+  return Number.isFinite(max) && max > 10 ? Math.max(10, Math.floor(max) - 2) : 58;
+}
 
 async function toggleVoice() {
   const btn = document.getElementById('micBtn');
@@ -2192,27 +2477,35 @@ async function toggleVoice() {
     stopRecording();
     return;
   }
-  if (!voiceState.upstream && fallbackSpeechAvailable()) {
+  unlockAudio();
+  if (!voiceAsrAvailable() && fallbackSpeechAvailable()) {
     startBrowserDictation();
     return;
   }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
-    mediaRecorder = new MediaRecorder(stream);
+    const mime = pickRecorderMime();
+    mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    recordingMime = mediaRecorder.mimeType || mime || 'audio/webm';
     mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
     mediaRecorder.onstop = () => { stream.getTracks().forEach(t => t.stop()); submitRecordedAudio(); };
     mediaRecorder.start();
     recordingStartedAt = Date.now();
+    const limit = maxRecordingSeconds();
+    clearTimeout(recordingTimer);
+    recordingTimer = setTimeout(stopRecording, limit * 1000);
     btn.classList.add('recording');
     btn.textContent = '⏹';
-    document.getElementById('inputHint').textContent = '正在录音… 再点一次结束（最长 58 秒）';
+    document.getElementById('inputHint').textContent = '正在录音… 再点一次结束（最长 ' + limit + ' 秒）';
   } catch (e) {
     appendMessage('assistant', '拿不到麦克风权限：' + e.message + '。可以改用打字。');
   }
 }
 
 function stopRecording() {
+  clearTimeout(recordingTimer);
+  recordingTimer = null;
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
   const btn = document.getElementById('micBtn');
   btn.classList.remove('recording');
@@ -2227,13 +2520,12 @@ async function submitRecordedAudio() {
     resetVoiceHint();
     return;
   }
-  const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
+  const blob = new Blob(audioChunks, { type: recordingMime || 'audio/webm' });
   try {
-    const resp = await fetch(BASE + '/api/voice/transcript', {
+    const resp = await authFetch('/api/voice/transcript', {
       method: 'POST',
-      headers: { 'Content-Type': blob.type, 'x-voice-filename': 'voice.webm' },
+      headers: { 'Content-Type': blob.type, 'x-voice-filename': voiceFilename(blob.type) },
       body: blob,
-      credentials: 'same-origin',
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) throw new Error(data.reason || data.message || '识别失败');
@@ -2272,52 +2564,60 @@ function startBrowserDictation() {
 
 function resetVoiceHint() {
   setTimeout(() => {
-    document.getElementById('inputHint').textContent = voiceState.upstream
-      ? '语音已接百度（点麦克风说话） · Enter 发送 · Shift+Enter 换行'
+    document.getElementById('inputHint').textContent = voiceAsrAvailable()
+      ? '语音已接（点麦克风说话） · Enter 发送 · Shift+Enter 换行'
       : 'Enter 发送 · Shift+Enter 换行 · 支持自然语言描述任务';
   }, 2500);
 }
 
-/** 朗读一段文字：上游 TTS 优先，失败回浏览器 speechSynthesis。 */
+/** 朗读一段文字：服务端 local/upstream TTS 优先，失败或被自动播放拦住时回浏览器朗读。 */
 async function speakText(text) {
   if (!text || !text.trim()) return;
+  unlockAudio();
   const clean = text.slice(0, 400).trim();
-  if (voiceState.upstream) {
+  if (voiceTtsAvailable()) {
     try {
-      const resp = await fetch(BASE + '/api/voice/speech', {
+      const resp = await authFetch('/api/voice/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: clean }),
-        credentials: 'same-origin',
       });
       if (resp.ok) {
         const url = URL.createObjectURL(await resp.blob());
         const audio = new Audio(url);
         audio.onended = () => URL.revokeObjectURL(url);
-        await audio.play();
-        return;
+        try {
+          await audio.play();
+          return;
+        } catch (e) {
+          URL.revokeObjectURL(url);
+          document.getElementById('inputHint').textContent = '自动朗读被浏览器拦了，点消息旁的 🔊 再播一次';
+        }
       }
     } catch (e) { /* 落到浏览器朗读 */ }
   }
   if ('speechSynthesis' in window) {
-    const u = new SpeechSynthesisUtterance(clean);
-    u.lang = 'zh-CN';
-    window.speechSynthesis.speak(u);
+    try {
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = 'zh-CN';
+      window.speechSynthesis.speak(u);
+      return;
+    } catch (e) { /* 静默降级 */ }
   }
+  document.getElementById('inputHint').textContent = '这台设备暂时没法自动朗读，可以点消息旁的 🔊 重试';
 }
 
 /** 调桥的 MCP：只发 one-shot 请求，返回 {resp, body}；网络错误由调用方接。 */
 async function mcpCall(tool, args, timeoutMs) {
-  const resp = await fetch(API_BASE + '/mcp', {
+  const resp = await authFetch('/mcp', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-dot-bridge-token': bridgeToken },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: Date.now(),
       method: 'tools/call',
       params: { name: tool, arguments: args || {} },
     }),
-    credentials: 'same-origin',
     signal: AbortSignal.timeout(timeoutMs || CHAT_TIMEOUT_MS),
   });
   let body = null;
@@ -2326,6 +2626,7 @@ async function mcpCall(tool, args, timeoutMs) {
 }
 
 function send() {
+  unlockAudio();
   const input = document.getElementById('input');
   const text = input.value.trim();
   if (!text || isProcessing) return;
@@ -2517,9 +2818,7 @@ function runAction(action, intent) {
   if (action.kind === 'promote') { promoteToTask(intent); return; }
   if (action.kind === 'retry') { sendText(intent || lastIntent); return; }
   if (action.kind === 'reauth') {
-    localStorage.removeItem('dot-bridge-token');
-    bridgeToken = '';
-    location.reload();
+    showLogin('这台设备记住的口令不对或已换过，到登录页粘贴专属链接或新令牌。');
     return;
   }
   if (action.kind === 'reload') { location.reload(); return; }
@@ -2603,9 +2902,7 @@ function updateProgress(el, state, text) {
 
 async function fetchDoctor() {
   try {
-    const r = await fetch(API_BASE + '/api/doctor', {
-      headers: { 'x-dot-bridge-token': bridgeToken },
-      credentials: 'same-origin',
+    const r = await authFetch('/api/doctor', {
       signal: AbortSignal.timeout(8000),
     });
     let body = null;
@@ -2620,6 +2917,7 @@ async function fetchDoctor() {
 }
 
 async function refreshDoctor() {
+  if (loginVisible || !bridgeToken) return;
   doctorData = await fetchDoctor();
   // 后端还没上这条路由（404/405），或者整机网络就不通时，别把徽章染红，
   // 退回 /health 那套两态，让「连不上电脑」「登录过期了」这些更准的说法留着。
@@ -2661,11 +2959,10 @@ async function runFix(action) {
   doctorFixError = null;
   renderDoctorPanel();
   try {
-    const r = await fetch(API_BASE + '/api/fix', {
+    const r = await authFetch('/api/fix', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-dot-bridge-token': bridgeToken },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: action }),
-      credentials: 'same-origin',
       signal: AbortSignal.timeout(30000),
     });
     let body = null;
@@ -2683,10 +2980,9 @@ async function runFix(action) {
 /* ══ 待批卡（GET /api/approvals、POST /api/approvals/answer） ═══════ */
 
 async function refreshApprovals() {
+  if (loginVisible || !bridgeToken) return;
   try {
-    const r = await fetch(API_BASE + '/api/approvals', {
-      headers: { 'x-dot-bridge-token': bridgeToken },
-      credentials: 'same-origin',
+    const r = await authFetch('/api/approvals', {
       signal: AbortSignal.timeout(8000),
     });
     let body = null;
@@ -2754,11 +3050,10 @@ async function answerApproval(id, answer) {
   ui.error = '';
   renderApprovals();
   try {
-    const r = await fetch(API_BASE + '/api/approvals/answer', {
+    const r = await authFetch('/api/approvals/answer', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-dot-bridge-token': bridgeToken },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: id, answer: answer }),
-      credentials: 'same-origin',
       signal: AbortSignal.timeout(15000),
     });
     let body = null;
@@ -2802,12 +3097,11 @@ async function sendFeedback(taskId, vote, messageEl) {
   row.innerHTML = CS.feedbackHtml(taskId, vote);
   let reason = '';
   try {
-    const r = await fetch(API_BASE + '/feedback', {
+    const r = await authFetch('/feedback', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-dot-bridge-token': bridgeToken },
+      headers: { 'Content-Type': 'application/json' },
       // 桥的 handleFeedback 认的是 task_id + verdict(good/bad)，不是接口契约里写的 taskId/vote。
       body: JSON.stringify({ task_id: taskId, verdict: vote === 'up' ? 'good' : 'bad' }),
-      credentials: 'same-origin',
       signal: AbortSignal.timeout(10000),
     });
     let body = null;
@@ -2869,6 +3163,7 @@ function closeTaskDetail() {
 }
 
 async function loadTaskDetail() {
+  if (loginVisible || !bridgeToken) return;
   const taskId = detailTaskId;
   if (!taskId || detailBusy) return;
   detailBusy = true;
@@ -2905,11 +3200,13 @@ function renderTaskDetail(error) {
 // 还在跑就一直刷；做完或停了一次就停表。
 function scheduleDetailPoll() {
   if (detailTimer !== null) { clearInterval(detailTimer); detailTimer = null; }
+  if (loginVisible || !bridgeToken) return;
   if (!detailTaskId || !detailLast || !detailLast.live) return;
   detailTimer = setInterval(function () { loadTaskDetail(); }, 4000);
 }
 
 async function loadTaskList() {
+  if (loginVisible || !bridgeToken) return;
   try {
     const { resp, body } = await mcpCall('brain_status', {}, 8000);
     if (!resp.ok || !body || !body.result) {
@@ -3045,6 +3342,7 @@ function renderCost() {
 }
 
 async function refreshCost() {
+  if (loginVisible || !bridgeToken) return;
   try {
     const r = await bridgeFetch('/bridge/v2/cost/summary?days=7');
     const b = await readJsonSafe(r);

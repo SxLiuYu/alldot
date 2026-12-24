@@ -1,0 +1,227 @@
+/* English source strings for Stardive. Keys are the English UI text. */
+
+/* Main screen */
+"Stardive" = "Stardive";
+"Settings" = "Settings";
+"Tap Talk, then leave the app and speak." = "Tap Talk, then leave the app and speak.";
+"Actions" = "Actions";
+"Automatic" = "Automatic";
+"Voice input" = "Voice input";
+"OpenRouter · Live (alpha)" = "OpenRouter · Live (alpha)";
+"OpenRouter · After a pause" = "OpenRouter · After a pause";
+"Stop the session to change models." = "Stop the session to change models.";
+"Automatic uses Soniox when a key is available, otherwise Apple Speech." = "Automatic uses Soniox when a key is available, otherwise Apple Speech.";
+"Apple Speech uses on-device recognition when available." = "Apple Speech uses on-device recognition when available.";
+"Live transcription with your Soniox key." = "Live transcription with your Soniox key.";
+"Live audio goes to OpenRouter. Requires Realtime access and bills while connected." = "Live audio goes to OpenRouter. Requires Realtime access and bills while connected.";
+"OpenRouter transcribes each command after you pause. Use the Stop button for an immediate stop." = "OpenRouter transcribes each command after you pause. Use the Stop button for an immediate stop.";
+"Talk" = "Talk";
+"Stop" = "Stop";
+"Cancel" = "Cancel";
+"Stopping…" = "Stopping…";
+"Idle" = "Idle";
+"Starting" = "Starting";
+"Listening" = "Listening";
+"Locked" = "Locked";
+"Mic paused" = "Mic paused";
+"Pairing" = "Pairing";
+"Done" = "Done";
+"Unlock the iPhone first." = "Unlock the iPhone first.";
+"Waiting for microphone input." = "Waiting for microphone input.";
+"Allow the pairing request notification from the runner." = "Allow the pairing request notification from the runner.";
+"Charlie failed" = "Charlie failed";
+"Charlie" = "Charlie";
+
+/* Settings */
+"API Keys" = "API Keys";
+"Keys are stored in this iPhone’s Keychain." = "Keys are stored in this iPhone’s Keychain.";
+"Models" = "Models";
+"Skip action countdowns" = "Skip action countdowns";
+"Skip action countdowns?" = "Skip action countdowns?";
+"Skip Countdowns" = "Skip Countdowns";
+"Stardive can send messages, post, make payments, or delete items immediately, even if it misunderstands you. You won’t have time to cancel. This stays on until you turn it off." = "Stardive can send messages, post, make payments, or delete items immediately, even if it misunderstands you. You won’t have time to cancel. This stays on until you turn it off.";
+"Safety" = "Safety";
+"Actions run without a countdown. Turn this off to restore the time to cancel." = "Actions run without a countdown. Turn this off to restore the time to cancel.";
+"By default, Stardive gives you three seconds to cancel actions it identifies as risky." = "By default, Stardive gives you three seconds to cancel actions it identifies as risky.";
+"Diagnostics" = "Diagnostics";
+"Recent taps" = "Recent taps";
+"Base URL" = "Base URL";
+"Bridge token or invite link" = "Bridge token or invite link";
+"Save" = "Save";
+"Saved in Keychain" = "Saved in Keychain";
+"Not configured. Requests stay on the phone." = "Not configured. Requests stay on the phone.";
+"Test Connection" = "Test Connection";
+"Say “问言出 …”, “让言出 …”, “跟言出说 …”, “言出 …” or “Charlie …” to ask the Charlie brain; answers are read aloud. The token is kept in this iPhone’s Keychain. Once saved, it is also the default action brain (POST /bridge/v2/ios/action), so no OpenRouter key is needed. Without a token every request stays on the phone." = "Say “问言出 …”, “让言出 …”, “跟言出说 …”, “言出 …” or “Charlie …” to ask the Charlie brain; answers are read aloud. The token is kept in this iPhone’s Keychain. Once saved, it is also the default action brain (POST /bridge/v2/ios/action), so no OpenRouter key is needed. Without a token every request stays on the phone.";
+"Enter a valid http(s) base URL." = "Enter a valid http(s) base URL.";
+"Add a bridge token first." = "Add a bridge token first.";
+"Bridge is online" = "Bridge is online";
+"Bridge did not answer /health" = "Bridge did not answer /health";
+"OK" = "OK";
+"Couldn’t save the token. Try again." = "Couldn’t save the token. Try again.";
+"Enter the bridge token or its invite link." = "Enter the bridge token or its invite link.";
+"That link has no token parameter. Paste the full invite link (…?token=…) or the token itself." = "That link has no token parameter. Paste the full invite link (…?token=…) or the token itself.";
+"No recent taps" = "No recent taps";
+"Newest first. Each attempted tap shows the target, screen coordinates and age of the screen used to choose it. Up to 20 entries stay in memory until the app quits." = "Newest first. Each attempted tap shows the target, screen coordinates and age of the screen used to choose it. Up to 20 entries stay in memory until the app quits.";
+"Clear tap history" = "Clear tap history";
+"Actions and voice input" = "Actions and voice input";
+"Optional live transcription" = "Optional live transcription";
+"Saved" = "Saved";
+"Add" = "Add";
+"New API key" = "New API key";
+"Paste API key" = "Paste API key";
+"Enter a single key without spaces." = "Enter a single key without spaces.";
+"Save Replacement" = "Save Replacement";
+"Save Key" = "Save Key";
+"Cancel Replacement" = "Cancel Replacement";
+"Replace Key" = "Replace Key";
+"API Key" = "API Key";
+"The saved key stays in use until you save its replacement." = "The saved key stays in use until you save its replacement.";
+"OpenRouter powers actions and can also transcribe your voice." = "OpenRouter powers actions and can also transcribe your voice.";
+"Soniox transcribes as you speak. Without a key, Automatic uses Apple Speech." = "Soniox transcribes as you speak. Without a key, Automatic uses Apple Speech.";
+"Checks the key with %@ without sending audio or screenshots." = "Checks the key with %@ without sending audio or screenshots.";
+"Get API key from %@" = "Get API key from %@";
+"Remove Key" = "Remove Key";
+"Couldn’t read the key. Reopen Settings and try again." = "Couldn’t read the key. Reopen Settings and try again.";
+"Remove %@ key?" = "Remove %@ key?";
+"Remove" = "Remove";
+"Couldn’t remove the key. Try again." = "Couldn’t remove the key. Try again.";
+"This deletes the key from this iPhone. It won’t revoke it at %@." = "This deletes the key from this iPhone. It won’t revoke it at %@.";
+"Keychain" = "Keychain";
+"Couldn’t save the key. Try again." = "Couldn’t save the key. Try again.";
+"Connection successful. Key accepted." = "Connection successful. Key accepted.";
+"Access denied. Check the key and its permissions." = "Access denied. Check the key and its permissions.";
+"Too many requests. Try again later." = "Too many requests. Try again later.";
+"Couldn’t verify this key. Try again later." = "Couldn’t verify this key. Try again later.";
+"Couldn’t connect. Check your internet connection." = "Couldn’t connect. Check your internet connection.";
+"Point" = "Point";
+" s old" = " s old";
+
+/* Action model picker */
+"Catalog unavailable. Retry" = "Catalog unavailable. Retry";
+"Showing cached prices. Retry" = "Showing cached prices. Retry";
+"Action Model" = "Action Model";
+"Search models or providers" = "Search models or providers";
+"Routing" = "Routing";
+"Provider" = "Provider";
+"Default (%@)" = "Default (%@)";
+"Model default" = "Model default";
+"Reasoning" = "Reasoning";
+"Automatic · %@" = "Automatic · %@";
+"This provider overrides routing. Choose “Use routing preference” to reset it." = "This provider overrides routing. Choose “Use routing preference” to reset it.";
+"Ultra Fast may cost more. Falls back to priority, then standard endpoints." = "Ultra Fast may cost more. Falls back to priority, then standard endpoints.";
+"Tries Modal Fast, Fireworks Ultrafast, then Particle Fast. These tiers can cost more." = "Tries Modal Fast, Fireworks Ultrafast, then Particle Fast. These tiers can cost more.";
+"Tries OpenAI Fast before standard. Priority pricing may apply." = "Tries OpenAI Fast before standard. Priority pricing may apply.";
+"Prefers the lowest response latency." = "Prefers the lowest response latency.";
+"Off" = "Off";
+"Extra high" = "Extra high";
+"Minimal" = "Minimal";
+"Low" = "Low";
+"Medium" = "Medium";
+"High" = "High";
+"Max" = "Max";
+"DeepSeek first, then GPT if needed" = "DeepSeek first, then GPT if needed";
+"OpenRouter base prices per 1M tokens. Images and provider rates can change the total." = "OpenRouter base prices per 1M tokens. Images and provider rates can change the total.";
+"Results · USD per 1M tokens" = "Results · USD per 1M tokens";
+"Favorites" = "Favorites";
+"Recommended" = "Recommended";
+"All Models" = "All Models";
+"Updating OpenRouter models…" = "Updating OpenRouter models…";
+"%@  ·  %@ in  /  %@ out" = "%@  ·  %@ in  /  %@ out";
+"Unpin" = "Unpin";
+"Pin" = "Pin";
+
+/* Provider picker */
+"Use routing preference" = "Use routing preference";
+"Choosing a provider overrides routing for this model. If it’s unavailable, OpenRouter won’t try another provider. Rates are USD per 1M tokens." = "Choosing a provider overrides routing for this model. If it’s unavailable, OpenRouter won’t try another provider. Rates are USD per 1M tokens.";
+"Loading providers…" = "Loading providers…";
+"Providers unavailable. Retry" = "Providers unavailable. Retry";
+"Search providers or tiers" = "Search providers or tiers";
+"%@ in  /  %@ out" = "%@ in  /  %@ out";
+"Default" = "Default";
+"Priority" = "Priority";
+"Ultra Fast" = "Ultra Fast";
+"Fastest response" = "Fastest response";
+"Fastest generation" = "Fastest generation";
+"Cheapest" = "Cheapest";
+"Apple Speech" = "Apple Speech";
+"Soniox Realtime" = "Soniox Realtime";
+
+/* Session and errors */
+"Microphone access was denied." = "Microphone access was denied.";
+"Speech recognition access was denied." = "Speech recognition access was denied.";
+"Speech recognition is not available for this language." = "Speech recognition is not available for this language.";
+"Add an OpenRouter API key or a Charlie bridge token in Settings to start." = "Add an OpenRouter API key or a Charlie bridge token in Settings to start.";
+"Missing %@ API key. Add it in Settings, fill the Charlie bridge token, or choose another model." = "Missing %@ API key. Add it in Settings, fill the Charlie bridge token, or choose another model.";
+"Live Activities are turned off for Stardive." = "Live Activities are turned off for Stardive.";
+"Microphone interrupted. Tap Talk to start again." = "Microphone interrupted. Tap Talk to start again.";
+"No microphone audio. Check your input device and tap Talk again." = "No microphone audio. Check your input device and tap Talk again.";
+"Could not restart the microphone. %@" = "Could not restart the microphone. %@";
+"No usable microphone input is available." = "No usable microphone input is available.";
+"The Charlie base URL isn’t valid." = "The Charlie base URL isn’t valid.";
+"The Charlie bridge sent a reply that couldn’t be read." = "The Charlie bridge sent a reply that couldn’t be read.";
+"Charlie bridge sent a reply that couldn’t be read." = "Charlie bridge sent a reply that couldn’t be read.";
+"Charlie bridge returned HTTP %lld." = "Charlie bridge returned HTTP %lld.";
+"Charlie bridge returned HTTP %lld" = "Charlie bridge returned HTTP %lld";
+"Charlie bridge declined the request." = "Charlie bridge declined the request.";
+"Charlie didn’t answer in time." = "Charlie didn’t answer in time.";
+"No network connection to Charlie." = "No network connection to Charlie.";
+"Couldn’t reach the Charlie bridge." = "Couldn’t reach the Charlie bridge.";
+"Charlie returned no action" = "Charlie returned no action";
+"Varies" = "Varies";
+
+/* Agent loop status */
+"Model Error" = "Model Error";
+"Phone Error" = "Phone Error";
+"Step Limit" = "Step Limit";
+"Unknown error" = "Unknown error";
+"Tapping" = "Tapping";
+"Typing" = "Typing";
+"Entering" = "Entering";
+"Scrolling" = "Scrolling";
+"Going Home" = "Going Home";
+"Opening %@" = "Opening %@";
+"Waiting" = "Waiting";
+"Confirming" = "Confirming";
+"Answering" = "Answering";
+"Thinking" = "Thinking";
+"Stopped" = "Stopped";
+"Cancelled" = "Cancelled";
+
+/* Runner errors */
+"Not paired with the iCTRL runner: pair first, then approve the request on the phone." = "Not paired with the iCTRL runner: pair first, then approve the request on the phone.";
+"Pairing was denied on the phone: %@" = "Pairing was denied on the phone: %@";
+"Pairing is not available right now (%@); try again in %lld s." = "Pairing is not available right now (%@); try again in %lld s.";
+"The runner refused the request (%@): %@" = "The runner refused the request (%@): %@";
+"The iCTRL runner is not reachable: %@" = "The iCTRL runner is not reachable: %@";
+"The runner reported an error (%lld): %@" = "The runner reported an error (%lld): %@";
+"The runner did not answer %@ within %@ s; it may still complete it." = "The runner did not answer %@ within %@ s; it may still complete it.";
+"The runner rejected the request with HTTP %lld (%@): %@" = "The runner rejected the request with HTTP %lld (%@): %@";
+"The runner's reply could not be read: %@" = "The runner's reply could not be read: %@";
+"The phone is locked, so no app can be opened until it is unlocked." = "The phone is locked, so no app can be opened until it is unlocked.";
+"There is no element %lld on screen; the last look listed %lld." = "There is no element %lld on screen; the last look listed %lld.";
+"%@ is handled by the agent loop, not performed on the phone." = "%@ is handled by the agent loop, not performed on the phone.";
+
+/* Action model errors */
+"Rate limited (HTTP 429)%@: %@" = "Rate limited (HTTP 429)%@: %@";
+", retry after %lld s" = ", retry after %lld s";
+"HTTP %lld: %@" = "HTTP %lld: %@";
+"No complete reply within %lld s" = "No complete reply within %lld s";
+"Network error: %@" = "Network error: %@";
+"Bad reply: %@" = "Bad reply: %@";
+
+/* OpenRouter speech */
+"Start a new speech session with 16 kHz audio." = "Start a new speech session with 16 kHz audio.";
+"No pause detected for 30 seconds. Try a shorter command in a quieter place." = "No pause detected for 30 seconds. Try a shorter command in a quieter place.";
+"Transcription fell behind. Start a new session." = "Transcription fell behind. Start a new session.";
+"OpenRouter denied access. Live speech requires Realtime access. Try a non-live model." = "OpenRouter denied access. Live speech requires Realtime access. Try a non-live model.";
+"OpenRouter transcription failed (HTTP %lld). Check your key, credits and model access." = "OpenRouter transcription failed (HTTP %lld). Check your key, credits and model access.";
+"OpenRouter returned an invalid transcription." = "OpenRouter returned an invalid transcription.";
+"OpenRouter speech disconnected. Check your connection and model access." = "OpenRouter speech disconnected. Check your connection and model access.";
+
+/* App Intents and Live Activity */
+"Start Stardive" = "Start Stardive";
+"Start listening so you can tell your iPhone what to do." = "Start listening so you can tell your iPhone what to do.";
+"Stop Stardive" = "Stop Stardive";
+"Cancel Stardive Action" = "Cancel Stardive Action";
+"Say what you want done." = "Say what you want done.";
+"Cancel (%lld)" = "Cancel (%lld)";

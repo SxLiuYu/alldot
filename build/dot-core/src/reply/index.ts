@@ -257,8 +257,8 @@ export function buildReplySystemPrompt(
   ].join("\n");
 }
 
-/** 语音通道（ESP32 的 xiaozhi 与桌面 OpenSky 共用同一套说人话口吻）。 */
-export const VOICE_VIA = new Set(["xiaozhi", "opensky"]);
+/** 语音通道（ESP32 的 xiaozhi、桌面 OpenSky、手机 phone）共用同一套说人话口吻。 */
+export const VOICE_VIA = new Set(["xiaozhi", "opensky", "phone"]);
 export const VOICE_REPLY_HINT =
   "语音对话，你的回复会被朗读：口语短句，最多两句、80 字以内；先给结论，不写列表、编号、Markdown、链接或表情符号；不复述用户问题或规则；不知道就说不知道，不编。只有明确要你动手办事（操作电脑、开关设备、发消息、建日程、整理文件等）才在整条回复最开头写【要办】，紧跟一句要办什么，不要念「好，我去办：」这类交接前缀；解释、聊天、查询都不要带【要办】。工具没查成就直说「没查成」或「没查到」，不要念括号里的报错原文。";
 /** 语音通道记忆注入上限（字）：语音只念短句，记忆多了拖慢首字节又不一定念到。 */

@@ -1,7 +1,9 @@
 /**
  * src/conversation/index.ts —— 大脑的「共享近期对话」存储（工单 03，2026-12-18）。
  *
- * 所有入口共享的一份近期对话，按用户聚合（取代入口自己存的 feishu-chat-history.json）：
+ * 所有入口共享的一份近期对话（2026-12-24 用户要求：不管哪端说了什么，其他端下一次对话都能当上下文）：
+ * 生产入口统一读写 SHARED_CONVERSATION_KEY（"shared"）这一个键；旧的按用户 / 分端点桶
+ * （见 voiceConversationKey）只作历史回落读，不再写入：
  * - 默认每用户保留最近 12 轮「用户原话 + 回答正文」、总渲染长度 ≤ 4000 字、最多 200 个用户；
  *   可用 opts(turns/maxChars/maxUsers) 或环境变量 DOT_CONVERSATION_TURNS /
  *   DOT_CONVERSATION_MAX_CHARS / DOT_CONVERSATION_MAX_USERS 覆盖；turns=0 关闭（不读不写）。
@@ -10,7 +12,7 @@
  * - 只存用户原话与回答正文，不存工具原始输出、凭据、token。
  * - 旧飞书单聊历史 state/feishu-chat-history.json 已于 2026-12-18 一次性迁入并标记完成，
  *   此后不再读它（迁移函数已删，见 2026-12-23 考古清理）。
- * - 直答（统一消息入口）与任务（按任务 source_ref 里的用户/会话键）都读同一份。
+ * - 直答（统一消息入口）与任务（按任务 source_ref 里的用户/会话键）都读同一份共享桶，空时回落旧桶。
  */
 
 import { readFileSync } from "node:fs";
@@ -25,6 +27,24 @@ export const CONVERSATION_MAX_USERS = 200;
 export const CONVERSATION_FILE_VERSION = 1;
 export const CONVERSATION_FILE_NAME = "conversation.json";
 export const CONVERSATION_HEADER = "最近几轮对话（旧的在前）：";
+/** 所有入口共享的近期对话键（2026-12-24 起生产入口读写都用它）。 */
+export const SHARED_CONVERSATION_KEY = "shared";
+
+/** 语音入口通道：近期对话按 channel + endpoint_id + conversation_id 隔离。 */
+export const VOICE_ENTRY_CHANNELS = ["xiaozhi", "opensky", "phone"] as const;
+const VOICE_ENTRY_CHANNEL_SET: ReadonlySet<string> = new Set(VOICE_ENTRY_CHANNELS);
+
+export function isVoiceEntryChannel(channel: string): boolean {
+  return VOICE_ENTRY_CHANNEL_SET.has(channel.trim().toLowerCase());
+}
+
+/** 旧语音分桶键（2026-12-24 前写入用；现在只作历史回落读）；conversationId 为空时用默认线程 voice-main。 */
+export function voiceConversationKey(channel: string, endpointId: string, conversationId?: string): string {
+  const ch = channel.trim().toLowerCase();
+  const endpoint = endpointId.trim();
+  const conversation = (conversationId ?? "").trim() || "voice-main";
+  return `voice:${ch}:${endpoint}:${conversation}`;
+}
 
 export type ConversationEnv = Record<string, string | undefined>;
 
@@ -295,17 +315,19 @@ export function resetSharedConversationStore(): void {
   sharedStorePath = null;
 }
 
-/** 从任务 source_ref（统一消息入口建任务时带 user_id/session_id）取全部对话键，按优先级去重。 */
-export function conversationKeysFromSourceRef(sourceRef: string | null | undefined): string[] {
-  if (typeof sourceRef !== "string" || sourceRef.trim() === "") return [];
+function parseSourceRefObject(sourceRef: string | null | undefined): Record<string, unknown> | null {
+  if (typeof sourceRef !== "string" || sourceRef.trim() === "") return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(sourceRef) as unknown;
   } catch {
-    return [];
+    return null;
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-  const rec = parsed as Record<string, unknown>;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+function userSessionKeys(rec: Record<string, unknown>): string[] {
   const keys: string[] = [];
   for (const field of ["user_id", "userId", "session_id", "sessionId"]) {
     const value = rec[field];
@@ -317,7 +339,26 @@ export function conversationKeysFromSourceRef(sourceRef: string | null | undefin
   return keys;
 }
 
-/** 从任务 source_ref 取首选对话用户键；不是对象 / 没有键时返回 null（不读盘）。 */
+/** 旧分桶键：按 source_ref 取历史分桶（语音端点键或 user_id/session_id），没有时返回空数组。 */
+function legacyConversationKeysFromSourceRef(sourceRef: string | null | undefined): string[] {
+  const rec = parseSourceRefObject(sourceRef);
+  if (rec === null) return [];
+  const channel = typeof rec["channel"] === "string" ? rec["channel"].trim() : "";
+  const endpointId = typeof rec["endpoint_id"] === "string" ? rec["endpoint_id"].trim() : "";
+  if (channel !== "" && endpointId !== "" && isVoiceEntryChannel(channel)) {
+    const conversationId = typeof rec["conversation_id"] === "string" ? rec["conversation_id"] : undefined;
+    return [voiceConversationKey(channel, endpointId, conversationId)];
+  }
+  return userSessionKeys(rec);
+}
+
+/** 从任务 source_ref 取全部对话键，按优先级去重。
+ *  2026-12-24 起所有入口共享一份近期对话：先读共享桶 shared，空时回落 source_ref 里的旧键（历史分桶，过渡用）。 */
+export function conversationKeysFromSourceRef(sourceRef: string | null | undefined): string[] {
+  return [SHARED_CONVERSATION_KEY, ...legacyConversationKeysFromSourceRef(sourceRef)];
+}
+
+/** 从任务 source_ref 取首选对话键；2026-12-24 起所有入口共享，恒为 shared（不读盘）。 */
 export function conversationUserKeyFromSourceRef(sourceRef: string | null | undefined): string | null {
   return conversationKeysFromSourceRef(sourceRef)[0] ?? null;
 }
