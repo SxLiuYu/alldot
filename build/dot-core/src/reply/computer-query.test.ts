@@ -674,3 +674,40 @@ test("本机 windows：列出可见窗口、query 过滤、limit、坏结果与 
   assert.match(pc2, /^电脑查询失败：PC2 只支持/);
   assert.equal(calls.length, 6, "PC2 拒绝不启动命令");
 });
+
+test("本机 search content=true：搜文本文件内容、跳过隐藏/node_modules/二进制、limit 与无匹配", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cq-content-"));
+  try {
+    mkdirSync(join(root, "sub"));
+    mkdirSync(join(root, "node_modules"));
+    mkdirSync(join(root, ".hidden"));
+    writeFileSync(join(root, "账单.txt"), "第一行\n这里有 发票 号码 123\n", "utf8");
+    writeFileSync(join(root, "sub", "note.md"), "备注：发票还没开", "utf8");
+    writeFileSync(join(root, "other.bin"), "发票", "utf8");
+    writeFileSync(join(root, "node_modules", "skip.txt"), "发票", "utf8");
+    writeFileSync(join(root, ".hidden", "skip.txt"), "发票", "utf8");
+    writeFileSync(join(root, "发票清单.txt"), "空的", "utf8");
+    const runner = createComputerQueryToolRunner({
+      execFile: async () => ({ stdout: "", stderr: "" }),
+      home: mkdtempSync(join(tmpdir(), "cq-home-")),
+      roots: [root],
+    });
+    const run = (args: Record<string, unknown>) =>
+      runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "search", query: "发票", path: root, ...args }));
+    const all = await run({ content: true });
+    assert.ok(all.includes("本机文件内容搜索：关键词「发票」"), all);
+    assert.ok(all.includes("命中 2 个文件"), all);
+    assert.ok(all.includes("[文件] 账单.txt:2 「这里有 发票 号码 123」"), all);
+    assert.ok(all.includes("[文件] note.md:1 「备注：发票还没开」"), all);
+    assert.ok(!all.includes("other.bin") && !all.includes("node_modules") && !all.includes(".hidden"), all);
+    const limited = await run({ content: true, limit: 1 });
+    assert.ok(limited.includes("命中 2 个文件，显示 1 处"), limited);
+    const none = await run({ content: true, query: "根本不存在的词" });
+    assert.ok(none.includes("没有匹配的文件内容"), none);
+    const byName = await run({ query: "发票清单", content: false });
+    assert.ok(byName.includes("本机文件搜索：关键词「发票清单」"), byName);
+    assert.ok(byName.includes("发票清单.txt"), byName);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
