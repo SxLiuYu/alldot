@@ -155,6 +155,41 @@ test("pickPushEvents：配了公网入口就在审批推文里给同意/拒绝�
   }
 });
 
+test("pickPushEvents：审批过半（或剩 ≤ 2 小时）还没批，补发一条提醒 approval_reminder:<id>（P0.2）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const taskId = createTask(t.db, { intent: "建日程", state: "awaiting_approval" });
+    const { approval } = createApproval(t.db, {
+      task_id: taskId,
+      tier: 4,
+      detail: "test 审批",
+      title: "建日程需要批准：报送材料",
+      subject_key: "push-reminder-test",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+    const link = { base: "https://relay.example.com/dot", secret: "bridge-token-abc" };
+    const fresh = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, link);
+    assert.equal(fresh.some((e) => e.key === `approval_reminder:${approval.id}`), false, "刚创建不提醒");
+    assert.ok(fresh.some((e) => e.key === `approval:${approval.id}`), "首次推送照旧");
+
+    const later = new Date(FIXED_NOW.getTime() + 12 * 3600_000 + 60_000);
+    const due = pickPushEvents(t.path, later, undefined, undefined, link);
+    const reminder = due.find((e) => e.key === `approval_reminder:${approval.id}`);
+    assert.ok(reminder, "过半要补提醒");
+    assert.match(reminder.text ?? "", /提醒/);
+    assert.match(reminder.text ?? "", /点一下就批/);
+    assert.ok(reminder.card, "提醒也带审批卡片");
+
+    // 首推还没发过（isSent 说没发）就不提醒，避免同轮发两张。
+    const notSent = pickPushEvents(t.path, later, undefined, undefined, link, { isSent: () => false });
+    assert.equal(notSent.some((e) => e.key === `approval_reminder:${approval.id}`), false);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("pickPushEvents：审批事件带 interactive 卡片，按钮 value 里有 approvalId 和 decision（2026-12-09）", () => {
   const t = makeTempDb();
   try {

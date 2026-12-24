@@ -13,7 +13,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
-import { listApprovals } from "./approvals.ts";
+import { listApprovals, type ApprovalItem } from "./approvals.ts";
 import { approvalLinkQuery } from "./approval-link.ts";
 import { buildApprovalCard, proposalBodyLines, type FeishuCard } from "./feishu-card.ts";
 import {
@@ -487,6 +487,47 @@ function childResultEvents(t: TaskRow, parentId: string, conclusion: string): Pu
   return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`, quote, taskChannel(t));
 }
 
+/** 审批过期前提醒窗口：剩余不足 2 小时，或存活已过半（先到者提醒一次）。 */
+const APPROVAL_REMINDER_WINDOW_MS = 2 * 60 * 60_000;
+
+function approvalReminderDue(it: ApprovalItem, now: Date, opts?: PickPushOptions): boolean {
+  const created = Date.parse(it.createdAt);
+  const expires = Date.parse(it.expiresAt);
+  if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created) return false;
+  const at = now.getTime();
+  if (at >= expires) return false;
+  // 首推没发过就不发提醒，避免同一轮出来两张；isSent 未注入时按已发处理。
+  if (opts?.isSent !== undefined && !opts.isSent(`approval:${it.id}`)) return false;
+  if (opts?.isSent !== undefined && opts.isSent(`approval_reminder:${it.id}`)) return false;
+  const half = created + (expires - created) / 2;
+  return at >= half || expires - at <= APPROVAL_REMINDER_WINDOW_MS;
+}
+
+/** 审批事件（首次 + 过期前提醒）：提醒用独立 key，靠 seen 去重只发一次。 */
+function pushApprovalEvents(
+  out: PushEvent[],
+  input: {
+    it: ApprovalItem;
+    what: string;
+    bodyBlock: string;
+    links: string;
+    card: ReturnType<typeof buildApprovalCard>;
+    now: Date;
+    opts?: PickPushOptions;
+  },
+): void {
+  const { it, what, bodyBlock, links, card, now, opts } = input;
+  const body = `想请你点头：${brief(what, 120)}${bodyBlock}\n` + (links !== "" ? links : "你同意我就去办，办完告诉你。");
+  out.push({ key: `approval:${it.id}`, kind: "approval", text: body, card });
+  if (!approvalReminderDue(it, now, opts)) return;
+  out.push({
+    key: `approval_reminder:${it.id}`,
+    kind: "approval",
+    text: `⏰ 提醒：这张审批单还没人处理，过期会自动作废。\n${body}`,
+    card,
+  });
+}
+
 /** 从账本挑出此刻值得推的事件。纯读，不发。 */
 export function pickPushEvents(
   ledgerPath: string,
@@ -528,23 +569,17 @@ export function pickPushEvents(
     // 普通工具审批（detail 是命令/路径那类）没有 proposal，走上面 whyLine 原路一个字不动。
     const proposalLines = it.proposal != null ? proposalBodyLines(it.proposal) : [];
     const bodyBlock = proposalLines.length > 0 ? `\n${proposalLines.join("\n")}` : whyLine;
-    out.push({
-      key: `approval:${it.id}`,
-      kind: "approval",
-      text:
-        `想请你点头：${brief(what, 120)}${bodyBlock}\n` +
-        (links !== "" ? links : "你同意我就去办，办完告诉你。"),
-      // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
-      // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
-      card: buildApprovalCard({
-        approvalId: it.id,
-        tier: it.tier,
-        summary: it.summary,
-        // 卡片也带短号：应用机器人只发卡、不发上面的 text（2026-12-14）。
-        what,
-        ...(it.proposal == null ? {} : { proposal: it.proposal }),
-      }),
+    // 卡片只走应用机器人通道（PushSend 的 card 参数）；webhook/微信发上面的 text。
+    // 卡片只留标题、事由、按钮（2026-12-09 减负）：签名链接只在 text 里，不上卡。
+    // 卡片也带短号：应用机器人只发卡、不发上面的 text（2026-12-14）。
+    const card = buildApprovalCard({
+      approvalId: it.id,
+      tier: it.tier,
+      summary: it.summary,
+      what,
+      ...(it.proposal == null ? {} : { proposal: it.proposal }),
     });
+    pushApprovalEvents(out, { it, what, bodyBlock, links, card, now, opts });
   }
   const since = now.getTime() - windowMs;
   let db: ReturnType<typeof openLedger> | null = null;

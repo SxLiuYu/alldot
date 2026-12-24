@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T14:08:59.056Z",
+  "generatedAt": "2026-12-24T14:15:20.332Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -984,6 +984,7 @@
     "bridge/push.ts::anon#6": 0,
     "bridge/push.ts::appendDeadLetter": 1,
     "bridge/push.ts::appendSeen": 0,
+    "bridge/push.ts::approvalReminderDue": 9,
     "bridge/push.ts::brief": 1,
     "bridge/push.ts::childAbandonedAtMs": 1,
     "bridge/push.ts::childResultEvents": 4,
@@ -1024,7 +1025,7 @@
     "bridge/push.ts::match#2": 3,
     "bridge/push.ts::mergeSeenFromDisk": 2,
     "bridge/push.ts::outboxEventOf": 10,
-    "bridge/push.ts::pickPushEvents": 149,
+    "bridge/push.ts::pickPushEvents": 148,
     "bridge/push.ts::pickPushEvents/anon#1": 0,
     "bridge/push.ts::pickPushEvents/anon#2": 1,
     "bridge/push.ts::pickPushEvents/anon#3": 1,
@@ -1034,6 +1035,7 @@
     "bridge/push.ts::pickPushEvents/anon#7": 0,
     "bridge/push.ts::pickPushEvents/anon#8": 1,
     "bridge/push.ts::progressIntentName": 10,
+    "bridge/push.ts::pushApprovalEvents": 2,
     "bridge/push.ts::pushMute": 3,
     "bridge/push.ts::PushSend": 0,
     "bridge/push.ts::readSeen": 0,
