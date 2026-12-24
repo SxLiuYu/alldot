@@ -45,6 +45,27 @@ export interface ScheduleToolOptions {
   log?: (message: string) => void;
 }
 
+/** 即将开始的日程（给 proactive 的 calendar_soon 触发器等用）。 */
+export interface UpcomingCalendarEvent {
+  eventId: string;
+  summary: string;
+  startIso: string;
+  endIso: string | null;
+  allDay: boolean;
+  location: string;
+}
+
+export interface UpcomingEventsOptions {
+  creds: FeishuCreds;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  log?: (message: string) => void;
+}
+
+export interface FeishuUpcomingLister {
+  list(withinMinutes: number, now?: Date): Promise<UpcomingCalendarEvent[]>;
+}
+
 const FEISHU_AUTH_EXPIRED_CODES = new Set([99991663, 99991664]);
 
 function baseUrl(creds: FeishuCreds): string {
@@ -72,6 +93,132 @@ function timeOf(value: unknown): string | null {
   if (sec === null || !Number.isFinite(sec)) return null;
   const d = new Date(sec * 1000);
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+interface CalendarTime {
+  ms: number | null;
+  iso: string;
+  allDay: boolean;
+}
+
+function parseCalendarTime(value: unknown): CalendarTime {
+  if (value === null || typeof value !== "object") return { ms: null, iso: "", allDay: false };
+  const rec = value as { timestamp?: unknown; date?: unknown };
+  const rawTs = rec.timestamp;
+  const sec =
+    typeof rawTs === "string" && /^-?\d+$/.test(rawTs) ? Number(rawTs) : typeof rawTs === "number" ? rawTs : null;
+  if (sec !== null && Number.isFinite(sec)) {
+    const ms = sec * 1000;
+    return { ms, iso: new Date(ms).toISOString(), allDay: false };
+  }
+  const date = rec.date;
+  if (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const ms = new Date(`${date}T00:00:00`).getTime();
+    if (Number.isFinite(ms)) return { ms, iso: new Date(ms).toISOString(), allDay: true };
+  }
+  return { ms: null, iso: "", allDay: false };
+}
+
+function eventLocationOf(e: Record<string, unknown>): string {
+  const loc = e["location"];
+  if (typeof loc === "string") return loc.trim();
+  if (loc === null || typeof loc !== "object") return "";
+  const name = (loc as { name?: unknown }).name;
+  return typeof name === "string" ? name.trim() : "";
+}
+
+function summaryOf(e: Record<string, unknown>): string {
+  const s = e["summary"];
+  return typeof s === "string" && s !== "" ? s : "(无标题)";
+}
+
+function eventIdOf(e: Record<string, unknown>, startIso: string): string {
+  const id = e["event_id"];
+  return typeof id === "string" && id !== "" ? id : `${startIso}|${String(e["summary"] ?? "")}`;
+}
+
+function upcomingEventFromRaw(raw: unknown, startMs: number, endMs: number): UpcomingCalendarEvent | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const e = raw as Record<string, unknown>;
+  const status = typeof e["status"] === "string" ? e["status"] : "";
+  if (status === "cancelled" || status === "declined") return null;
+  const start = parseCalendarTime(e["start_time"]);
+  if (start.ms === null || start.ms < startMs || start.ms > endMs) return null;
+  const end = parseCalendarTime(e["end_time"]);
+  return {
+    eventId: eventIdOf(e, start.iso),
+    summary: summaryOf(e),
+    startIso: start.iso,
+    endIso: end.iso === "" ? null : end.iso,
+    allDay: start.allDay,
+    location: eventLocationOf(e),
+  };
+}
+
+function extractUpcoming(items: unknown[], startMs: number, endMs: number): UpcomingCalendarEvent[] {
+  const out: UpcomingCalendarEvent[] = [];
+  for (const raw of items) {
+    const ev = upcomingEventFromRaw(raw, startMs, endMs);
+    if (ev !== null) out.push(ev);
+  }
+  out.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+  return out;
+}
+
+/** 读主日历接下来 withinMinutes 分钟内开始的日程；走同一套三步 OpenAPI，带 token 缓存。 */
+export function createFeishuUpcomingLister(opts: UpcomingEventsOptions): FeishuUpcomingLister {
+  const creds = opts.creds;
+  const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const log = opts.log ?? (() => {});
+  let token: { value: string; at: number } | null = null;
+
+  async function getToken(): Promise<string> {
+    if (token !== null && Date.now() - token.at <= 100 * 60 * 1000) return token.value;
+    const res = await doFetch(`${baseUrl(creds)}/open-apis/auth/v3/tenant_access_token/internal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const j = (await res.json()) as { code?: number; msg?: string; tenant_access_token?: string };
+    if (typeof j.tenant_access_token !== "string" || j.tenant_access_token === "") {
+      log(`换飞书 token 失败：${j.code ?? "?"} ${j.msg ?? ""}`.trim());
+      throw new Error("飞书日历授权失败");
+    }
+    token = { value: j.tenant_access_token, at: Date.now() };
+    return token.value;
+  }
+
+  async function getJson<T>(path: string): Promise<T> {
+    const tok = await getToken();
+    const res = await doFetch(`${baseUrl(creds)}/open-apis${path}`, {
+      headers: { authorization: `Bearer ${tok}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const j = (await res.json()) as { code?: number; msg?: string; data?: unknown };
+    if (j.code === 0) return j.data as T;
+    log(`飞书日历接口 ${path} 回 ${j.code ?? "?"}：${j.msg ?? ""}`.trim());
+    if (FEISHU_AUTH_EXPIRED_CODES.has(Number(j.code))) token = null;
+    throw new Error("飞书日历接口出错");
+  }
+
+  return {
+    async list(withinMinutes: number, now: Date = new Date()): Promise<UpcomingCalendarEvent[]> {
+      const startMs = now.getTime();
+      const clamped = Number.isFinite(withinMinutes) ? Math.floor(withinMinutes) : 15;
+      const endMs = startMs + Math.max(1, Math.min(240, clamped)) * 60_000;
+      const primary = await getJson<{ calendar_id?: string }>("/calendar/v4/calendars/primary");
+      const calendarId = typeof primary?.calendar_id === "string" ? primary.calendar_id : "";
+      if (calendarId === "") throw new Error("飞书没返回主日历");
+      const startSec = Math.floor(startMs / 1000);
+      const endSec = Math.floor(endMs / 1000);
+      const data = await getJson<{ items?: unknown[] }>(
+        `/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events?start_time=${startSec}&end_time=${endSec}&page_size=100`,
+      );
+      return extractUpcoming(Array.isArray(data?.items) ? data.items : [], startMs, endMs);
+    },
+  };
 }
 
 export function createScheduleToolRunner(opts: ScheduleToolOptions): ReplyToolRunner {

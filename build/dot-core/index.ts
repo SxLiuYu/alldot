@@ -87,7 +87,7 @@ import { createLocalWorkerRuntime, createPoolModelComplete } from "./src/dispatc
 import { checkPoolSystemAtStartup } from "./src/dispatch/pool-system-check.ts";
 import { createZCodeWorkerRuntime, type ZCodeWorkerRuntime } from "./src/dispatch/zcode-worker.ts";
 import { createWorkerRouter } from "./src/dispatch/worker-router.ts";
-import { ProactiveMonitor, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
+import { ProactiveMonitor, type CalendarEventSeen, type SourceEventInput, type Trigger } from "./src/proactive/index.ts";
 import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
@@ -106,6 +106,7 @@ import { createEmailRunner } from "./src/hands/index.ts";
 import { runDriftCheck } from "./src/drift/index.ts";
 import { createSayRewriter } from "./src/say/index.ts";
 import { createReplyService } from "./src/reply/index.ts";
+import { createFeishuUpcomingLister } from "./src/reply/feishu-schedule.ts";
 import { getPersonalizeStore, personaSegments } from "./src/personalize/index.ts";
 import { buildMemoryContext, getMemoryStore } from "./src/memory/index.ts";
 import { extractFromReply } from "./src/memory/reply-extract.ts";
@@ -969,6 +970,24 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
     return unreadEmailRows(out["messages"] as Array<Record<string, unknown>>);
   }
 
+  let upcomingLister: ReturnType<typeof createFeishuUpcomingLister> | null = null;
+  async function listUpcomingEvents(withinMinutes: number): Promise<CalendarEventSeen[]> {
+    if (upcomingLister === null) {
+      const creds = readFeishuCredsFromFile(paths.configPath);
+      if (creds === null) throw new Error("没配飞书凭据");
+      upcomingLister = createFeishuUpcomingLister({ creds, log: (line) => log("warn", line) });
+    }
+    const rows = await upcomingLister.list(withinMinutes);
+    return rows.map((r) => ({
+      eventId: r.eventId,
+      summary: r.summary,
+      startIso: r.startIso,
+      ...(r.endIso === null ? {} : { endIso: r.endIso }),
+      allDay: r.allDay,
+      location: r.location,
+    }));
+  }
+
   monitor = new ProactiveMonitor(
     onTrigger,
     join(paths.dotDir, "triggers.json"),
@@ -980,6 +999,7 @@ function installProactiveMonitor(input: ProactiveMonitorInstallInput): { monitor
       onSourceEvent: config.proactive.agenda.enabled ? onSourceEvent : undefined,
       fetchEmailBody,
       listUnreadEmails,
+      listUpcomingEvents,
     },
   );
   monitor.start(config.proactive.poll_interval_ms);

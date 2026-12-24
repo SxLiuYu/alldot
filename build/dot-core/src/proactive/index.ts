@@ -25,7 +25,14 @@ import { checkTimeWindow, type TimeWindowInput } from "./time-window.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
-export type TriggerType = "file_change" | "schedule" | "web_change" | "email" | "port_watch" | "process_watch";
+export type TriggerType =
+  | "file_change"
+  | "schedule"
+  | "web_change"
+  | "email"
+  | "port_watch"
+  | "process_watch"
+  | "calendar_soon";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -67,6 +74,10 @@ export interface Trigger {
     expect?: "open" | "closed" | "running" | "stopped";
     /** process_watch: 要盯的进程名（Windows tasklist 的 IMAGENAME，如 chrome.exe / WeChat.exe）。 */
     process?: string;
+    /** calendar_soon: 日程开始前多少分钟内提醒（默认 15，夹在 1..240）。 */
+    leadMinutes?: number;
+    /** calendar_soon: 已提醒过的日程 ID（最多留 100 个，防同一日程重复派）。 */
+    firedEventIds?: string[];
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -125,6 +136,8 @@ interface CheckResult {
   initialFailedIndices: number[];
   /** 事件保存并建任务成功后才调用，推进游标；参数是本轮失败事件的索引。 */
   commit: (failedIndices: number[]) => void;
+  /** 非结构化事件触发时可临时替换 taskTemplate（例如日程临近把事件信息填进模板）。 */
+  renderedTemplate?: string;
 }
 
 // ── 监控器 ────────────────────────────────────────────────────────────────────
@@ -170,6 +183,8 @@ export interface ProactiveMonitorOptions {
   probePort?: (host: string, port: number) => Promise<boolean>;
   /** process_watch 用：返回进程是否在跑；不传用本机 tasklist 探测。 */
   probeProcess?: (name: string) => Promise<boolean>;
+  /** calendar_soon 用：列接下来 withinMinutes 分钟内开始的日程；不传＝calendar_soon 一律不触发。 */
+  listUpcomingEvents?: (withinMinutes: number) => Promise<CalendarEventSeen[]>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -182,6 +197,16 @@ export interface EmailSeen {
   date: string;
   /** 邮件正文和网页正文都带过来，供主动值班提取事项。 */
   body?: string;
+}
+
+/** calendar_soon 探针返回的一条日程。 */
+export interface CalendarEventSeen {
+  eventId: string;
+  summary: string;
+  startIso: string;
+  endIso?: string;
+  allDay?: boolean;
+  location?: string;
 }
 
 /** 结构化来源事件：主动值班的 SourceEventStore 只认这些字段。 */
@@ -215,6 +240,47 @@ export interface SourceEventInput {
 export function interpolateTemplate(template: string, vars: Record<string, string>): string {
   const safe = (key: string): string => wrapUntrusted(`email/${key}`, vars[key] ?? "");
   return template.replace(/\{\{\s*(uid|subject|from|date)\s*\}\}/g, (_m, key: string) => safe(key));
+}
+
+/** calendar_soon 的模板插值：summary/start/end/location 是外部日历数据，同样包不可信边界。 */
+export function interpolateCalendarTemplate(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{\s*(summary|start|end|location)\s*\}\}/g, (_m, key: string) =>
+    wrapUntrusted(`calendar/${key}`, vars[key] ?? ""),
+  );
+}
+
+/** calendar_soon 默认提前 15 分钟提醒，最多提前 240 分钟。 */
+export const DEFAULT_CALENDAR_LEAD_MINUTES = 15;
+export const MAX_CALENDAR_LEAD_MINUTES = 240;
+
+function leadMinutesOf(raw: unknown): number {
+  const n = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : DEFAULT_CALENDAR_LEAD_MINUTES;
+  return Math.max(1, Math.min(MAX_CALENDAR_LEAD_MINUTES, n));
+}
+
+function formatCalendarTime(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return iso;
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+function calendarTemplateVars(e: CalendarEventSeen): Record<string, string> {
+  const start = e.allDay === true ? `${e.startIso.slice(0, 10)}（全天）` : formatCalendarTime(e.startIso);
+  const end =
+    e.endIso === undefined || e.endIso === null || e.allDay === true ? "" : formatCalendarTime(e.endIso);
+  return {
+    summary: e.summary === "" ? "(无标题)" : e.summary,
+    start,
+    end,
+    location: e.location ?? "",
+  };
+}
+
+/** 检查结果带回临时模板时，拷一份触发器给 onTrigger，不改写落盘的原始模板。 */
+function withRenderedTemplate(trigger: Trigger, checked: CheckResult): Trigger {
+  if (checked.renderedTemplate === undefined) return trigger;
+  return { ...trigger, taskTemplate: checked.renderedTemplate };
 }
 
 /** port_watch 条件解析；host 缺省 127.0.0.1，端口非法返回 null，expect 缺省 open。 */
@@ -487,8 +553,8 @@ export class ProactiveMonitor {
       const isAgenda = this.onSourceEvent !== undefined && (trigger.agenda?.enabled === true);
       try {
         if (checked.sourceEvents.length === 0) {
-          // 文件/定时触发没有结构化事件：照旧整触发器跑一次。
-          await this.onTrigger(trigger, []);
+          // 文件/定时/日程触发没有结构化事件：照旧整触发器跑一次。
+          await this.onTrigger(withRenderedTemplate(trigger, checked), []);
         } else {
           // 有结构化事件：逐条处理，某条失败只影响那一条，同轮其他事件继续。
           for (let i = 0; i < checked.sourceEvents.length; i++) {
@@ -672,28 +738,18 @@ export class ProactiveMonitor {
       commit: () => {},
     });
     void fired;
-    switch (trigger.type) {
-      case "file_change":
-        return this.checkFileChangeTrigger(trigger);
-
-      case "schedule":
-        return this.checkScheduleTrigger(trigger);
-
-      case "web_change":
-        return await this.checkWebChangeTrigger(trigger);
-
-      case "port_watch":
-        return await this.checkPortWatch(trigger);
-
-      case "process_watch":
-        return await this.checkProcessWatch(trigger);
-
-      case "email":
-        return await this.checkEmailTrigger(trigger);
-
-      default:
-        return noTrigger;
-    }
+    const handlers: Partial<Record<TriggerType, (t: Trigger) => CheckResult | Promise<CheckResult>>> = {
+      file_change: (t) => this.checkFileChangeTrigger(t),
+      schedule: (t) => this.checkScheduleTrigger(t),
+      web_change: (t) => this.checkWebChangeTrigger(t),
+      port_watch: (t) => this.checkPortWatch(t),
+      process_watch: (t) => this.checkProcessWatch(t),
+      email: (t) => this.checkEmailTrigger(t),
+      calendar_soon: (t) => this.checkCalendarSoon(t),
+    };
+    const handler = handlers[trigger.type];
+    if (handler === undefined) return noTrigger;
+    return await handler(trigger);
   }
 
   /** web_change：正文哈希变化且命中 keywords（如有）才触发；不命中推进基线不派任务。 */
@@ -755,6 +811,38 @@ export class ProactiveMonitor {
         if (failed.includes(0)) return;
         trigger.lastHash = hash;
         trigger.lastBody = body;
+        this.save();
+      },
+    };
+  }
+
+  /** calendar_soon：接下来 leadMinutes 分钟内有没提醒过的日程就触发一次，只提醒最近那条。 */
+  private async checkCalendarSoon(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const list = this.opts.listUpcomingEvents;
+    if (list === undefined) return noTrigger;
+    const leadMinutes = leadMinutesOf(trigger.condition.leadMinutes);
+    let events: CalendarEventSeen[];
+    try {
+      events = await list(leadMinutes);
+    } catch { return noTrigger; }
+    const seen = new Set(trigger.condition.firedEventIds ?? []);
+    const next = events
+      .filter((e) => e.eventId !== "" && !seen.has(e.eventId))
+      .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso))[0];
+    if (next === undefined) return noTrigger;
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateCalendarTemplate(trigger.taskTemplate, calendarTemplateVars(next)),
+      commit: () => {
+        trigger.condition.firedEventIds = [...seen, next.eventId].slice(-100);
         this.save();
       },
     };

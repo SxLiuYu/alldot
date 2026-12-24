@@ -12,7 +12,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createScheduleToolRunner, SCHEDULE_TOOL_NAME } from "./feishu-schedule.ts";
+import { createFeishuUpcomingLister, createScheduleToolRunner, SCHEDULE_TOOL_NAME } from "./feishu-schedule.ts";
 
 const NOW = new Date(2026, 11, 11, 14, 30, 0);
 const CREDS = { appId: "cli_x", appSecret: "s", domain: "feishu" };
@@ -161,6 +161,53 @@ test("缓存 token 失效（99991663）：清掉换新 token 重试一次，用�
   });
   const bad = await alwaysBad.run(SCHEDULE_TOOL_NAME, '{"day":"today"}');
   assert.equal(bad, "日程取不到：飞书日历授权失效，需要重新授权");
+});
+
+test("即将开始的日程：窗口内过滤、取消过滤、窗口参数按分钟算、token 复用", async () => {
+  const http = fakeFetch([
+    {
+      event_id: "e1",
+      summary: "周会",
+      status: "confirmed",
+      start_time: { timestamp: String(sec(2026, 11, 11, 14, 40)) },
+      end_time: { timestamp: String(sec(2026, 11, 11, 15, 10)) },
+      location: { name: "会议室A" },
+    },
+    {
+      event_id: "e2",
+      summary: "太远的会",
+      status: "confirmed",
+      start_time: { timestamp: String(sec(2026, 11, 11, 16, 0)) },
+      end_time: { timestamp: String(sec(2026, 11, 11, 17, 0)) },
+    },
+    {
+      event_id: "e3",
+      summary: "取消的",
+      status: "cancelled",
+      start_time: { timestamp: String(sec(2026, 11, 11, 14, 35)) },
+    },
+    {
+      event_id: "e4",
+      summary: "刚开始",
+      status: "confirmed",
+      start_time: { timestamp: String(sec(2026, 11, 11, 14, 30)) },
+      end_time: { timestamp: String(sec(2026, 11, 11, 15, 0)) },
+    },
+  ]);
+  const lister = createFeishuUpcomingLister({ creds: CREDS, fetchImpl: http.fetchImpl });
+
+  const rows = await lister.list(15, NOW);
+  assert.deepEqual(rows.map((r) => r.eventId), ["e4", "e1"], "窗口内按开始时间排序，取消的不算");
+  assert.equal(rows[1]?.summary, "周会");
+  assert.equal(rows[1]?.location, "会议室A");
+  assert.equal(rows[1]?.allDay, false);
+  const eventUrl = http.calls.find((u) => u.includes("/calendars/cal_1/events")) ?? "";
+  assert.ok(eventUrl.includes(`start_time=${sec(2026, 11, 11, 14, 30)}`), eventUrl);
+  assert.ok(eventUrl.includes(`end_time=${sec(2026, 11, 11, 14, 45)}`), eventUrl);
+
+  const short = await lister.list(5, NOW);
+  assert.deepEqual(short.map((r) => r.eventId), ["e4"], "5 分钟窗口只剩刚开始的");
+  assert.equal(http.calls.filter((u) => u.includes("tenant_access_token")).length, 1, "token 缓存复用");
 });
 
 test("未知工具名 / 坏参数如实回文本", async () => {
