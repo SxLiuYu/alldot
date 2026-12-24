@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES } from "./index.ts";
+import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES, DEFAULT_DISK_MIN_FREE_GB } from "./index.ts";
 
 function fixture(): { monitor: ProactiveMonitor; fired: string[]; dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "proactive-test-"));
@@ -759,4 +759,61 @@ test("stock_watch：腾讯行情解析名称/现价/涨跌幅", () => {
   assert.equal(parsed[0]?.price, 3583.72);
   assert.equal(parsed[0]?.changePct, 0.14);
   assert.deepEqual(parseTencentQuotes("garbage"), []);
+});
+
+test("disk_watch：剩余低于阈值触发并渲染模板，恢复后不再触发", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-disk-"));
+  const fired: string[] = [];
+  const asked: string[] = [];
+  let freeGb = 1.2;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    {
+      diskFreeGb: (p) => { asked.push(p); return freeGb; },
+    },
+  );
+  try {
+    monitor.add({
+      name: "磁盘告警", type: "disk_watch", enabled: true,
+      condition: { diskPath: "C:", minFreeGb: 2 },
+      taskTemplate: "磁盘告警：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.deepEqual(asked, ["C:\\"]);
+    assert.equal(fired.length, 1);
+    assert.ok(fired[0].includes("C:\\ 剩余 1.2 GB（低于阈值 2 GB）"), fired[0]);
+    assert.ok(fired[0].includes("disk/hits"));
+    freeGb = 5;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "空间充足不重复触发");
+    assert.equal(DEFAULT_DISK_MIN_FREE_GB, 2);
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("disk_watch：探针抛错不触发，默认阈值 2 GB", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-disk2-"));
+  const fired: string[] = [];
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { diskFreeGb: () => { throw new Error("盘读不到"); } },
+  );
+  try {
+    monitor.add({
+      name: "磁盘告警", type: "disk_watch", enabled: true,
+      condition: {},
+      taskTemplate: "磁盘告警：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0);
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

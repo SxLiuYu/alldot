@@ -13,7 +13,7 @@
  * 不做的事：不做事件驱动（fs.watch 在 Windows 上不可靠），只做轮询。
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, statfsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
@@ -33,7 +33,8 @@ export type TriggerType =
   | "port_watch"
   | "process_watch"
   | "calendar_soon"
-  | "stock_watch";
+  | "stock_watch"
+  | "disk_watch";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -84,6 +85,9 @@ export interface Trigger {
     rules?: Array<{ symbol: string; above?: number; below?: number; changePctAbs?: number }>;
     /** stock_watch: 当天已提醒过的规则键（最多留 200 个，防同一规则反复弹）。 */
     firedAlertKeys?: string[];
+    /** disk_watch: 要盯的盘/目录（默认用户主目录所在盘）；minFreeGb 剩余空间低于多少 GB 就触发（默认 2）。 */
+    diskPath?: string;
+    minFreeGb?: number;
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -195,6 +199,8 @@ export interface ProactiveMonitorOptions {
   listUpcomingEvents?: (withinMinutes: number) => Promise<CalendarEventSeen[]>;
   /** stock_watch 用：拉行情报价（测试注入）；不传用腾讯 qt.gtimg.cn 只读接口。 */
   fetchStockQuotes?: (symbols: string[]) => Promise<StockQuote[]>;
+  /** disk_watch 用：返回指定盘/目录剩余 GB（测试注入）；不传用 fs.statfsSync。 */
+  diskFreeGb?: (path: string) => number;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -385,6 +391,34 @@ export async function fetchTencentStockQuotes(
 /** stock_watch 的模板插值：hits 是命中说明（外部行情名/数字），包不可信边界。 */
 export function interpolateStockTemplate(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("stock/hits", vars["hits"] ?? ""));
+}
+
+/** disk_watch 默认阈值：剩余空间低于 2 GB 才提醒。 */
+export const DEFAULT_DISK_MIN_FREE_GB = 2;
+
+function diskTargetOf(raw: unknown): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === "") return homedir();
+  return /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
+}
+
+function minFreeGbOf(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_DISK_MIN_FREE_GB;
+}
+
+/** 默认探针：fs.statfsSync 算剩余可用字节（bavail × bsize）再换 GB。 */
+function defaultDiskFreeGb(path: string): number {
+  const st = statfsSync(path);
+  return (Number(st.bavail) * Number(st.bsize)) / 1024 ** 3;
+}
+
+function formatFreeGb(value: number): string {
+  return (Math.round(value * 10) / 10).toFixed(1);
+}
+
+/** disk_watch 的模板插值：{{hits}} 是命中说明（本地路径/数字），包不可信边界。 */
+export function interpolateDiskTemplate(template: string, hits: string): string {
+  return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("disk/hits", hits));
 }
 
 /** 检查结果带回临时模板时，拷一份触发器给 onTrigger，不改写落盘的原始模板。 */
@@ -872,6 +906,7 @@ export class ProactiveMonitor {
       email: (t) => this.checkEmailTrigger(t),
       calendar_soon: (t) => this.checkCalendarSoon(t),
       stock_watch: (t) => this.checkStockWatch(t),
+      disk_watch: (t) => this.checkDiskWatch(t),
     };
     const handler = handlers[trigger.type];
     if (handler === undefined) return noTrigger;
@@ -1019,6 +1054,34 @@ export class ProactiveMonitor {
         trigger.condition.firedAlertKeys = [...already, ...keys].slice(-200);
         this.save();
       },
+    };
+  }
+
+  /** disk_watch：剩余空间低于 minFreeGb 就触发；探针失败不触发。 */
+  private async checkDiskWatch(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const minFree = minFreeGbOf(trigger.condition.minFreeGb);
+    const target = diskTargetOf(trigger.condition.diskPath);
+    let free: number;
+    try {
+      const probe = this.opts.diskFreeGb ?? defaultDiskFreeGb;
+      free = probe(target);
+    } catch {
+      return noTrigger;
+    }
+    if (!Number.isFinite(free) || free >= minFree) return noTrigger;
+    const hit = `${target} 剩余 ${formatFreeGb(free)} GB（低于阈值 ${minFree} GB）`;
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateDiskTemplate(trigger.taskTemplate, hit),
+      commit: () => {},
     };
   }
 }
