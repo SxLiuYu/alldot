@@ -154,7 +154,7 @@ interface CheckResult {
   /** 处理失败的事件索引（正文读取失败）；这些不推进游标，下轮重试。 */
   initialFailedIndices: number[];
   /** 事件保存并建任务成功后才调用，推进游标；参数是本轮失败事件的索引。 */
-  commit: (failedIndices: number[]) => void;
+  commit: (failedIndices: number[], triggerFailed?: boolean) => void;
   /** 非结构化事件触发时可临时替换 taskTemplate（例如日程临近把事件信息填进模板）。 */
   renderedTemplate?: string;
 }
@@ -782,10 +782,11 @@ export class ProactiveMonitor {
       this.save();
       const failed = new Set<number>(checked.initialFailedIndices);
       const isAgenda = this.onSourceEvent !== undefined && (trigger.agenda?.enabled === true);
+      let runFailed = false;
       try {
         if (checked.sourceEvents.length === 0) {
           // 文件/定时/日程触发没有结构化事件：照旧整触发器跑一次。
-          await this.onTrigger(withRenderedTemplate(trigger, checked), []);
+          runFailed = !(await this.runEmptyEventTrigger(trigger, checked));
         } else {
           // 有结构化事件：逐条处理，某条失败只影响那一条，同轮其他事件继续。
           for (let i = 0; i < checked.sourceEvents.length; i++) {
@@ -817,8 +818,19 @@ export class ProactiveMonitor {
         }
       } finally {
         // 处理成功（或明确失败）后才推进游标。失败的 UID/hash 留在原地，下轮重试。
-        checked.commit([...failed]);
+        checked.commit([...failed], runFailed);
       }
+    }
+  }
+
+  /** 无结构化事件触发（定时/文件等）：跑 onTrigger；抛错时记日志并返回 false（调用方据此不消费一次性触发）。 */
+  private async runEmptyEventTrigger(trigger: Trigger, checked: CheckResult): Promise<boolean> {
+    try {
+      await this.onTrigger(withRenderedTemplate(trigger, checked), []);
+      return true;
+    } catch (err) {
+      console.error(`主动监控触发器「${trigger.name}」处理失败：`, err);
+      return false;
     }
   }
   /** keywords 不命中的新邮件记为已见并落盘，避免每轮反复扫描。 */
@@ -926,12 +938,17 @@ export class ProactiveMonitor {
     };
   }
 
-  private onceFireCommit(trigger: Trigger): (failedIndices: number[]) => void {
-    return () => {
-      trigger.enabled = false;
-      trigger.condition.onceFired = true;
-      this.save();
+  private onceFireCommit(trigger: Trigger): (failedIndices: number[], triggerFailed?: boolean) => void {
+    return (_failed, triggerFailed) => {
+      this.finishOnceTrigger(trigger, triggerFailed === true);
     };
+  }
+
+  private finishOnceTrigger(trigger: Trigger, triggerFailed: boolean): void {
+    if (triggerFailed) return;
+    trigger.enabled = false;
+    trigger.condition.onceFired = true;
+    this.save();
   }
 
   /** schedule 分派：写了 dailyAt 走每天固定时刻，否则按 everyMinutes。 */

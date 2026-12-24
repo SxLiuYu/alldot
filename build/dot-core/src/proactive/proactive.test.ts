@@ -968,3 +968,37 @@ test("schedule.onceAt：解析 ISO 带时区与本地格式，非法/溢出返�
   assert.equal(parseOnceAt("not-a-date"), null);
   assert.equal(parseOnceAt(12345), null);
 });
+
+test("schedule.onceAt：onTrigger 抛错不消费，下一轮成功才停用", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-onceat-fail-"));
+  let fail = true;
+  let fired = 0;
+  const monitor = new ProactiveMonitor(
+    async () => {
+      if (fail) throw new Error("建任务失败");
+      fired += 1;
+    },
+    join(dir, "triggers.json"),
+    { now: () => new Date(2026, 11, 25, 10, 0, 0, 0) },
+  );
+  try {
+    monitor.add({
+      name: "交电费", type: "schedule", enabled: true,
+      condition: { onceAt: "2026-12-25 10:00" },
+      taskTemplate: "交电费",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired, 0);
+    assert.equal(monitor.list()[0]?.enabled, true, "失败后保持启用");
+    assert.equal(monitor.list()[0]?.condition.onceFired, undefined, "失败不记 onceFired");
+    fail = false;
+    await monitor.tick();
+    assert.equal(fired, 1, "重试成功");
+    assert.equal(monitor.list()[0]?.enabled, false);
+    assert.equal(monitor.list()[0]?.condition.onceFired, true);
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

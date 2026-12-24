@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T17:31:50.268Z",
+  "generatedAt": "2026-12-24T17:36:56.012Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -3948,6 +3948,7 @@
     "proactive/index.ts::ProactiveMonitor.constructor/anon#1": 0,
     "proactive/index.ts::ProactiveMonitor.constructor/anon#2": 0,
     "proactive/index.ts::ProactiveMonitor.constructor/anon#3": 0,
+    "proactive/index.ts::ProactiveMonitor.finishOnceTrigger": 1,
     "proactive/index.ts::ProactiveMonitor.httpWatchHit": 0,
     "proactive/index.ts::ProactiveMonitor.list": 0,
     "proactive/index.ts::ProactiveMonitor.load": 2,
@@ -3956,6 +3957,7 @@
     "proactive/index.ts::ProactiveMonitor.onceFireCommit/anon#1": 0,
     "proactive/index.ts::ProactiveMonitor.remove": 1,
     "proactive/index.ts::ProactiveMonitor.remove/anon#1": 0,
+    "proactive/index.ts::ProactiveMonitor.runEmptyEventTrigger": 1,
     "proactive/index.ts::ProactiveMonitor.runHeartbeatCheck": 3,
     "proactive/index.ts::ProactiveMonitor.runPendingDigestTick": 3,
     "proactive/index.ts::ProactiveMonitor.runSuggestTick": 4,
