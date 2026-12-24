@@ -18,12 +18,13 @@ import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { wrapUntrusted } from "../security/untrusted.ts";
+import { createConnection } from "node:net";
 import { normalizeWebBody, diffWeb } from "../agenda/web-diff.ts";
 import { checkTimeWindow, type TimeWindowInput } from "./time-window.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
-export type TriggerType = "file_change" | "schedule" | "web_change" | "email";
+export type TriggerType = "file_change" | "schedule" | "web_change" | "email" | "port_watch";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -58,6 +59,10 @@ export interface Trigger {
     folder?: string;
     /** email: 只看主题/发件人命中任一关键词的邮件（不区分大小写；不填=全部）。不命中的记为已见，不派任务。 */
     keywords?: string[];
+    /** port_watch: 要探测的主机（默认 127.0.0.1）与端口；expect 默认 "open"，实际不符就触发。 */
+    host?: string;
+    port?: number;
+    expect?: "open" | "closed";
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -157,6 +162,8 @@ export interface ProactiveMonitorOptions {
   onHeartbeatCheck?: () => Promise<void>;
   /** 测试用时钟（缺省 new Date()）；时段窗口与调度间隔都按它算。 */
   now?: () => Date;
+  /** port_watch 用：返回端口是否可连；不传用本机 TCP 探测（1.5 秒超时）。 */
+  probePort?: (host: string, port: number) => Promise<boolean>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -204,6 +211,34 @@ export function interpolateTemplate(template: string, vars: Record<string, strin
   return template.replace(/\{\{\s*(uid|subject|from|date)\s*\}\}/g, (_m, key: string) => safe(key));
 }
 
+/** port_watch 条件解析；host 缺省 127.0.0.1，端口非法返回 null，expect 缺省 open。 */
+function parsePortCondition(trigger: Trigger): { host: string; port: number; expect: "open" | "closed" } | null {
+  const host = typeof trigger.condition.host === "string" && trigger.condition.host.trim() !== ""
+    ? trigger.condition.host.trim()
+    : "127.0.0.1";
+  const port = Number(trigger.condition.port);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port, expect: trigger.condition.expect === "closed" ? "closed" : "open" };
+}
+
+/** 默认 TCP 端口探测：能连上算 open，超时/拒绝/报错算 closed。 */
+function defaultProbePort(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    let done = false;
+    const finish = (open: boolean): void => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
 /** email 触发器的关键词列表（去空、小写）；非数组或空数组返回 []。 */
 function emailKeywords(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -244,6 +279,7 @@ export class ProactiveMonitor {
   private readonly onHeartbeatCheck?: () => Promise<void>;
   private readonly log: (line: string) => void;
   private readonly now: () => Date;
+  private readonly opts: ProactiveMonitorOptions;
   /** 每个触发器上一次记过的时段跳过原因：同一段跳过只记一次日志，不每轮刷屏。 */
   private readonly timeWindowSkipLogged = new Map<string, string>();
   /** 一轮巡检没跑完时不重入，避免共享邮件列表和重复派发。 */
@@ -266,6 +302,7 @@ export class ProactiveMonitor {
     this.onHeartbeatCheck = opts.onHeartbeatCheck;
     this.log = opts.log ?? (() => {});
     this.now = opts.now ?? (() => new Date());
+    this.opts = opts;
     this.load();
   }
 
@@ -539,6 +576,34 @@ export class ProactiveMonitor {
     
   }
 
+  /** file_change：文件修改时间在上次触发之后就算变化；首次触发直接算。 */
+  private checkFileChangeTrigger(trigger: Trigger): CheckResult {
+    const none: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const path = trigger.condition.path;
+    if (!path || !existsSync(path)) return none;
+    const stat = statSync(path);
+    const changed = !trigger.lastFired || stat.mtimeMs > new Date(trigger.lastFired).getTime();
+    if (!changed) return none;
+    return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
+  }
+
+  /** port_watch：端口状态与 expect 不符时触发（例如 8799 掉了 notify）。 */
+  private async checkPortWatch(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const cond = parsePortCondition(trigger);
+    if (cond === null) return noTrigger;
+    const probe = this.opts.probePort ?? defaultProbePort;
+    const open = await probe(cond.host, cond.port);
+    if ((open ? "open" : "closed") === cond.expect) return noTrigger;
+    return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
+  }
+
   private async checkCondition(trigger: Trigger): Promise<CheckResult> {
     const noTrigger: CheckResult = {
       fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
@@ -550,14 +615,8 @@ export class ProactiveMonitor {
       commit: () => {},
     });
     switch (trigger.type) {
-      case "file_change": {
-        const path = trigger.condition.path;
-        if (!path || !existsSync(path)) return noTrigger;
-        // 简单检查：文件修改时间是否在上次触发之后
-        const stat = statSync(path);
-        if (!trigger.lastFired) return fired();
-        return stat.mtimeMs > new Date(trigger.lastFired).getTime() ? fired() : noTrigger;
-      }
+      case "file_change":
+        return this.checkFileChangeTrigger(trigger);
 
       case "schedule": {
         const mins = trigger.condition.everyMinutes;
@@ -620,6 +679,9 @@ export class ProactiveMonitor {
           },
         };
       }
+
+      case "port_watch":
+        return await this.checkPortWatch(trigger);
 
       case "email":
         return await this.checkEmailTrigger(trigger);

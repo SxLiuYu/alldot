@@ -400,6 +400,36 @@ test("proactive：email 新 UID 才触发，模板已插值，同一封不重复
   } finally { f.cleanup(); }
 });
 
+test("proactive：port_watch 端口不符期望值时触发，恢复后不再触发", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-port-"));
+  const fired: string[] = [];
+  let open = true;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { probePort: async () => open },
+  );
+  try {
+    monitor.add({
+      name: "8799 掉线", type: "port_watch", enabled: true,
+      condition: { host: "127.0.0.1", port: 8799, expect: "open" },
+      taskTemplate: "8799 端口掉线了，检查服务",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0, "端口正常不触发");
+    open = false;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "端口关了要触发");
+    open = true;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "恢复后不再触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("proactive：email 触发器 keywords 只派命中主题/发件人的邮件，不命中的记已见不反复扫", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proactive-email-kw-"));
   const fired: string[] = [];
