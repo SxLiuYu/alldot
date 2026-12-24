@@ -58,7 +58,7 @@ test("query_computer：工具定义只读，动作与 host 枚举正确", () => 
   const runner = createComputerQueryToolRunner({ execFile: makeExec(() => ({ stdout: "", stderr: "" })).execFile });
   const { name, props } = toolDefProps(runner);
   assert.equal(name, COMPUTER_QUERY_TOOL_NAME);
-  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard"]);
+  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search"]);
   assert.deepEqual(props["host"]?.enum, ["local", "pc2"]);
   const json = JSON.stringify(runner.tools);
   assert.ok(!json.includes("exec"), "工具定义里不能带任意命令动作");
@@ -369,6 +369,53 @@ test("本机 clipboard：读取文本、脱敏、截断、空剪贴板、坏格�
   assert.match(await run(), /^电脑查询失败：剪贴板结果读不懂/);
   mode = "timeout";
   assert.match(await run(), /^电脑查询失败：本机剪贴板查询超时/);
+});
+
+test("本机 search：按文件名在白名单根内查找，跳过隐藏/node_modules，query 必填，limit 生效", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cq-search-"));
+  try {
+    mkdirSync(join(root, "sub"));
+    mkdirSync(join(root, ".hidden"));
+    mkdirSync(join(root, "node_modules"));
+    writeFileSync(join(root, "项目报告.pdf"), "x", "utf8");
+    writeFileSync(join(root, "sub", "报告附件.docx"), "xx", "utf8");
+    writeFileSync(join(root, "sub", "other.txt"), "x", "utf8");
+    writeFileSync(join(root, ".hidden", "报告隐藏.txt"), "x", "utf8");
+    writeFileSync(join(root, ".secret-report.txt"), "x", "utf8");
+    writeFileSync(join(root, "node_modules", "报告依赖.txt"), "x", "utf8");
+    const { execFile } = makeExec(() => ({ stdout: "", stderr: "" }));
+    const runner = createComputerQueryToolRunner({ execFile, roots: [root], home: root });
+    const run = (args: Record<string, unknown>) =>
+      runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "search", ...args }));
+
+    const out = await run({ query: "报告", path: root });
+    assert.ok(out.includes("本机文件搜索：关键词「报告」"), out);
+    assert.ok(out.includes("命中 2 项"), out);
+    assert.ok(out.includes("[文件] 项目报告.pdf"), out);
+    assert.ok(out.includes("[文件] 报告附件.docx"), out);
+    assert.ok(!out.includes("隐藏"), "隐藏目录/文件不搜");
+    assert.ok(!out.includes("报告依赖"), "node_modules 跳过");
+    assert.ok(!out.includes("other.txt"), "不匹配不出现");
+    assert.ok(out.split("\n").length <= COMPUTER_MAX_LIST_LINES);
+
+    const limited = await run({ query: "报告", path: root, limit: 1 });
+    assert.ok(limited.includes("命中 2 项，显示 1 项"), limited);
+    const scoped = await run({ query: "附件", path: join(root, "sub") });
+    assert.ok(scoped.includes("报告附件.docx"), scoped);
+    assert.ok(!scoped.includes("项目报告.pdf"), scoped);
+
+    assert.match(await run({}), /^电脑查询失败：search 需要 query/);
+    const hidden = await run({ query: "x", path: join(root, ".hidden") });
+    assert.match(hidden, /^电脑查询失败：/);
+    assert.ok(hidden.includes("隐藏"), hidden);
+    const pc2 = await runner.run(
+      COMPUTER_QUERY_TOOL_NAME,
+      JSON.stringify({ host: "pc2", action: "search", query: "x" }),
+    );
+    assert.match(pc2, /^电脑查询失败：PC2 只支持/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("PC2：用固定 ssh 参数调探针，解析 status/bluetooth/lan，缓存 15s 并单飞", async () => {

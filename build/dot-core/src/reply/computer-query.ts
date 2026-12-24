@@ -21,7 +21,7 @@ import { basename, isAbsolute, join, resolve as resolvePath, sep } from "node:pa
 import type { ReplyToolRunner } from "./index.ts";
 
 export const COMPUTER_QUERY_TOOL_NAME = "query_computer";
-export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard"] as const;
+export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search"] as const;
 export const COMPUTER_HOSTS = ["local", "pc2"] as const;
 export const COMPUTER_MAX_LIMIT = 20;
 export const COMPUTER_MAX_SUMMARY_CHARS = 1500;
@@ -38,8 +38,9 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard；" +
-      "dir 需 path；window/clipboard 只支持本机；limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
+      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search；" +
+      "dir 需 path；window/clipboard 只支持本机；search 需 query（文件名关键词），可选 path 缩到某个白名单目录；" +
+      "limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
     parameters: {
       type: "object",
       properties: {
@@ -147,6 +148,27 @@ interface WindowInfo {
   pid: string;
   title: string;
   process: string;
+}
+
+interface SearchHit {
+  kind: "dir" | "file";
+  name: string;
+  path: string;
+  size?: number;
+}
+
+interface SearchResult {
+  keyword: string;
+  scanned: number;
+  matched: number;
+  capHit: boolean;
+  hits: SearchHit[];
+}
+
+interface SearchState {
+  scanned: number;
+  matched: number;
+  hits: SearchHit[];
 }
 
 class ComputerFailure extends Error {}
@@ -403,6 +425,112 @@ function formatClipboard(total: number, shown: string): string {
   if (total <= 0) return "本机剪贴板：空（没有可读文本）。";
   const truncated = total > shown.length;
   return `本机剪贴板文本（共 ${total} 字${truncated ? `，只显示前 ${shown.length} 字` : ""}）：\n${shown}`;
+}
+
+const SEARCH_MAX_ENTRIES = 4000;
+const SEARCH_MAX_DEPTH = 6;
+const SEARCH_SKIP_DIRS = new Set(["node_modules", "$RECYCLE.BIN", "System Volume Information"]);
+
+function existingDir(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function listSearchEntries(dir: string): Array<{ name: string; isDir: boolean }> {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith(".") && !e.isSymbolicLink())
+      .map((e) => ({ name: e.name, isDir: e.isDirectory() }))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  } catch {
+    return [];
+  }
+}
+
+function recordSearchHit(
+  full: string,
+  name: string,
+  isDir: boolean,
+  state: SearchState,
+  limit: number,
+): void {
+  state.matched += 1;
+  if (state.hits.length >= limit) return;
+  if (isDir) {
+    state.hits.push({ kind: "dir", name, path: full });
+    return;
+  }
+  let size: number | undefined;
+  try {
+    size = statSync(full).size;
+  } catch { /* 大小未知就不写 */ }
+  state.hits.push({ kind: "file", name, path: full, size });
+}
+
+function scanSearchDir(
+  cur: { dir: string; depth: number },
+  q: string,
+  state: SearchState,
+  limit: number,
+  queue: Array<{ dir: string; depth: number }>,
+): void {
+  for (const entry of listSearchEntries(cur.dir)) {
+    if (state.scanned >= SEARCH_MAX_ENTRIES) return;
+    state.scanned += 1;
+    const full = join(cur.dir, entry.name);
+    if (entry.name.toLowerCase().includes(q)) recordSearchHit(full, entry.name, entry.isDir, state, limit);
+    if (entry.isDir && cur.depth < SEARCH_MAX_DEPTH && !SEARCH_SKIP_DIRS.has(entry.name)) {
+      queue.push({ dir: full, depth: cur.depth + 1 });
+    }
+  }
+}
+
+/** 在白名单根内按文件名找文件/目录：跳过隐藏项、符号链接、node_modules，最多扫描 4000 项、6 层深。 */
+function searchLocalFiles(
+  rawQuery: string,
+  rawPath: string,
+  limit: number,
+  roots: readonly string[],
+  home: string,
+  platform: NodeJS.Platform,
+): SearchResult {
+  const keyword = rawQuery.trim();
+  if (keyword === "") throw new ComputerFailure("search 需要 query（文件名关键词）。");
+  const q = keyword.toLowerCase();
+  const baseRoots = rawPath.trim() !== "" ? [resolveAllowedPath(rawPath, roots, home, platform)] : roots;
+  const startRoots = baseRoots.filter(existingDir);
+  const state: SearchState = { scanned: 0, matched: 0, hits: [] };
+  const queue = startRoots.map((dir) => ({ dir, depth: 0 }));
+  let qi = 0;
+  while (qi < queue.length && state.scanned < SEARCH_MAX_ENTRIES) {
+    scanSearchDir(queue[qi++]!, q, state, limit, queue);
+  }
+  return {
+    keyword,
+    scanned: state.scanned,
+    matched: state.matched,
+    capHit: state.scanned >= SEARCH_MAX_ENTRIES,
+    hits: state.hits,
+  };
+}
+
+function formatSearch(res: SearchResult): string {
+  const head =
+    `本机文件搜索：关键词「${res.keyword.slice(0, 30)}」（扫描 ${res.scanned} 项${res.capHit ? "，到扫描上限" : ""}，` +
+    `命中 ${res.matched} 项，显示 ${res.hits.length} 项）：`;
+  const lines = [head];
+  if (res.hits.length === 0) {
+    lines.push("- 没有匹配的文件或目录");
+    return lines.join("\n");
+  }
+  for (const h of res.hits.slice(0, COMPUTER_MAX_LIST_LINES - 1)) {
+    const size = h.kind === "file" && h.size !== undefined ? `（${formatSize(h.size)}）` : "";
+    lines.push(`- [${h.kind === "dir" ? "目录" : "文件"}] ${h.name}${size} — ${h.path}`);
+  }
+  return lines.join("\n");
 }
 
 function parseBluetoothObject(obj: Record<string, unknown>): BluetoothInfo {
@@ -865,6 +993,10 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return finalize(formatClipboard(Number.isFinite(total) ? total : shown.length, shown));
   }
 
+  function localSearch(query: string, pathArg: string, limit: number): string {
+    return finalize(formatSearch(searchLocalFiles(query, pathArg, limit, roots, home, platform)));
+  }
+
   async function localStatus(): Promise<StatusData> {
     const ifaces = localIpv4Lines(false);
     const notes: string[] = [];
@@ -1037,12 +1169,20 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return out;
   }
 
+  const localSpecialRunners: Partial<
+    Record<ComputerAction, (args: { query: string; pathArg: string; limit: number }) => Promise<string>>
+  > = {
+    window: (a) => localWindow(a.query),
+    clipboard: () => localClipboard(),
+    search: async (a) => localSearch(a.query, a.pathArg, a.limit),
+  };
+
   async function runLocalAction(
     action: ComputerAction,
     args: { query: string; pathArg: string; limit: number },
   ): Promise<string> {
-    if (action === "window") return localWindow(args.query);
-    if (action === "clipboard") return localClipboard();
+    const run = localSpecialRunners[action];
+    if (run !== undefined) return run(args);
     return runLocal(action, args);
   }
 
@@ -1069,7 +1209,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
       if (host !== "local" && host !== "pc2") return failureText("host 只能是 local 或 pc2。");
       const action = typeof raw["action"] === "string" ? raw["action"].trim().toLowerCase() : "";
       if (!(COMPUTER_READONLY_ACTIONS as readonly string[]).includes(action)) {
-        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard。");
+        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard/search。");
       }
       const query = typeof raw["query"] === "string" ? raw["query"].trim().slice(0, 80) : "";
       const pathArg = typeof raw["path"] === "string" ? raw["path"].trim().slice(0, 400) : "";
