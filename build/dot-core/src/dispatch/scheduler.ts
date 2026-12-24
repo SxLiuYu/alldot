@@ -207,6 +207,13 @@ function workspaceLeaseResource(task: TaskRow): string | null {
   return norm === "" ? null : `workspace:${norm}`;
 }
 
+/** 工作区锁被别的未过期任务占着时返回那个 taskId；过期行不算（recover 只在启动时清理）。 */
+function workspaceHeldByTask(db: LedgerDb, resource: string, taskId: string): string | null {
+  const held = getLock(db, resource);
+  if (held === null || held.task_id === taskId) return null;
+  return String(held.expires_at) > new Date().toISOString() ? String(held.task_id) : null;
+}
+
 export class Dispatcher {
   private readonly db: LedgerDb;
   private readonly config: DotCoreConfig;
@@ -974,12 +981,10 @@ export class Dispatcher {
   /** P0.3：领一个候选任务（task 锁 + 工作区互斥锁）；没领到记日志返回 null。 */
   private claimCandidate(candidate: TaskRow, workerId: string, sessionKey: string, lockTtlMs: number): TaskRow | null {
     const wsResource = workspaceLeaseResource(candidate);
-    if (wsResource !== null) {
-      const held = getLock(this.db, wsResource);
-      if (held !== null && held.task_id !== candidate.id) {
-        this.log("info", `任务 ${candidate.id} 先不派：工作区正在跑任务 ${held.task_id}（${wsResource}）`);
-        return null;
-      }
+    const holder = wsResource === null ? null : workspaceHeldByTask(this.db, wsResource, candidate.id);
+    if (holder !== null) {
+      this.log("info", `任务 ${candidate.id} 先不派：工作区正在跑任务 ${holder}（${wsResource}）`);
+      return null;
     }
     const claim = claimTask(this.db, candidate.id, { workerId, sessionKey, lockTtlMs });
     if (!claim.claimed || claim.task === null) {
@@ -989,18 +994,27 @@ export class Dispatcher {
       );
       return null;
     }
-    if (wsResource !== null) {
-      const wsLock = acquireLock(this.db, wsResource, { taskId: claim.task.id, workerId, ttlMs: lockTtlMs });
-      if (!wsLock.acquired) {
-        // 极小概率竞态：把任务放回队列，下一轮再领。
-        requeueTask(this.db, claim.task.id, { reason: "工作区互斥锁被占", bumpEpoch: false, expect: ["running"] });
-        this.releaseTaskLocks(claim.task.id, workerId);
-        return null;
-      }
-      this.workspaceLocks.set(claim.task.id, wsResource);
-      this.warnIfZcodeRunning(claim.task.id, wsResource);
-    }
+    if (wsResource !== null && !this.acquireWorkspaceLease(claim.task.id, wsResource, workerId, lockTtlMs)) return null;
     return claim.task;
+  }
+
+  /** P0.3：抢工作区互斥锁（回收同 task 幽灵行；被占则回队并放 task 锁）。 */
+  private acquireWorkspaceLease(taskId: string, wsResource: string, workerId: string, lockTtlMs: number): boolean {
+    const prior = getLock(this.db, wsResource);
+    if (prior !== null && prior.task_id === taskId) {
+      // 同一任务上一轮的幽灵锁（旧 workerId）：本轮已抢到 task 锁，直接清掉再拿。
+      releaseLock(this.db, wsResource);
+    }
+    const wsLock = acquireLock(this.db, wsResource, { taskId, workerId, ttlMs: lockTtlMs });
+    if (!wsLock.acquired) {
+      // 极小概率竞态：把任务放回队列，下一轮再领。
+      requeueTask(this.db, taskId, { reason: "工作区互斥锁被占", bumpEpoch: false, expect: ["running"] });
+      this.releaseTaskLocks(taskId, workerId);
+      return false;
+    }
+    this.workspaceLocks.set(taskId, wsResource);
+    this.warnIfZcodeRunning(taskId, wsResource);
+    return true;
   }
 
   /** ZCode running 工作区只读标黄：只提示，不拦任务、不抢 ZCode 的锁。 */
@@ -1052,182 +1066,187 @@ export class Dispatcher {
     }
   }
 
+  /** runWorker（外层 try/finally：正常收尾、agenda 提前返回还是中途抛错，都要把 task 锁和工作区锁放掉）。 */
   private async runWorker(task: TaskRow, workerId: string, subagent: SubagentRuntimeLike): Promise<WorkerRunReport> {
-    // 主动值班任务走确定性 coordinator，不进通用工人。没有 handler 或任务不是 agenda 就照旧。
-    if (this.agendaHandler !== undefined) {
-      let declared: Record<string, unknown> = {};
-      try {
-        const parsed = JSON.parse(task.declared_json || "{}") as unknown;
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-          declared = parsed as Record<string, unknown>;
-        }
-      } catch { /* 坏 declared 当普通任务 */ }
-      if (declared["kind"] === "agenda") {
-        const context: AgendaHandlerContext = {
-          task,
-          taskId: task.id,
-          workerId,
-          runEpoch: Number(task.run_epoch),
-          sessionKey: `task:${task.id}`,
-        };
+    try {
+      // 主动值班任务走确定性 coordinator，不进通用工人。没有 handler 或任务不是 agenda 就照旧。
+      if (this.agendaHandler !== undefined) {
+        let declared: Record<string, unknown> = {};
         try {
-          const handled = await this.agendaHandler(context);
-          if (handled !== null) return await this.finalizeAgenda(context, handled);
-        } catch (err) {
-          return await this.finalizeAgendaError(context, err);
+          const parsed = JSON.parse(task.declared_json || "{}") as unknown;
+          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+            declared = parsed as Record<string, unknown>;
+          }
+        } catch { /* 坏 declared 当普通任务 */ }
+        if (declared["kind"] === "agenda") {
+          const context: AgendaHandlerContext = {
+            task,
+            taskId: task.id,
+            workerId,
+            runEpoch: Number(task.run_epoch),
+            sessionKey: `task:${task.id}`,
+          };
+          try {
+            const handled = await this.agendaHandler(context);
+            if (handled !== null) return await this.finalizeAgenda(context, handled);
+          } catch (err) {
+            return await this.finalizeAgendaError(context, err);
+          }
         }
       }
-    }
-    const cfg = this.config.dispatch;
-    const sessionKey = `task:${task.id}`;
-    const idempotencyKey = `task:${task.id}:${task.run_epoch}`;
-    // 已批未用的批单：提示词里点名，让工人原样重放那一步（见 prompt.ts 的注释）。
-    const approvedNow: string[] = [];
-    try {
-      for (const a of listApprovals(this.db, { task_id: task.id })) {
-        if (a.status === "approved" || a.status === "executing") {
-          approvedNow.push(`${a.title}（批单 ${a.id}）`);
+      const cfg = this.config.dispatch;
+      const sessionKey = `task:${task.id}`;
+      const idempotencyKey = `task:${task.id}:${task.run_epoch}`;
+      // 已批未用的批单：提示词里点名，让工人原样重放那一步（见 prompt.ts 的注释）。
+      const approvedNow: string[] = [];
+      try {
+        for (const a of listApprovals(this.db, { task_id: task.id })) {
+          if (a.status === "approved" || a.status === "executing") {
+            approvedNow.push(`${a.title}（批单 ${a.id}）`);
+          }
         }
+      } catch {
+        // 查不到就不点名，不影响派发
       }
-    } catch {
-      // 查不到就不点名，不影响派发
-    }
-    const prompt = buildWorkerPrompt(task, approvedNow, { mainDelegateOnly: cfg.main_delegate_only === true });
+      const prompt = buildWorkerPrompt(task, approvedNow, { mainDelegateOnly: cfg.main_delegate_only === true });
 
-    let runId: string | null = null;
-    try {
-      const started = await subagent.run({
-        sessionKey,
-        message: prompt.message,
-        extraSystemPrompt: prompt.extraSystemPrompt,
-        idempotencyKey,
-        deliver: false,
-      });
-      runId = started.runId;
-      this.log("info", `任务 ${task.id} 已派发（runId=${runId}，sessionKey=${sessionKey}）`);
-    } catch (err) {
-      // 起会话这一步失败，通常不是任务本身的问题，而是派发通道还没就绪
-      // （插件加载早于网关装好兜底请求上下文时，subagent.run 会抛「没有请求作用域」）。
-      // 把任务烧成 failed 是错的：重排回 queued，下一轮再来；连续失败到上限才判 failed。
-      const message = (err as Error).message;
-      // 只数「派发通道没就绪」这一类重排：里程碑推进、超时补救也走 requeueTask，
-      // 混在一起数会把这条上限提前凑满（src/ledger/records.ts 的 requeueAttempts 注释）。
-      const attempts = requeueAttempts(this.db, task.id, DISPATCH_FAILURE_PREFIX);
-      if (attempts >= MAX_DISPATCH_ATTEMPTS - 1) {
+      let runId: string | null = null;
+      try {
+        const started = await subagent.run({
+          sessionKey,
+          message: prompt.message,
+          extraSystemPrompt: prompt.extraSystemPrompt,
+          idempotencyKey,
+          deliver: false,
+        });
+        runId = started.runId;
+        this.log("info", `任务 ${task.id} 已派发（runId=${runId}，sessionKey=${sessionKey}）`);
+      } catch (err) {
+        // 起会话这一步失败，通常不是任务本身的问题，而是派发通道还没就绪
+        // （插件加载早于网关装好兜底请求上下文时，subagent.run 会抛「没有请求作用域」）。
+        // 把任务烧成 failed 是错的：重排回 queued，下一轮再来；连续失败到上限才判 failed。
+        const message = (err as Error).message;
+        // 只数「派发通道没就绪」这一类重排：里程碑推进、超时补救也走 requeueTask，
+        // 混在一起数会把这条上限提前凑满（src/ledger/records.ts 的 requeueAttempts 注释）。
+        const attempts = requeueAttempts(this.db, task.id, DISPATCH_FAILURE_PREFIX);
+        if (attempts >= MAX_DISPATCH_ATTEMPTS - 1) {
+          return this.finish(
+            task.id,
+            workerId,
+            sessionKey,
+            null,
+            "failed",
+            `派发连续失败 ${attempts + 1} 次：${message}`,
+          );
+        }
+        return this.returnToQueue(task.id, workerId, sessionKey, attempts + 1, message);
+      }
+
+      let last: SubagentWaitResultLike = { status: "timeout" };
+      const deadline = this.now() + cfg.session_timeout_ms;
+      try {
+        for (;;) {
+          const remaining = deadline - this.now();
+          if (remaining <= 0) break;
+          this.renew(task.id, workerId);
+          last = await subagent.waitForRun({
+            runId,
+            timeoutMs: Math.max(1, Math.min(this.waitSliceMs, remaining)),
+          });
+          if (last.status !== "timeout") break;
+          const left = deadline - this.now();
+          if (left <= 0) break;
+          // waitForRun 可能因为「运行被中止」立刻返回 timeout；短睡一拍避免热循环。
+          await this.sleep(Math.min(1000, left));
+        }
+      } catch (err) {
         return this.finish(
           task.id,
           workerId,
           sessionKey,
-          null,
+          runId,
           "failed",
-          `派发连续失败 ${attempts + 1} 次：${message}`,
+          `等工人会话结果时抛错：${(err as Error).message}`,
         );
       }
-      return this.returnToQueue(task.id, workerId, sessionKey, attempts + 1, message);
-    }
 
-    let last: SubagentWaitResultLike = { status: "timeout" };
-    const deadline = this.now() + cfg.session_timeout_ms;
-    try {
-      for (;;) {
-        const remaining = deadline - this.now();
-        if (remaining <= 0) break;
-        this.renew(task.id, workerId);
-        last = await subagent.waitForRun({
+      if (last.status === "error") {
+        const reason = last.error ?? "未给原因";
+        // 人在用电脑（Windows-MCP 的 USER_CONTROL）不是任务的错：转「暂停等人」，
+        // 不判失败、不消耗失败次数。用户说继续时走桥的 /tasks/<id>/resume 重排。
+        if (reason.startsWith(USER_CONTROL_PREFIX)) {
+          return this.finish(
+            task.id,
+            workerId,
+            sessionKey,
+            runId,
+            "paused",
+            reason.slice(USER_CONTROL_PREFIX.length).trim() || "你正在用电脑，任务先停下等你说继续",
+          );
+        }
+        // 工人按契约说 [needs-input]（缺工作区/进度停滞）：同样转 paused。detail 原样带前缀，
+        // finish 会走 settle 的 needs-input 分支落 paused + blocked_on。判 failed 会让
+        // resume 拒绝（409 not_paused），而这条正是等人补充/过目的状态。
+        if (reason.startsWith(NEEDS_INPUT_PREFIX)) {
+          return this.finish(task.id, workerId, sessionKey, runId, "paused", reason);
+        }
+        // 工人进程崩溃/被硬杀（kill -9）：转 paused，检查点已由 zcode-worker 标成 timeout
+        // 可续跑（组 3·审查 1），/tasks/<id>/resume 重派接上。判 failed 会把续跑堵死。
+        if (reason.startsWith(WORKER_CRASH_PREFIX)) {
+          return this.finish(
+            task.id,
+            workerId,
+            sessionKey,
+            runId,
+            "paused",
+            reason.slice(WORKER_CRASH_PREFIX.length).trim() || "工人进程异常退出，停下等恢复协议",
+          );
+        }
+        return this.finish(
+          task.id,
+          workerId,
+          sessionKey,
           runId,
-          timeoutMs: Math.max(1, Math.min(this.waitSliceMs, remaining)),
-        });
-        if (last.status !== "timeout") break;
-        const left = deadline - this.now();
-        if (left <= 0) break;
-        // waitForRun 可能因为「运行被中止」立刻返回 timeout；短睡一拍避免热循环。
-        await this.sleep(Math.min(1000, left));
+          "failed",
+          `工人会话报错：${reason}`,
+        );
       }
-    } catch (err) {
-      return this.finish(
-        task.id,
-        workerId,
-        sessionKey,
-        runId,
-        "failed",
-        `等工人会话结果时抛错：${(err as Error).message}`,
-      );
-    }
-
-    if (last.status === "error") {
-      const reason = last.error ?? "未给原因";
-      // 人在用电脑（Windows-MCP 的 USER_CONTROL）不是任务的错：转「暂停等人」，
-      // 不判失败、不消耗失败次数。用户说继续时走桥的 /tasks/<id>/resume 重排。
-      if (reason.startsWith(USER_CONTROL_PREFIX)) {
+      if (last.status !== "ok") {
+        // 超时收口前先让旧 run 停下：runs 条目在 waitForRun 超时后刻意留着，
+        // 不取消的话 epoch+1 的重排会话会和它并行（网关路径没有 cancel，只剩 hand 的 fencing）。
+        try {
+          subagent.cancel?.({ runId });
+        } catch (err) {
+          this.log("warn", `取消旧会话 ${runId} 失败，不影响 paused 收口：${(err as Error).message}`);
+        }
+        // 把检查点标成 timeout，用户走 /tasks/<id>/resume 重排时才有东西可续。
+        // 必须是 checkTimeout 之外的路径：默认 2h 的检查点超时远大于会话 600s，
+        // 靠 isTimedOut 永远等不到。这里先写、再 cancel：旧工人退出时看到的已是 timeout，
+        // 它的收尾就不会把检查点改成 failed 或删掉。
+        try {
+          const { getLongTaskManager } = await import("../longtask/index.ts");
+          getLongTaskManager().checkpoint(task.id, {
+            status: "timeout",
+            timeoutMs: cfg.session_timeout_ms,
+            lastError: `${TIMEOUT_REASON}（>${cfg.session_timeout_ms}ms）`,
+          });
+        } catch (err) {
+          this.log("warn", `任务 ${task.id} 写超时检查点失败：${(err as Error).message}`);
+        }
         return this.finish(
           task.id,
           workerId,
           sessionKey,
           runId,
           "paused",
-          reason.slice(USER_CONTROL_PREFIX.length).trim() || "你正在用电脑，任务先停下等你说继续",
+          `${TIMEOUT_REASON}（>${cfg.session_timeout_ms}ms），停下等恢复协议`,
         );
       }
-      // 工人按契约说 [needs-input]（缺工作区/进度停滞）：同样转 paused。detail 原样带前缀，
-      // finish 会走 settle 的 needs-input 分支落 paused + blocked_on。判 failed 会让
-      // resume 拒绝（409 not_paused），而这条正是等人补充/过目的状态。
-      if (reason.startsWith(NEEDS_INPUT_PREFIX)) {
-        return this.finish(task.id, workerId, sessionKey, runId, "paused", reason);
-      }
-      // 工人进程崩溃/被硬杀（kill -9）：转 paused，检查点已由 zcode-worker 标成 timeout
-      // 可续跑（组 3·审查 1），/tasks/<id>/resume 重派接上。判 failed 会把续跑堵死。
-      if (reason.startsWith(WORKER_CRASH_PREFIX)) {
-        return this.finish(
-          task.id,
-          workerId,
-          sessionKey,
-          runId,
-          "paused",
-          reason.slice(WORKER_CRASH_PREFIX.length).trim() || "工人进程异常退出，停下等恢复协议",
-        );
-      }
-      return this.finish(
-        task.id,
-        workerId,
-        sessionKey,
-        runId,
-        "failed",
-        `工人会话报错：${reason}`,
-      );
-    }
-    if (last.status !== "ok") {
-      // 超时收口前先让旧 run 停下：runs 条目在 waitForRun 超时后刻意留着，
-      // 不取消的话 epoch+1 的重排会话会和它并行（网关路径没有 cancel，只剩 hand 的 fencing）。
-      try {
-        subagent.cancel?.({ runId });
-      } catch (err) {
-        this.log("warn", `取消旧会话 ${runId} 失败，不影响 paused 收口：${(err as Error).message}`);
-      }
-      // 把检查点标成 timeout，用户走 /tasks/<id>/resume 重排时才有东西可续。
-      // 必须是 checkTimeout 之外的路径：默认 2h 的检查点超时远大于会话 600s，
-      // 靠 isTimedOut 永远等不到。这里先写、再 cancel：旧工人退出时看到的已是 timeout，
-      // 它的收尾就不会把检查点改成 failed 或删掉。
-      try {
-        const { getLongTaskManager } = await import("../longtask/index.ts");
-        getLongTaskManager().checkpoint(task.id, {
-          status: "timeout",
-          timeoutMs: cfg.session_timeout_ms,
-          lastError: `${TIMEOUT_REASON}（>${cfg.session_timeout_ms}ms）`,
-        });
-      } catch (err) {
-        this.log("warn", `任务 ${task.id} 写超时检查点失败：${(err as Error).message}`);
-      }
-      return this.finish(
-        task.id,
-        workerId,
-        sessionKey,
-        runId,
-        "paused",
-        `${TIMEOUT_REASON}（>${cfg.session_timeout_ms}ms），停下等恢复协议`,
-      );
-    }
 
-    return this.finish(task.id, workerId, sessionKey, runId, null, "");
+          return this.finish(task.id, workerId, sessionKey, runId, null, "");
+    } finally {
+      this.releaseTaskLocks(task.id, workerId);
+    }
   }
 
   /**

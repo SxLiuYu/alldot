@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T14:23:35.180Z",
+  "generatedAt": "2026-12-24T14:34:50.876Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -1601,6 +1601,7 @@
     "dispatch/local-worker-loop.ts::authorizeCall": 8,
     "dispatch/local-worker-loop.ts::beforeModelRequest": 10,
     "dispatch/local-worker-loop.ts::beforeRequest": 0,
+    "dispatch/local-worker-loop.ts::budgetNudgeClosing": 3,
     "dispatch/local-worker-loop.ts::buildRunPolicy": 12,
     "dispatch/local-worker-loop.ts::buildRunPolicy/anon#1": 1,
     "dispatch/local-worker-loop.ts::buildRunPolicy/anon#2": 0,
@@ -1899,10 +1900,11 @@
     "dispatch/scheduler.ts::anon#5": 0,
     "dispatch/scheduler.ts::anon#6": 0,
     "dispatch/scheduler.ts::anon#7": 0,
+    "dispatch/scheduler.ts::Dispatcher.acquireWorkspaceLease": 3,
     "dispatch/scheduler.ts::Dispatcher.agendaOutcomeOf": 3,
     "dispatch/scheduler.ts::Dispatcher.applyAgendaTaskState": 9,
     "dispatch/scheduler.ts::Dispatcher.assertAgendaLockOwner": 3,
-    "dispatch/scheduler.ts::Dispatcher.claimCandidate": 9,
+    "dispatch/scheduler.ts::Dispatcher.claimCandidate": 6,
     "dispatch/scheduler.ts::Dispatcher.constructor": 8,
     "dispatch/scheduler.ts::Dispatcher.constructor/anon#1": 0,
     "dispatch/scheduler.ts::Dispatcher.constructor/anon#2": 0,
@@ -1961,6 +1963,7 @@
     "dispatch/scheduler.ts::sleep": 0,
     "dispatch/scheduler.ts::verify": 0,
     "dispatch/scheduler.ts::verify#2": 1,
+    "dispatch/scheduler.ts::workspaceHeldByTask": 3,
     "dispatch/scheduler.ts::workspaceLeaseResource": 3,
     "dispatch/settle.ts::clipText": 1,
     "dispatch/settle.ts::countFatalFailures": 12,

@@ -1126,6 +1126,20 @@ function maybeMidRunNudge(task: TaskRow, step: number, budget: number, sub: RunL
 }
 
 /** 步数收口提醒：到步数上限的 80% 时提醒一次（父子任务都发），任何任务类型都催着收口。 */
+function budgetNudgeClosing(task: TaskRow): string {
+  // 交付型任务（与 noWriteFinishPushback 同口径）：说「一句话回答收工」会被打回，必须提醒先写文件。
+  const needsFile =
+    intentExpectsDeliverable(task.intent) &&
+    (workspaceFromDeclared(task) !== null || FILE_EXT_RE.test(task.intent));
+  if (!needsFile) {
+    return "有结论就用一句话回答并收工；要交付文件就把现有内容写入，做不完就写清已完成和未完成的部分。";
+  }
+  return (
+    "**先交付文件**：现在就用 files 的 write 把已有内容写全到声明路径（传 overwrite=true），写完再收工；" +
+    "写不完就把已完成和未完成的部分写清楚。"
+  );
+}
+
 function maybeBudgetNudge(task: TaskRow, step: number, budget: number, book: RunBookkeeping): MidRunNudge | null {
   if (step < Math.ceil(budget * 0.8) || step >= budget) return null;
   if (!book.markBudgetNudge()) return null;
@@ -1133,8 +1147,7 @@ function maybeBudgetNudge(task: TaskRow, step: number, budget: number, book: Run
   return {
     inject:
       `（步数提醒）已经第 ${step}/${budget} 步，离上限只剩 ${left} 步。` +
-      "请立刻收口：不要再开新的检索或新动作；" +
-      "有结论就用一句话回答并收工，要交付文件就把现有内容写入，做不完就写清已完成和未完成的部分。",
+      `请立刻收口：不要再开新的检索或新动作；${budgetNudgeClosing(task)}`,
     logLine: { level: "warn", text: `工人（${task.id}）第 ${step}/${budget} 步接近上限（剩 ${left} 步），提醒马上收口` },
   };
 }
@@ -1570,7 +1583,7 @@ export async function runWorkerLoop(ctx: WorkerLoopContext): Promise<RunResult> 
       const flow = await runStep(ctx, state, step, progressTracker);
       if (flow.kind === "return") return flow.result;
     }
-    return { status: "error", error: `到 ${ctx.maxSteps} 步还没收工` };
+    return { status: "error", error: `到 ${state.budget} 步还没收工` };
   } finally {
     if (state.supervisor !== null) state.supervisor.abandonPendingOnExit();
   }

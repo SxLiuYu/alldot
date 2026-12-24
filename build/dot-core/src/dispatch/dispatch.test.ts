@@ -243,6 +243,87 @@ test("工作区互斥：declared.readonly=true 的只读任务不受工作区锁
   }
 });
 
+test("工作区互斥：过期的 workspace 锁行不挡路，接手成功后照常放锁（P0.3）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const wsResource = "workspace:c:/users/test/ws-expired";
+    const id = createTask(t.db, { intent: "改项目文件 A", source: "test" });
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: "C:/Users/test/ws-expired" }), id);
+    acquireLock(t.db, wsResource, { taskId: "task_dead", workerId: "w-dead", ttlMs: 60_000 });
+    t.db.prepare("UPDATE locks SET expires_at = ? WHERE resource = ?").run("2000-01-01T00:00:00.000Z", wsResource);
+
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 3 }), fake);
+    const report = await dispatcher.tickOnce();
+    assert.deepEqual(report.claimed, [id], "过期行不能把工作区永久挡住");
+    assert.equal(fake.calls.length, 1);
+    assert.equal(getLock(t.db, wsResource), null, "完成后要放锁");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("工作区互斥：同一任务上一轮的幽灵锁（旧 workerId）能被本轮回收并接着跑（P0.3）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const wsResource = "workspace:c:/users/test/ws-ghost";
+    const id = createTask(t.db, { intent: "改项目文件 A", source: "test" });
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(JSON.stringify({ workspace: "C:/Users/test/ws-ghost" }), id);
+    acquireLock(t.db, wsResource, { taskId: id, workerId: "w-old", ttlMs: 60_000 });
+
+    const fake = fakeRuntime();
+    const dispatcher = makeDispatcher(t.db, testConfig({ max_concurrent: 3 }), fake);
+    const report = await dispatcher.tickOnce();
+    assert.deepEqual(report.claimed, [id], "同任务旧 workerId 的锁不能把任务锁死 15 分钟");
+    assert.equal(fake.calls.length, 1);
+    assert.equal(getLock(t.db, wsResource), null, "完成后要放锁");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("工作区互斥：agenda 任务提前返回也要把 workspace 锁放掉（P0.3）", async () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const wsResource = "workspace:c:/users/test/ws-agenda";
+    const id = createTask(t.db, { intent: "处理周会邮件", source: "proactive" });
+    t.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({ kind: "agenda", workspace: "C:/Users/test/ws-agenda" }),
+      id,
+    );
+    const runtime = { subagent: { async run() { throw new Error("agenda 任务不应进通用工人"); } } } as unknown as PluginRuntimeLike;
+    const dispatcher = new Dispatcher({
+      db: t.db,
+      config: testConfig({ max_concurrent: 3 }),
+      runtime,
+      sleep: async () => {},
+      waitSliceMs: 10,
+      verify: () => ({ ok: true, detail: "测试跳过完整性校验" }),
+      agendaHandler: async (ctx) => ({
+        taskId: ctx.taskId,
+        workerId: ctx.workerId,
+        sessionKey: ctx.sessionKey,
+        runId: null,
+        outcome: "done",
+        state: "done",
+        detail: "agenda 收口",
+        taskState: { state: "done", reason: "agenda 收口" },
+      }),
+    });
+    const report = await dispatcher.tickOnce();
+    dispatcher.stop();
+    assert.equal(report.status, "dispatching");
+    assert.equal(getTask(t.db, id)?.state, "done");
+    assert.equal(getLock(t.db, `task:${id}`), null, "agenda 收尾要放 task 锁");
+    assert.equal(getLock(t.db, wsResource), null, "agenda 收尾也要放 workspace 锁");
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("派发：参数正确、全成功才 done、放锁、worker 行收尾", async () => {
   const t = makeTempDb();
   try {
