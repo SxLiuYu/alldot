@@ -153,7 +153,7 @@ const REPO_SKILLS = join(SCRIPT_DIR, "..", "skills");for (const file of walk(REP
 
 // 4) 用户自己沉淀的技能：~/.allbot/dot/skills-user/<名字>/SKILL.md（build/tools/skill-save.mjs 写入）
 //    不入 git、不受 openai 白名单限制；id 用 user/<名字>，和仓库 local/ 区分。
-const USER_SKILLS = join(DOT, "skills-user");
+const USER_SKILLS = process.env.DOT_USER_SKILLS_DIR || join(DOT, "skills-user");
 for (const file of walk(USER_SKILLS, [], (p) => basename(p) === "SKILL.md")) {
   const parsed = parseSkill(file);
   if (parsed === null) {

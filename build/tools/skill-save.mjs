@@ -169,8 +169,11 @@ export function saveSkillFromTask(input) {
   return { slug, path, markdown };
 }
 
-function rebuildSkillsIndex() {
-  const r = spawnSync(process.execPath, [join(SCRIPT_DIR, "skills-index.mjs")], { encoding: "utf8" });
+function rebuildSkillsIndex(userSkillsDir) {
+  const r = spawnSync(process.execPath, [join(SCRIPT_DIR, "skills-index.mjs")], {
+    encoding: "utf8",
+    env: { ...process.env, DOT_USER_SKILLS_DIR: userSkillsDir },
+  });
   if (r.status !== 0) {
     throw new Error(`索引重建失败：${String(r.stderr || r.stdout || "").trim().slice(0, 200)}`);
   }
@@ -206,7 +209,7 @@ export function main(argv = process.argv.slice(2), io = console) {
       force: opts.force,
       dryRun: opts.dryRun,
     });
-    if (opts.dryRun !== true) res.indexOutput = rebuildSkillsIndex();
+    if (opts.dryRun !== true) res.indexOutput = rebuildSkillsIndex(opts.dir);
   } catch (err) {
     io.error(`沉淀技能失败：${err.message}`);
     return 1;
