@@ -254,6 +254,7 @@ namespace Alldot
         private readonly Db db;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         private readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        private readonly HttpClient voiceHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
 
         private readonly string settingsFile;
         private readonly string autoLogFile;
@@ -781,6 +782,86 @@ namespace Alldot
             return await BridgeAsync("GET", "/health", null);
         }
 
+        /// <summary>直连本机 8799 的语音接口：带桥 token（x-dot-bridge-token），不经过 18789 网关。</summary>
+        private async Task<ApiResult> Bridge8799Async(string method, string path, byte[] bytes, string contentType, string filename, string jsonBody)
+        {
+            var tk = Tokens();
+            string bt = tk.ContainsKey("bridge") ? tk["bridge"] : "";
+            if (bt == "")
+            {
+                var no = Map();
+                no["ok"] = false;
+                no["error"] = "no_credentials";
+                no["message"] = "读不到桥令牌（bridge-token），语音做不了。";
+                return new ApiResult(500, no);
+            }
+            try
+            {
+                var req = new HttpRequestMessage(new HttpMethod(method), "http://127.0.0.1:8799" + path);
+                req.Headers.Add("x-dot-bridge-token", bt);
+                if (bytes != null)
+                {
+                    var content = new ByteArrayContent(bytes);
+                    content.Headers.TryAddWithoutValidation("Content-Type", string.IsNullOrEmpty(contentType) ? "audio/webm" : contentType);
+                    req.Content = content;
+                    if (!string.IsNullOrEmpty(filename)) req.Headers.Add("x-voice-filename", filename);
+                }
+                else if (jsonBody != null)
+                {
+                    req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                }
+                var res = await voiceHttp.SendAsync(req);
+                if (path == "/api/voice/speech")
+                {
+                    byte[] audio = await res.Content.ReadAsByteArrayAsync();
+                    if (res.IsSuccessStatusCode)
+                    {
+                        var ok = Map();
+                        ok["ok"] = true;
+                        ok["mime"] = "audio/mpeg";
+                        ok["audio_base64"] = Convert.ToBase64String(audio);
+                        return new ApiResult(200, ok);
+                    }
+                    var badAudio = Map();
+                    badAudio["ok"] = false;
+                    badAudio["error"] = "tts_failed";
+                    badAudio["message"] = "语音合成失败（HTTP " + (int)res.StatusCode + "）";
+                    return new ApiResult((int)res.StatusCode, badAudio);
+                }
+                string text = await res.Content.ReadAsStringAsync();
+                object parsed;
+                try { parsed = json.DeserializeObject(text); }
+                catch { parsed = Safe(text.Length > 300 ? text.Substring(0, 300) : text); }
+                return new ApiResult((int)res.StatusCode, parsed);
+            }
+            catch (Exception ex)
+            {
+                Paths.Log("语音桥调用失败 " + path + "：" + ex.Message);
+                var down = Map();
+                down["ok"] = false;
+                down["error"] = "bridge_unreachable";
+                down["message"] = "连不上本机语音桥 127.0.0.1:8799（" + ex.Message + "）";
+                return new ApiResult(502, down);
+            }
+        }
+
+        public Task<ApiResult> VoiceStatusAsync()
+        {
+            return Bridge8799Async("GET", "/api/voice/status", null, null, null, null);
+        }
+
+        public Task<ApiResult> VoiceTranscriptAsync(byte[] audio, string mime, string filename)
+        {
+            return Bridge8799Async("POST", "/api/voice/transcript", audio, mime, filename, null);
+        }
+
+        public Task<ApiResult> VoiceSpeechAsync(string text)
+        {
+            var payload = Map();
+            payload["text"] = text;
+            return Bridge8799Async("POST", "/api/voice/speech", null, null, null, json.Serialize(payload));
+        }
+
         private async Task<ApiResult> BridgeAsync(string method, string path, Dictionary<string, object> body)
         {
             var t = Tokens();
@@ -833,6 +914,7 @@ namespace Alldot
         public void Dispose()
         {
             http.Dispose();
+            voiceHttp.Dispose();
             db.Dispose();
         }
     }
@@ -930,6 +1012,21 @@ namespace Alldot
             base.OnFormClosing(e);
         }
 
+        private void OnPermissionRequested(object sender, CoreWebView2PermissionRequestedEventArgs e)
+        {
+            try
+            {
+                if (e.PermissionKind != CoreWebView2PermissionKind.Microphone) return;
+                string uri = e.Uri ?? "";
+                // 页面是 NavigateToString 载入的（about:blank / data:）：只放行本页麦克风，别的权限不放。
+                if (uri == "" || uri.StartsWith("about:") || uri.StartsWith("data:"))
+                {
+                    e.State = CoreWebView2PermissionState.Allow;
+                }
+            }
+            catch { }
+        }
+
         private async void OnLoaded(object sender, EventArgs e)
         {
             try
@@ -957,6 +1054,7 @@ namespace Alldot
                 core.Settings.AreDevToolsEnabled = true;
                 core.Settings.IsZoomControlEnabled = true;
                 core.WebMessageReceived += OnWebMessage;
+                core.PermissionRequested += OnPermissionRequested;
 
                 string html = ReadResource("page.html");
                 // 页面里的「用桌面」按钮读 window.__ALLDOT_HOME__；exe 用 NavigateToString
@@ -1024,6 +1122,13 @@ namespace Alldot
             }
         }
 
+        private static string BodyStr(Dictionary<string, object> body, string key)
+        {
+            object v;
+            if (body == null || !body.TryGetValue(key, out v) || v == null) return "";
+            return v.ToString();
+        }
+
         private async Task<ApiResult> Dispatch(string method, string path, Dictionary<string, object> body)
         {
             try
@@ -1081,6 +1186,30 @@ namespace Alldot
                     string id = path.Substring("/api/tasks/".Length);
                     id = id.Substring(0, id.Length - "/cancel".Length);
                     return await api.CancelAsync(Uri.UnescapeDataString(id));
+                }
+
+                if (method == "GET" && path == "/api/voice/status") return await api.VoiceStatusAsync();
+                if (method == "POST" && path == "/api/voice/transcript")
+                {
+                    string b64 = BodyStr(body, "audio_base64");
+                    if (string.IsNullOrEmpty(b64))
+                        return new ApiResult(400, new Dictionary<string, object> { { "ok", false }, { "error", "empty_audio" }, { "message", "缺少 audio_base64" } });
+                    byte[] audio;
+                    try { audio = Convert.FromBase64String(b64); }
+                    catch (Exception)
+                    {
+                        return new ApiResult(400, new Dictionary<string, object> { { "ok", false }, { "error", "bad_base64" }, { "message", "audio_base64 不是合法 base64" } });
+                    }
+                    string mime = BodyStr(body, "mime");
+                    string fname = BodyStr(body, "filename");
+                    return await api.VoiceTranscriptAsync(audio, mime, fname);
+                }
+                if (method == "POST" && path == "/api/voice/speech")
+                {
+                    string text = BodyStr(body, "text").Trim();
+                    if (text == "")
+                        return new ApiResult(400, new Dictionary<string, object> { { "ok", false }, { "error", "empty_text" }, { "message", "缺少 text" } });
+                    return await api.VoiceSpeechAsync(text);
                 }
 
                 return new ApiResult(404, new Dictionary<string, object> { { "ok", false }, { "error", "not_found" }, { "message", "没有这个地址：" + path } });

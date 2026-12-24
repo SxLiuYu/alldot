@@ -175,6 +175,8 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
   transition:.2s;max-width:70vw;z-index:9}
 .toast.on{opacity:1;transform:translateX(-50%)}
 .hidden{display:none!important}
+.iconbtn:disabled{opacity:.35;cursor:default}
+.iconbtn.recording{color:var(--bad);border-color:rgba(248,113,113,.5)}
 </style></head>
 <body>
 
@@ -286,6 +288,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
     <div class="crow">
       <button class="iconbtn" id="btnOpts" title="工作区 / 认真度">设置</button>
       <span class="sp"></span>
+      <button class="iconbtn" id="mic" title="说话（本地语音）" disabled>🎤</button>
       <button class="send" id="send" title="发出">↑</button>
     </div>
   </div>
@@ -308,7 +311,7 @@ if (IN_HOST) {
     done({ status: m.status, body: m.body });
   });
 }
-function api(path, opts) {
+function api(path, opts, timeoutMs) {
   if (!IN_HOST) {
     return fetch(path, opts).then(function (r) {
       return r.json().then(function (j) { return { status: r.status, body: j }; });
@@ -320,7 +323,7 @@ function api(path, opts) {
     var body = null;
     if (opts && opts.body) { try { body = JSON.parse(opts.body); } catch (e) { body = null; } }
     window.chrome.webview.postMessage({ type: "call", id: id, path: path, method: (opts && opts.method) || "GET", body: body });
-    setTimeout(function () { if (callWait[id]) { delete callWait[id]; reject(new Error("宿主没回话")); } }, 25000);
+    setTimeout(function () { if (callWait[id]) { delete callWait[id]; reject(new Error("宿主没回话")); } }, timeoutMs || 25000);
   });
 }
 
@@ -439,6 +442,11 @@ function render() {
     if (S.open[id] && !S.detail[id]) fetchDetail(id);
     render();
   };
+  var speaks = box.querySelectorAll("[data-speak]");
+  for (var sp = 0; sp < speaks.length; sp++) speaks[sp].onclick = function (e) {
+    e.preventDefault();
+    speakTask(this.getAttribute("data-speak"));
+  };
   var ok = box.querySelectorAll("[data-ok]");
   for (var a = 0; a < ok.length; a++) ok[a].onclick = function () { decide(this.getAttribute("data-ok"), "approved"); };
   var no = box.querySelectorAll("[data-no]");
@@ -512,6 +520,7 @@ function card(t) {
     "<span>" + hhmm(t.createdAt) + "</span>" +
     (t.steps ? "<span>" + t.steps + " 步</span>" : "") +
     (t.spentTokens ? "<span>" + num(t.spentTokens) + " token</span>" : "") +
+    (st === "done" ? '<a href="#" data-speak="' + esc(t.id) + '" style="color:var(--accent);text-decoration:none">朗读</a>' : "") +
     '<a href="#" data-open="' + esc(t.id) + '" style="color:var(--accent);text-decoration:none">' +
     (S.open[t.id] ? "收起过程" : "看过程") + "</a></div>";
   if (S.open[t.id]) h += stepsHtml(t.id);
@@ -808,11 +817,174 @@ function loadHealth() {
   }).catch(function () {});
 }
 
+/* ══ 本地语音：麦克风 → 8799 /api/voice/transcript / speech ══ */
+var VOICE = { enabled: false, asr: "browser", tts: "browser", recording: false, recorder: null, chunks: [], stream: null, timer: null, startedAt: 0 };
+var MIC_MIMES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+var STOP_RE = /^(?:停|停下|停一下|停一停|停止|急停|停掉|别做了|别跑了|都停下|都停|全都停|全部停|停止当前任务|停止正在跑的任务|停止正在执行的任务|停止所有任务|停止全部任务|停掉所有任务|停掉全部任务|取消当前任务|取消正在跑的任务|取消正在执行的任务|取消所有任务|取消全部任务|把当前任务停了|把正在跑的任务停了)$/;
+
+function isStopCommand(text) {
+  return STOP_RE.test(String(text || "").trim().replace(/[。.!！~～]+$/g, ""));
+}
+function pickMicMime() {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "";
+  for (var i = 0; i < MIC_MIMES.length; i++) {
+    if (MediaRecorder.isTypeSupported(MIC_MIMES[i])) return MIC_MIMES[i];
+  }
+  return "";
+}
+function micFilename(mime) {
+  return /mp4|m4a|aac/i.test(mime || "") ? "voice.m4a" : "voice.webm";
+}
+function loadVoiceStatus() {
+  api("/api/voice/status", null, 10000).then(function (r) {
+    var v = (r && r.body) || {};
+    if (!v.ok) return;
+    VOICE.enabled = v.enabled === true;
+    VOICE.asr = v.asr || "browser";
+    VOICE.tts = v.tts || "browser";
+    if (VOICE.enabled && VOICE.asr !== "browser" && typeof navigator.mediaDevices !== "undefined" && typeof MediaRecorder !== "undefined") {
+      $("mic").disabled = false;
+      $("mic").title = "点一下说话，说完再点一下发送";
+    } else {
+      $("mic").title = "本机语音未启用（检查 voice 配置/本地引擎）";
+    }
+  }).catch(function () {});
+}
+function toggleMic() {
+  if (VOICE.recording) { stopMic(); return; }
+  startMic();
+}
+function startMic() {
+  if (VOICE.enabled === false || VOICE.asr === "browser") { toast("本机语音未启用（检查 voice 配置）", true); return; }
+  if (typeof navigator.mediaDevices === "undefined" || typeof MediaRecorder === "undefined") { toast("当前 WebView 不支持录音，请用打字", true); return; }
+  navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+    VOICE.stream = stream;
+    VOICE.chunks = [];
+    var mime = pickMicMime();
+    var rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    VOICE.recorder = rec;
+    VOICE.recording = true;
+    VOICE.startedAt = Date.now();
+    rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) VOICE.chunks.push(e.data); };
+    rec.onstop = function () { finishMic(rec.mimeType || mime || "audio/webm"); };
+    rec.start();
+    $("mic").classList.add("recording");
+    $("mic").textContent = "⏹";
+    toast("正在听… 说完再点一下");
+    VOICE.timer = setTimeout(stopMic, 58000);
+  }).catch(function (e) { toast("拿不到麦克风：" + e.message, true); });
+}
+function stopMic() {
+  clearTimeout(VOICE.timer); VOICE.timer = null;
+  if (VOICE.recorder && VOICE.recorder.state !== "inactive") VOICE.recorder.stop();
+  VOICE.recording = false;
+  $("mic").classList.remove("recording");
+  $("mic").textContent = "🎤";
+}
+function finishMic(mime) {
+  var seconds = (Date.now() - VOICE.startedAt) / 1000;
+  try { if (VOICE.stream) VOICE.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+  VOICE.stream = null;
+  if (seconds < 0.5) { toast("录音太短，没提交"); return; }
+  var blob = new Blob(VOICE.chunks, { type: mime || "audio/webm" });
+  VOICE.chunks = [];
+  var reader = new FileReader();
+  reader.onload = function () {
+    var data = String(reader.result || "");
+    var comma = data.indexOf(",");
+    var b64 = comma >= 0 ? data.slice(comma + 1) : data;
+    toast("识别中…");
+    api("/api/voice/transcript", { method: "POST", body: JSON.stringify({ audio_base64: b64, mime: blob.type, filename: micFilename(blob.type) }) }, 90000)
+      .then(function (r) {
+        if (!r.body || !r.body.ok) { toast((r.body && (r.body.message || r.body.reason)) || "识别失败", true); return; }
+        var text = String(r.body.text || "").trim();
+        if (!text) { toast("没听清，再说一次", true); return; }
+        $("say").value = text;
+        autoGrow();
+        send();
+      })
+      .catch(function (e) { toast("识别失败：" + e.message, true); });
+  };
+  reader.onerror = function () { toast("读音频失败", true); };
+  reader.readAsDataURL(blob);
+}
+function stopAllActive() {
+  api("/api/tasks?limit=100").then(function (r) {
+    var list = (r.body && r.body.tasks) || [];
+    var active = list.filter(function (t) {
+      var st = t.state;
+      return st === "queued" || st === "running" || st === "awaiting_approval" || st === "paused";
+    });
+    if (!active.length) { toast("现在没有正在跑的任务。"); return; }
+    Promise.all(active.map(function (t) {
+      return api("/api/tasks/" + encodeURIComponent(t.id) + "/cancel", { method: "POST", body: JSON.stringify({ reason: "user_stop" }) })
+        .catch(function () { return null; });
+    })).then(function (rs) {
+      var okCount = 0;
+      for (var i = 0; i < rs.length; i++) if (rs[i] && rs[i].body && rs[i].body.ok) okCount++;
+      toast("已叫停 " + okCount + " 件任务（当前这一步跑完就停，子任务和待批单也一并撤掉）。");
+      loadTasks();
+    });
+  }).catch(function () { toast("读不到任务列表，没叫停", true); });
+}
+function answerTextOf(id) {
+  var d = S.detail[id];
+  if (!d) return "";
+  var c = typeof d.conclusion === "string" ? d.conclusion.trim() : "";
+  if (c === "" && d.events) {
+    for (var i = 0; i < d.events.length; i++) {
+      var ev = d.events[i];
+      if (ev && ev.type === "worker_conclusion" && ev.payload && typeof ev.payload.text === "string") {
+        c = ev.payload.text.trim();
+        if (c !== "") break;
+      }
+    }
+  }
+  return c || "做完了。";
+}
+function speakText(text) {
+  var clean = String(text || "").trim().slice(0, 400);
+  if (!clean) return;
+  if (VOICE.enabled && VOICE.tts !== "browser") {
+    api("/api/voice/speech", { method: "POST", body: JSON.stringify({ text: clean }) }, 60000)
+      .then(function (r) {
+        if (r.body && r.body.ok && r.body.audio_base64) {
+          var audio = new Audio("data:audio/mpeg;base64," + r.body.audio_base64);
+          var p = audio.play();
+          if (p && p.catch) p.catch(function () { toast("自动播放被拦了，再点一次朗读", true); });
+        } else {
+          toast((r.body && r.body.message) || "语音合成失败", true);
+        }
+      })
+      .catch(function (e) { toast("语音合成失败：" + e.message, true); });
+  } else if ("speechSynthesis" in window) {
+    var u = new SpeechSynthesisUtterance(clean);
+    u.lang = "zh-CN";
+    window.speechSynthesis.speak(u);
+  } else {
+    toast("本机语音未启用", true);
+  }
+}
+function speakTask(id) {
+  var d = S.detail[id];
+  if (d) { speakText(answerTextOf(id)); return; }
+  api("/api/tasks/" + encodeURIComponent(id)).then(function (r) {
+    if (r.body && r.body.ok) { S.detail[id] = r.body; speakText(answerTextOf(id)); }
+    else toast("取不到这条结果", true);
+  }).catch(function () { toast("取不到这条结果", true); });
+}
+
 /* ══ 动作 ══ */
 function send() {
   var el = $("say");
   var intent = el.value.trim();
-  if (!intent || S.sending) return;
+  if (!intent) return;
+  if (isStopCommand(intent)) {
+    el.value = ""; autoGrow();
+    stopAllActive();
+    return;
+  }
+  if (S.sending) return;
   var ws = $("workspace").value.trim();
   // 工作区留空时按意图解析四规则猜一次。猜出来必须人点头，不静默采用。
   if (ws === "") {
@@ -908,6 +1080,7 @@ function pollSoon() {
 
 /* ══ 绑定 ══ */
 $("send").onclick = send;
+$("mic").onclick = toggleMic;
 $("say").addEventListener("keydown", function (e) {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
@@ -1075,6 +1248,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* 首屏 */
+loadVoiceStatus();
 loadAutoApprove();
 loadDataClasses();
 loadMemories();
