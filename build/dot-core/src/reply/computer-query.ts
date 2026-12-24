@@ -21,7 +21,7 @@ import { basename, isAbsolute, join, resolve as resolvePath, sep } from "node:pa
 import type { ReplyToolRunner } from "./index.ts";
 
 export const COMPUTER_QUERY_TOOL_NAME = "query_computer";
-export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir"] as const;
+export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard"] as const;
 export const COMPUTER_HOSTS = ["local", "pc2"] as const;
 export const COMPUTER_MAX_LIMIT = 20;
 export const COMPUTER_MAX_SUMMARY_CHARS = 1500;
@@ -38,8 +38,8 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir；" +
-      "dir 需 path；limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
+      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard；" +
+      "dir 需 path；window/clipboard 只支持本机；limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
     parameters: {
       type: "object",
       properties: {
@@ -141,6 +141,12 @@ interface DirListing {
   path: string;
   total: number;
   entries: DirEntry[];
+}
+
+interface WindowInfo {
+  pid: string;
+  title: string;
+  process: string;
 }
 
 class ComputerFailure extends Error {}
@@ -323,6 +329,81 @@ const PS_BLUETOOTH_LOCAL = [
   "$svcState = if ($svc) { [string]$svc.Status } else { 'Missing' }",
   "@{ ok = $true; service = $svcState; radios = @(); paired = @($paired) } | ConvertTo-Json -Compress -Depth 4",
 ].join("\n");
+
+/** 本机前台窗口查询（固定只读 PowerShell 脚本，纯 ASCII；返回 pid/title/process 的 JSON）。 */
+const PS_WINDOW_LOCAL = [
+  "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Add-Type @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "using System.Text;",
+  "public class FW {",
+  "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();",
+  "  [DllImport(\"user32.dll\")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int c);",
+  "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);",
+  "  public static string Info() {",
+  "    var h = GetForegroundWindow(); if (h == IntPtr.Zero) return \"\";",
+  "    var sb = new StringBuilder(512); GetWindowText(h, sb, 512);",
+  "    GetWindowThreadProcessId(h, out uint pid);",
+  "    return pid + \"|\" + sb.ToString();",
+  "  }",
+  "}",
+  "'@",
+  "$info = [FW]::Info()",
+  "if ($info -eq '') { @{ ok = $true; pid = ''; title = ''; process = '' } | ConvertTo-Json -Compress; exit }",
+  "$sep = $info.IndexOf('|')",
+  "$pidStr = if ($sep -ge 0) { $info.Substring(0, $sep) } else { $info }",
+  "$title = if ($sep -ge 0) { $info.Substring($sep + 1) } else { '' }",
+  "$proc = (Get-Process -Id ([int]$pidStr) -ErrorAction SilentlyContinue).ProcessName",
+  "if ($proc) { $proc = $proc + '.exe' } else { $proc = '' }",
+  "@{ ok = $true; pid = $pidStr; title = $title; process = $proc } | ConvertTo-Json -Compress -Depth 3",
+].join("\n");
+
+/** 本机剪贴板只读查询（-Sta + base64 输出，纯 ASCII；最多取前 1200 字，总字数另报）。 */
+const PS_CLIPBOARD_LOCAL = [
+  "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Add-Type -AssemblyName System.Windows.Forms",
+  "$t = Get-Clipboard -Raw",
+  "if ($null -eq $t) { $t = '' }",
+  "$t = [string]$t",
+  "$total = $t.Length",
+  "$max = 1200",
+  "$slice = if ($total -gt $max) { $t.Substring(0, $max) } else { $t }",
+  "$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($slice))",
+  "Write-Output (\"$total|\" + $b64)",
+].join("\n");
+
+function parseWindowObject(obj: Record<string, unknown>): WindowInfo {
+  const pidRaw = obj["pid"];
+  return {
+    pid: typeof pidRaw === "string" ? pidRaw.trim() : typeof pidRaw === "number" ? String(pidRaw) : "",
+    title: cleanDeviceName(typeof obj["title"] === "string" ? obj["title"] : ""),
+    process: cleanDeviceName(typeof obj["process"] === "string" ? obj["process"] : ""),
+  };
+}
+
+function formatWindow(info: WindowInfo, query: string): string {
+  const title = info.title === "" ? "（无标题）" : info.title;
+  const proc = info.process === "" ? "未知" : info.process;
+  const pid = info.pid === "" ? "未知" : info.pid;
+  const q = query.trim().toLowerCase();
+  const mismatch =
+    q !== "" && !title.toLowerCase().includes(q) && !proc.toLowerCase().includes(q) && pid.toLowerCase() !== q;
+  const lines = [
+    mismatch ? `本机当前窗口（不匹配过滤「${query.trim().slice(0, 30)}」）：` : "本机当前窗口：",
+    `- 标题：${title}`,
+    `- 进程：${proc}（PID ${pid}）`,
+  ];
+  return lines.join("\n");
+}
+
+function formatClipboard(total: number, shown: string): string {
+  if (total <= 0) return "本机剪贴板：空（没有可读文本）。";
+  const truncated = total > shown.length;
+  return `本机剪贴板文本（共 ${total} 字${truncated ? `，只显示前 ${shown.length} 字` : ""}）：\n${shown}`;
+}
 
 function parseBluetoothObject(obj: Record<string, unknown>): BluetoothInfo {
   const service = typeof obj["service"] === "string" ? obj["service"] : "Unknown";
@@ -751,6 +832,39 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return obj;
   }
 
+  async function runLocalPowerShell(ps: string, label: string, sta = false): Promise<string> {
+    try {
+      const res = await execFile(
+        "powershell",
+        [...(sta ? ["-Sta"] : []), "-NoProfile", "-NonInteractive", "-Command", ps],
+        { timeoutMs: localTimeoutMs },
+      );
+      return res.stdout;
+    } catch (err) {
+      throw new ComputerFailure(
+        isTimeoutError(err) ? `本机${label}查询超时。` : `本机${label}查询失败：${errorDetail(err)}。`,
+      );
+    }
+  }
+
+  async function localWindow(query: string): Promise<string> {
+    const stdout = await runLocalPowerShell(PS_WINDOW_LOCAL, "当前窗口");
+    const obj = parseJsonObjectFromStdout(stdout);
+    if (obj === null) throw new ComputerFailure("当前窗口结果读不懂。");
+    return finalize(formatWindow(parseWindowObject(obj), query));
+  }
+
+  async function localClipboard(): Promise<string> {
+    const stdout = await runLocalPowerShell(PS_CLIPBOARD_LOCAL, "剪贴板", true);
+    const line = stdout.trim();
+    const sep = line.indexOf("|");
+    if (sep < 0) throw new ComputerFailure("剪贴板结果读不懂。");
+    const total = Number.parseInt(line.slice(0, sep), 10);
+    const b64 = line.slice(sep + 1);
+    const shown = b64 === "" ? "" : Buffer.from(b64, "base64").toString("utf8");
+    return finalize(formatClipboard(Number.isFinite(total) ? total : shown.length, shown));
+  }
+
   async function localStatus(): Promise<StatusData> {
     const ifaces = localIpv4Lines(false);
     const notes: string[] = [];
@@ -923,6 +1037,15 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return out;
   }
 
+  async function runLocalAction(
+    action: ComputerAction,
+    args: { query: string; pathArg: string; limit: number },
+  ): Promise<string> {
+    if (action === "window") return localWindow(args.query);
+    if (action === "clipboard") return localClipboard();
+    return runLocal(action, args);
+  }
+
   async function runPc2(action: "status" | "bluetooth" | "lan", query: string): Promise<string> {
     const raw = await probePc2(action);
     if (action === "status") return finalize(formatStatus(pc2StatusFrom(raw)));
@@ -946,14 +1069,14 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
       if (host !== "local" && host !== "pc2") return failureText("host 只能是 local 或 pc2。");
       const action = typeof raw["action"] === "string" ? raw["action"].trim().toLowerCase() : "";
       if (!(COMPUTER_READONLY_ACTIONS as readonly string[]).includes(action)) {
-        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir。");
+        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard。");
       }
       const query = typeof raw["query"] === "string" ? raw["query"].trim().slice(0, 80) : "";
       const pathArg = typeof raw["path"] === "string" ? raw["path"].trim().slice(0, 400) : "";
       const limit = clampLimit(raw["limit"]);
       try {
         if (host === "local") {
-          return await runLocal(action as ComputerAction, { query, pathArg, limit });
+          return await runLocalAction(action as ComputerAction, { query, pathArg, limit });
         }
         if (action !== "status" && action !== "bluetooth" && action !== "lan") {
           return failureText("PC2 只支持查 status/bluetooth/lan。");

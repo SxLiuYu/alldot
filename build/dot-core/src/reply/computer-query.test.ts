@@ -58,7 +58,7 @@ test("query_computer：工具定义只读，动作与 host 枚举正确", () => 
   const runner = createComputerQueryToolRunner({ execFile: makeExec(() => ({ stdout: "", stderr: "" })).execFile });
   const { name, props } = toolDefProps(runner);
   assert.equal(name, COMPUTER_QUERY_TOOL_NAME);
-  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir"]);
+  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard"]);
   assert.deepEqual(props["host"]?.enum, ["local", "pc2"]);
   const json = JSON.stringify(runner.tools);
   assert.ok(!json.includes("exec"), "工具定义里不能带任意命令动作");
@@ -307,6 +307,68 @@ test("本机 dir：白名单根内列目录和大小，不读正文；拒绝根�
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("本机 window：返回前台窗口标题/进程/PID，query 不匹配标明，PC2 拒绝", async () => {
+  const { calls, execFile } = makeExec((file, args) => {
+    assert.equal(file, "powershell");
+    assert.ok(args.includes("-Command"), "固定 PowerShell 脚本");
+    return {
+      stdout: JSON.stringify({ ok: true, pid: "4242", title: "记事本 - 备忘", process: "notepad.exe" }),
+      stderr: "",
+    };
+  });
+  const runner = createComputerQueryToolRunner({ execFile, home: mkdtempSync(join(tmpdir(), "cq-home-")) });
+  const out = await runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "window" }));
+  assert.ok(out.includes("本机当前窗口："), out);
+  assert.ok(out.includes("- 标题：记事本 - 备忘"), out);
+  assert.ok(out.includes("- 进程：notepad.exe（PID 4242）"), out);
+  const mismatch = await runner.run(
+    COMPUTER_QUERY_TOOL_NAME,
+    JSON.stringify({ host: "local", action: "window", query: "chrome" }),
+  );
+  assert.ok(mismatch.includes("不匹配过滤「chrome」"), mismatch);
+  assert.ok(mismatch.includes("notepad.exe"), "不匹配仍给出实际窗口");
+  const pc2 = await runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "pc2", action: "window" }));
+  assert.match(pc2, /^电脑查询失败：PC2 只支持/);
+  assert.equal(calls.length, 2, "PC2 拒绝不启动命令");
+});
+
+test("本机 clipboard：读取文本、脱敏、截断、空剪贴板、坏格式与超时", async () => {
+  const text = `看看这个链接 https://example.com/a?token=${LONG_SECRET}`;
+  let mode: "text" | "empty" | "long" | "bad" | "timeout" = "text";
+  const { execFile } = makeExec((file, args) => {
+    assert.equal(file, "powershell");
+    assert.ok(args.includes("-Sta"), "剪贴板查询要 -Sta");
+    if (mode === "timeout") throw Object.assign(new Error("ETIMEDOUT"), { killed: true });
+    if (mode === "bad") return { stdout: "not-a-format", stderr: "" };
+    if (mode === "empty") return { stdout: "0|", stderr: "" };
+    if (mode === "long") {
+      const shown = "字".repeat(1200);
+      return { stdout: `5000|${Buffer.from(shown, "utf8").toString("base64")}`, stderr: "" };
+    }
+    return { stdout: `${text.length}|${Buffer.from(text, "utf8").toString("base64")}`, stderr: "" };
+  });
+  const runner = createComputerQueryToolRunner({
+    execFile,
+    home: mkdtempSync(join(tmpdir(), "cq-home-")),
+    localCacheTtlMs: 0,
+  });
+  const run = () => runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "clipboard" }));
+  const got = await run();
+  assert.ok(got.startsWith("本机剪贴板文本（共 "), got);
+  assert.ok(got.includes("https://example.com/a"), got);
+  assert.ok(!got.includes(LONG_SECRET), "长串要脱敏");
+  mode = "empty";
+  assert.ok((await run()).includes("空（没有可读文本）"));
+  mode = "long";
+  const long = await run();
+  assert.ok(long.includes("共 5000 字，只显示前 1200 字"), long);
+  assert.ok(long.length <= COMPUTER_MAX_SUMMARY_CHARS, `超 1500 字：${long.length}`);
+  mode = "bad";
+  assert.match(await run(), /^电脑查询失败：剪贴板结果读不懂/);
+  mode = "timeout";
+  assert.match(await run(), /^电脑查询失败：本机剪贴板查询超时/);
 });
 
 test("PC2：用固定 ssh 参数调探针，解析 status/bluetooth/lan，缓存 15s 并单飞", async () => {
