@@ -58,7 +58,7 @@ test("query_computer：工具定义只读，动作与 host 枚举正确", () => 
   const runner = createComputerQueryToolRunner({ execFile: makeExec(() => ({ stdout: "", stderr: "" })).execFile });
   const { name, props } = toolDefProps(runner);
   assert.equal(name, COMPUTER_QUERY_TOOL_NAME);
-  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search"]);
+  assert.deepEqual(props["action"]?.enum, ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power"]);
   assert.deepEqual(props["host"]?.enum, ["local", "pc2"]);
   const json = JSON.stringify(runner.tools);
   assert.ok(!json.includes("exec"), "工具定义里不能带任意命令动作");
@@ -596,4 +596,39 @@ test("输出截断：超长列表被限制在 1500 字 / 15 行内", async () =>
   );
   assert.ok(out.length <= COMPUTER_MAX_SUMMARY_CHARS, `超 1500 字：${out.length}`);
   assert.ok(out.split("\n").length <= COMPUTER_MAX_LIST_LINES, "超 15 行");
+});
+
+test("本机 power：电池百分比/接电源/空闲/开机时长，无电池台式机，PC2 拒绝", async () => {
+  let present = true;
+  const { calls, execFile } = makeExec((file, args) => {
+    assert.equal(file, "powershell");
+    const script = String(args[args.length - 1] ?? "");
+    assert.ok(script.includes("Win32_Battery"), "固定 PowerShell 电源脚本");
+    return {
+      stdout: JSON.stringify(
+        present
+          ? { ok: true, idle_sec: 600, uptime_sec: 90000, battery: true, battery_pct: 85, on_ac: true }
+          : { ok: true, idle_sec: 12, uptime_sec: 3600, battery: false, battery_pct: null, on_ac: null },
+      ),
+      stderr: "",
+    };
+  });
+  const runner = createComputerQueryToolRunner({
+    execFile,
+    home: mkdtempSync(join(tmpdir(), "cq-home-")),
+    localCacheTtlMs: 0,
+  });
+  const run = () => runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "local", action: "power" }));
+  const withBat = await run();
+  assert.ok(withBat.includes("本机电源与空闲："), withBat);
+  assert.ok(withBat.includes("- 电源：电池 85%（已接电源）"), withBat);
+  assert.ok(withBat.includes("- 空闲：10 分钟"), withBat);
+  assert.ok(withBat.includes("- 开机：运行 1 天 1 小时"), withBat);
+  present = false;
+  const noBat = await run();
+  assert.ok(noBat.includes("- 电源：未检测到电池"), noBat);
+  assert.ok(noBat.includes("- 空闲：不足 1 分钟（刚刚有操作）"), noBat);
+  const pc2 = await runner.run(COMPUTER_QUERY_TOOL_NAME, JSON.stringify({ host: "pc2", action: "power" }));
+  assert.match(pc2, /^电脑查询失败：PC2 只支持/);
+  assert.equal(calls.length, 2, "PC2 拒绝不启动命令");
 });

@@ -21,7 +21,7 @@ import { basename, isAbsolute, join, resolve as resolvePath, sep } from "node:pa
 import type { ReplyToolRunner } from "./index.ts";
 
 export const COMPUTER_QUERY_TOOL_NAME = "query_computer";
-export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search"] as const;
+export const COMPUTER_READONLY_ACTIONS = ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power"] as const;
 export const COMPUTER_HOSTS = ["local", "pc2"] as const;
 export const COMPUTER_MAX_LIMIT = 20;
 export const COMPUTER_MAX_SUMMARY_CHARS = 1500;
@@ -38,8 +38,8 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search；" +
-      "dir 需 path；window/clipboard 只支持本机；search 需 query（文件名关键词），可选 path 缩到某个白名单目录；" +
+      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search/power；" +
+      "dir 需 path；window/clipboard/power 只支持本机；search 需 query（文件名关键词），可选 path 缩到某个白名单目录；" +
       "limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
     parameters: {
       type: "object",
@@ -142,6 +142,14 @@ interface DirListing {
   path: string;
   total: number;
   entries: DirEntry[];
+}
+
+interface PowerInfo {
+  idleSec: number;
+  uptimeSec: number;
+  battery: boolean | null;
+  batteryPct: number | null;
+  onAc: boolean | null;
 }
 
 interface WindowInfo {
@@ -396,6 +404,64 @@ const PS_CLIPBOARD_LOCAL = [
   "$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($slice))",
   "Write-Output (\"$total|\" + $b64)",
 ].join("\n");
+
+/** 本机电源/空闲只读查询（纯 ASCII PowerShell：GetLastInputInfo + Win32_Battery + 开机时长）。 */
+const PS_POWER_LOCAL = [
+  "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Add-Type @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public class CQIdle {",
+  "  [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }",
+  "  [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);",
+  "  public static uint IdleMs() {",
+  "    LASTINPUTINFO lii = new LASTINPUTINFO();",
+  "    lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));",
+  "    if (!GetLastInputInfo(ref lii)) return 0;",
+  "    return ((uint)Environment.TickCount - lii.dwTime);",
+  "  }",
+  "}",
+  "'@",
+  "$idle = [int]([CQIdle]::IdleMs() / 1000)",
+  "$os = Get-CimInstance Win32_OperatingSystem",
+  "$uptime = 0",
+  "if ($os -and $os.LastBootUpTime) { $uptime = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds }",
+  "$bat = Get-CimInstance Win32_Battery | Select-Object -First 1",
+  "$present = $false; $pct = $null; $ac = $null",
+  "if ($bat) {",
+  "  $present = $true",
+  "  $pct = [int]$bat.EstimatedChargeRemaining",
+  "  $st = [int]$bat.BatteryStatus",
+  "  $ac = ($st -eq 2 -or $st -eq 6 -or $st -eq 7 -or $st -eq 8 -or $st -eq 9)",
+  "}",
+  "@{ ok = $true; idle_sec = $idle; uptime_sec = $uptime; battery = $present; battery_pct = $pct; on_ac = $ac } | ConvertTo-Json -Compress",
+].join("\n");
+
+function parsePowerObject(obj: Record<string, unknown>): PowerInfo {
+  const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return {
+    idleSec: numOrNull(obj["idle_sec"]) ?? 0,
+    uptimeSec: numOrNull(obj["uptime_sec"]) ?? 0,
+    battery: typeof obj["battery"] === "boolean" ? obj["battery"] : null,
+    batteryPct: numOrNull(obj["battery_pct"]),
+    onAc: typeof obj["on_ac"] === "boolean" ? obj["on_ac"] : null,
+  };
+}
+
+function formatPower(info: PowerInfo): string {
+  const lines = ["本机电源与空闲："];
+  if (info.battery === true && info.batteryPct !== null) {
+    const ac = info.onAc === true ? "已接电源" : info.onAc === false ? "电池供电" : "供电状态未知";
+    lines.push(`- 电源：电池 ${Math.round(info.batteryPct)}%（${ac}）`);
+  } else {
+    lines.push("- 电源：未检测到电池（台式机或未装电池）");
+  }
+  const idle = info.idleSec < 60 ? "不足 1 分钟（刚刚有操作）" : formatUptime(info.idleSec);
+  lines.push(`- 空闲：${idle}`);
+  lines.push(`- 开机：运行 ${formatUptime(info.uptimeSec)}`);
+  return lines.join("\n");
+}
 
 function parseWindowObject(obj: Record<string, unknown>): WindowInfo {
   const pidRaw = obj["pid"];
@@ -982,6 +1048,13 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
     return finalize(formatWindow(parseWindowObject(obj), query));
   }
 
+  async function localPower(): Promise<string> {
+    const stdout = await runLocalPowerShell(PS_POWER_LOCAL, "电源");
+    const obj = parseJsonObjectFromStdout(stdout);
+    if (obj === null || obj["ok"] !== true) throw new ComputerFailure("电源与空闲结果读不懂。");
+    return finalize(formatPower(parsePowerObject(obj)));
+  }
+
   async function localClipboard(): Promise<string> {
     const stdout = await runLocalPowerShell(PS_CLIPBOARD_LOCAL, "剪贴板", true);
     const line = stdout.trim();
@@ -1174,6 +1247,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
   > = {
     window: (a) => localWindow(a.query),
     clipboard: () => localClipboard(),
+    power: () => localPower(),
     search: async (a) => localSearch(a.query, a.pathArg, a.limit),
   };
 
@@ -1209,7 +1283,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
       if (host !== "local" && host !== "pc2") return failureText("host 只能是 local 或 pc2。");
       const action = typeof raw["action"] === "string" ? raw["action"].trim().toLowerCase() : "";
       if (!(COMPUTER_READONLY_ACTIONS as readonly string[]).includes(action)) {
-        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard/search。");
+        return failureText("query_computer 只读，动作只能是 status/bluetooth/lan/processes/dir/window/clipboard/search/power。");
       }
       const query = typeof raw["query"] === "string" ? raw["query"].trim().slice(0, 80) : "";
       const pathArg = typeof raw["path"] === "string" ? raw["path"].trim().slice(0, 400) : "";

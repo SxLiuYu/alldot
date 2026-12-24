@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T17:17:18.509Z",
+  "generatedAt": "2026-12-24T17:22:04.545Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -4138,6 +4138,7 @@
     "reply/computer-query.ts::formatLan/anon#1": 3,
     "reply/computer-query.ts::formatMb": 1,
     "reply/computer-query.ts::formatMemKb": 2,
+    "reply/computer-query.ts::formatPower": 3,
     "reply/computer-query.ts::formatProcesses": 2,
     "reply/computer-query.ts::formatSearch": 4,
     "reply/computer-query.ts::formatSize": 3,
@@ -4162,6 +4163,7 @@
     "reply/computer-query.ts::localClipboard": 2,
     "reply/computer-query.ts::localIpv4Lines": 11,
     "reply/computer-query.ts::localLan": 1,
+    "reply/computer-query.ts::localPower": 2,
     "reply/computer-query.ts::localProcesses": 2,
     "reply/computer-query.ts::localProcesses/anon#1": 1,
     "reply/computer-query.ts::localProcesses/anon#2": 0,
@@ -4177,6 +4179,8 @@
     "reply/computer-query.ts::parseBluetoothObject/anon#1": 0,
     "reply/computer-query.ts::parseBluetoothObject/anon#2": 0,
     "reply/computer-query.ts::parseJsonObjectFromStdout": 5,
+    "reply/computer-query.ts::parsePowerObject": 4,
+    "reply/computer-query.ts::parsePowerObject/anon#1": 2,
     "reply/computer-query.ts::parseTasklistCsv": 6,
     "reply/computer-query.ts::parseWindowObject": 4,
     "reply/computer-query.ts::pc2BluetoothFrom": 1,
@@ -4184,6 +4188,7 @@
     "reply/computer-query.ts::pc2StatusFrom": 20,
     "reply/computer-query.ts::pc2StatusFrom/anon#1": 3,
     "reply/computer-query.ts::pc2StatusFrom/anon#2": 0,
+    "reply/computer-query.ts::power": 0,
     "reply/computer-query.ts::probeLocalPort": 0,
     "reply/computer-query.ts::probeLocalPort/anon#1": 0,
     "reply/computer-query.ts::probeLocalPort/anon#1/anon#1": 1,
