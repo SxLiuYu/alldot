@@ -99,6 +99,7 @@ import {
   PRACTICE_TOOL_NAME,
   TMALL_TOOL_NAME,
   TODO_RULES_TOOL_NAME,
+  PROACTIVE_TRIGGERS_TOOL_NAME,
   WECHAT_TOOL_NAME,
   WEATHER_TOOL_NAME,
   WEB_TOOL_NAME,
@@ -147,12 +148,14 @@ import {
   TODO_RULES_TOOL_DESCRIPTION,
   TODO_RULES_TOOL_PARAMETERS,
 } from "./todo-rules.ts";
+import { createProactiveTriggersHand, PROACTIVE_TRIGGERS_TOOL_DESCRIPTION, PROACTIVE_TRIGGERS_TOOL_PARAMETERS } from "./proactive-triggers.ts";
 
 /** 注册对象运行条件/构造工具时可见的环境（由 dot-core/index.ts 装配）。 */
 export interface HandRegistrationEnv {
   config: DotCoreConfig;
   feishuCreds: FeishuCreds | null;
   todoRulesPath: string;
+  triggersPath: string;
 }
 
 export interface HandRuntimeEnv extends HandRegistrationEnv {
@@ -704,6 +707,20 @@ export const HAND_REGISTRY: readonly HandRegistration[] = Object.freeze([
         // 与读取器 createPersonalTodoToolRunner 共用 todoRulesPath。
         rulesPath: env.todoRulesPath,
       });
+      return { run: (req, overrides) => hand.run(req, overrides) };
+    },
+  },
+  {
+    name: PROACTIVE_TRIGGERS_TOOL_NAME,
+    kind: "hand",
+    registrationOrder: 17,
+    summary: "主动触发器管理（list/add/toggle/remove，写要人点）",
+    description: PROACTIVE_TRIGGERS_TOOL_DESCRIPTION,
+    parameters: PROACTIVE_TRIGGERS_TOOL_PARAMETERS,
+    readOnlyActions: ["list"],
+    handOrder: 18,
+    createTool: (handDeps, env) => {
+      const hand = createProactiveTriggersHand(handDeps, { triggersPath: env.triggersPath });
       return { run: (req, overrides) => hand.run(req, overrides) };
     },
   },

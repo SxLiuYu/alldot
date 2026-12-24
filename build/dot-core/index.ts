@@ -1338,7 +1338,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     const handTools: HandToolSpec[] = [];
     const feishuCreds = readFeishuCredsFromFile(paths.configPath);
     const capturedHands = new Map<string, unknown>();
-    const handEnv: HandRuntimeEnv = { config, feishuCreds, todoRulesPath, captured: capturedHands };
+    const triggersPath = join(paths.dotDir, "triggers.json");
+    const handEnv: HandRuntimeEnv = { config, feishuCreds, todoRulesPath, triggersPath, captured: capturedHands };
     const addHand = (reg: HandRegistration): void => {
       const name = reg.name;
       let spec: HandToolSpec;

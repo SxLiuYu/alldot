@@ -24,6 +24,7 @@ export const DEVICES_TOOL_NAME = "devices";
 export const FEISHU_TOOL_NAME = "feishu";
 export const EMAIL_TOOL_NAME = "email";
 export const TODO_RULES_TOOL_NAME = "todo_rules";
+export const PROACTIVE_TRIGGERS_TOOL_NAME = "proactive_triggers";
 
 /** 只给直答/目录用的虚拟项（没有 HandSpec 手）。 */
 export const PERSONAL_TODO_HAND_NAME = "personal_todo";
