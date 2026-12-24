@@ -32,7 +32,8 @@ export type TriggerType =
   | "email"
   | "port_watch"
   | "process_watch"
-  | "calendar_soon";
+  | "calendar_soon"
+  | "stock_watch";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -78,6 +79,11 @@ export interface Trigger {
     leadMinutes?: number;
     /** calendar_soon: 已提醒过的日程 ID（最多留 100 个，防同一日程重复派）。 */
     firedEventIds?: string[];
+    /** stock_watch: 行情规则；任一命中即触发。symbol 用腾讯代码（sh000001 / sz300750）；
+     *  above=站上某价、below=跌破某价、changePctAbs=涨跌幅绝对值达到某值。 */
+    rules?: Array<{ symbol: string; above?: number; below?: number; changePctAbs?: number }>;
+    /** stock_watch: 当天已提醒过的规则键（最多留 200 个，防同一规则反复弹）。 */
+    firedAlertKeys?: string[];
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -185,6 +191,8 @@ export interface ProactiveMonitorOptions {
   probeProcess?: (name: string) => Promise<boolean>;
   /** calendar_soon 用：列接下来 withinMinutes 分钟内开始的日程；不传＝calendar_soon 一律不触发。 */
   listUpcomingEvents?: (withinMinutes: number) => Promise<CalendarEventSeen[]>;
+  /** stock_watch 用：拉行情报价（测试注入）；不传用腾讯 qt.gtimg.cn 只读接口。 */
+  fetchStockQuotes?: (symbols: string[]) => Promise<StockQuote[]>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -197,6 +205,14 @@ export interface EmailSeen {
   date: string;
   /** 邮件正文和网页正文都带过来，供主动值班提取事项。 */
   body?: string;
+}
+
+/** stock_watch 的一条行情报价。 */
+export interface StockQuote {
+  symbol: string;
+  name: string;
+  price: number;
+  changePct: number;
 }
 
 /** calendar_soon 探针返回的一条日程。 */
@@ -275,6 +291,98 @@ function calendarTemplateVars(e: CalendarEventSeen): Record<string, string> {
     end,
     location: e.location ?? "",
   };
+}
+
+interface StockRule {
+  symbol: string;
+  above?: number;
+  below?: number;
+  changePctAbs?: number;
+}
+
+function optionalNumberOf(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+}
+
+function parseStockRule(item: unknown): StockRule | null {
+  if (item === null || typeof item !== "object") return null;
+  const rec = item as Record<string, unknown>;
+  const symbol = typeof rec["symbol"] === "string" ? rec["symbol"].trim().toLowerCase() : "";
+  if (!/^(?:sh|sz|bj)\d{6}$/.test(symbol)) return null;
+  const above = optionalNumberOf(rec["above"]);
+  const below = optionalNumberOf(rec["below"]);
+  const changePctAbs = optionalNumberOf(rec["changePctAbs"]);
+  if (above === undefined && below === undefined && changePctAbs === undefined) return null;
+  const rule: StockRule = { symbol };
+  if (above !== undefined) rule.above = above;
+  if (below !== undefined) rule.below = below;
+  if (changePctAbs !== undefined) rule.changePctAbs = changePctAbs;
+  return rule;
+}
+
+function parseStockRules(raw: unknown): StockRule[] {
+  if (!Array.isArray(raw)) return [];
+  const out: StockRule[] = [];
+  for (const item of raw) {
+    const rule = parseStockRule(item);
+    if (rule !== null) out.push(rule);
+  }
+  return out;
+}
+
+function stockRuleReasons(rule: StockRule, quote: StockQuote): string[] {
+  const reasons: string[] = [];
+  if (rule.above !== undefined && quote.price >= rule.above) reasons.push(`站上 ${rule.above}`);
+  if (rule.below !== undefined && quote.price <= rule.below) reasons.push(`跌破 ${rule.below}`);
+  if (rule.changePctAbs !== undefined && Math.abs(quote.changePct) >= rule.changePctAbs) {
+    reasons.push(`涨跌幅 ${quote.changePct.toFixed(2)}%`);
+  }
+  return reasons;
+}
+
+/** 解析腾讯行情返回的 v_sh000001="..." 行（字段 1 名称、3 现价、32 涨跌幅%）。 */
+export function parseTencentQuotes(text: string): StockQuote[] {
+  const out: StockQuote[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^v_([a-z]{2}\d{6})="([^"]*)"/i.exec(line.trim());
+    if (m === null) continue;
+    const parts = (m[2] ?? "").split("~");
+    const price = Number(parts[3]);
+    const changePct = Number(parts[32]);
+    if (!Number.isFinite(price) || price <= 0) continue;
+    out.push({
+      symbol: (m[1] ?? "").toLowerCase(),
+      name: parts[1] !== undefined && parts[1] !== "" ? parts[1] : (m[1] ?? ""),
+      price,
+      changePct: Number.isFinite(changePct) ? changePct : 0,
+    });
+  }
+  return out;
+}
+
+/** 拉腾讯只读行情（GBK 响应），给 stock_watch 用。 */
+export async function fetchTencentStockQuotes(
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  symbols: readonly string[],
+): Promise<StockQuote[]> {
+  const res = await fetchImpl(`https://qt.gtimg.cn/q=${symbols.join(",")}`, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`行情接口 HTTP ${res.status}`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  let text: string;
+  try {
+    text = new TextDecoder("gbk").decode(buf);
+  } catch {
+    text = new TextDecoder().decode(buf);
+  }
+  return parseTencentQuotes(text);
+}
+
+/** stock_watch 的模板插值：hits 是命中说明（外部行情名/数字），包不可信边界。 */
+export function interpolateStockTemplate(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{\s*hits\s*\}\}/g, () => wrapUntrusted("stock/hits", vars["hits"] ?? ""));
 }
 
 /** 检查结果带回临时模板时，拷一份触发器给 onTrigger，不改写落盘的原始模板。 */
@@ -746,6 +854,7 @@ export class ProactiveMonitor {
       process_watch: (t) => this.checkProcessWatch(t),
       email: (t) => this.checkEmailTrigger(t),
       calendar_soon: (t) => this.checkCalendarSoon(t),
+      stock_watch: (t) => this.checkStockWatch(t),
     };
     const handler = handlers[trigger.type];
     if (handler === undefined) return noTrigger;
@@ -843,6 +952,54 @@ export class ProactiveMonitor {
       renderedTemplate: interpolateCalendarTemplate(trigger.taskTemplate, calendarTemplateVars(next)),
       commit: () => {
         trigger.condition.firedEventIds = [...seen, next.eventId].slice(-100);
+        this.save();
+      },
+    };
+  }
+
+  /** stock_watch：任一规则命中（above/below/changePctAbs）就触发一次；同一规则同一天只提醒一次。 */
+  private async checkStockWatch(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const rules = parseStockRules(trigger.condition.rules);
+    if (rules.length === 0) return noTrigger;
+    const symbols = [...new Set(rules.map((r) => r.symbol))];
+    let quotes: StockQuote[];
+    try {
+      const fetchQuotes =
+        this.opts.fetchStockQuotes ??
+        ((syms: string[]) => fetchTencentStockQuotes(this.doFetch, this.fetchTimeoutMs, syms));
+      quotes = await fetchQuotes(symbols);
+    } catch {
+      return noTrigger;
+    }
+    const bySymbol = new Map(quotes.map((q) => [q.symbol.toLowerCase(), q]));
+    const already = new Set(trigger.condition.firedAlertKeys ?? []);
+    const today = this.now().toISOString().slice(0, 10);
+    const hits: string[] = [];
+    const keys: string[] = [];
+    for (const rule of rules) {
+      const quote = bySymbol.get(rule.symbol);
+      if (quote === undefined) continue;
+      const reasons = stockRuleReasons(rule, quote);
+      if (reasons.length === 0) continue;
+      const key = `${today}|${rule.symbol}|${reasons.join("+")}`;
+      if (already.has(key)) continue;
+      hits.push(`${quote.name}（${quote.symbol}）现价 ${quote.price}，${reasons.join("、")}`);
+      keys.push(key);
+    }
+    if (hits.length === 0) return noTrigger;
+    return {
+      fired: true,
+      newEmails: [],
+      sourceEvents: [],
+      uids: [],
+      initialFailedIndices: [],
+      renderedTemplate: interpolateStockTemplate(trigger.taskTemplate, { hits: hits.join("；") }),
+      commit: () => {
+        trigger.condition.firedAlertKeys = [...already, ...keys].slice(-200);
         this.save();
       },
     };

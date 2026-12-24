@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProactiveMonitor, interpolateTemplate, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES } from "./index.ts";
+import { ProactiveMonitor, interpolateTemplate, parseTencentQuotes, EMAIL_TRIGGER_MAX_PER_TICK, MIN_SCHEDULE_INTERVAL_MINUTES } from "./index.ts";
 
 function fixture(): { monitor: ProactiveMonitor; fired: string[]; dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "proactive-test-"));
@@ -694,4 +694,69 @@ test("proactive：没有邮件探针时 email 触发器不触发", async () => {
     monitor.stop();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
+});
+
+test("stock_watch：价格/涨跌幅规则命中触发一次，同一天不重复，次日可再提醒", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-stock-"));
+  const fired: string[] = [];
+  let now = new Date("2026-12-25T02:00:00.000Z");
+  let asked: string[] = [];
+  const quotes = [
+    { symbol: "sh000001", name: "上证指数", price: 3650, changePct: 1.5 },
+    { symbol: "sz300750", name: "宁德时代", price: 250, changePct: -2.5 },
+  ];
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.taskTemplate); },
+    join(dir, "triggers.json"),
+    {
+      now: () => now,
+      fetchStockQuotes: async (symbols) => { asked = symbols; return quotes; },
+    },
+  );
+  try {
+    monitor.add({
+      name: "行情异动", type: "stock_watch", enabled: true,
+      condition: {
+        rules: [
+          { symbol: "sh000001", above: 3600 },
+          { symbol: "sz300750", changePctAbs: 2 },
+          { symbol: "sh600000", below: 5 },
+        ],
+      },
+      taskTemplate: "行情提醒：{{hits}}",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.deepEqual(asked, ["sh000001", "sz300750", "sh600000"]);
+    assert.equal(fired.length, 1);
+    assert.ok(fired[0].includes("上证指数") && fired[0].includes("站上 3600"), fired[0]);
+    assert.ok(fired[0].includes("宁德时代") && fired[0].includes("涨跌幅 -2.50%"), fired[0]);
+    assert.ok(fired[0].includes("stock/hits"));
+    assert.equal(monitor.list()[0]?.condition.firedAlertKeys?.length, 2);
+    await monitor.tick();
+    assert.equal(fired.length, 1, "同一天同一规则不重复");
+    now = new Date("2026-12-26T02:00:00.000Z");
+    await monitor.tick();
+    assert.equal(fired.length, 2, "次日同一命中可再提醒");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stock_watch：腾讯行情解析名称/现价/涨跌幅", () => {
+  const parts = new Array<string>(33).fill("0");
+  parts[1] = "上证指数";
+  parts[2] = "000001";
+  parts[3] = "3583.72";
+  parts[4] = "3578.63";
+  parts[31] = "5.09";
+  parts[32] = "0.14";
+  const parsed = parseTencentQuotes(`v_sh000001="${parts.join("~")}";`);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]?.symbol, "sh000001");
+  assert.equal(parsed[0]?.name, "上证指数");
+  assert.equal(parsed[0]?.price, 3583.72);
+  assert.equal(parsed[0]?.changePct, 0.14);
+  assert.deepEqual(parseTencentQuotes("garbage"), []);
 });
