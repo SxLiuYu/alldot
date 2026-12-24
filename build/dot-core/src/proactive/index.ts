@@ -19,12 +19,13 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { wrapUntrusted } from "../security/untrusted.ts";
 import { createConnection } from "node:net";
+import { execFile } from "node:child_process";
 import { normalizeWebBody, diffWeb } from "../agenda/web-diff.ts";
 import { checkTimeWindow, type TimeWindowInput } from "./time-window.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
-export type TriggerType = "file_change" | "schedule" | "web_change" | "email" | "port_watch";
+export type TriggerType = "file_change" | "schedule" | "web_change" | "email" | "port_watch" | "process_watch";
 
 /** 邮件触发器默认每轮最多派几封，防刷屏。 */
 export const EMAIL_TRIGGER_MAX_PER_TICK = 5;
@@ -62,7 +63,10 @@ export interface Trigger {
     /** port_watch: 要探测的主机（默认 127.0.0.1）与端口；expect 默认 "open"，实际不符就触发。 */
     host?: string;
     port?: number;
-    expect?: "open" | "closed";
+    /** port_watch 用 open|closed（默认 open）；process_watch 用 running|stopped（默认 running）。 */
+    expect?: "open" | "closed" | "running" | "stopped";
+    /** process_watch: 要盯的进程名（Windows tasklist 的 IMAGENAME，如 chrome.exe / WeChat.exe）。 */
+    process?: string;
     /** email: 已见过的 UID 列表。首次运行只记基线，不把历史未读派成任务。 */
     seenUids?: string[];
     /** email: 基线是否已记录。区分「首次运行恰好没有未读」和「还没跑过」。 */
@@ -164,6 +168,8 @@ export interface ProactiveMonitorOptions {
   now?: () => Date;
   /** port_watch 用：返回端口是否可连；不传用本机 TCP 探测（1.5 秒超时）。 */
   probePort?: (host: string, port: number) => Promise<boolean>;
+  /** process_watch 用：返回进程是否在跑；不传用本机 tasklist 探测。 */
+  probeProcess?: (name: string) => Promise<boolean>;
 }
 
 /** 「猜你想要」一轮的硬超时：挂在共享 ticking 互斥里，轮询 60s，不能被一次卡死拖住。 */
@@ -219,6 +225,26 @@ function parsePortCondition(trigger: Trigger): { host: string; port: number; exp
   const port = Number(trigger.condition.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
   return { host, port, expect: trigger.condition.expect === "closed" ? "closed" : "open" };
+}
+
+/** process_watch 条件解析；process 为空返回 null，expect 缺省 running。 */
+function parseProcessCondition(trigger: Trigger): { name: string; expect: "running" | "stopped" } | null {
+  const name = typeof trigger.condition.process === "string" ? trigger.condition.process.trim() : "";
+  if (name === "") return null;
+  return { name, expect: trigger.condition.expect === "stopped" ? "stopped" : "running" };
+}
+
+/** 默认进程探测：Windows tasklist 按 IMAGENAME 过滤；查不到/命令报错算不在跑。 */
+function defaultProbeProcess(name: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/NH", "/FO", "CSV"], { timeout: 5000 }, (err, stdout) => {
+      if (err) {
+        resolve(false);
+        return;
+      }
+      resolve(String(stdout).toLowerCase().includes(`"${name.toLowerCase()}"`));
+    });
+  });
 }
 
 /** 默认 TCP 端口探测：能连上算 open，超时/拒绝/报错算 closed。 */
@@ -576,7 +602,24 @@ export class ProactiveMonitor {
     
   }
 
-  /** file_change：文件修改时间在上次触发之后就算变化；首次触发直接算。 */
+  /** schedule：按 everyMinutes（钳到下限）判断是否到点；首次直接算。 */
+  private checkScheduleTrigger(trigger: Trigger): CheckResult {
+    const none: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const mins = trigger.condition.everyMinutes;
+    if (!mins || mins <= 0) return none;
+    // 护栏：磁盘上已有的老触发器可能带 1 分钟这类值（烧过 37 万 token 的那次），
+    // 检查时钳到下限，不用改文件。
+    const effective = Math.max(MIN_SCHEDULE_INTERVAL_MINUTES, Math.floor(mins));
+    if (!trigger.lastFired) return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
+    const elapsed = (this.now().getTime() - new Date(trigger.lastFired).getTime()) / 60000;
+    if (elapsed < effective) return none;
+    return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
+  }
+
+  /** file_change：文件修改时间在上次触发之后就算变化；首次直接算。 */
   private checkFileChangeTrigger(trigger: Trigger): CheckResult {
     const none: CheckResult = {
       fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
@@ -587,6 +630,20 @@ export class ProactiveMonitor {
     const stat = statSync(path);
     const changed = !trigger.lastFired || stat.mtimeMs > new Date(trigger.lastFired).getTime();
     if (!changed) return none;
+    return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
+  }
+
+  /** process_watch：进程状态与 expect 不符时触发（例如微信挂了 notify）。 */
+  private async checkProcessWatch(trigger: Trigger): Promise<CheckResult> {
+    const noTrigger: CheckResult = {
+      fired: false, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
+      commit: () => {},
+    };
+    const cond = parseProcessCondition(trigger);
+    if (cond === null) return noTrigger;
+    const probe = this.opts.probeProcess ?? defaultProbeProcess;
+    const running = await probe(cond.name);
+    if (running === (cond.expect === "running")) return noTrigger;
     return { fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [], commit: () => {} };
   }
 
@@ -614,20 +671,13 @@ export class ProactiveMonitor {
       fired: true, newEmails: [], sourceEvents: [], uids: [], initialFailedIndices: [],
       commit: () => {},
     });
+    void fired;
     switch (trigger.type) {
       case "file_change":
         return this.checkFileChangeTrigger(trigger);
 
-      case "schedule": {
-        const mins = trigger.condition.everyMinutes;
-        if (!mins || mins <= 0) return noTrigger;
-        // 护栏：磁盘上已有的老触发器可能带 1 分钟这类值（烧过 37 万 token 的那次），
-        // 检查时钳到下限，不用改文件。
-        const effective = Math.max(MIN_SCHEDULE_INTERVAL_MINUTES, Math.floor(mins));
-        if (!trigger.lastFired) return fired();
-        const elapsed = (this.now().getTime() - new Date(trigger.lastFired).getTime()) / 60000;
-        return elapsed >= effective ? fired() : noTrigger;
-      }
+      case "schedule":
+        return this.checkScheduleTrigger(trigger);
 
       case "web_change": {
         const url = trigger.condition.url;
@@ -682,6 +732,9 @@ export class ProactiveMonitor {
 
       case "port_watch":
         return await this.checkPortWatch(trigger);
+
+      case "process_watch":
+        return await this.checkProcessWatch(trigger);
 
       case "email":
         return await this.checkEmailTrigger(trigger);

@@ -400,6 +400,36 @@ test("proactive：email 新 UID 才触发，模板已插值，同一封不重复
   } finally { f.cleanup(); }
 });
 
+test("proactive：process_watch 进程不符期望值时触发（进程掉线 notify）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-proc-"));
+  const fired: string[] = [];
+  let running = true;
+  const monitor = new ProactiveMonitor(
+    async (trigger) => { fired.push(trigger.name); },
+    join(dir, "triggers.json"),
+    { probeProcess: async () => running },
+  );
+  try {
+    monitor.add({
+      name: "WeChat 掉线", type: "process_watch", enabled: true,
+      condition: { process: "WeChat.exe", expect: "running" },
+      taskTemplate: "WeChat 没在跑，看看怎么回事",
+      cooldownSec: 0,
+    });
+    await monitor.tick();
+    assert.equal(fired.length, 0, "进程在跑不触发");
+    running = false;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "进程退出要触发");
+    running = true;
+    await monitor.tick();
+    assert.equal(fired.length, 1, "恢复后不再触发");
+  } finally {
+    monitor.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("proactive：port_watch 端口不符期望值时触发，恢复后不再触发", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proactive-port-"));
   const fired: string[] = [];
