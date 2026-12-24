@@ -1563,6 +1563,83 @@ test("delegate：父工人派子任务，子任务独立跑完并把结论带回
   }
 });
 
+test("子任务预算：到 15 步还在推进就自动延到 25 步，并在 20 步再提醒（P0.1）", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派子任务调研练习夹，再汇报" });
+    for (let i = 0; i < 20; i += 1) writeFileSync(join(f.practiceRoot, `r${i}.txt`), `内容 ${i}`, "utf8");
+    const childTurns = Array.from({ length: 20 }, (_, i) => ({
+      text: "",
+      toolCalls: [{ id: `r${i}`, name: "practice", arguments: JSON.stringify({ action: "read", path: `r${i}.txt` }) }],
+    }));
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "只读调研练习夹，汇总发现" }) }] },
+      ...childTurns,
+      { text: "调研完了，结论在回复里", toolCalls: [] },
+      { text: "子任务调研完了", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    const child = f.db.db.prepare("SELECT id, state FROM tasks WHERE parent_id = ?").get(parentId) as { id: string; state: string };
+    assert.equal(child.state, "done", "延展后子任务能在 25 步内收工");
+    const ext = f.db.db.prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'worker_budget_extended'").all(child.id) as Array<{ payload_json: string }>;
+    assert.equal(ext.length, 1, "只延展一次");
+    const payload = JSON.parse(ext[0]!.payload_json) as { from: number; to: number };
+    assert.equal(payload.from, 15);
+    assert.equal(payload.to, 25);
+    const users = seen.map((s) => String(s?.lastUser ?? ""));
+    assert.ok(users.some((u) => /步数提醒/.test(u) && /12\/15/.test(u)), "原上限前仍有一次提醒");
+    assert.ok(users.some((u) => /步数提醒/.test(u) && /20\/25/.test(u)), "延展后的 80% 再提醒一次");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("子任务预算：max_steps 可指定；耗尽后补一次禁工具收口，摘要带回失败原因（P0.1）", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派子任务做调研，再汇报" });
+    for (let i = 0; i < 5; i += 1) writeFileSync(join(f.practiceRoot, `m${i}.txt`), `内容 ${i}`, "utf8");
+    const { complete } = scripted([
+      { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "只读调研 w0..w4", max_steps: 5 }) }] },
+      { text: "", toolCalls: [{ id: "w0", name: "practice", arguments: JSON.stringify({ action: "read", path: "m0.txt" }) }] },
+      { text: "", toolCalls: [{ id: "w1", name: "practice", arguments: JSON.stringify({ action: "read", path: "m1.txt" }) }] },
+      { text: "", toolCalls: [{ id: "w2", name: "practice", arguments: JSON.stringify({ action: "read", path: "m2.txt" }) }] },
+      { text: "", toolCalls: [{ id: "w3", name: "practice", arguments: JSON.stringify({ action: "read", path: "m3.txt" }) }] },
+      { text: "", toolCalls: [{ id: "w4", name: "practice", arguments: JSON.stringify({ action: "read", path: "m4.txt" }) }] },
+      { text: "已完成：什么都没做成；未完成：调研与汇总", toolCalls: [] },
+      { text: "子任务没做完，我把摘要带回来了", toolCalls: [] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    await rt.waitForRun({ runId, timeoutMs: 10000 });
+    const child = f.db.db.prepare("SELECT id, state, state_reason FROM tasks WHERE parent_id = ?").get(parentId) as {
+      id: string; state: string; state_reason: string | null;
+    };
+    assert.equal(child.state, "failed");
+    assert.match(child.state_reason ?? "", /到 5 步还没收工/);
+    assert.match(child.state_reason ?? "", /收口摘要：已完成：什么都没做成/);
+    const ext = f.db.db.prepare("SELECT count(*) AS n FROM events WHERE task_id = ? AND type = 'worker_budget_extended'").get(child.id) as { n: number };
+    assert.equal(ext.n, 0, "显式 max_steps 不自动延展");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("同步 delegate 结论来自另一个工人：包 <untrusted-data> 边界并写 injection_suspected（不可信边界）", async () => {
   const f = fixture();
   try {

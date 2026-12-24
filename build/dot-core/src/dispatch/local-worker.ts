@@ -122,6 +122,12 @@ interface LogFn {
 export const DELEGATE_TOOL_NAME = "delegate";
 /** 子任务最多几步。它只该做一小块边界清楚的活。 */
 export const DELEGATE_MAX_STEPS = 15;
+
+/** 父任务 delegate 里显式给的 max_steps（5–40）；没给或非法就用 DELEGATE_MAX_STEPS。 */
+function subMaxStepsOf(args: Record<string, unknown>): number {
+  const raw = Number(args["max_steps"]);
+  return Number.isFinite(raw) && raw >= 5 ? Math.min(40, Math.floor(raw)) : DELEGATE_MAX_STEPS;
+}
 /**
  * 交给 ZCode 工头时没传 budget_minutes 的默认时长（分钟）。
  * 工头契约要求 tokens/timeMs 至少一项 >0，runner 又拿 timeMs 当进程超时
@@ -240,7 +246,7 @@ export function isSameResearch(a: string, b: string): boolean {
 /** D5a/D5e 的默认后台规则取值（与 `config.dispatch.delegate_default_background` 同集合）。 */
 export type DelegateDefaultBackground = "off" | "explore" | "general";
 
-/** delegate 工具的参数表：三种默认规则共用，一字不动（不新增 wait 之类的参数）。 */
+/** delegate 工具的参数表：三种默认规则共用（2026-12-24 加 max_steps，父任务可按活的大小给子任务步数）。 */
 const DELEGATE_PARAMETERS = {
   type: "object",
   additionalProperties: false,
@@ -265,6 +271,7 @@ const DELEGATE_PARAMETERS = {
     },
     budget_minutes: { type: "number", description: "这块活最多做几分钟" },
     budget_tokens: { type: "number", description: "这块活最多花多少 token" },
+    max_steps: { type: "number", description: "子任务最多做几步（5–40，默认 15）；显式给了就不再自动延展" },
     skills: {
       type: "array",
       items: { type: "string" },
@@ -1476,6 +1483,8 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
     // D5e：先算 agentType 再算 backgroundRun（默认规则要看 agent 类型）。
     // 显式 background:false 永远同步；只有没传 background 时才看配置默认规则。
     const agentType: "general" | "explore" = args["agent"] === "explore" ? "explore" : "general";
+    const subMaxSteps = subMaxStepsOf(args);
+    const budgetExplicit = args["max_steps"] !== undefined;
     const explicitBackground = args["background"];
     const backgroundRule = deps.config.dispatch.delegate_default_background;
     const backgroundRun =
@@ -1620,7 +1629,8 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
         }
         run.promise = runLoop(child, childPrompt, {
           isSub: true,
-          maxSteps: DELEGATE_MAX_STEPS,
+          maxSteps: subMaxSteps,
+          budgetExplicit,
           onProgress: () => { run.lastProgressAt = Date.now(); },
           inbox: run.inbox,
           isAborted: () => run.aborted,
@@ -1854,7 +1864,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       outcome = await runLoop(
         child,
         blockingPrompt,
-        { isSub: true, maxSteps: DELEGATE_MAX_STEPS, readOnlyJudge: agentType === "explore" },
+        { isSub: true, maxSteps: subMaxSteps, budgetExplicit, readOnlyJudge: agentType === "explore" },
       );
       const minutes = ((Date.now() - started) / 60000).toFixed(1);
       // 子任务没人守着：它在这期间要出来的请示卡（第 4 档命令之类）一律撤回，

@@ -249,6 +249,30 @@ test("统一消息入口：设置/状态命令不建任务，解析与文案迁�
   }
 });
 
+test("统一消息入口：说「停」叫停所有在跑/在等的任务，不建新任务、不调直答", async () => {
+  const h = await startHarness();
+  try {
+    const running = createTask(h.db, { intent: "整理桌面文件", declared: {}, source: "dsbot", state: "running" });
+    const queued = createTask(h.db, { intent: "写周报", declared: {}, source: "dsbot", state: "queued" });
+    const paused = createTask(h.db, { intent: "等人补文件", declared: {}, source: "dsbot", state: "paused" });
+    const done = createTask(h.db, { intent: "已经做完的事", declared: {}, source: "dsbot", state: "done" });
+    const res = await sendMessage(h, { message_id: "om_stop_1", text: "停", channel: "phone" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.kind, "command");
+    assert.match(res.json.text, /已叫停 3 件任务/);
+    const stateOf = (task: { id: string }): string =>
+      String((h.db.prepare("SELECT state FROM tasks WHERE id = ?").get(task.id) as { state?: string } | undefined)?.state ?? "");
+    assert.equal(stateOf(running), "cancelled");
+    assert.equal(stateOf(queued), "cancelled");
+    assert.equal(stateOf(paused), "cancelled");
+    assert.equal(stateOf(done), "done", "终态任务不动");
+    assert.equal(h.replyCalls.length, 0, "叫停不走直答");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("统一消息入口：状态类秒回读账本，不建任务、不调直答", async () => {
   const h = await startHarness();
   try {

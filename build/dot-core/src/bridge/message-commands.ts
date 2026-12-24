@@ -73,7 +73,7 @@ const DATA_MODE_WORDS = new Map([
 
 export type FeishuCommand =
   | { kind: "cancel"; shortId: string }
-  | { kind: "cancel_ambiguous"; mode: "list" | "usage" }
+  | { kind: "cancel_ambiguous"; mode: "list" | "usage"; stopAll?: boolean }
   | { kind: "task_status"; shortId: string }
   | { kind: "approvals" }
   | { kind: "help" }
@@ -161,6 +161,21 @@ export function normalizeCommandText(text: unknown): string {
  * - { kind:"approvals" }
  * 认不出返回 null，交给直答/建任务。
  */
+/** 取消类命令的二义/急停判定（拆出来避免把 parseFeishuCommand 的复杂度推高）。 */
+function parseCancelAmbiguous(
+  t: string,
+  cancelStart: boolean,
+  hasShort: boolean,
+  cancelShape: boolean,
+): FeishuCommand | null {
+  // 紧急停止：裸「停/停止/急停」或明确全部停的短句直接叫停在跑/在等的任务，不再追问停哪一个。
+  if (/^(?:停|停下|停一下|停一停|停止|急停|停掉|别做了|别跑了|都停下|都停|全都停|全部停|停止当前任务|停止正在跑的任务|停止正在执行的任务|停止所有任务|停止全部任务|停掉所有任务|停掉全部任务|取消当前任务|取消正在跑的任务|取消正在执行的任务|取消所有任务|取消全部任务|把当前任务停了|把正在跑的任务停了)$/.test(t)) {
+    return { kind: "cancel_ambiguous", mode: "usage", stopAll: true };
+  }
+  if ((cancelStart && hasShort) || cancelShape) return { kind: "cancel_ambiguous", mode: "usage" };
+  return null;
+}
+
 export function parseFeishuCommand(text: unknown): FeishuCommand | null {
   const t = normalizeCommandText(text);
   if (t === "") return null;
@@ -175,9 +190,10 @@ export function parseFeishuCommand(text: unknown): FeishuCommand | null {
   if (noNumber !== null) return { kind: "cancel_ambiguous", mode: "list" };
 
   const cancelStart = new RegExp(`^(${CANCEL_VERBS})`).test(t);
-  const cancelShape = new RegExp(`^(${CANCEL_VERBS})\\s*(当前|这个|刚才那个|正在跑的)?任务?$`).test(t);
+  const cancelShape = new RegExp(`^(${CANCEL_VERBS})\s*(当前|这个|刚才那个|正在跑的)?任务?$`).test(t);
   const hasShort = new RegExp(`#(${HEX_SHORT})`).test(t);
-  if ((cancelStart && hasShort) || cancelShape) return { kind: "cancel_ambiguous", mode: "usage" };
+  const ambiguous = parseCancelAmbiguous(t, cancelStart, hasShort, cancelShape);
+  if (ambiguous !== null) return ambiguous;
 
   const status = new RegExp(`^(?:#|任务\\s*)#?(${HEX_SHORT})\\s*(到哪了|进度|怎么样了|好了吗|详情)$`).exec(t);
   if (status !== null) return { kind: "task_status", shortId: status[1]! };

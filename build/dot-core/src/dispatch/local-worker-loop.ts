@@ -312,6 +312,8 @@ export interface BackgroundState {
 export interface RunLoopSub {
   isSub: boolean;
   maxSteps?: number;
+  /** 父任务显式给了 max_steps 时不再自动延展预算。 */
+  budgetExplicit?: boolean;
   onProgress?: () => void;
   inbox?: { drain(): string[] };
   isAborted?: () => boolean;
@@ -331,6 +333,7 @@ export interface RunBookkeeping {
   markMidRunNudge(): boolean;
   nudgeState(): boolean;
   markBudgetNudge(): boolean;
+  resetBudgetNudge(): void;
   pushback(kind: "noAction" | "noWrite"): { count: number; lastChance: boolean };
   pushbackCount(kind: "noAction" | "noWrite"): number;
 }
@@ -362,6 +365,9 @@ function createRunBookkeeping(): RunBookkeeping {
       if (budgetNudgeDone) return false;
       budgetNudgeDone = true;
       return true;
+    },
+    resetBudgetNudge() {
+      budgetNudgeDone = false;
     },
     pushback(kind) {
       if (kind === "noAction") {
@@ -1474,6 +1480,10 @@ interface WorkerLoopState {
   errStreakCount: number;
   realActionCalls: number;
   writeActionCalls: number;
+  /** 最近一次真正执行成功（outcome.ok）的步号；判断子任务预算能不能延展。 */
+  lastExecutedStep: number;
+  /** 子任务预算已延展次数（只延一次）。 */
+  budgetExtensions: number;
   delegated: boolean;
   onlyBackgroundResearch: boolean;
 }
@@ -1570,6 +1580,8 @@ function createWorkerLoopState(ctx: WorkerLoopContext): WorkerLoopState {
     errStreakCount: 0,
     realActionCalls: 0,
     writeActionCalls: 0,
+    lastExecutedStep: 0,
+    budgetExtensions: 0,
     delegated: false,
     onlyBackgroundResearch: false,
   };
@@ -1582,11 +1594,64 @@ export async function runWorkerLoop(ctx: WorkerLoopContext): Promise<RunResult> 
     for (let step = 1; step <= state.budget; step += 1) {
       const flow = await runStep(ctx, state, step, progressTracker);
       if (flow.kind === "return") return flow.result;
+      maybeExtendSubBudget(ctx, state, step);
     }
-    return { status: "error", error: `到 ${state.budget} 步还没收工` };
+    return await budgetExhaustedResult(ctx, state);
   } finally {
     if (state.supervisor !== null) state.supervisor.abandonPendingOnExit();
   }
+}
+
+const SUB_BUDGET_EXTEND_STEPS = 10;
+const SUB_BUDGET_EXTEND_MAX = 25;
+const FORCED_WRAPUP_PROMPT =
+  "（收口）步数上限已到，不能再调用任何工具。请用中文简短说明：已经完成了什么、还差什么没做、下一步建议。不超过 200 字。";
+
+/** 子任务预算延展：到原上限时，最近 3 步里还有成功执行的动作才延一次（15→25），防一直卡在 15 步。 */
+function maybeExtendSubBudget(ctx: WorkerLoopContext, state: WorkerLoopState, step: number): void {
+  if (step !== state.budget) return;
+  if (ctx.sub.isSub !== true || ctx.sub.budgetExplicit === true) return;
+  if (state.budgetExtensions > 0 || state.budget >= SUB_BUDGET_EXTEND_MAX) return;
+  if (state.lastExecutedStep < step - 2) return;
+  const before = state.budget;
+  state.budget = Math.min(before + SUB_BUDGET_EXTEND_STEPS, SUB_BUDGET_EXTEND_MAX);
+  state.budgetExtensions += 1;
+  state.book.resetBudgetNudge();
+  ctx.log("warn", `子任务（${ctx.task.id}）第 ${step} 步到原上限 ${before}，最近仍在推进，预算延到 ${state.budget} 步`);
+  try {
+    appendEvent(ctx.db, {
+      task_id: ctx.task.id,
+      type: "worker_budget_extended",
+      payload: { step, from: before, to: state.budget, last_executed_step: state.lastExecutedStep },
+    });
+  } catch { /* 账本失败不影响主流程 */ }
+}
+
+/** 预算耗尽时给子任务一次「禁工具收口」：把已完成/未完成写成摘要，附在失败原因里带回给父任务。 */
+async function forcedWrapUpSummary(ctx: WorkerLoopContext, state: WorkerLoopState): Promise<string> {
+  if (ctx.sub.isSub !== true) return "";
+  const messages: WorkerMessage[] = [...state.messages, { role: "user", content: FORCED_WRAPUP_PROMPT }];
+  try {
+    const turnResult = await requestTurnWithRetry({
+      complete: state.complete,
+      messages,
+      tools: [],
+      taskId: ctx.task.id,
+      step: state.budget + 1,
+      log: ctx.log,
+    });
+    if (!turnResult.ok) return "";
+    ctx.executors.noteUsage(ctx.task.id, turnResult.turn, state.activeModel);
+    return turnResult.turn.text.trim().replace(/\s+/g, " ").slice(0, 300);
+  } catch {
+    return "";
+  }
+}
+
+async function budgetExhaustedResult(ctx: WorkerLoopContext, state: WorkerLoopState): Promise<RunResult> {
+  const summary = await forcedWrapUpSummary(ctx, state);
+  const base = `到 ${state.budget} 步还没收工`;
+  return { status: "error", error: summary === "" ? base : `${base}；收口摘要：${summary}` };
 }
 
 async function runStep(ctx: WorkerLoopContext, state: WorkerLoopState, step: number, progressTracker: ProgressTracker): Promise<StepFlow> {
@@ -2102,6 +2167,13 @@ function classifyOutcomeControl(
   return null;
 }
 
+/** 记一步的结果：成功执行 → 记最后有进展的步；有副作用的动作 → 计写入次数。 */
+function noteCallOutcome(state: WorkerLoopState, step: number, outcome: HandOutcome): void {
+  if (!outcome.ok) return;
+  state.lastExecutedStep = step;
+  if (outcome.sideEffect !== "safe") state.writeActionCalls += 1;
+}
+
 async function runAuthorizedCall(
   ctx: WorkerLoopContext,
   state: WorkerLoopState,
@@ -2113,7 +2185,7 @@ async function runAuthorizedCall(
   digest: string,
 ): Promise<RunResult | null> {
   const outcome = await authorizeAndExecute(ctx, state, step, call, hand, isRecall, isSkillbook);
-  if (outcome.ok && outcome.sideEffect !== "safe") state.writeActionCalls += 1;
+  noteCallOutcome(state, step, outcome);
   const stepId =
     outcome.stepId !== null || isRecall || isSkillbook
       ? outcome.stepId

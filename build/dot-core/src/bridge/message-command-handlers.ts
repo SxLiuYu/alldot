@@ -45,6 +45,49 @@ function bodyRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+async function handleCancelAmbiguous(
+  deps: CommandHandlerDeps,
+  cmd: Extract<FeishuCommand, { kind: "cancel_ambiguous" }>,
+): Promise<string> {
+  if (cmd.stopAll === true) return await stopAllActiveTasks(deps);
+  try {
+    const rows = deps
+      .db()
+      .prepare(
+        "SELECT id, state, intent, parent_id FROM tasks WHERE parent_id IS NULL AND state IN ('queued','running','awaiting_approval','paused') ORDER BY updated_at DESC LIMIT 10",
+      )
+      .all() as unknown as ShortTaskRow[];
+    return listCancelCandidates(rows);
+  } catch {
+    return "账本读不了，稍后再试";
+  }
+}
+
+async function stopAllActiveTasks(deps: CommandHandlerDeps): Promise<string> {
+  let rows: Array<{ id?: unknown }> = [];
+  try {
+    rows = deps
+      .db()
+      .prepare(
+        "SELECT id FROM tasks WHERE parent_id IS NULL AND state IN ('queued','running','awaiting_approval','paused') ORDER BY updated_at DESC LIMIT 50",
+      )
+      .all() as unknown as Array<{ id?: unknown }>;
+  } catch {
+    return "账本读不了，稍后再试";
+  }
+  const ids = rows.map((r) => String(r.id ?? "")).filter((id) => id !== "");
+  if (ids.length === 0) return "现在没有正在跑的任务。";
+  const stopped: string[] = [];
+  for (const id of ids) {
+    const r = await deps.invoke({ method: "POST", path: `/tasks/${encodeURIComponent(id)}/cancel`, body: { reason: "user_stop" } });
+    if (r.status === 200) stopped.push(id);
+  }
+  if (stopped.length === 0) return "没停成：任务状态刚变了，稍后再试。";
+  const tags = stopped.slice(0, 6).map((id) => `#${shortTaskId(id)}`).join("、");
+  const more = stopped.length > 6 ? ` 等 ${stopped.length} 件` : "";
+  return `已叫停 ${stopped.length} 件任务（${tags}${more}）；当前这一步跑完就停，子任务和待批单也一并撤掉。`;
+}
+
 export async function handleFeishuCommand(
   deps: CommandHandlerDeps,
   cmd: FeishuCommand,
@@ -245,19 +288,8 @@ export async function handleFeishuCommand(
       if (r.status === 404) return "没这个任务号";
       return "没取消成：网关没响应，稍后再试";
     }
-    case "cancel_ambiguous": {
-      try {
-        const rows = deps
-          .db()
-          .prepare(
-            "SELECT id, state, intent, parent_id FROM tasks WHERE parent_id IS NULL AND state IN ('queued','running','awaiting_approval','paused') ORDER BY updated_at DESC LIMIT 10",
-          )
-          .all() as unknown as ShortTaskRow[];
-        return listCancelCandidates(rows);
-      } catch {
-        return "账本读不了，稍后再试";
-      }
-    }
+    case "cancel_ambiguous":
+      return await handleCancelAmbiguous(deps, cmd);
     case "task_status": {
       let found: ReturnType<typeof findTaskByShort>;
       try {
