@@ -345,6 +345,11 @@ function hhmm(iso) {
   var p = function (x) { return (x < 10 ? "0" : "") + x; };
   return p(d.getHours()) + ":" + p(d.getMinutes());
 }
+function hostNotify(title, body) {
+  try {
+    if (IN_HOST) window.chrome.webview.postMessage({ type: "notify", title: title || "Charlie", body: body || "" });
+  } catch (e) {}
+}
 function toast(msg, bad) {
   var t = $("toast");
   t.textContent = msg;
@@ -639,9 +644,19 @@ function loadTasks() {
     S.tasks = r.body.tasks || [];
     // 状态变了就丢掉旧详情：以前 S.detail 只增不清，展开看过「过程」的任务收工后
     // 还在显示旧快照（工人结论、最后的结果都进不来）。
+    var finished = [];
     S.tasks.forEach(function (t) {
-      if (prev[t.id] && prev[t.id] !== t.state) delete S.detail[t.id];
+      if (prev[t.id] && prev[t.id] !== t.state) {
+        delete S.detail[t.id];
+        var wasActive = prev[t.id] === "running" || prev[t.id] === "queued" || prev[t.id] === "awaiting_approval" || prev[t.id] === "paused";
+        if ((t.state === "done" || t.state === "failed") && wasActive) finished.push(t);
+      }
     });
+    if (finished.length === 1) {
+      hostNotify("Charlie", (finished[0].state === "done" ? "做完了：" : "没做成：") + String(finished[0].intent || "").slice(0, 80));
+    } else if (finished.length > 1) {
+      hostNotify("Charlie", "有 " + finished.length + " 件任务收工了");
+    }
     setLive(true, "正常");
     render();
     if (atBottom()) scrollBottom();
@@ -695,7 +710,9 @@ function loadApprovals() {
       if (!S.seenAp[pend[k].id]) { S.seenAp[pend[k].id] = 1; fresh.push(pend[k]); }
     }
     if (fresh.length) {
-      toast(fresh.length === 1 ? ("有一件事等你点头：" + (fresh[0].title || "")) : ("有 " + fresh.length + " 件事等你点头"));
+      var apMsg = fresh.length === 1 ? ("有一件事等你点头：" + (fresh[0].title || "")) : ("有 " + fresh.length + " 件事等你点头");
+      toast(apMsg);
+      hostNotify("Charlie", apMsg);
     }
     $("apPending").innerHTML = pend.length
       ? pend.map(function (a) {
@@ -1256,10 +1273,10 @@ loadTasks().then(scrollBottom);
 loadOverview();
 loadApprovals().then(loadAuto);
 setInterval(function () {
-  if (document.hidden) return;
+  // 常驻托盘时也要收通知：不再因页面隐藏跳过轮询。
   loadTasks();
   loadOverview();
-  if ($("sheetApprovals").classList.contains("on")) loadApprovals();
+  loadApprovals();
 }, 5000);
 </script>
 </body></html>

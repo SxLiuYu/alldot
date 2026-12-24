@@ -981,6 +981,19 @@ namespace Alldot
             base.WndProc(ref m);
         }
 
+        private void ShowTrayBalloon(string title, string body)
+        {
+            try
+            {
+                string t = string.IsNullOrEmpty(title) ? "Charlie" : title;
+                string b = body ?? "";
+                if (b.Length > 180) b = b.Substring(0, 180) + "…";
+                if (t.Length > 60) t = t.Substring(0, 60) + "…";
+                tray.ShowBalloonTip(3000, t, b, ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
         private void ShowFromTray()
         {
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
@@ -1089,6 +1102,14 @@ namespace Alldot
             try
             {
                 var msg = new JavaScriptSerializer().DeserializeObject(e.WebMessageAsJson) as Dictionary<string, object>;
+                string msgType = msg.ContainsKey("type") ? Convert.ToString(msg["type"]) : "";
+                if (msgType == "notify")
+                {
+                    string nTitle = msg.ContainsKey("title") ? Convert.ToString(msg["title"]) : "Charlie";
+                    string nBody = msg.ContainsKey("body") ? Convert.ToString(msg["body"]) : "";
+                    ShowTrayBalloon(nTitle, nBody);
+                    return;
+                }
                 string path = msg.ContainsKey("path") ? Convert.ToString(msg["path"]) : "";
                 string method = msg.ContainsKey("method") ? Convert.ToString(msg["method"]) : "GET";
                 object rawBody;
