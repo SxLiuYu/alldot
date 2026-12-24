@@ -330,6 +330,7 @@ export interface RunBookkeeping {
   wasExecuted(dedupeKey: string): boolean;
   markMidRunNudge(): boolean;
   nudgeState(): boolean;
+  markBudgetNudge(): boolean;
   pushback(kind: "noAction" | "noWrite"): { count: number; lastChance: boolean };
   pushbackCount(kind: "noAction" | "noWrite"): number;
 }
@@ -337,6 +338,7 @@ export interface RunBookkeeping {
 function createRunBookkeeping(): RunBookkeeping {
   const executedThisRun = new Set<string>();
   let midRunNudgeDone = false;
+  let budgetNudgeDone = false;
   let noActionPushbacks = 0;
   let noWritePushbacks = 0;
   return {
@@ -355,6 +357,11 @@ function createRunBookkeeping(): RunBookkeeping {
     },
     nudgeState() {
       return midRunNudgeDone;
+    },
+    markBudgetNudge() {
+      if (budgetNudgeDone) return false;
+      budgetNudgeDone = true;
+      return true;
     },
     pushback(kind) {
       if (kind === "noAction") {
@@ -1084,16 +1091,20 @@ function prepareStep(input: {
     return { stop: { status: "error", error: `工人（${task.id}）已被调度器取消` } };
   }
   sub.onProgress?.();
-  const nudge = maybeMidRunNudge(task, step, budget, sub, writeActionCalls, book);
-  if (nudge !== null) {
-    inject.push(nudge.inject);
-    logLines.push(nudge.logLine);
-  }
+  appendNudge(maybeMidRunNudge(task, step, budget, sub, writeActionCalls, book), inject, logLines);
+  appendNudge(maybeBudgetNudge(task, step, budget, book), inject, logLines);
   return { inject, logLines };
 }
 
-function maybeMidRunNudge(task: TaskRow, step: number, budget: number, sub: RunLoopSub, writeActionCalls: number, book: RunBookkeeping):
-  { inject: string; logLine: { level: "info" | "warn" | "error"; text: string } } | null {
+type MidRunNudge = { inject: string; logLine: { level: "info" | "warn" | "error"; text: string } };
+
+function appendNudge(nudge: MidRunNudge | null, inject: string[], logLines: Array<{ level: "info" | "warn" | "error"; text: string }>): void {
+  if (nudge === null) return;
+  inject.push(nudge.inject);
+  logLines.push(nudge.logLine);
+}
+
+function maybeMidRunNudge(task: TaskRow, step: number, budget: number, sub: RunLoopSub, writeActionCalls: number, book: RunBookkeeping): MidRunNudge | null {
   if (book.nudgeState() || sub.isSub === true || writeActionCalls !== 0 || step < Math.ceil(budget * 0.6)) return null;
   book.markMidRunNudge();
   if (intentExpectsDeliverable(task.intent)) {
@@ -1111,6 +1122,20 @@ function maybeMidRunNudge(task: TaskRow, step: number, budget: number, sub: RunL
       "别再扩大搜索范围：**现在就用一句话给出你的结论**——这个任务只要文字回答，" +
       "没让你写文件。哪怕结论不完整也说清已知的部分，直接收工。",
     logLine: { level: "warn", text: `工人（${task.id}）第 ${step}/${budget} 步仍在只读分析，提醒够用就收工` },
+  };
+}
+
+/** 步数收口提醒：到步数上限的 80% 时提醒一次（父子任务都发），任何任务类型都催着收口。 */
+function maybeBudgetNudge(task: TaskRow, step: number, budget: number, book: RunBookkeeping): MidRunNudge | null {
+  if (step < Math.ceil(budget * 0.8) || step >= budget) return null;
+  if (!book.markBudgetNudge()) return null;
+  const left = budget - step;
+  return {
+    inject:
+      `（步数提醒）已经第 ${step}/${budget} 步，离上限只剩 ${left} 步。` +
+      "请立刻收口：不要再开新的检索或新动作；" +
+      "有结论就用一句话回答并收工，要交付文件就把现有内容写入，做不完就写清已完成和未完成的部分。",
+    logLine: { level: "warn", text: `工人（${task.id}）第 ${step}/${budget} 步接近上限（剩 ${left} 步），提醒马上收口` },
   };
 }
 

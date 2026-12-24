@@ -305,6 +305,42 @@ test("早停：巡检在步数上限前按提醒收口，给出部分结果并�
   }
 });
 
+test("步数提醒：到步数上限 80% 时注入一次「马上收口」，有写入任务也收得到", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, {
+      intent: "批量处理练习文件夹里的记录",
+      state: "running",
+    });
+    for (let i = 0; i < 6; i += 1) writeFileSync(join(f.practiceRoot, `b${i}.txt`), `数据 ${i}`, "utf8");
+    const { complete, seen } = scripted([
+      { text: "", toolCalls: [{ id: "b0", name: "practice", arguments: JSON.stringify({ action: "read", path: "b0.txt" }) }] },
+      { text: "", toolCalls: [{ id: "b1", name: "practice", arguments: JSON.stringify({ action: "read", path: "b1.txt" }) }] },
+      { text: "", toolCalls: [{ id: "b2", name: "practice", arguments: JSON.stringify({ action: "read", path: "b2.txt" }) }] },
+      { text: "", toolCalls: [{ id: "b3", name: "practice", arguments: JSON.stringify({ action: "read", path: "b3.txt" }) }] },
+      { text: "", toolCalls: [{ id: "b4", name: "practice", arguments: JSON.stringify({ action: "read", path: "b4.txt" }) }] },
+      { text: "", toolCalls: [{ id: "b5", name: "practice", arguments: JSON.stringify({ action: "read", path: "b5.txt" }) }] },
+    ]);
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: () => ({ ...ALLOW_JUDGE(), sideEffect: "safe" as const }) },
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "处理" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+
+    assert.equal(result.status, "error");
+    assert.match(result.error ?? "", /到 6 步还没收工/);
+    assert.doesNotMatch(String(seen[0]?.lastUser ?? ""), /步数提醒/, "第一步不该提前催");
+    assert.match(String(seen[4]?.lastUser ?? ""), /步数提醒/, "第 5 步（80% 处）应收到收口提醒");
+    assert.match(String(seen[4]?.lastUser ?? ""), /5\/6/, "提醒里带当前步数与上限");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("本机工人：会话归不到任务 → 立刻回 error，不假装跑过", async () => {
   const f = fixture();
   try {
