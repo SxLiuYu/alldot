@@ -304,6 +304,33 @@ test("桌面页：主动提醒、审批气泡和 toast 都走宿主通知", asyn
   assert.match(h.elements.get("apPending").innerHTML, /改主动触发器需要批准/);
 });
 
+test("桌面页：通知中心记录宿主通知、未读徽标、点开清零、清空并持久化", async () => {
+  const h = loadPage();
+  await h.flush();
+  assert.equal(h.elements.get("noticeBadge").textContent, "");
+
+  h.sandbox.hostNotify("Charlie 主动提醒", "该吃药了");
+  h.sandbox.hostNotify("Charlie", "做完了：查天气");
+  await h.flush();
+  assert.equal(h.elements.get("noticeBadge").textContent, "2");
+  const html = h.elements.get("noticeList").innerHTML;
+  assert.match(html, /该吃药了/);
+  assert.match(html, /做完了：查天气/);
+  const saved = JSON.parse(h.sandbox.localStorage.getItem("alldot_notices"));
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0].title, "Charlie");
+
+  h.elements.get("btnNotices").click();
+  assert.equal(h.sandbox.S.unreadNotices, 0);
+  assert.equal(h.elements.get("noticeBadge").textContent, "", "点开通知中心清零未读");
+  assert.ok(h.elements.get("sheetNotices").classList.contains("on"));
+
+  h.elements.get("clearNotices").click();
+  assert.equal(h.sandbox.NOTICES.length, 0);
+  assert.match(h.elements.get("noticeList").innerHTML, /还没有通知/);
+  assert.equal(h.sandbox.localStorage.getItem("alldot_notices"), "[]");
+});
+
 test("桌面页：朗读走本机 TTS 接口，关掉本机 TTS 时回退浏览器语音", async () => {
   const h = loadPage((call) => {
     if (call.path === "/api/voice/speech") return { body: { ok: true, audio_base64: "QUJD" } };

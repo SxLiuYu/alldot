@@ -174,6 +174,11 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
   background:#1b1d22;border:1px solid var(--line2);border-radius:10px;padding:9px 16px;font-size:13px;
   transition:.2s;max-width:70vw;z-index:9}
 .toast.on{opacity:1;transform:translateX(-50%)}
+.noticeRow{padding:8px 0;border-bottom:1px solid #171a1e}
+.noticeRow:last-child{border-bottom:none}
+.noticeRow b{font-size:13px;font-weight:500;display:block}
+.noticeRow .nbody{color:var(--dim);font-size:12.5px;word-break:break-word}
+.noticeRow small{display:block;color:var(--faint);font-size:11.5px;margin-top:2px}
 .hidden{display:none!important}
 .iconbtn:disabled{opacity:.35;cursor:default}
 .iconbtn.recording{color:var(--bad);border-color:rgba(248,113,113,.5)}
@@ -184,6 +189,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
   <div class="logo">Charlie<small>本机助手</small></div>
   <div class="sp"></div>
   <div class="live" id="live"><i></i><span id="liveText">连接中</span></div>
+  <button class="hbtn" id="btnNotices">通知 <span class="badge" id="noticeBadge"></span></button>
   <button class="hbtn" id="btnApprovals">审批 <span class="badge" id="apBadge"></span></button>
   <button class="hbtn" id="btnHealth">体检</button>
 </header>
@@ -208,6 +214,16 @@ td.mono{font-family:Consolas,ui-monospace,monospace}
     <div class="sec"><h5>等你点头</h5><div id="apPending"></div></div>
     <div class="sec"><h5>最近的决定</h5><div id="apRecent"></div></div>
     <div class="sec"><h5>自动同意的记录</h5><div id="autoLog"></div></div>
+  </div>
+</div>
+
+<!-- 通知中心抽屉 -->
+<div class="sheet" id="sheetNotices">
+  <div class="hd"><b>通知</b><span class="sp"></span>
+    <button class="hbtn" id="clearNotices">清空</button>
+    <button class="hbtn" data-close="sheetNotices">收起</button></div>
+  <div class="bd">
+    <div class="sec"><h5>最近通知</h5><div id="noticeList"><div class="empty">还没有通知</div></div></div>
   </div>
 </div>
 
@@ -346,9 +362,48 @@ function hhmm(iso) {
   var p = function (x) { return (x < 10 ? "0" : "") + x; };
   return p(d.getHours()) + ":" + p(d.getMinutes());
 }
-function hostNotify(title, body) {
+var NOTICES = [];
+var NOTICE_MAX = 30;
+function loadNotices() {
   try {
-    if (IN_HOST) window.chrome.webview.postMessage({ type: "notify", title: title || "Charlie", body: body || "" });
+    var raw = localStorage.getItem("alldot_notices");
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        NOTICES = parsed.filter(function (n) { return n && typeof n.title === "string"; }).slice(0, NOTICE_MAX);
+      }
+    }
+  } catch (e) { NOTICES = []; }
+  renderNotices();
+}
+function saveNotices() {
+  try { localStorage.setItem("alldot_notices", JSON.stringify(NOTICES.slice(0, NOTICE_MAX))); } catch (e) {}
+}
+function renderNotices() {
+  var badge = $("noticeBadge");
+  if (badge) badge.textContent = S.unreadNotices > 0 ? String(S.unreadNotices) : "";
+  var box = $("noticeList");
+  if (!box) return;
+  box.innerHTML = NOTICES.length
+    ? NOTICES.map(function (n) {
+        return '<div class="noticeRow"><b>' + esc(n.title) + '</b><div class="nbody">' + esc(n.body) +
+          '</div><small>' + esc(hhmm(n.at)) + '</small></div>';
+      }).join("")
+    : '<div class="empty">还没有通知</div>';
+}
+function addNotice(title, body) {
+  NOTICES.unshift({ title: String(title || "Charlie"), body: String(body || ""), at: new Date().toISOString() });
+  if (NOTICES.length > NOTICE_MAX) NOTICES.length = NOTICE_MAX;
+  S.unreadNotices = (S.unreadNotices || 0) + 1;
+  saveNotices();
+  renderNotices();
+}
+function hostNotify(title, body) {
+  var t = title || "Charlie";
+  var b = body || "";
+  addNotice(t, b);
+  try {
+    if (IN_HOST) window.chrome.webview.postMessage({ type: "notify", title: t, body: b });
   } catch (e) {}
 }
 function toast(msg, bad) {
@@ -407,7 +462,8 @@ var S = {
   fbTyping: false,     // 正在写反馈时不重绘（否则输入框会被 5 秒轮询清掉）
   sending: false,
   lastPollAt: 0,
-  seenAp: {}           // 已经提醒过的待批 id（新出现一张就弹一次提示）
+  seenAp: {},          // 已经提醒过的待批 id（新出现一张就弹一次提示）
+  unreadNotices: 0     // 通知中心未读数
 };
 var LABEL = {
   queued: "排队中", running: "在做", awaiting_approval: "等你点头",
@@ -1125,6 +1181,17 @@ $("say").addEventListener("keydown", function (e) {
 });
 $("say").addEventListener("input", autoGrow);
 $("btnOpts").onclick = function () { $("opts").classList.toggle("on"); };
+$("btnNotices").onclick = function () {
+  $("sheetNotices").classList.add("on");
+  S.unreadNotices = 0;
+  renderNotices();
+};
+$("clearNotices").onclick = function () {
+  NOTICES = [];
+  S.unreadNotices = 0;
+  saveNotices();
+  renderNotices();
+};
 function loadAutoSpeak() {
   try { $("autoSpeak").checked = localStorage.getItem("alldot_auto_speak") === "1"; } catch (e) {}
 }
@@ -1294,6 +1361,7 @@ document.addEventListener("keydown", function (e) {
 
 /* 首屏 */
 loadAutoSpeak();
+loadNotices();
 loadVoiceStatus();
 loadAutoApprove();
 loadDataClasses();
