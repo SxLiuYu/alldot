@@ -25,7 +25,7 @@ import { getTask } from "../ledger/records.ts";
 import { getLongTaskManager, resetLongTaskManager, type TaskCheckpoint } from "../longtask/index.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
-import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, sentinelActionForCall, buildDelegateToolDecl, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
+import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, resolveDelegateWorkspace, sentinelActionForCall, buildDelegateToolDecl, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
 import { settleTask } from "./settle.ts";
 import { type HandCode, DOT_HAND_TOOL_NAMES } from "../hands/hand.ts";
 import { IdentityTable } from "../hands/identity.ts";
@@ -4504,6 +4504,73 @@ test("checkRootAllowed：根落在 denied 系统目录仍被拒", () => {
   // 对照：普通可写位置放行（tmpdir 与 c:\users 前缀都在白名单）。
   assert.equal(checkRootAllowed(tmpdir()), null);
   assert.equal(checkRootAllowed("C:/Users/user/Documents"), null);
+});
+
+test("resolveDelegateWorkspace：常见文件夹名/相对路径归一化，系统路径明确拒绝", () => {
+  const desktop = resolveDelegateWorkspace("桌面", null, null);
+  assert.equal(desktop.ok, true);
+  if (desktop.ok) assert.match(desktop.path.toLowerCase(), /[\\/]desktop$/);
+
+  const docs = resolveDelegateWorkspace("文档", null, null);
+  assert.equal(docs.ok, true);
+  if (docs.ok) assert.match(docs.path.toLowerCase(), /[\\/]documents$/);
+
+  const base = mkdtempSync(join(tmpdir(), "dot-delegate-ws-"));
+  try {
+    const rel = resolveDelegateWorkspace("sub", base, null);
+    assert.equal(rel.ok, true);
+    if (rel.ok) assert.equal(rel.path, join(base, "sub"));
+
+    const sys = resolveDelegateWorkspace("C:\\Windows\\system32", base, null);
+    assert.equal(sys.ok, false);
+    if (!sys.ok) assert.match(sys.message, /不允许系统路径/);
+
+    const dot = resolveDelegateWorkspace(".", null, base);
+    assert.equal(dot.ok, true, dot.ok ? "" : dot.message);
+    if (dot.ok) assert.equal(dot.path, base);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("delegate：workspace 传「桌面」会归一化成用户绝对路径，不落到进程 cwd", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派个只读调研" });
+    let callNo = 0;
+    const complete: ModelComplete = async () => {
+      callNo += 1;
+      if (callNo === 1) {
+        return {
+          text: "",
+          toolCalls: [{
+            id: "p1",
+            name: "delegate",
+            arguments: JSON.stringify({ brief: "查一下资料", agent: "explore", workspace: "桌面" }),
+          }],
+        };
+      }
+      return { text: "收到，收工", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      maxSteps: 4,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    const child = f.db.db
+      .prepare("SELECT declared_json FROM tasks WHERE parent_id = ? LIMIT 1")
+      .get(parentId) as { declared_json?: string } | undefined;
+    assert.ok(child, "应建出 delegate 子任务");
+    const ws = String((JSON.parse(String(child.declared_json)) as Record<string, unknown>)["workspace"] ?? "");
+    assert.match(ws.toLowerCase(), /[\\/]desktop$/, `子任务工作区应为绝对桌面路径，实际：${ws}`);
+  } finally {
+    f.cleanup();
+  }
 });
 
 // ────────────────────────────────────────────────────────────────────────────

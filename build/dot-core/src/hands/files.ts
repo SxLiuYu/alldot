@@ -298,6 +298,16 @@ export function checkRootAllowed(root: string): string | null {
   return `工作区根目录不在白名单内：${root}。可选：桌面 / 文档 / 下载 / 图片 / 练习夹 / D 盘项目目录。`;
 }
 
+/** 任务声明里写的工作区必须是绝对路径；相对值（如「桌面」「.」）会被解析到进程 cwd，直接拒。 */
+export function checkDeclaredWorkspace(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return "工作区不能为空。请填绝对路径，例如 C:\\Users\\1\\Desktop 或 D:\\项目。";
+  if (!isAbsolute(trimmed) && !/^[A-Za-z]:/.test(trimmed)) {
+    return `工作区必须是绝对路径：${trimmed}。请填 C:\\Users\\...\\Desktop 或 D:\\... 这样的路径。`;
+  }
+  return checkRootAllowed(resolve(trimmed));
+}
+
 function gateInputFor(action: FilesAction, req: HandRequest, root: string): GateInput {
   return {
     tool: FILES_TOOL_NAME,
@@ -348,9 +358,9 @@ const filesSpec: HandSpec<FilesContext> = {
     if (cursorRefusal !== null) return { ok: false as const, code: "bad_action" as const, text: cursorRefusal };
     const declared = declaredWorkspaceOf(task);
     if (declared !== null) {
-      const root = resolve(declared);
-      const check = checkRootAllowed(root);
+      const check = checkDeclaredWorkspace(declared);
       if (check !== null) return { ok: false as const, code: "workspace_missing" as const, text: check };
+      const root = resolve(declared);
       return { ok: true as const, ctx: { root, label: root, source: "declared" as const } };
     }
     const inferred = workspaceFromIntent(task.intent ?? "");

@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_ENDPOINT,
@@ -253,7 +253,7 @@ const DELEGATE_PARAMETERS = {
   required: ["brief"],
   properties: {
     brief: { type: "string", description: "交给子任务的话：做什么、做完怎么算成（要给判据）" },
-    workspace: { type: "string", description: "子任务的工作区（相对路径或绝对路径），不填就沿用父任务的。调研/编码类子任务尽量显式给：父任务自己没声明工作区时，explore 子任务没这个键就只能靠 dispatch.default_workspace 兜底，没配就是 workspace_missing" },
+    workspace: { type: "string", description: "子任务的工作区：绝对路径，或 桌面/文档/下载/图片（映射到用户主目录），相对路径按父任务或默认工作区解析；不填就沿用父任务/默认工作区" },
     done_when: {
       type: "array",
       items: { type: "string" },
@@ -1506,20 +1506,8 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       declared = {};
     }
     delete declared["contract"];
-    const ws = typeof args["workspace"] === "string" ? args["workspace"].trim() : "";
-    if (ws !== "") declared["workspace"] = ws;
-    // 子任务兜底根（2026-12-07，2026-12-25 扩到所有子任务）：父任务 declared={} 时子任务继承到空声明，
-    // exec/files 全部 workspace_missing（账本 16 条只读调研 + 4 条 general 子任务就这么死的）。不猜路径：
-    // 只在配置显式给了 dispatch.default_workspace 时注入，且必须过 files 手同一道
-    // checkRootAllowed 白名单——配置写成 c:\windows 这种直接拒绝派单，不静默放行。
-    if (!hasDeclaredWorkspace(declared)) {
-      const fallback = deps.config.dispatch.default_workspace;
-      if (typeof fallback === "string" && fallback.trim() !== "") {
-        const check = checkRootAllowed(fallback);
-        if (check !== null) return refuse(`dispatch.default_workspace 配置不可用：${check}`);
-        declared["workspace"] = fallback;
-      }
-    }
+    const wsError = applyDelegateWorkspace(task, declared, args, deps.config.dispatch.default_workspace);
+    if (wsError !== null) return refuse(wsError);
 
     // 跨 run_epoch 去重：同一父任务里 brief 相近的 explore 后台调研不再重复建任务。
     // 父任务换 epoch 重跑时看不到上一轮的派单，只靠通知时机挡不住（真机实测 4 个派成 16 个）。
@@ -2330,6 +2318,71 @@ function hasDeclaredWorkspace(declared: Record<string, unknown>): boolean {
     if (typeof declared[k] === "string" && (declared[k] as string).trim() !== "") return true;
   }
   return false;
+}
+
+const DELEGATE_HOME_FOLDERS: ReadonlyArray<{ re: RegExp; name: string }> = [
+  { re: /^(?:桌面|desktop)$/i, name: "Desktop" },
+  { re: /^(?:文档|documents?)$/i, name: "Documents" },
+  { re: /^(?:下载|downloads?)$/i, name: "Downloads" },
+  { re: /^(?:图片|pictures?)$/i, name: "Pictures" },
+];
+
+/**
+ * delegate 传进来的 workspace 归一化。模型常直接写「桌面」「.」这类相对值；
+ * 如果直接 resolve 会落到进程 cwd（Windows 服务是 C:\Windows\system32），
+ * 既会 mkdir 失败，也可能把工作区建到系统目录。这里统一：
+ * - 常见文件夹名映射到用户主目录；
+ * - 相对路径以父任务工作区 / dispatch.default_workspace 为基准；
+ * - 最后过文件和命令手同一道 checkRootAllowed 白名单，过不了就拒绝派单。
+ */
+export function resolveDelegateWorkspace(
+  raw: string,
+  parentWorkspace: string | null,
+  fallback: string | null | undefined,
+): { ok: true; path: string } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: false, message: "workspace 不能为空" };
+  const alias = DELEGATE_HOME_FOLDERS.find((f) => f.re.test(trimmed));
+  let candidate: string;
+  if (isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed)) {
+    candidate = resolve(trimmed);
+  } else if (alias !== undefined) {
+    candidate = join(homedir(), alias.name);
+  } else {
+    const baseRaw = (parentWorkspace ?? fallback ?? "").trim();
+    if (baseRaw !== "" && !(isAbsolute(baseRaw) || /^[A-Za-z]:/.test(baseRaw))) {
+      return { ok: false, message: `父任务工作区不是绝对路径（${baseRaw}），请给绝对 workspace` };
+    }
+    candidate = baseRaw === "" ? resolve(trimmed) : resolve(baseRaw, trimmed);
+  }
+  const check = checkRootAllowed(candidate);
+  if (check !== null) return { ok: false, message: check };
+  return { ok: true, path: candidate };
+}
+
+/**
+ * 把 delegate 的 workspace 参数与兜底工作区落到子任务声明里；返回拒绝原因或 null。
+ * 兜底只在父任务/参数都没给工作区时启用（配置 dispatch.default_workspace，过同一道白名单）。
+ */
+function applyDelegateWorkspace(
+  task: TaskRow,
+  declared: Record<string, unknown>,
+  args: Record<string, unknown>,
+  fallback: string | null | undefined,
+): string | null {
+  const ws = typeof args["workspace"] === "string" ? args["workspace"].trim() : "";
+  if (ws !== "") {
+    const resolved = resolveDelegateWorkspace(ws, workspaceFromDeclared(task), fallback);
+    if (!resolved.ok) return `delegate workspace 不可用：${resolved.message}`;
+    declared["workspace"] = resolved.path;
+    return null;
+  }
+  if (!hasDeclaredWorkspace(declared) && typeof fallback === "string" && fallback.trim() !== "") {
+    const resolved = resolveDelegateWorkspace(fallback, null, null);
+    if (!resolved.ok) return `dispatch.default_workspace 配置不可用：${resolved.message}`;
+    declared["workspace"] = resolved.path;
+  }
+  return null;
 }
 
 function findDuplicateResearch<T extends { state: string; intent: string }>(rows: T[], brief: string): T | undefined {

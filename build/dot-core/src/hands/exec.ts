@@ -35,7 +35,7 @@ import {
   runHandShell,
 } from "./shell.ts";
 import { PracticeError } from "./practice.ts";
-import { declaredWorkspaceOf } from "./files.ts";
+import { checkDeclaredWorkspace, declaredWorkspaceOf } from "./files.ts";
 import { guardChildStreams } from "../runtime/child-streams.ts";
 
 /**
@@ -719,15 +719,22 @@ function normalizeAction(action: unknown): string | null {
   return null;
 }
 
+function ensureExecRootAllowed(root: string): void {
+  const rootAbs = resolve(root);
+  if (CREDENTIAL_ROOT_RE.test(rootAbs.replace(/\\/g, "/"))) {
+    throw new PracticeError("workspace_missing", "工作区指向 dot 自己的凭据/配置目录，命令手拒绝在这里跑；请换一个普通文件夹");
+  }
+  const rootCheck = checkDeclaredWorkspace(root);
+  if (rootCheck !== null) throw new PracticeError("workspace_missing", rootCheck);
+}
+
 export function execContextOf(deps: HandDeps, task: TaskRow, req: HandRequest): ExecContext {
   const root = declaredWorkspaceOf(task);
   if (root === null) {
     throw new PracticeError("workspace_missing", "任务没声明工作区（declared.workspace）：命令不知道该在哪儿跑");
   }
+  ensureExecRootAllowed(root);
   const rootAbs = resolve(root);
-  if (CREDENTIAL_ROOT_RE.test(rootAbs.replace(/\\/g, "/"))) {
-    throw new PracticeError("workspace_missing", "工作区指向 dot 自己的凭据/配置目录，命令手拒绝在这里跑；请换一个普通文件夹");
-  }
   const rawCwd = typeof req.params?.["cwd"] === "string" ? (req.params["cwd"] as string) : ".";
   let cwdRel = rawCwd.trim() === "" ? "." : rawCwd.trim();
   // 模型爱把「任务里给的工作区」整条填进 cwd（第十一轮两次 bad_path）。files 手早有

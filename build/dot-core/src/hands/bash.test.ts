@@ -187,3 +187,25 @@ test("bash 手：危险命令 6 档拒、凭据命令直接拒、非法 timeout_
     f.cleanup();
   }
 });
+
+test("bash 手：相对原名或系统目录的工作区在 mkdir 前拒绝，不抛 EPERM", async () => {
+  const f = fixture();
+  try {
+    const relative = await runBashHand(
+      { db: f.db.db, config: f.config },
+      { taskId: taskWithWorkspace(f, "桌面"), params: { command: "echo x" } },
+    );
+    assert.equal(relative.ok, false);
+    assert.equal(relative.code, "workspace_missing");
+    assert.match(relative.text, /绝对路径|不允许系统路径/);
+
+    const system = await runBashHand(
+      { db: f.db.db, config: f.config },
+      { taskId: taskWithWorkspace(f, "C:\\Windows\\system32"), params: { command: "echo x" } },
+    );
+    assert.equal(system.ok, false);
+    assert.equal(system.code, "workspace_missing");
+  } finally {
+    f.cleanup();
+  }
+});

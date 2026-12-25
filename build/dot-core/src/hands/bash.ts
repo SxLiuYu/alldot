@@ -177,6 +177,14 @@ function trimTrailingNewlines(text: string): string {
   return text.replace(/\n+$/g, "");
 }
 
+function ensureWorkspaceDir(cwd: string, cwdRel: string): void {
+  try {
+    mkdirSync(cwd, { recursive: true });
+  } catch (err) {
+    throw new PracticeError("failed", `建不了工作区目录（${cwdRel}）：${(err as Error).message}`);
+  }
+}
+
 const bashSpec: HandSpec<ExecContext> = {
   toolName: BASH_TOOL_NAME,
   normalize: (req) => {
@@ -190,7 +198,7 @@ const bashSpec: HandSpec<ExecContext> = {
   prepare(_deps, task, _action, req) {
     try {
       const ctx = execContextOf(_deps, task, req);
-      mkdirSync(ctx.cwd, { recursive: true });
+      ensureWorkspaceDir(ctx.cwd, ctx.cwdRel);
       return { ok: true, ctx };
     } catch (err) {
       if (err instanceof PracticeError) return { ok: false, code: err.code === "workspace_missing" ? "workspace_missing" : "failed", text: err.message };
