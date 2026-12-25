@@ -111,6 +111,47 @@ async function bridge(method, path, body) {
   }
 }
 
+/** 语音桥直连地址：/api/voice/* 在 8799 桥本机端口上（与 CharlieUi.cs 的 Bridge8799Async 一致）。 */
+const VOICE_BRIDGE = process.env.CHARLIE_VOICE_BRIDGE ?? "http://127.0.0.1:8799";
+
+async function bridgeVoice(method, path, body) {
+  let auth;
+  try {
+    auth = tokens();
+  } catch (err) {
+    return { status: 500, json: { ok: false, error: "no_credentials", message: `读不到本机令牌：${err?.message ?? err}` } };
+  }
+  try {
+    const res = await fetch(`${VOICE_BRIDGE}${path}`, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${auth.gatewayToken}`,
+        "x-dot-bridge-token": auth.bridgeToken,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { ok: false, error: "bad_bridge_body", message: text.slice(0, 400) };
+    }
+    return { status: res.status, json };
+  } catch (err) {
+    return {
+      status: 502,
+      json: {
+        ok: false,
+        error: "bridge_unreachable",
+        message: `连不上本机语音桥 ${VOICE_BRIDGE}（${err?.name ?? "error"}）。`,
+      },
+    };
+  }
+}
+
 /* ------------------------------------------------------------------ 组装数据 */
 
 const STATE_LABEL = {
@@ -412,6 +453,55 @@ const server = createServer(async (req, res) => {
     const memDel = /^\/api\/memory\/([^/]+)$/.exec(path);
     if ((req.method === "DELETE" || req.method === "POST") && memDel !== null) {
       const r = await bridge("DELETE", `/memory/${encodeURIComponent(decodeURIComponent(memDel[1]))}`);
+      sendJson(res, r.status, r.json);
+      return;
+    }
+
+    // 权限总览（只读）：真身是 dot-core 的 /permissions，走桥；这里不提供任何写入口
+    if (req.method === "GET" && path === "/api/permissions") {
+      const r = await bridge("GET", "/permissions");
+      sendJson(res, r.status, r.json);
+      return;
+    }
+
+    // 长期目标（JIE-6）：与 /api/memory 同样的 UI→桥代理，query 原样透传
+    if (req.method === "GET" && path === "/api/goals") {
+      const r = await bridge("GET", `/goals${url.search}`);
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/goals") {
+      const body = await readBody(req);
+      const r = await bridge("POST", "/goals", body ?? {});
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/goals/update") {
+      const body = await readBody(req);
+      const r = await bridge("POST", "/goals/update", body ?? {});
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "GET" && path === "/api/goals/report") {
+      const r = await bridge("GET", `/goals/report${url.search}`);
+      sendJson(res, r.status, r.json);
+      return;
+    }
+
+    // 语音唤醒与打断（ZAI-6）：直连 8799 桥的 /api/voice/wake/*，查 query 原样透传
+    if (req.method === "GET" && path === "/api/voice/wake/status") {
+      const r = await bridgeVoice("GET", "/api/voice/wake/status");
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/voice/wake/config") {
+      const body = await readBody(req);
+      const r = await bridgeVoice("POST", "/api/voice/wake/config", body ?? {});
+      sendJson(res, r.status, r.json);
+      return;
+    }
+    if (req.method === "GET" && path === "/api/voice/wake/events") {
+      const r = await bridgeVoice("GET", `/api/voice/wake/events${url.search}`);
       sendJson(res, r.status, r.json);
       return;
     }

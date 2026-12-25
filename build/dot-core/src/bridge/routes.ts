@@ -39,7 +39,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -78,6 +78,9 @@ import {
   type ProbeModels,
 } from "../dispatch/model-sync.ts";
 import { MemoryStore } from "../memory/index.ts";
+import { applyMemoryQueryFilter, type FilterableMemory } from "../memory/recall-filter.ts";
+import { handleMemoryExtraHttp } from "../memory/privacy.ts";
+import { handleGoalsHttp } from "../agenda/goals.ts";
 import { getSharedConversationStore } from "../conversation/index.ts";
 import { writeJsonAtomic } from "../fs/atomic-write.ts";
 import { DEFAULT_SENTINEL_POLICY } from "../sentinel/index.ts";
@@ -171,7 +174,15 @@ export const BRIDGE_V2_ENDPOINTS = {
   models: `${BRIDGE_V2_BASE}/models`,
   modelsRollback: `${BRIDGE_V2_BASE}/models/rollback`,
   memory: `${BRIDGE_V2_BASE}/memory`,
+  memoryExport: `${BRIDGE_V2_BASE}/memory/export`,
+  memoryPrivacy: `${BRIDGE_V2_BASE}/memory/privacy`,
+  memoryPreferenceProfile: `${BRIDGE_V2_BASE}/memory/preference-profile`,
+  memoryPreferenceProfileDelete: `${BRIDGE_V2_BASE}/memory/preference-profile/delete`,
   memoryItem: `${BRIDGE_V2_BASE}/memory/:id`,
+  goals: `${BRIDGE_V2_BASE}/goals`,
+  goalsUpdate: `${BRIDGE_V2_BASE}/goals/update`,
+  goalsReport: `${BRIDGE_V2_BASE}/goals/report`,
+  systemEvents: `${BRIDGE_V2_BASE}/system/events`,
   costSummary: `${BRIDGE_V2_BASE}/cost/summary`,
   selfImprove: `${BRIDGE_V2_BASE}/self-improve`,
   patches: `${BRIDGE_V2_BASE}/patches`,
@@ -315,6 +326,14 @@ export interface BridgeRouteDeps {
   modelTiersPath?: string;
   /** 记忆文件路径；/memory 读写它。默认 ~/.allbot/dot/memory.jsonl（测试要换临时文件）。 */
   memoryPath?: string;
+  /** dot 数据目录（goals / system/events / 记忆归档读写它的 state/ 子目录）；默认由 memoryPath 或 resolveDotPaths 推。 */
+  dotDir?: string;
+  /** TING-6 系统事件查询 handler（由入口 index.ts 注入，避免 bridge→proactive 依赖环边）；不传时 /system/events 回 503。 */
+  systemEventsHttp?: (input: {
+    method: string;
+    query: URLSearchParams;
+    dotDir: string;
+  }) => Promise<{ status: number; body: unknown }>;
   /**
    * 个性化 profile.json 路径；/profile 读写它。默认 <dot>/profile.json。
    * **不传时用 reply/say 同一个单例**（改完下一次直答就生效）；测试传临时路径时各用自己的 store。
@@ -509,6 +528,130 @@ function admissionNow(deps: BridgeRouteDeps): { allowed: boolean; reason: string
   if (deps.admissionCheck === false) return { allowed: true, reason: null };
   const keep = readKeepState(deps.keepPath ?? resolveDotPaths().keepPath);
   return diskAdmission(keep, deps.minFreeMb);
+}
+
+const MEMORY_EXTRA_REST = new Set([
+  "/memory/export",
+  "/memory/privacy",
+  "/memory/preference-profile",
+  "/memory/preference-profile/delete",
+]);
+
+function resolveRouteDotDir(deps: BridgeRouteDeps): string {
+  if (deps.dotDir !== undefined) return deps.dotDir;
+  if (deps.memoryPath !== undefined) return dirname(deps.memoryPath);
+  return resolveDotPaths().dotDir;
+}
+
+function isExtendedBridgeRest(rest: string): boolean {
+  if (rest === "/goals" || rest.startsWith("/goals/")) return true;
+  if (rest === "/system/events") return true;
+  return MEMORY_EXTRA_REST.has(rest);
+}
+
+/** 模块级扩展路由（JIE-6 目标 / TING-6 系统事件 / DONG-6 记忆导出与隐私）：命中并回包返回 true。 */
+async function handleExtendedBridgeRoutes(input: {
+  req: IncomingMessage;
+  res: ServerResponse;
+  method: string;
+  rest: string;
+  url: URL;
+  dotDir: string;
+  systemEventsHttp?: BridgeRouteDeps["systemEventsHttp"];
+}): Promise<boolean> {
+  const { req, res, method, rest, url, dotDir } = input;
+  if (rest === "/goals" || rest.startsWith("/goals/")) {
+    const body: unknown = method === "POST" ? await readJsonBody(req) : {};
+    const r = await handleGoalsHttp({
+      method,
+      sub: rest === "/goals" ? "" : rest.slice("/goals".length),
+      query: url.searchParams,
+      body,
+      dotDir,
+    });
+    sendJson(res, r.status, r.body);
+    return true;
+  }
+  if (rest === "/system/events") {
+    if (input.systemEventsHttp === undefined) {
+      sendJson(res, 503, { ok: false, error: "system_events_not_wired", message: "系统事件查询 handler 未注入" });
+      return true;
+    }
+    const r = await input.systemEventsHttp({ method, query: url.searchParams, dotDir });
+    sendJson(res, r.status, r.body);
+    return true;
+  }
+  if (!MEMORY_EXTRA_REST.has(rest)) return false;
+  const body: unknown = method === "POST" ? await readJsonBody(req) : {};
+  const r = await handleMemoryExtraHttp({
+    method,
+    sub: rest.slice("/memory".length),
+    query: url.searchParams,
+    body,
+    dotDir,
+  });
+  sendJson(res, r.status, r.body);
+  return true;
+}
+
+/**
+ * 扩展路由独立 handler：挂在核心 handler 之前，非扩展路径直接返回 false 交还原 handler，
+ * 这样原 createBridgeRouteHandler 主函数体复杂度零增量。鉴权与核心 handler 同一层桥 token。
+ */
+export function createExtendedBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHandler {
+  const dotDir = resolveRouteDotDir(deps);
+  return async (req, res) => {
+    const url = parseRequestUrl(req);
+    const path = url.pathname;
+    let rest: string | null = null;
+    if (path.startsWith(`${BRIDGE_ROUTE_BASE}/`)) rest = path.slice(BRIDGE_ROUTE_BASE.length);
+    else if (path.startsWith(`${BRIDGE_V2_BASE}/`)) rest = path.slice(BRIDGE_V2_BASE.length);
+    if (rest === null || !isExtendedBridgeRest(rest)) return false;
+    if ((req.method ?? "GET") === "OPTIONS") return false;
+    const auth = checkAuth(req, url, deps);
+    if (!auth.ok) {
+      // 鉴权失败交给核心 handler 出统一的 401/503 响应体
+      return false;
+    }
+    try {
+      return await handleExtendedBridgeRoutes({
+        req,
+        res,
+        method: req.method ?? "GET",
+        rest,
+        url,
+        dotDir,
+        systemEventsHttp: deps.systemEventsHttp,
+      });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { ok: false, error: err.code, message: err.message });
+      } else {
+        sendJson(res, 500, { ok: false, error: "internal_error", message: errorText(err) });
+      }
+      return true;
+    }
+  };
+}
+
+function cleanMemoryParam(sp: URLSearchParams, key: string): string | undefined {
+  const v = sp.get(key);
+  return v !== null && v.trim() !== "" ? v.trim() : undefined;
+}
+
+/** DONG-5：GET /memory 的 person/project/topic/from/to/q(query) 过滤；无参数时原样返回不改顺序。 */
+function applyMemoryQueryFromUrl<T extends FilterableMemory>(memories: T[], url?: URL): T[] {
+  if (url === undefined) return memories;
+  const sp = url.searchParams;
+  const filter: Record<string, string> = {};
+  for (const key of ["person", "project", "topic", "from", "to"] as const) {
+    const v = cleanMemoryParam(sp, key);
+    if (v !== undefined) filter[key] = v;
+  }
+  const query = cleanMemoryParam(sp, "q") ?? cleanMemoryParam(sp, "query");
+  if (query !== undefined) filter.query = query;
+  if (Object.keys(filter).length === 0) return memories;
+  return applyMemoryQueryFilter(memories, filter);
 }
 
 export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHandler {
@@ -1605,6 +1748,16 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     }
   }
 
+  function readTtlHoursFile(): number {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsConfigPath, "utf8")) as { approvals?: { ttl_hours?: unknown } };
+      const v = Number(parsed?.approvals?.ttl_hours);
+      return Number.isFinite(v) && v >= 1 ? v : 24;
+    } catch {
+      return 24;
+    }
+  }
+
   async function handlePermissions(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== "GET") {
       res.writeHead(405, { Allow: "GET", "Content-Length": "0" });
@@ -1614,6 +1767,8 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     sendJson(res, 200, {
       ok: true,
       auto_approve_max_tier: readAutoApproveTierFile(),
+      ttl_hours: readTtlHoursFile(),
+      approvals: { ttl_hours: readTtlHoursFile(), auto_approve_max_tier: readAutoApproveTierFile() },
       data_classes: readDataClassesFile(),
       sentinel: readSentinelPolicyFile(),
       config_path: settingsConfigPath,
@@ -2135,6 +2290,8 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       .filter((s) => s !== "");
     let memories = all;
     if (kinds.length > 0) memories = memories.filter((e) => kinds.includes(e.kind));
+    // DONG-5：过滤放在 limit 截断之前；无过滤参数时函数原样返回 memories（顺序不变）。
+    memories = applyMemoryQueryFromUrl(memories, url);
     const limitRaw = url?.searchParams.get("limit");
     if (limitRaw !== null && limitRaw !== undefined && /^\d+$/.test(limitRaw)) {
       const limit = Math.max(1, Math.min(200, Number(limitRaw)));
@@ -3164,7 +3321,12 @@ export function registerBridgeRoutes(
   deps: BridgeRouteDeps,
   opts: { basePath?: string } = {},
 ): void {
-  const handler = createBridgeRouteHandler(deps);
+  const coreHandler = createBridgeRouteHandler(deps);
+  const extendedHandler = createExtendedBridgeRouteHandler(deps);
+  const handler: BridgeRouteHandler = async (req, res) => {
+    if (await extendedHandler(req, res)) return true;
+    return coreHandler(req, res);
+  };
   // v1 与 v2 共用同一个 handler 和同一层 gateway 鉴权，v2 不另开免鉴权口子。
   for (const routePath of new Set([opts.basePath ?? BRIDGE_ROUTE_BASE, BRIDGE_V2_BASE])) {
     api.registerHttpRoute({

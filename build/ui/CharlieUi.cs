@@ -863,6 +863,48 @@ namespace Charlie
             return Bridge8799Async("POST", "/api/voice/speech", null, null, null, json.Serialize(payload));
         }
 
+        /// <summary>权限总览（只读）与长期目标：走网关桥 /permissions 与 /goals*。</summary>
+        public async Task<ApiResult> PermissionsGetAsync()
+        {
+            return await BridgeAsync("GET", "/permissions", null);
+        }
+
+        public async Task<ApiResult> GoalsGetAsync(string query)
+        {
+            return await BridgeAsync("GET", "/goals" + (query ?? ""), null);
+        }
+
+        public async Task<ApiResult> GoalsPostAsync(Dictionary<string, object> body)
+        {
+            return await BridgeAsync("POST", "/goals", body ?? new Dictionary<string, object>());
+        }
+
+        public async Task<ApiResult> GoalsUpdateAsync(Dictionary<string, object> body)
+        {
+            return await BridgeAsync("POST", "/goals/update", body ?? new Dictionary<string, object>());
+        }
+
+        public async Task<ApiResult> GoalsReportAsync(string query)
+        {
+            return await BridgeAsync("GET", "/goals/report" + (query ?? ""), null);
+        }
+
+        /// <summary>离线唤醒与语音打断（ZAI-6）：直连 8799 /api/voice/wake/*。</summary>
+        public Task<ApiResult> WakeStatusAsync()
+        {
+            return Bridge8799Async("GET", "/api/voice/wake/status", null, null, null, null);
+        }
+
+        public Task<ApiResult> WakeConfigAsync(Dictionary<string, object> body)
+        {
+            return Bridge8799Async("POST", "/api/voice/wake/config", null, null, null, json.Serialize(body ?? new Dictionary<string, object>()));
+        }
+
+        public Task<ApiResult> WakeEventsAsync(string query)
+        {
+            return Bridge8799Async("GET", "/api/voice/wake/events" + (query ?? ""), null, null, null, null);
+        }
+
         private async Task<ApiResult> BridgeAsync(string method, string path, Dictionary<string, object> body)
         {
             var t = Tokens();
@@ -1226,6 +1268,18 @@ namespace Charlie
                     string fname = BodyStr(body, "filename");
                     return await api.VoiceTranscriptAsync(audio, mime, fname);
                 }
+                if (method == "GET" && path == "/api/permissions") return await api.PermissionsGetAsync();
+                if (method == "GET" && (path == "/api/goals" || path.StartsWith("/api/goals?")))
+                    return await api.GoalsGetAsync(path.Contains("?") ? path.Substring(path.IndexOf('?')) : "");
+                if (method == "POST" && path == "/api/goals") return await api.GoalsPostAsync(body);
+                if (method == "POST" && path == "/api/goals/update") return await api.GoalsUpdateAsync(body);
+                if (method == "GET" && (path == "/api/goals/report" || path.StartsWith("/api/goals/report?")))
+                    return await api.GoalsReportAsync(path.Contains("?") ? path.Substring(path.IndexOf('?')) : "");
+                if (method == "GET" && path == "/api/voice/wake/status") return await api.WakeStatusAsync();
+                if (method == "POST" && path == "/api/voice/wake/config") return await api.WakeConfigAsync(body);
+                if (method == "GET" && (path == "/api/voice/wake/events" || path.StartsWith("/api/voice/wake/events?")))
+                    return await api.WakeEventsAsync(path.Contains("?") ? path.Substring(path.IndexOf('?')) : "");
+
                 if (method == "POST" && path == "/api/voice/speech")
                 {
                     string text = BodyStr(body, "text").Trim();

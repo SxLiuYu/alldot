@@ -8,5 +8,6 @@
 | [ADR-0004](0004-phone-task-virtual-display-20261222.md) | 手机路线改为 phone_task + 虚拟屏，移除主屏无障碍回退 | 2026-12-22 | Accepted | — |
 | [ADR-0005](0005-approval-materials-implemented-20261222.md) | 审批材料附内容以 §10 为准，§9「没做」记录作废 | 2026-12-22 | Accepted | — |
 | [ADR-0006](0006-openhuman-gaps-abandoned-20261222.md) | OpenHuman 施工单 4 条缺口标为废弃 | 2026-12-22 | Accepted | — |
+| [ADR-0007](0007-approval-ttl-default-24h-20261225.md) | 审批默认 TTL 固定为 24 小时，自动审批上限硬夹在第 4 档 | 2026-12-25 | Accepted | — |
 
 状态取值：`Accepted` / `Superseded` / `Deprecated`。被替代的 ADR 在头部写 `Superseded By: ADR-000x`，并在本表「替代者」列填写新编号。

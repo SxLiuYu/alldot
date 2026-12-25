@@ -92,6 +92,8 @@ import { runProactiveHeartbeatCheck } from "./src/proactive/heartbeat.ts";
 import { runSuggestTick } from "./src/proactive/suggest.ts";
 import { runPendingDigest } from "./src/proactive/pending-digest.ts";
 import { runWeeklyDigest } from "./src/proactive/weekly-digest.ts";
+import { createSystemArchiveLoop } from "./src/proactive/system-archive-loop.ts";
+import { handleSystemEventsHttp } from "./src/proactive/system-events.ts";
 import { buildWorkDigest, buildWorkMonitorIntent, parseSourceHealth, updateSourceHealth, type PatrolSource } from "./src/proactive/collect.ts";
 import { wireInspectionConfirmAfterSettle } from "./src/proactive/inspection-confirm.ts";
 import { lastConclusion } from "./src/bridge/push.ts";
@@ -370,6 +372,7 @@ function installBridgeRoutes(input: BridgeRoutesInput): void {
       onWorkQueued: input.onWorkQueued,
       selfImproveConfig: config,
       configPath: configFile,
+      systemEventsHttp: handleSystemEventsHttp,
       feishu: agendaFeishu,
       onApprovalDecided: async (approvalArgs) => await handleApprovalDecided(flow, approvalArgs),
       ...(say === undefined ? {} : { say }),
@@ -885,6 +888,17 @@ function createDigestTicker(input: {
     const weekly = runWeeklyDigest({ db: input.db, statePath: weeklyStatePath, ...notices, log: writeLog });
     if (weekly.status === "sent") writeLog(`每周复盘推送完成（任务 ${weekly.taskId}）`);
   };
+}
+
+/** 只在主份启动系统事件/每日记忆归档循环（独立函数承载三元分支，registerDotCore 复杂度不增）。 */
+function createPrimarySystemArchiveLoop(
+  isPrimary: boolean,
+  paths: DotPaths,
+  config: DotCoreConfig,
+  log: LogLineFn,
+): ReturnType<typeof createSystemArchiveLoop> | undefined {
+  if (!isPrimary) return undefined;
+  return createSystemArchiveLoop({ dotDir: paths.dotDir, config, log });
 }
 
 interface ProactiveMonitorInstallInput {
@@ -1995,6 +2009,8 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     runRetention,
     log,
   });
+  // TING-6 系统事件采集 + DONG-6 每日记忆自动归档：只在主份起（60s 周期、unref、stop 清理）。
+  const systemArchiveLoop = createPrimarySystemArchiveLoop(isPrimary, paths, config, log);
   async function stopGatewayDispatch(): Promise<void> {
     dispatch.stop();
     clearGatewayDispatcher();
@@ -2026,6 +2042,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
       proactiveLedgers.delete(paths.ledgerPath);
       heartbeat.stop();
       maintenance.stop();
+      systemArchiveLoop?.stop();
       try {
         db.close();
       } catch {

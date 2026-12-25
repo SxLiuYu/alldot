@@ -16,6 +16,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { inferMemoryMeta } from "./recall-filter.ts";
 
 // ── 类型 ──────────────────────────────────────────────────────────────────────
 
@@ -48,6 +49,14 @@ export interface MemoryEntry {
   quote?: string;
   /** 来源消息编号（2026-12-16 评估补：有就存，没有就缺省；老条目没有这个字段）。 */
   message_id?: string;
+  /** 涉及的人（DONG-5，按人召回；老条目没有这个字段）。 */
+  person?: string;
+  /** 所属项目（DONG-5，按项目召回/归档；老条目没有这个字段）。 */
+  project?: string;
+  /** 话题标签（DONG-5，按话题召回；老条目没有这个字段）。 */
+  topics?: string[];
+  /** 事情发生时间 ISO 日期（DONG-5，时间窗召回；老条目没有这个字段，回退 created_at）。 */
+  occurred_at?: string;
 }
 
 export interface MemorySearchResult {
@@ -123,22 +132,13 @@ export class MemoryStore {
       valid_until?: string;
       quote?: string;
       message_id?: string;
+      person?: string;
+      project?: string;
+      topics?: string[];
+      occurred_at?: string;
     } = {},
   ): MemoryEntry {
-    const entry: MemoryEntry = {
-      id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      kind,
-      content: content.trim().slice(0, 2000),
-      scope: (opts.scope ?? []).map((s) => s.toLowerCase()),
-      confidence: Math.max(0, Math.min(1, opts.confidence ?? 0.8)),
-      source: opts.source ?? "session",
-      created_at: new Date().toISOString(),
-      status: opts.status,
-      supersedes: opts.supersedes,
-      valid_until: opts.valid_until,
-      quote: opts.quote,
-      ...(opts.message_id === undefined ? {} : { message_id: opts.message_id }),
-    };
+    const entry = buildMemoryEntryForAdd(kind, content, opts);
     this.reload(); // 写前对齐磁盘，避免拿旧快照整文件覆写别的实例后来的删除/新增
     this.entries.push(entry);
     this.save();
@@ -436,3 +436,39 @@ export function buildMemoryContext(
 
   return parts.length > 0 ? "\n\n" + parts.join("\n") : "";
 }
+
+type MemoryAddOpts = NonNullable<Parameters<MemoryStore["add"]>[2]>;
+
+function buildMemoryEntryForAdd(kind: MemoryKind, content: string, opts: MemoryAddOpts): MemoryEntry {
+  const text = content.trim().slice(0, 2000);
+  // DONG-5：调用方没显式给结构化字段时，从内容里保守推断（普通文本不猜人名）。
+  const inferred = inferMemoryMeta(text);
+  const person = opts.person ?? inferred.person;
+  const project = opts.project ?? inferred.project;
+  const topics = opts.topics ?? inferred.topics;
+  const occurred_at = opts.occurred_at ?? inferred.occurred_at;
+  const entry: MemoryEntry = {
+    id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    kind,
+    content: text,
+    scope: (opts.scope ?? []).map(lowerCaseStr),
+    confidence: Math.max(0, Math.min(1, opts.confidence ?? 0.8)),
+    source: opts.source ?? "session",
+    created_at: new Date().toISOString(),
+    status: opts.status,
+    supersedes: opts.supersedes,
+    valid_until: opts.valid_until,
+    quote: opts.quote,
+    ...(opts.message_id === undefined ? {} : { message_id: opts.message_id }),
+    ...(person === undefined ? {} : { person }),
+    ...(project === undefined ? {} : { project }),
+    ...(topics === undefined || topics.length === 0 ? {} : { topics }),
+    ...(occurred_at === undefined ? {} : { occurred_at }),
+  };
+  return entry;
+}
+
+function lowerCaseStr(s: string): string {
+  return s.toLowerCase();
+}
+

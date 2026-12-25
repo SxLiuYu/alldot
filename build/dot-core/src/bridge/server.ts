@@ -26,6 +26,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import type { WakeController } from "./wake-controller.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -113,6 +114,7 @@ import {
 import { getApproval, openLedger, type DecidedBy } from "../ledger/index.ts";
 import { createVoiceUpstream, voiceStatus, type VoiceConfig, type VoiceUpstream } from "./voice.ts";
 import { createLocalVoiceUpstream } from "./local-voice.ts";
+import { createBridgeVoiceLifecycle, handleWakeVoiceHttp, type BridgeVoiceLifecycle, type VoiceAnnounceHandleLike } from "./bridge-voice-lifecycle.ts";
 import { ConfigError, defaultConfig, loadConfig } from "../config.ts";
 import type { SayRewrite } from "../say/index.ts";
 
@@ -191,6 +193,10 @@ export interface BridgeServiceOptions {
   voice?: VoiceConfig;
   /** 测试可注入假语音上游。 */
   voiceUpstream?: VoiceUpstream;
+  /** 唤醒 controller 注入（测试/内嵌）；不给时 /api/voice/wake/* 首次请求才懒创建。 */
+  wakeController?: WakeController;
+  /** 定时/结果语音播报句柄（ZHU-6）：生产由 build/dot-bridge/index.mjs 注入，不传则不启播报。 */
+  voiceAnnounce?: VoiceAnnounceHandleLike;
   /** 审批有效期；默认走 dot 配置的 approvals.ttl_hours（只在 pending_until 缺失时兜底）。 */
   approvalsTtlMs?: number;
   /**
@@ -356,6 +362,14 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       : voice.enabled
         ? createLocalVoiceUpstream(voice.voice, voice.rate)
         : null);
+
+  /** 语音唤醒与语音播报生命周期（ZAI-6 / ZHU-6）：细节与分支都在 bridge-voice-lifecycle.ts 内。 */
+  const voiceLife: BridgeVoiceLifecycle = createBridgeVoiceLifecycle({
+    dotDir: paths.dotDir,
+    voiceAnnounce: opts.voiceAnnounce,
+    wakeController: opts.wakeController,
+    logger,
+  });
 
   function currentToken(): TokenState {
     return fixedToken ?? (tokenCache as TokenCache).get();
@@ -906,6 +920,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       });
       return;
     }
+    voiceLife.notifyTts("start");
     try {
       const result = await upstreamVoice.speak(text);
       res.writeHead(200, {
@@ -922,7 +937,33 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
         error: "tts_upstream_failed",
         message: `语音合成失败：${errorMessage(err)}`,
       });
+    } finally {
+      voiceLife.notifyTts("end");
     }
+  }
+
+  /** /api/voice/* 家族（含唤醒 wake/*）统一小表驱动分发：handleRequest 只留一个 if，复杂度不增反降。 */
+  const simpleVoiceRoutes: Record<string, { allow: string; run: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }> = {
+    "/api/voice/status": { allow: "GET", run: (_req, res) => handleVoiceStatus(res) },
+    "/api/voice/transcript": { allow: "POST", run: handleVoiceTranscript },
+    "/api/voice/speech": { allow: "POST", run: handleVoiceSpeech },
+  };
+  async function tryHandleVoiceFamily(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    method: string,
+    url: URL,
+  ): Promise<boolean> {
+    if (await handleWakeVoiceHttp(req, res, path, method, url.searchParams, voiceLife)) return true;
+    const entry = simpleVoiceRoutes[path];
+    if (entry === undefined) return false;
+    if (method !== entry.allow) {
+      sendEmpty(res, 405, { Allow: entry.allow });
+      return true;
+    }
+    await entry.run(req, res);
+    return true;
   }
 
   /** 用户反馈：POST /feedback {"text": "...", "type": "bug|idea|other"} → 记进 feedback.jsonl。 */
@@ -1992,32 +2033,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
 
     // PWA 外壳资源已在鉴权门之前处理（见上方）。
 
-    if (path === "/api/voice/status") {
-      if (method !== "GET") {
-        sendEmpty(res, 405, { Allow: "GET" });
-        return;
-      }
-      handleVoiceStatus(res);
-      return;
-    }
-
-    if (path === "/api/voice/transcript") {
-      if (method !== "POST") {
-        sendEmpty(res, 405, { Allow: "POST" });
-        return;
-      }
-      await handleVoiceTranscript(req, res);
-      return;
-    }
-
-    if (path === "/api/voice/speech") {
-      if (method !== "POST") {
-        sendEmpty(res, 405, { Allow: "POST" });
-        return;
-      }
-      await handleVoiceSpeech(req, res);
-      return;
-    }
+    if (await tryHandleVoiceFamily(req, res, path, method, url)) return;
 
     if (path === "/mcp") {
       await handleMcp(req, res, tokenState);
@@ -2101,6 +2117,7 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
           const url = `http://${host}:${actualPort}`;
           logger(`[dot-bridge] listening on ${url}`);
           logger(`[dot-bridge] 审批转发：${approvalForward.enabled ? "开" : `关（${approvalForward.reason}）`}`);
+          voiceLife.startAnnounce();
           // 推送到手机：只推「要你批」和「任务结果」。通道优先级（2026-12-09 用户定）：
           // 应用机器人（charlie，消息有头像有名字）> 飞书 webhook（兜底）> 微信（已弃用）。
           const nc = dotCfg.notify;
@@ -2159,13 +2176,14 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
                 },
               }),
             });
-            const linkBase = nc.approval_link_base.trim();
-            const loop = startPushLoop({
-              ledgerPath: paths.ledgerPath,
-              sender: pushSender,
-              seenPath: join(paths.dotDir, "state", "push-seen.jsonl"),
-              pollSec: nc.poll_sec,
-              log: (line) => logger(`[dot-bridge] ${line}`),
+          const linkBase = nc.approval_link_base.trim();
+          const loop = startPushLoop({
+            ledgerPath: paths.ledgerPath,
+            sender: pushSender,
+            seenPath: join(paths.dotDir, "state", "push-seen.jsonl"),
+            pollSec: nc.poll_sec,
+            log: (line) => logger(`[dot-bridge] ${line}`),
+            onResultSubmitted: (info) => voiceLife.announceResult(info),
               // D5d（D14 配置通道）：父任务已终态时补推子任务结论 + 每父条数上限。
               // D4：批过没执行的卡只读检测 + 告知（approvals.orphan_sweep_enabled，默认 false）。
               pickOptions: {
@@ -2203,13 +2221,13 @@ export function createBridgeService(opts: BridgeServiceOptions = {}): BridgeServ
       stopPush = null;
       markApprovalSent = null;
       pushSender = null;
-      return new Promise((resolve, reject) => {
+      return voiceLife.stopAll().then(() => new Promise<void>((resolve, reject) => {
         server.closeAllConnections();
         server.close((err) => {
           if (err && (err as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(err);
           else resolve();
         });
-      });
+      }));
     },
   };
 }

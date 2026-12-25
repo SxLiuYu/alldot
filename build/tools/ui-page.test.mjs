@@ -90,6 +90,7 @@ function loadPage(router = baseRouter) {
   const timers = new Map();
   const audioPlayed = [];
   const spoken = [];
+  let speechCancelled = 0;
   let timerSeq = 0;
   let now = 0;
   let currentRouter = router;
@@ -135,11 +136,15 @@ function loadPage(router = baseRouter) {
     constructor(src) {
       this.src = src;
       this.played = false;
+      this.paused = false;
     }
     play() {
       this.played = true;
       audioPlayed.push(this.src);
       return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
     }
   }
   class FakeUtterance {
@@ -166,6 +171,9 @@ function loadPage(router = baseRouter) {
     speechSynthesis: {
       speak(u) {
         spoken.push(u);
+      },
+      cancel() {
+        speechCancelled += 1;
       },
     },
     confirm: () => false,
@@ -221,6 +229,9 @@ function loadPage(router = baseRouter) {
     notifications,
     audioPlayed,
     spoken,
+    get speechCancelled() {
+      return speechCancelled;
+    },
     timers,
     flush,
     advance,
@@ -441,4 +452,179 @@ test("桌面页：有任务在跑时 2.5 秒轮询一次，全部收工后停止
   assert.equal(callsTo(h, "/api/tasks", "GET").length, before + 2, "上轮还 running，再拉一次");
   await h.advance(5000);
   assert.equal(callsTo(h, "/api/tasks", "GET").length, before + 2, "全部终态后不再密轮询");
+});
+
+test("桌面页：权限总览只读展示上限档/TTL/四类数据/sentinel，不发任何修改请求", async () => {
+  const h = loadPage((call) => {
+    if (call.path === "/api/permissions") {
+      return {
+        body: {
+          ok: true,
+          auto_approve_max_tier: 3,
+          approvals: { ttl_hours: 24 },
+          data_classes: {
+            credential: "off",
+            browser_session: "ask",
+            chat_db: "allow",
+            trading_account: "ask",
+          },
+          sentinel: { files: { read: true, write: false, exec: false } },
+        },
+      };
+    }
+    return baseRouter(call);
+  });
+  await h.flush();
+  await h.sandbox.loadPermissions();
+  await h.flush();
+  const html = h.elements.get("permOverview").innerHTML;
+  assert.match(html, /3 档及以下/);
+  assert.match(html, /24 小时/);
+  assert.match(html, /凭据：不许碰/);
+  assert.match(html, /浏览器会话：每次问我/);
+  assert.match(html, /聊天库：不用问/);
+  assert.match(html, /交易账户：每次问我/);
+  assert.match(html, /Sentinel/);
+  const writes = h.apiCalls.filter(
+    (c) => c.method === "POST" && /permissions|dataclass|autoapprove|settings/.test(c.path),
+  );
+  assert.equal(writes.length, 0, "权限总览只读，不发任何权限修改 POST");
+});
+
+test("桌面页：长期目标解析里程碑、新建 POST、列表渲染和简报展示", async () => {
+  const goals = [
+    {
+      id: "g1",
+      title: "读完一本书",
+      status: "active",
+      progress: 50,
+      milestones: [
+        { id: "m1", title: "前半", done: true },
+        { id: "m2", title: "后半", done: false },
+      ],
+    },
+  ];
+  const h = loadPage((call) => {
+    if (call.path === "/api/goals" && call.method === "POST") {
+      return { body: { ok: true, goal: { id: "g2", title: call.body.title } } };
+    }
+    if (call.path === "/api/goals") return { body: { ok: true, goals } };
+    if (call.path.startsWith("/api/goals/report")) {
+      return { body: { ok: true, report: "目标简报：完成 50%", contextBrief: "上下文摘要" } };
+    }
+    return baseRouter(call);
+  });
+  await h.flush();
+  assert.deepEqual(Array.from(h.sandbox.parseMilestonesInput("第一步, 第二步")), ["第一步", "第二步"]);
+  assert.deepEqual(Array.from(h.sandbox.parseMilestonesInput("A，B；C\nD")), ["A", "B", "C", "D"]);
+
+  h.elements.get("goalTitle").value = "新目标";
+  h.elements.get("goalMilestones").value = "第一步, 第二步";
+  await h.sandbox.createGoalFromForm();
+  await h.flush();
+  const posts = callsTo(h, "/api/goals", "POST");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.title, "新目标");
+  assert.deepEqual(Array.from(posts[0].body.milestones), ["第一步", "第二步"]);
+  assert.equal(h.elements.get("goalTitle").value, "", "新建成功后清空标题");
+  assert.equal(h.elements.get("goalMilestones").value, "", "新建成功后清空里程碑");
+
+  await h.sandbox.loadGoals();
+  await h.flush();
+  const listHtml = h.elements.get("goalList").innerHTML;
+  assert.match(listHtml, /读完一本书/);
+  assert.match(listHtml, /50%/);
+  assert.match(listHtml, /里程碑 1\/2/);
+
+  await h.sandbox.loadGoalReport("g1");
+  await h.flush();
+  assert.match(h.elements.get("goalReport").textContent, /目标简报：完成 50%/);
+  assert.equal(h.apiCalls.filter((c) => c.path === "/api/goals/report?id=g1").length, 1);
+});
+
+test("桌面页：唤醒开关切换触发 POST /api/voice/wake/config", async () => {
+  const h = loadPage((call) => {
+    if (call.path === "/api/voice/wake/status") {
+      return { body: { ok: true, enabled: false, running: false, state: "off", bargeInEnabled: false, seq: 0 } };
+    }
+    if (call.path === "/api/voice/wake/config") {
+      return {
+        body: {
+          ok: true,
+          status: { enabled: true, running: true, state: "listening", bargeInEnabled: false, seq: 0 },
+        },
+      };
+    }
+    return baseRouter(call);
+  });
+  await h.flush();
+  h.elements.get("wakeEnabled").checked = true;
+  h.elements.get("wakeEnabled").onchange();
+  await h.flush();
+  const posts = callsTo(h, "/api/voice/wake/config", "POST");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.enabled, true);
+  assert.match(h.elements.get("wakeStateText").textContent, /正在听唤醒词/);
+});
+
+test("桌面页：bargein 事件打断播报且不建任务；关闭开关后停止轮询", async () => {
+  let eventsCalls = 0;
+  const h = loadPage((call) => {
+    if (call.path === "/api/voice/wake/status") {
+      return { body: { ok: true, enabled: false, running: false, state: "off", bargeInEnabled: false, seq: 0 } };
+    }
+    if (call.path === "/api/voice/wake/config") {
+      const want = call.body && call.body.enabled === true;
+      return {
+        body: {
+          ok: true,
+          status: { enabled: want, running: want, state: want ? "listening" : "off", bargeInEnabled: false, seq: 0 },
+        },
+      };
+    }
+    if (call.path.startsWith("/api/voice/wake/events")) {
+      eventsCalls += 1;
+      if (eventsCalls === 1) {
+        return { body: { ok: true, events: [{ seq: 5, type: "bargein" }], seq: 5, running: true, state: "listening" } };
+      }
+      return { body: { ok: true, events: [], seq: 5, running: true, state: "listening" } };
+    }
+    return baseRouter(call);
+  });
+  await h.flush();
+  const beforeTasks = callsTo(h, "/api/tasks", "POST").length;
+  assert.equal(beforeTasks, 0);
+
+  h.elements.get("wakeEnabled").checked = true;
+  h.elements.get("wakeEnabled").onchange();
+  await h.flush();
+  assert.equal(callsTo(h, "/api/voice/wake/config", "POST").length, 1);
+
+  await h.advance(1999);
+  assert.equal(eventsCalls, 0, "不到 2 秒不拉事件");
+  await h.advance(1);
+  await h.flush();
+  assert.equal(eventsCalls, 1, "2 秒到点拉一次 events");
+  const firstEventCall = h.apiCalls.filter((c) => c.path.startsWith("/api/voice/wake/events")).at(-1);
+  assert.match(firstEventCall.path, /since=0/);
+  assert.ok(h.speechCancelled >= 1, "bargein 要 cancel speechSynthesis");
+  assert.match(h.elements.get("wakeStateText").textContent, /已打断播报/);
+  assert.equal(callsTo(h, "/api/tasks", "POST").length, 0, "打断不建新任务");
+
+  await h.advance(2000);
+  await h.flush();
+  assert.equal(eventsCalls, 2);
+  const paths = h.apiCalls.filter((c) => c.path.startsWith("/api/voice/wake/events")).map((c) => c.path);
+  assert.match(paths.at(-1), /since=5/);
+
+  h.elements.get("wakeEnabled").checked = false;
+  h.elements.get("wakeEnabled").onchange();
+  await h.flush();
+  const configPosts = callsTo(h, "/api/voice/wake/config", "POST");
+  assert.equal(configPosts.at(-1).body.enabled, false);
+  const afterOff = eventsCalls;
+  await h.advance(6000);
+  await h.flush();
+  assert.equal(eventsCalls, afterOff, "关闭开关后停止轮询，不再拉 events");
+  assert.equal(callsTo(h, "/api/tasks", "POST").length, 0, "全程没有建任务请求");
 });

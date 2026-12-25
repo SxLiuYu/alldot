@@ -12,6 +12,7 @@
  */
 
 import { statSync } from "node:fs";
+import { dirname } from "node:path";
 
 import type { DotCoreConfig } from "../config.ts";
 import { RECALL_TOOL_DEFINITION, RECALL_TOOL_NAME } from "../context/recall-tool.ts";
@@ -106,6 +107,7 @@ import {
   TMALL_TOOL_NAME,
   TODO_RULES_TOOL_NAME,
   PROACTIVE_TRIGGERS_TOOL_NAME,
+  GOAL_TRACK_TOOL_NAME,
   WECHAT_TOOL_NAME,
   WEATHER_TOOL_NAME,
   WEB_TOOL_NAME,
@@ -155,6 +157,13 @@ import {
   TODO_RULES_TOOL_PARAMETERS,
 } from "./todo-rules.ts";
 import { createProactiveTriggersHand, PROACTIVE_TRIGGERS_TOOL_DESCRIPTION, PROACTIVE_TRIGGERS_TOOL_PARAMETERS } from "./proactive-triggers.ts";
+import {
+  createGoalTrackHand,
+  GOAL_TRACK_ACTIONS,
+  GOAL_TRACK_READONLY_ACTIONS,
+  GOAL_TRACK_TOOL_DESCRIPTION,
+  GOAL_TRACK_TOOL_PARAMETERS,
+} from "./goal-track.ts";
 
 /** 注册对象运行条件/构造工具时可见的环境（由 dot-core/index.ts 装配）。 */
 export interface HandRegistrationEnv {
@@ -434,6 +443,22 @@ export const HAND_REGISTRY: readonly HandRegistration[] = Object.freeze([
         },
       ],
       createRunners: (env) => [createTodoRunner(env)],
+    },
+  },
+  {
+    name: GOAL_TRACK_TOOL_NAME,
+    kind: "hand",
+    registrationOrder: 19,
+    summary: "长期目标/项目跟踪（list/get/create/update/report + 跨会话续接简报）",
+    description: GOAL_TRACK_TOOL_DESCRIPTION,
+    parameters: GOAL_TRACK_TOOL_PARAMETERS,
+    actions: GOAL_TRACK_ACTIONS,
+    readOnlyActions: GOAL_TRACK_READONLY_ACTIONS,
+    handOrder: 20,
+    createTool: (handDeps, env) => {
+      // dotDir 从 triggersPath（<dotDir>/triggers.json）推导，与运行时 paths.dotDir 一致。
+      const hand = createGoalTrackHand(handDeps, { dotDir: dirname(env.triggersPath) });
+      return { run: (req, overrides) => hand.run(req, overrides) };
     },
   },
   {

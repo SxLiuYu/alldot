@@ -19,7 +19,7 @@ import { decideApproval, getTask, listApprovals, listSteps, migrate, setTaskStat
 import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig } from "../config.ts";
 import type { McpHttpResponse, McpTransport } from "../mcp/client.ts";
-import { createDesktopHand, DESKTOP_TOOL_MAP, isDesktopReadOnly, normalizeDesktopAction } from "./desktop.ts";
+import { createDesktopHand, DESKTOP_ACTIONS, DESKTOP_TOOL_MAP, isDesktopReadOnly, normalizeDesktopAction } from "./desktop.ts";
 import { clampClipboardChars, mediaVirtualKey, volumePressPlan } from "./native-desktop.ts";
 import { createBuiltinGovernor } from "./builtin.ts";
 import type { HandDeps } from "./hand.ts";
@@ -526,4 +526,15 @@ test("系统控制：动作别名、只读属性和纯函数解析", () => {
   assert.equal(clampClipboardChars(undefined), 2000);
   assert.equal(clampClipboardChars(99999), 8000);
   assert.equal(clampClipboardChars(0), 1);
+});
+
+test("桌面动作表：新增 window_manage / brightness / notify 与只读判定", () => {
+  assert.equal(DESKTOP_ACTIONS.length, 18);
+  assert.ok((DESKTOP_ACTIONS as readonly string[]).includes("window_manage"));
+  assert.ok((DESKTOP_ACTIONS as readonly string[]).includes("brightness"));
+  assert.ok((DESKTOP_ACTIONS as readonly string[]).includes("notify"));
+  assert.equal(isDesktopReadOnly("brightness", { op: "get" }), true);
+  assert.equal(isDesktopReadOnly("brightness", { op: "set", level: 40 }), false);
+  assert.equal(isDesktopReadOnly("window_manage"), false);
+  assert.equal(isDesktopReadOnly("notify"), false);
 });

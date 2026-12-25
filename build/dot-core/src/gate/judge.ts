@@ -602,6 +602,39 @@ export function isExecToolName(tool: string): boolean {
  * 同一动作不同参数会落到不同档（例如 exec 的 git status=1、git commit=2、
  * node build.js=2、python -c=4、rm -rf=6），这是刻意行为。
  */
+function hasDesktopBatchKey(args: Record<string, unknown>): boolean {
+  return ["actions", "batch", "steps", "sequence"].some((k) => Array.isArray(args[k]));
+}
+
+function brightnessTierVerdict(args: Record<string, unknown>): TierVerdict {
+  const rawOp = args["op"];
+  const op = typeof rawOp === "string" && rawOp.trim() !== "" ? rawOp.trim().toLowerCase() : "get";
+  if (op === "get") return v(1, "desktop_readonly", "电脑上的只读动作（读屏幕亮度），放行记账", "allow", "safe");
+  return v(3, "desktop_reversible", "调整屏幕亮度（本机可逆设置），放行记账", "allow", "replayable");
+}
+
+/** desktop 家族：窗口管理/亮度/本机通知的按参数定档 + 原不可逆键鼠第 4 档（批量不享新动作降档）。 */
+function judgeDesktopFamilyVerdict(
+  tool: string,
+  action: string,
+  args: Record<string, unknown>,
+  labelsCjk: Parameters<typeof matchesWords>[0],
+): TierVerdict | null {
+  if (tool === "desktop" && !hasDesktopBatchKey(args)) {
+    if (action === "brightness") return brightnessTierVerdict(args);
+    if (action === "window_manage") {
+      return v(3, "desktop_reversible", "窗口最小化/还原/最大化/切换/移动（本机可逆操作），放行记账", "allow", "replayable");
+    }
+    if (action === "notify") {
+      return v(2, "desktop_notify", "发送本机系统通知（只弹本机通知，不外发、不提交），放行记账", "snapshot", "replayable");
+    }
+  }
+  if (tool === "desktop" || tool === "computer" || matchesWords(labelsCjk, IRREVERSIBLE)) {
+    return v(4, "irreversible", "不可逆提交或电脑上点鼠标键盘，按程序+一段操作每次问", "ask", "unknown");
+  }
+  return null;
+}
+
 export function judgeTier(input: GateInput): TierVerdict {
   const args = asArgsObject(input.args);
   const tool = String(input.tool ?? "").toLowerCase();
@@ -768,9 +801,10 @@ export function judgeTier(input: GateInput): TierVerdict {
   }
 
   // 6) 不可逆提交 / 电脑键鼠：每次问。
-  if (tool === "desktop" || tool === "computer" || matchesWords(labelsCjk, IRREVERSIBLE)) {
-    return v(4, "irreversible", "不可逆提交或电脑上点鼠标键盘，按程序+一段操作每次问", "ask", "unknown");
-  }
+  //    窗口管理 / 亮度 / 本机通知是按参数定档的本机可逆动作（批量写法仍然落第 4 档，
+  //    防止包一层 click 绕过闸门；批量里的 move/scroll 由 desktop 手另行降档）。
+  const desktopFamily = judgeDesktopFamilyVerdict(tool, action, args, labelsCjk);
+  if (desktopFamily !== null) return desktopFamily;
 
   // 7) 浏览器可逆：放行并记账，已登录浏览器另拿单例锁（由 hands 做）。
   if (tool === "logged_browser" || tool === "browser") {

@@ -765,6 +765,64 @@
             "default": "ask"
           }
         }
+      },
+      "voice_announce": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "定时与主动提醒语音播报总开关；勿扰时段不发声"
+          },
+          "schedule_times": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "09:00",
+              "21:00"
+            ],
+            "description": "每天定时播报摘要的 HH:mm 时间点；空数组=不跑定时播报"
+          },
+          "quiet_start": {
+            "type": "string",
+            "default": "22:00",
+            "description": "勿扰开始 HH:mm（跨午夜支持，默认 22:00）"
+          },
+          "quiet_end": {
+            "type": "string",
+            "default": "08:00",
+            "description": "勿扰结束 HH:mm（默认 08:00）"
+          },
+          "speak_proactive": {
+            "type": "boolean",
+            "default": true,
+            "description": "主动任务非静默结果是否自动语音朗读；【不推送】/【无新增】不读"
+          }
+        }
+      },
+      "system_events": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "系统事件采集开关（锁屏/电源电量/网络在线边沿记录，只读本机状态）"
+          },
+          "interval_ms": {
+            "type": "number",
+            "default": 60000,
+            "description": "系统事件采样间隔毫秒，默认 60000，范围 10000..3600000"
+          },
+          "battery_low_pct": {
+            "type": "number",
+            "default": 20,
+            "description": "低电量提醒阈值百分比，默认 20"
+          }
+        }
       }
     }
   }

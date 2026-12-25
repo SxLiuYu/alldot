@@ -91,11 +91,32 @@
     "zcode_usage_semantics": "snapshot",
     "zcode_live_usage": true
   },
+  "context": {
+    "context_window": 131072,
+    "autocompact_enabled": true,
+    "microcompact_enabled": true,
+    "microcompact_threshold_tokens": 24000
+  },
   "practice": {
     "root": null
   },
   "say": {
     "enabled": false
+  },
+  "voice_announce": {
+    "enabled": true,
+    "schedule_times": [
+      "09:00",
+      "21:00"
+    ],
+    "quiet_start": "22:00",
+    "quiet_end": "08:00",
+    "speak_proactive": true
+  },
+  "system_events": {
+    "enabled": true,
+    "interval_ms": 60000,
+    "battery_low_pct": 20
   },
   "feishu": {
     "command_chat_ids": []
@@ -126,10 +147,20 @@
       "calendarId": "charlie",
       "timezone": "Asia/Shanghai",
       "defaultDurationMinutes": 30,
-      "workingHours": ["09:00", "18:00"],
+      "workingHours": [
+        "09:00",
+        "18:00"
+      ],
       "autoCreate": false,
-      "ignoreCategories": ["promotion", "notification"],
-      "diffIgnoreSelectors": ["nav", "footer", ".timestamp"],
+      "ignoreCategories": [
+        "promotion",
+        "notification"
+      ],
+      "diffIgnoreSelectors": [
+        "nav",
+        "footer",
+        ".timestamp"
+      ],
       "minorOverlapPolicy": "keep_and_note",
       "minorOverlapMinutes": 15,
       "maxExtractionsPerSource": 2,
@@ -167,12 +198,6 @@
     "device_id": "",
     "lan_heartbeat_file": "",
     "lan_heartbeat_max_age_sec": 80
-  },
-  "context": {
-    "context_window": 131072,
-    "autocompact_enabled": true,
-    "microcompact_enabled": true,
-    "microcompact_threshold_tokens": 24000
   },
   "data_classes": {
     "credential": "ask",

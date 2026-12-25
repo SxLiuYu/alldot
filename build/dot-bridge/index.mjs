@@ -34,6 +34,8 @@ import {
 import { defaultConfig, loadConfig } from "../dot-core/src/config.ts";
 import { buildBridgeSay } from "./say-wiring.mjs";
 import { createPoolModelComplete, readPoolEndpoint } from "../dot-core/src/dispatch/local-worker.ts";
+import { speakOnPc } from "../dot-core/src/bridge/voice-play.ts";
+import { createVoiceAnnounceHost } from "../dot-core/src/proactive/voice-announce-host.ts";
 
 function parseArgs(argv) {
   const out = {};
@@ -105,6 +107,14 @@ if (dotConfig.say.enabled) {
   say = buildBridgeSay({ dotConfig, dotPaths, complete });
 }
 
+const voiceAnnounce = createVoiceAnnounceHost({
+  dotDir: dotPaths.dotDir,
+  ledgerPath: dotPaths.ledgerPath,
+  config: dotConfig.voice_announce,
+  speak: (text) => speakOnPc(text),
+  log: (line) => console.error(`[dot-bridge] ${line}`),
+});
+
 const service = createBridgeService({
   port,
   // 不传 host 时由 server.ts 按 config.mobile_access.mode 决定：
@@ -119,6 +129,7 @@ const service = createBridgeService({
     allowed_cidrs: dotConfig.mobile_access.allowed_cidrs,
   },
   voice: dotConfig.voice,
+  voiceAnnounce,
   pathOptions: {
     dotDir: dotPaths.dotDir,
     ledgerPath: dotPaths.ledgerPath,
@@ -160,6 +171,7 @@ try {
   console.log(`  token  ${service.paths.tokenPath}`);
   console.log(`  网关token ${service.paths.configPath}（只读）`);
   console.log(`  说人话改写 ${say === undefined ? "关（卡片逐字不动）" : "开"}`);
+  console.log(`  语音播报   ${dotConfig.voice_announce.enabled ? `开（${dotConfig.voice_announce.schedule_times.join("/")}，勿扰 ${dotConfig.voice_announce.quiet_start}-${dotConfig.voice_announce.quiet_end}）` : "关"}`);
   console.log(`  审批转发 ${service.state.approvalForward.enabled ? "开" : `关（${service.state.approvalForward.reason}）`}`);
   const tokenState = readBridgeToken(service.paths.tokenPath);
   if (tokenState.token === null) {

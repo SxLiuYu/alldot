@@ -27,7 +27,14 @@
 import type { GateInput, TierVerdict } from "../gate/types.ts";
 import { setTaskState } from "../ledger/index.ts";
 import { McpHttpClient, toolResultText, type McpTransport } from "../mcp/client.ts";
-import { NATIVE_HANDLERS, NATIVE_ONLY_TOOLS, type NativeResult } from "./native-desktop.ts";
+import {
+  NATIVE_HANDLERS,
+  NATIVE_ONLY_TOOLS,
+  parseBrightnessParams,
+  parseNotifyParams,
+  parseWindowManageParams,
+  type NativeResult,
+} from "./native-desktop.ts";
 import {
   runHandShell,
   type HandActResult,
@@ -55,6 +62,9 @@ export const DESKTOP_ACTIONS = [
   "clipboard_set",
   "volume",
   "media",
+  "window_manage",
+  "brightness",
+  "notify",
 ] as const;
 export type DesktopAction = (typeof DESKTOP_ACTIONS)[number];
 
@@ -85,6 +95,9 @@ export const DESKTOP_TOOL_MAP: Readonly<Record<DesktopAction, string>> = Object.
   clipboard_set: "ClipboardSet",
   volume: "Volume",
   media: "Media",
+  window_manage: "WindowManage",
+  brightness: "Brightness",
+  notify: "Notify",
 });
 
 /** 每个动作允许透传给 Windows-MCP 的参数键（白名单；其余丢掉）。 */
@@ -104,10 +117,13 @@ const DESKTOP_ARG_KEYS: Readonly<Record<DesktopAction, readonly string[]>> = Obj
   clipboard_set: ["text"],
   volume: ["delta", "toggle_mute", "mute"],
   media: ["key", "media_key"],
+  window_manage: ["mode", "title", "hwnd", "x", "y", "width", "height"],
+  brightness: ["op", "level"],
+  notify: ["title", "message"],
 });
 
 export const DESKTOP_ACTION_HELP =
-  "动作不支持：只认 status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor / clipboard_get / clipboard_set / volume / media（英文动作名）";
+  "动作不支持：只认 status / snapshot / screenshot / app / click / type / key / scroll / move / wait / waitfor / clipboard_get / clipboard_set / volume / media / window_manage / brightness / notify（英文动作名）";
 
 const ACTION_ALIASES: Readonly<Record<string, DesktopAction>> = Object.freeze({
   status: "status",
@@ -142,6 +158,15 @@ const ACTION_ALIASES: Readonly<Record<string, DesktopAction>> = Object.freeze({
   sound: "volume",
   media: "media",
   media_key: "media",
+  window_manage: "window_manage",
+  window_control: "window_manage",
+  manage_window: "window_manage",
+  brightness: "brightness",
+  screen_brightness: "brightness",
+  bright: "brightness",
+  notify: "notify",
+  notification: "notify",
+  toast: "notify",
 });
 
 export function normalizeDesktopAction(action: unknown): DesktopAction | null {
@@ -150,8 +175,20 @@ export function normalizeDesktopAction(action: unknown): DesktopAction | null {
   return ACTION_ALIASES[key] ?? null;
 }
 
-export function isDesktopReadOnly(action: string): boolean {
-  return (DESKTOP_READONLY_ACTIONS as readonly string[]).includes(action);
+function isBrightnessGetOnly(action: string, params?: Record<string, unknown>): boolean {
+  if (action !== "brightness") return false;
+  const rawOp = params?.["op"];
+  const op = rawOp === undefined || rawOp === null || rawOp === "" ? "get" : String(rawOp).trim().toLowerCase();
+  return op === "get";
+}
+
+function isDesktopActionReadOnly(action: string, params?: Record<string, unknown>): boolean {
+  if ((DESKTOP_READONLY_ACTIONS as readonly string[]).includes(action)) return true;
+  return isBrightnessGetOnly(action, params);
+}
+
+export function isDesktopReadOnly(action: string, params?: Record<string, unknown>): boolean {
+  return isDesktopActionReadOnly(action, params);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -372,6 +409,53 @@ interface DesktopState {
  * 造一只电脑手。状态（上一次观测）按实例保存：同一实例连续跑才有「接管即停」，
  * 不同实例互不影响（测试里每条用例新建一只）。
  */
+function isExtendedDesktopAction(action: string): boolean {
+  return action === "window_manage" || action === "brightness" || action === "notify";
+}
+
+function desktopGateWindowTitle(action: string, params: Record<string, unknown>, currentWindow: unknown): string | undefined {
+  if (!isExtendedDesktopAction(action)) {
+    return firstString(params["window"], params["title"], params["window_title"], currentWindow);
+  }
+  // 新动作只看显式参数，避免继承前台受保护窗口名；window_manage 认显式 title。
+  if (action === "window_manage") return firstString(params["title"], params["window"], params["window_title"]);
+  return firstString(params["window"], params["window_title"]);
+}
+
+function desktopGateApp(action: string, params: Record<string, unknown>, currentApp: unknown): string | undefined {
+  if (isExtendedDesktopAction(action)) return firstString(params["app"], params["process"], params["appName"]);
+  return firstString(params["app"], params["process"], params["appName"], currentApp);
+}
+
+function stepExtendedParamError(step: { action: string; params: Record<string, unknown> }): string | null {
+  if (step.action === "window_manage") {
+    const r = parseWindowManageParams(step.params);
+    return r.ok ? null : r.error;
+  }
+  if (step.action === "brightness") {
+    const r = parseBrightnessParams(step.params);
+    return r.ok ? null : r.error;
+  }
+  if (step.action === "notify") {
+    const r = parseNotifyParams(step.params);
+    return r.ok ? null : r.error;
+  }
+  return null;
+}
+
+function extendedStepListError(steps: Array<{ action: string; params: Record<string, unknown> }>): string | null {
+  for (const step of steps) {
+    const bad = stepExtendedParamError(step);
+    if (bad !== null) return bad;
+  }
+  return null;
+}
+
+function validateExtendedDesktopParams(action: DesktopAction, params: Record<string, unknown>): { code: "denied"; text: string } | null {
+  const bad = extendedStepListError(expandDesktopSteps(action, params));
+  return bad === null ? null : { code: "denied", text: `参数不对：${bad}` };
+}
+
 export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {}): DesktopHand {
   const url = opts.mcpUrl ?? deps.config.desktop.mcp_url;
   const client =
@@ -444,8 +528,8 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
 
     gateInput(action, req, ctx) {
       const params = asRecord(req.params);
-      const windowTitle = firstString(params["window"], params["title"], params["window_title"], ctx.currentWindow);
-      const app = firstString(params["app"], params["process"], params["appName"], ctx.currentApp);
+      const windowTitle = desktopGateWindowTitle(action, params, ctx.currentWindow);
+      const app = desktopGateApp(action, params, ctx.currentApp);
       const target = firstString(
         params["target"],
         params["element"],
@@ -467,11 +551,11 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
     },
 
     adjustVerdict(verdict, action, req) {
-      if (isDesktopReadOnly(action) && verdict.tier === 4 && verdict.rule === "irreversible") {
+      if (isDesktopReadOnly(action, asRecord(req?.params)) && verdict.tier === 4 && verdict.rule === "irreversible") {
         return {
           tier: 1,
           rule: "desktop_readonly",
-          reason: "电脑上的只读动作（状态/快照/截图/等待/读剪贴板），放行记账",
+          reason: "电脑上的只读动作（状态/快照/截图/等待/读剪贴板/读亮度），放行记账",
           handling: "allow",
           sideEffect: "safe",
           judgeNeeded: false,
@@ -532,9 +616,7 @@ export function createDesktopHand(deps: HandDeps, opts: DesktopHandOptions = {})
           text: `一次最多连做 ${limit} 下（config.desktop.batch_actions），这次要 ${count} 下：拒绝。请拆成多次调用，每次做完看一眼再继续。`,
         };
       }
-      // 动作名本身已经在 normalize 里校验过，这里只挡批量。
-      void action;
-      return null;
+      return validateExtendedDesktopParams(action as DesktopAction, asRecord(req.params));
     },
 
     async act(action, req, ctx): Promise<HandActResult> {

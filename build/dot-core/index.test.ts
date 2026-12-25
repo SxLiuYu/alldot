@@ -150,7 +150,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余六只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["bash", "clean_browser", "desktop", "devices", "dot_recall", "email", "exec", "files", "localmcp", "logged_browser", "personal_todo", "phone", "phone_task", "practice", "proactive_triggers", "tmall", "todo_rules", "wechat", "wecom"],
+      ["bash", "clean_browser", "desktop", "devices", "dot_recall", "email", "exec", "files", "goal_track", "localmcp", "logged_browser", "personal_todo", "phone", "phone_task", "practice", "proactive_triggers", "tmall", "todo_rules", "wechat", "wecom"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);

@@ -1001,6 +1001,8 @@ export interface PushLoopOptions {
   tickMs?: number;
   /** 测试用：替换出口提交口（默认 submitToOutbox），断言 progress/result 只走出口。 */
   submitEvent?: (event: OutboxEvent) => void;
+  /** 结果事件已提交出口后回调（ZHU-6 语音结果播报）；同一任务多分段由调用方/播报器按 taskId 去重。 */
+  onResultSubmitted?: (info: { taskId: string; text: string }) => void;
 }
 
 function appendDeadLetter(path: string, e: PushEvent, attempts: number, now: Date): void {
@@ -1048,6 +1050,16 @@ function hasSeenOrApproval(seen: ReadonlySet<string>, approvalSent: ReadonlySet<
 /** 定时器回调：停掉后不再跑 tick（拆出分支，保持匿名回调复杂度不增）。 */
 function emitTick(stopped: boolean, tick: (announce: boolean) => Promise<void>): void {
   if (!stopped) void tick(true);
+}
+
+/** 结果提交出口后的外部回调（如语音结果播报）：独立函数承载 try/catch 与判空，不给 tickInner 加复杂度。 */
+function notifyResultSubmitted(o: PushLoopOptions, e: PushEvent): void {
+  if (e.kind !== "result" || e.taskId === undefined) return;
+  try {
+    o.onResultSubmitted?.({ taskId: e.taskId, text: e.text });
+  } catch {
+    /* 语音播报回调失败不影响推送主流程 */
+  }
 }
 
 /** 起一轮轮询；返回 stop()（带 markApprovalSent）。启动时只登记不发。 */
@@ -1134,6 +1146,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
         if (isApproval) approvalSent.add(e.key);
         appendSeen(o.seenPath, e.key);
         o.log?.(`已提交出口 ${e.key}`);
+        notifyResultSubmitted(o, e);
         continue;
       }
       const r = await o.sender(e.text, e.card);

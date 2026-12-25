@@ -7,7 +7,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +43,7 @@ import {
   registerBridgeRoutes,
   type BridgeRouteDeps,
 } from "./index.ts";
-import { BRIDGE_V2_BASE, BRIDGE_V2_ENDPOINTS } from "./routes.ts";
+import { BRIDGE_V2_BASE, BRIDGE_V2_ENDPOINTS, createExtendedBridgeRouteHandler } from "./routes.ts";
 import { configureOutboxHost, disposeOutboxHost } from "./outbox-host.ts";
 
 const TOKEN = "route-test-token-0123456789";
@@ -83,6 +83,8 @@ async function startHarness(
     now?: () => Date;
     /** /triggers 读写的 triggers.json；不给就用 ~/.allbot/dot/triggers.json（测试别碰它）。 */
     triggersPath?: string;
+    /** dot 数据目录（goals / system-events / 记忆扩展读写它）；默认用临时目录，绝不碰真实 dotDir。 */
+    dotDir?: string;
   } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "dot-bridge-routes-"));
@@ -127,8 +129,19 @@ async function startHarness(
     ...(opts.deployFn === undefined ? {} : { deployFn: opts.deployFn }),
     ...(opts.now === undefined ? {} : { now: opts.now }),
     ...(opts.triggersPath === undefined ? {} : { triggersPath: opts.triggersPath }),
+    dotDir: opts.dotDir ?? dir,
+    // TING-6：测试用内联桩（不在 bridge/ 测试里 import proactive，避免边界模块边）；真实 handler 由 system-events.test.ts 与 index.ts 注入覆盖。
+    systemEventsHttp: async ({ method }) =>
+      method === "GET"
+        ? { status: 200, body: { ok: true, events: [], latest: null, updatedAt: null } }
+        : { status: 405, body: { ok: false, error: "method_not_allowed" } },
   };
-  const handler = createBridgeRouteHandler(deps);
+  const coreHandler = createBridgeRouteHandler(deps);
+  const extHandler = createExtendedBridgeRouteHandler(deps);
+  const handler = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    if (await extHandler(req, res)) return true;
+    return coreHandler(req, res);
+  };
   const server: Server = createServer((req, res) => {
     void handler(req, res).then((handled) => {
       if (!handled && !res.headersSent) {
@@ -452,7 +465,15 @@ test("v2 端点表：完整清单只定义在 BRIDGE_V2_ENDPOINTS", () => {
     models: "/dot/bridge/v2/models",
     modelsRollback: "/dot/bridge/v2/models/rollback",
     memory: "/dot/bridge/v2/memory",
+    memoryExport: "/dot/bridge/v2/memory/export",
+    memoryPrivacy: "/dot/bridge/v2/memory/privacy",
+    memoryPreferenceProfile: "/dot/bridge/v2/memory/preference-profile",
+    memoryPreferenceProfileDelete: "/dot/bridge/v2/memory/preference-profile/delete",
     memoryItem: "/dot/bridge/v2/memory/:id",
+    goals: "/dot/bridge/v2/goals",
+    goalsUpdate: "/dot/bridge/v2/goals/update",
+    goalsReport: "/dot/bridge/v2/goals/report",
+    systemEvents: "/dot/bridge/v2/system/events",
     costSummary: "/dot/bridge/v2/cost/summary",
     selfImprove: "/dot/bridge/v2/self-improve",
     patches: "/dot/bridge/v2/patches",
@@ -1901,5 +1922,77 @@ test("GET /cost/summary 带 by_trigger：按触发器汇总 token、任务数、
     assert.equal(by.find((x) => x.trigger === "AI 动态晨报")?.tokens, 500);
   } finally {
     await h.cleanup();
+  }
+});
+
+// ── 2026-12-25：JIE-6 / TING-6 / DONG-5 / DONG-6 / BIAN-6 扩展桥路由 ────────────
+
+test("扩展桥路由：goals 建/更/汇报、system/events、memory 导出/偏好档案/隐私 dryRun 与过滤", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-ext-routes-"));
+  const memPath = join(dir, "memory.jsonl");
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, JSON.stringify({ approvals: { ttl_hours: 24, auto_approve_max_tier: 2 } }), "utf8");
+  const store = new MemoryStore(memPath);
+  store.add("user", "张三喜欢喝美式咖啡", { person: "张三", topics: ["饮食"] });
+  const h = await startHarness({ memoryPath: memPath, configPath, dotDir: dir });
+  try {
+    // goals：空列表 → 新建 → 汇报 → 更新
+    const emptyGoals = await call(h, "GET", `${BRIDGE_V2_BASE}/goals`);
+    assert.equal(emptyGoals.status, 200, JSON.stringify(emptyGoals.json));
+    assert.equal(emptyGoals.json.ok, true);
+    const createdGoal = await call(h, "POST", BRIDGE_V2_ENDPOINTS.goals, {
+      title: "完成 Q1 产品重构",
+      milestones: ["出方案", "开发", "验收"],
+    });
+    assert.ok(createdGoal.status === 200 || createdGoal.status === 201, JSON.stringify(createdGoal.json));
+    const goalsList = await call(h, "GET", `${BRIDGE_V2_BASE}/goals`);
+    assert.ok(JSON.stringify(goalsList.json).includes("完成 Q1 产品重构"));
+
+    // system/events：GET 200、POST 405
+    const sysEv = await call(h, "GET", BRIDGE_V2_ENDPOINTS.systemEvents);
+    assert.equal(sysEv.status, 200, JSON.stringify(sysEv.json));
+    assert.equal(sysEv.json.ok, true);
+    const sysPost = await call(h, "POST", BRIDGE_V2_ENDPOINTS.systemEvents, {});
+    assert.equal(sysPost.status, 405);
+
+    // memory 子路由不能被 /memory/:id 当成删除：export / preference-profile / privacy dryRun
+    const exp = await call(h, "GET", `${BRIDGE_V2_ENDPOINTS.memoryExport}?format=json`);
+    assert.equal(exp.status, 200, JSON.stringify(exp.json));
+    assert.equal(exp.json.ok, true);
+    assert.ok(typeof exp.json.content === "string");
+    const md = await call(h, "GET", `${BRIDGE_V2_ENDPOINTS.memoryExport}?format=markdown`);
+    assert.equal(md.status, 200);
+    assert.equal(md.json.format, "markdown");
+
+    const prof = await call(h, "GET", BRIDGE_V2_ENDPOINTS.memoryPreferenceProfile);
+    assert.equal(prof.status, 200, JSON.stringify(prof.json));
+    const delAsItem = await call(h, "POST", `${BRIDGE_V2_BASE}/memory/export`, {});
+    assert.notEqual(delAsItem.json.error, "memory_not_found", "/memory/export 不能落到删除 /memory/:id 分支");
+
+    const dryDel = await call(h, "POST", BRIDGE_V2_ENDPOINTS.memoryPrivacy, {
+      action: "delete_by_person", person: "张三",
+    });
+    assert.equal(dryDel.status, 200, JSON.stringify(dryDel.json));
+    assert.equal(new MemoryStore(memPath).all().length, 1, "默认 dryRun 不能真删记忆");
+
+    // DONG-5 过滤：person 不存在回空数组；存在回匹配条；kinds+limit 行为不变
+    const missFilter = await call(h, "GET", `${BRIDGE_V2_BASE}/memory?person=${encodeURIComponent("不存在的人xyz")}`);
+    assert.equal(missFilter.status, 200);
+    assert.deepEqual(missFilter.json.memories, []);
+    const hitFilter = await call(h, "GET", `${BRIDGE_V2_BASE}/memory?person=${encodeURIComponent("张三")}`);
+    assert.equal(hitFilter.status, 200);
+    assert.equal((hitFilter.json.memories as unknown[]).length, 1);
+
+    // BIAN-6：permissions 带 TTL 与上限档
+    const perm = await call(h, "GET", BRIDGE_V2_ENDPOINTS.permissions);
+    assert.equal(perm.status, 200);
+    assert.equal(perm.json.ttl_hours, 24);
+    assert.equal(perm.json.approvals.ttl_hours, 24);
+    assert.equal(perm.json.approvals.auto_approve_max_tier, 2);
+    // 所有文件都留在临时目录
+    assert.ok(existsSync(join(dir, "state")), "goals 状态应落在 harness 临时 dotDir");
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

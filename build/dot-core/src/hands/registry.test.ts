@@ -2,7 +2,7 @@
  * src/hands/registry.test.ts —— 手注册表（候选③-1/③-2）派生一致性。
  *
  * 钉住：
- * - HAND_REGISTRY 24 项（18 只手 + 6 虚拟/直答项），工具名唯一；
+ * - HAND_REGISTRY 25 项（20 只手 + 5 虚拟/直答项），工具名唯一；
  * - DOT_HAND_TOOL_NAMES / IDENTITY_TRACKED_TOOLS / HAND_CATALOG 全部由它派生且与现状快照一致；
  * - 元数据（compactable/execLike/gateTool/aliases）从注册对象稳定可取。
  */
@@ -52,11 +52,12 @@ const OLD_DOT_HAND_TOOL_NAMES = [
   "todo_rules",
   "proactive_triggers",
   "personal_todo",
+  "goal_track",
 ];
 
-test("HAND_REGISTRY：24 项（19 手 + 5 虚拟/直答），工具名唯一", () => {
-  assert.equal(HAND_REGISTRY.length, 24);
-  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "hand").length, 19);
+test("HAND_REGISTRY：25 项（20 手 + 5 虚拟/直答），工具名唯一", () => {
+  assert.equal(HAND_REGISTRY.length, 25);
+  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "hand").length, 20);
   assert.equal(HAND_REGISTRY.filter((h) => h.kind === "reply-only").length, 5);
   const names = HAND_REGISTRY.map(toToolName);
   assert.equal(new Set(names).size, names.length, `工具名必须唯一：${names.join(",")}`);
@@ -90,9 +91,10 @@ test("派生名单与现状快照逐项一致", () => {
     "todo_rules",
     "proactive_triggers",
     "personal_todo",
+    "goal_track",
   ]);
 
-  assert.equal(IDENTITY_TRACKED_TOOLS.size, 20, "19 只手 + dot_recall");
+  assert.equal(IDENTITY_TRACKED_TOOLS.size, 21, "20 只手 + dot_recall");
   for (const name of OLD_DOT_HAND_TOOL_NAMES) assert.ok(IDENTITY_TRACKED_TOOLS.has(name), `身份表缺 ${name}`);
   assert.ok(IDENTITY_TRACKED_TOOLS.has("dot_recall"));
   assert.deepEqual([...toIdentityTracked()], [...IDENTITY_TRACKED_TOOLS]);

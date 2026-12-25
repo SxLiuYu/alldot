@@ -50,7 +50,7 @@ async function startFakeGateway(calls) {
   return server;
 }
 
-async function startUi(version, gatewayPort) {
+async function startUi(version, gatewayPort, extraEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), "dot-ui-bridge-"));
   writeFileSync(join(dir, "allbot.json"), JSON.stringify({ gateway: { auth: { token: "fake-gw-token" } } }));
   writeFileSync(join(dir, "bridge-token"), "fake-bridge-token\n");
@@ -64,6 +64,7 @@ async function startUi(version, gatewayPort) {
       CHARLIE_ALLBOT: join(dir, "allbot.json"),
       CHARLIE_DIR: dir,
       CHARLIE_UI_PORT: String(port),
+      ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -157,6 +158,58 @@ test("未设置 DOT_BRIDGE_API 时 exe 界面服务默认 v2", async () => {
       rmSync(ui.dir, { recursive: true, force: true });
     }
     await new Promise((r) => gateway.close(r));
+  }
+});
+
+test("界面服务代理：权限总览、长期目标、语音唤醒转发（query/body/令牌原样）", async () => {
+  const gatewayCalls = [];
+  const voiceCalls = [];
+  const gateway = await startFakeGateway(gatewayCalls);
+  const voice = await startFakeGateway(voiceCalls);
+  let ui = null;
+  try {
+    ui = await startUi("v2", gateway.address().port, {
+      CHARLIE_VOICE_BRIDGE: `http://127.0.0.1:${voice.address().port}`,
+    });
+    const getJson = async (path) => {
+      const res = await fetch(`${ui.base}${path}`);
+      assert.equal(res.status, 200, `GET ${path} 应该成功`);
+      return res.json();
+    };
+    await getJson("/api/permissions");
+    await getJson("/api/goals?status=active");
+    await postJson(ui.base, "/api/goals", { title: "目标", milestones: ["一", "二"] });
+    await postJson(ui.base, "/api/goals/update", { id: "g1", progress: 40 });
+    await getJson("/api/goals/report?id=g1");
+    await getJson("/api/voice/wake/status");
+    await postJson(ui.base, "/api/voice/wake/config", { enabled: true });
+    await getJson("/api/voice/wake/events?since=5");
+
+    assert.deepEqual(gatewayCalls.map((c) => `${c.method} ${c.url}`), [
+      "GET /dot/bridge/v2/permissions",
+      "GET /dot/bridge/v2/goals?status=active",
+      "POST /dot/bridge/v2/goals",
+      "POST /dot/bridge/v2/goals/update",
+      "GET /dot/bridge/v2/goals/report?id=g1",
+    ]);
+    assert.deepEqual(gatewayCalls[2].body, { title: "目标", milestones: ["一", "二"] });
+    assert.deepEqual(gatewayCalls[3].body, { id: "g1", progress: 40 });
+    assert.equal(gatewayCalls[0].bridgeToken, "fake-bridge-token");
+    assert.deepEqual(voiceCalls.map((c) => `${c.method} ${c.url}`), [
+      "GET /api/voice/wake/status",
+      "POST /api/voice/wake/config",
+      "GET /api/voice/wake/events?since=5",
+    ]);
+    assert.deepEqual(voiceCalls[1].body, { enabled: true });
+    assert.equal(voiceCalls[0].bridgeToken, "fake-bridge-token");
+    assert.equal(voiceCalls[0].authorization, "Bearer fake-gw-token");
+  } finally {
+    if (ui) {
+      ui.child.kill();
+      rmSync(ui.dir, { recursive: true, force: true });
+    }
+    await new Promise((r) => gateway.close(r));
+    await new Promise((r) => voice.close(r));
   }
 });
 

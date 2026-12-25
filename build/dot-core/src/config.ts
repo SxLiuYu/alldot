@@ -257,6 +257,20 @@ export interface DotCoreConfig {
    * 开着才会把 /status 的 card 与请示卡文案交给模型改写（失败仍退回原文）。
    */
   say: { enabled: boolean };
+  /** 定时与主动提醒语音播报（ZHU-6）：到点读摘要 + 主动提醒结论朗读，勿扰时段不发声。 */
+  voice_announce: {
+    enabled: boolean;
+    schedule_times: string[];
+    quiet_start: string;
+    quiet_end: string;
+    speak_proactive: boolean;
+  };
+  /** 系统事件采集（TING-6）：锁屏/解锁、电源/电量、网络在线边沿采集。 */
+  system_events: {
+    enabled: boolean;
+    interval_ms: number;
+    battery_low_pct: number;
+  };
   /**
    * 飞书长连接入口。command_chat_ids 是允许执行新命令/带路径任务的私聊 chat_id 白名单；
    * 留空时回落 notify.feishu_app_chat_id。只由 feishu-ws 读取，不在别处消费。
@@ -478,6 +492,14 @@ export function defaultConfig(): DotCoreConfig {
     },
     practice: { root: null },
     say: { enabled: false },
+    voice_announce: {
+      enabled: true,
+      schedule_times: ["09:00", "21:00"],
+      quiet_start: "22:00",
+      quiet_end: "08:00",
+      speak_proactive: true,
+    },
+    system_events: { enabled: true, interval_ms: 60_000, battery_low_pct: 20 },
     feishu: { command_chat_ids: [] },
     notify: {
       enabled: false,
@@ -624,6 +646,67 @@ function recordAt(path: string, value: Json): Record<string, unknown> {
  * - `plugins.entries.dot-core.config`（api.pluginConfig）叠在 dot/config.json 的结果之上；
  * - 测试里构造一个非缺省的底。
  */
+const VOICE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function trimVoiceTime(s: string): string {
+  return s.trim();
+}
+
+function isVoiceTimeText(s: string): boolean {
+  return VOICE_TIME_RE.test(s);
+}
+
+function parseVoiceHhmm(p: string, v: Json): string {
+  const s = stringAt(p, v);
+  if (!isVoiceTimeText(s)) fail(p, "应为 HH:mm 时间格式");
+  return s;
+}
+
+function parseVoiceAnnounceScheduleTimes(p: string, raw: Json): string[] {
+  const list = stringListAt(p, raw);
+  if (!list.every((s) => isVoiceTimeText(s.trim()))) fail(p, "每项必须是 HH:mm 时间格式");
+  return [...new Set(list.map(trimVoiceTime))].sort();
+}
+
+function applyVoiceAnnounceFields(va: Record<string, Json>, basePath: string, out: DotCoreConfig): void {
+  if (va["enabled"] !== undefined) out.voice_announce.enabled = boolAt(`${basePath}.enabled`, va["enabled"]);
+  if (va["schedule_times"] !== undefined) {
+    out.voice_announce.schedule_times = parseVoiceAnnounceScheduleTimes(`${basePath}.schedule_times`, va["schedule_times"]);
+  }
+  if (va["quiet_start"] !== undefined) out.voice_announce.quiet_start = parseVoiceHhmm(`${basePath}.quiet_start`, va["quiet_start"]);
+  if (va["quiet_end"] !== undefined) out.voice_announce.quiet_end = parseVoiceHhmm(`${basePath}.quiet_end`, va["quiet_end"]);
+  if (va["speak_proactive"] !== undefined) out.voice_announce.speak_proactive = boolAt(`${basePath}.speak_proactive`, va["speak_proactive"]);
+}
+
+function parseVoiceAnnounceSection(raw: Json, basePath: string, out: DotCoreConfig): void {
+  const va = objectAt(basePath, raw, ["enabled", "schedule_times", "quiet_start", "quiet_end", "speak_proactive"]);
+  applyVoiceAnnounceFields(va, basePath, out);
+}
+
+function parseSystemEventsSection(raw: Json, basePath: string, out: DotCoreConfig): void {
+  const se = objectAt(basePath, raw, ["enabled", "interval_ms", "battery_low_pct"]);
+  if (se["enabled"] !== undefined) out.system_events.enabled = boolAt(`${basePath}.enabled`, se["enabled"]);
+  if (se["interval_ms"] !== undefined) {
+    out.system_events.interval_ms = Math.floor(numberAt(`${basePath}.interval_ms`, se["interval_ms"], 10_000, 3_600_000));
+  }
+  if (se["battery_low_pct"] !== undefined) {
+    out.system_events.battery_low_pct = Math.floor(numberAt(`${basePath}.battery_low_pct`, se["battery_low_pct"], 1, 99));
+  }
+}
+
+function parseExtendedConfigSections(root: Record<string, Json>, path: string, out: DotCoreConfig): void {
+  if (root["voice_announce"] !== undefined) parseVoiceAnnounceSection(root["voice_announce"], `${path}.voice_announce`, out);
+  if (root["system_events"] !== undefined) parseSystemEventsSection(root["system_events"], `${path}.system_events`, out);
+}
+
+function mergeVoiceAnnounceSection(base: DotCoreConfig["voice_announce"], override: DotCoreConfig["voice_announce"]): DotCoreConfig["voice_announce"] {
+  return {
+    ...base,
+    ...override,
+    schedule_times: [...(override.schedule_times ?? base.schedule_times)],
+  };
+}
+
 export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfig): DotCoreConfig {
   const out = base === undefined ? defaultConfig() : cloneConfig(base);
   // 模块级单例：缺省早退也要复位，否则测试之间/进程里的上一个用例值会留下来。
@@ -644,6 +727,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     "context",
     "practice",
     "say",
+    "voice_announce",
+    "system_events",
     "feishu",
     "notify",
     "self_improve",
@@ -993,6 +1078,8 @@ export function parseConfig(raw: Json, path = "config.json", base?: DotCoreConfi
     const s = objectAt(`${path}.say`, root["say"], ["enabled"]);
     if (s["enabled"] !== undefined) out.say.enabled = boolAt(`${path}.say.enabled`, s["enabled"]);
   }
+
+  parseExtendedConfigSections(root, path, out);
 
   if (root["feishu"] !== undefined) {
     const f = objectAt(`${path}.feishu`, root["feishu"], ["command_chat_ids"]);
@@ -1364,6 +1451,8 @@ export function cloneConfig(config: DotCoreConfig): DotCoreConfig {
     context: { ...config.context },
     practice: { ...config.practice },
     say: { ...config.say },
+    voice_announce: { ...config.voice_announce, schedule_times: [...config.voice_announce.schedule_times] },
+    system_events: { ...config.system_events },
     feishu: { command_chat_ids: [...config.feishu.command_chat_ids] },
     notify: { ...config.notify },
     self_improve: { ...config.self_improve },
@@ -1412,6 +1501,8 @@ export function mergeConfig(base: DotCoreConfig, override: DotCoreConfig): DotCo
     context: { ...base.context, ...override.context },
     practice: { ...base.practice, ...override.practice },
     say: { ...base.say, ...override.say },
+    voice_announce: mergeVoiceAnnounceSection(base.voice_announce, override.voice_announce),
+    system_events: { ...base.system_events, ...override.system_events },
     feishu: { ...base.feishu, ...override.feishu },
     notify: { ...base.notify, ...override.notify },
     self_improve: { ...base.self_improve, ...override.self_improve },
