@@ -368,6 +368,27 @@ test("桌面页：开启自动朗读后，任务收工自动播报结论（含�
   await h.sandbox.loadTasks();
   await h.flush();
   assert.equal(h.spoken.length, spokenAfterDone, "关掉自动朗读后不播报");
+
+  h.elements.get("autoSpeak").checked = true;
+  h.setRouter((call) => {
+    if (call.path === "/api/tasks") {
+      return {
+        body: {
+          ok: true,
+          tasks: [
+            { id: "t1", intent: "早晚用药提醒", state: "done", source: "proactive" },
+            { id: "t3", intent: "每周复盘摘要", state: "done", source: "proactive" },
+          ],
+        },
+      };
+    }
+    if (call.path === "/api/tasks/t3") return { body: { ok: true, conclusion: "本周复盘摘要" } };
+    if (call.path === "/api/tasks/t1") return { body: { ok: true, conclusion: "该吃早药了" } };
+    return baseRouter(call);
+  });
+  await h.sandbox.loadTasks();
+  await h.flush();
+  assert.equal(h.spoken.at(-1)?.text, "本周复盘摘要", "一建就是 done 的主动任务也要自动朗读");
 });
 
 test("桌面页：有任务在跑时 2.5 秒轮询一次，全部收工后停止密轮询", async () => {

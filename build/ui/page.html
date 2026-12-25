@@ -646,9 +646,13 @@ function loadTasks() {
     (S.tasks || []).forEach(function (t) { prev[t.id] = t.state; });
     S.tasks = r.body.tasks || [];
     var freshProactive = [];
+    var freshDone = [];
     if (!firstLoad) {
       S.tasks.forEach(function (t) {
-        if (!prev[t.id] && t.source === "proactive") freshProactive.push(t);
+        if (!prev[t.id] && t.source === "proactive") {
+          freshProactive.push(t);
+          if (t.state === "done") freshDone.push(t);
+        }
       });
     }
     if (freshProactive.length === 1) {
@@ -659,7 +663,6 @@ function loadTasks() {
     // 状态变了就丢掉旧详情：以前 S.detail 只增不清，展开看过「过程」的任务收工后
     // 还在显示旧快照（工人结论、最后的结果都进不来）。
     var finished = [];
-    var freshDone = [];
     S.tasks.forEach(function (t) {
       if (prev[t.id] && prev[t.id] !== t.state) {
         delete S.detail[t.id];
