@@ -89,7 +89,8 @@ export type FeishuCommand =
   | { kind: "permissions" }
   | { kind: "auto_approve_set"; tier: number }
   | { kind: "auto_approve_help" }
-  | { kind: "sentinel_set"; service: string; category: "read" | "write" | "exec"; allowed: boolean };
+  | { kind: "sentinel_set"; service: string; category: "read" | "write" | "exec"; allowed: boolean }
+  | LocalTodoCommand;
 
 /** 「新建触发器 名称 | 每60分钟 | 任务：...」或「新建触发器 名称 每60分钟 任务：...」 */
 function parseTriggerCreate(
@@ -308,6 +309,37 @@ export function parseFeishuCommand(text: unknown): FeishuCommand | null {
   }
 
   return null;
+}
+
+// ── 本机待办固定命令（不建任务、不调模型，直接读写本机待办表） ──
+
+export type LocalTodoCommand =
+  | { kind: "todo_list" }
+  | { kind: "todo_add"; text: string }
+  | { kind: "todo_done"; key: string };
+
+/** 「本机待办」「记待办 明天交电费」「完成待办 #1 / 交电费」；认不出返回 null。 */
+export function parseLocalTodoCommand(text: unknown): LocalTodoCommand | null {
+  const raw = String(text ?? "").trim().replace(/＃/g, "#");
+  if (raw === "") return null;
+  const t = raw.replace(TRAILING_PUNCT, "").trim();
+  const lead = "(?:帮我|请)?";
+  if (new RegExp(`^${lead}(?:查看|看看|看|列出)?(?:本机|本地)待办(?:列表|清单)?$`).test(t)) {
+    return { kind: "todo_list" };
+  }
+  const add = new RegExp(
+    `^${lead}(?:记|加|添加|新增|写)(?:一个|一条|个|条)?(?:本机|本地)?待办\\s*[:：]?\\s*(.+)$`,
+  ).exec(t);
+  if (add !== null) return { kind: "todo_add", text: add[1]!.trim() };
+  const done = new RegExp(
+    `^${lead}(?:完成|做完|勾掉|划掉|关掉|销掉)(?:一个|一条|个|条)?(?:本机|本地)?待办\\s*[:：]?\\s*(.+)$`,
+  ).exec(t);
+  if (done !== null) return { kind: "todo_done", key: done[1]!.trim() };
+  return null;
+}
+
+export function parseUnifiedCommand(text: unknown): FeishuCommand | null {
+  return parseFeishuCommand(text) ?? parseLocalTodoCommand(text);
 }
 
 // ── 人设 / 记忆白话命令 ──

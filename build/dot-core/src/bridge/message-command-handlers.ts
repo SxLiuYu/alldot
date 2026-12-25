@@ -10,7 +10,14 @@ import {
   renderProgressCard,
   type LedgerDb,
 } from "../ledger/index.ts";
-import type { FeishuCommand, ProfileCommand } from "./message-commands.ts";
+import type { FeishuCommand, LocalTodoCommand, ProfileCommand } from "./message-commands.ts";
+import {
+  MAX_LOCAL_TODO_CHARS,
+  addLocalTodo,
+  completeLocalTodo,
+  formatLocalTodoList,
+  openLocalTodos,
+} from "../hands/personal-todo-ops.ts";
 import {
   CATEGORY_LABEL,
   DATA_CLASS_LABEL,
@@ -86,6 +93,34 @@ async function stopAllActiveTasks(deps: CommandHandlerDeps): Promise<string> {
   const tags = stopped.slice(0, 6).map((id) => `#${shortTaskId(id)}`).join("、");
   const more = stopped.length > 6 ? ` 等 ${stopped.length} 件` : "";
   return `已叫停 ${stopped.length} 件任务（${tags}${more}）；当前这一步跑完就停，子任务和待批单也一并撤掉。`;
+}
+
+export async function handleLocalTodoCommand(
+  deps: CommandHandlerDeps,
+  cmd: LocalTodoCommand,
+): Promise<string> {
+  try {
+    const db = deps.db();
+    if (cmd.kind === "todo_list") return formatLocalTodoList(openLocalTodos(db));
+    if (cmd.kind === "todo_add") {
+      if (cmd.text.length > MAX_LOCAL_TODO_CHARS) return `待办内容最多 ${MAX_LOCAL_TODO_CHARS} 字`;
+      return addLocalTodo(db, cmd.text).message;
+    }
+    return completeLocalTodo(db, cmd.key).message;
+  } catch (err) {
+    deps.log(`本机待办命令失败：${String(err).slice(0, 120)}`);
+    return "本机待办读写失败，稍后再试。";
+  }
+}
+
+export async function handleUnifiedCommand(
+  deps: CommandHandlerDeps,
+  cmd: FeishuCommand,
+): Promise<string> {
+  if (cmd.kind === "todo_list" || cmd.kind === "todo_add" || cmd.kind === "todo_done") {
+    return handleLocalTodoCommand(deps, cmd);
+  }
+  return handleFeishuCommand(deps, cmd);
 }
 
 export async function handleFeishuCommand(

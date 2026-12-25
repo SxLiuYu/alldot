@@ -16,8 +16,8 @@ import {
   isTaskHandoffReply,
   replyErrorMessage,
 } from "../reply/index.ts";
-import { parseFeishuCommand, parseProfileCommand } from "./message-commands.ts";
-import { handleFeishuCommand, handleProfileCommand } from "./message-command-handlers.ts";
+import { parseProfileCommand, parseUnifiedCommand } from "./message-commands.ts";
+import { handleProfileCommand, handleUnifiedCommand } from "./message-command-handlers.ts";
 import {
   ACTION_RE,
   CORRECTION_NOTICE_TEXT,
@@ -297,9 +297,9 @@ export function createMessageRouter(deps: MessageRouterDeps): {
     }
 
     // 1) 设置/任务/个性化类命令（不建任务）
-    const feishuCmd = parseFeishuCommand(text);
+    const feishuCmd = parseUnifiedCommand(text);
     if (feishuCmd !== null) {
-      return command(await handleFeishuCommand(commandDeps, feishuCmd));
+      return command(await handleUnifiedCommand(commandDeps, feishuCmd));
     }
     const profileCmd = parseProfileCommand(text);
     if (profileCmd !== null) {
