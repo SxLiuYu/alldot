@@ -962,6 +962,57 @@ namespace Charlie
         }
     }
 
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.AutoDual)]
+    public class CharlieFsProbe
+    {
+        public bool Exists(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path)) return false;
+                return Directory.Exists(path) || File.Exists(path);
+            }
+            catch { return false; }
+        }
+        private static readonly object StoreLock = new object();
+        private static string StorePath
+        {
+            get { return Path.Combine(Paths.WritableDir("state"), "ui-store.json"); }
+        }
+        private static Dictionary<string, string> LoadStore()
+        {
+            try
+            {
+                if (File.Exists(StorePath))
+                {
+                    var d = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(StorePath, Encoding.UTF8)) as Dictionary<string, object>;
+                    var outd = new Dictionary<string, string>();
+                    if (d != null) foreach (var kv in d) outd[kv.Key] = kv.Value == null ? "" : kv.Value.ToString();
+                    return outd;
+                }
+            }
+            catch { }
+            return new Dictionary<string, string>();
+        }
+        private static void SaveStore(Dictionary<string, string> d)
+        {
+            try { File.WriteAllText(StorePath, new JavaScriptSerializer().Serialize(d), Encoding.UTF8); } catch { }
+        }
+        public string GetItem(string key)
+        {
+            lock (StoreLock) { var d = LoadStore(); string v; return d.TryGetValue(key ?? "", out v) ? v : null; }
+        }
+        public void SetItem(string key, string value)
+        {
+            lock (StoreLock) { var d = LoadStore(); d[key ?? ""] = value ?? ""; SaveStore(d); }
+        }
+        public void RemoveItem(string key)
+        {
+            lock (StoreLock) { var d = LoadStore(); d.Remove(key ?? ""); SaveStore(d); }
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private readonly WebView2 view = new WebView2();
@@ -1056,7 +1107,8 @@ namespace Charlie
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!exiting && e.CloseReason == CloseReason.UserClosing)
+            Paths.Log("关窗请求：reason=" + e.CloseReason + " exiting=" + exiting);
+            if (!exiting && e.CloseReason != CloseReason.WindowsShutDown)
             {
                 e.Cancel = true;
                 Hide();
@@ -1105,6 +1157,7 @@ namespace Charlie
                 await view.EnsureCoreWebView2Async(env);
 
                 var core = view.CoreWebView2;
+                core.AddHostObjectToScript("charlieFs", new CharlieFsProbe());
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDevToolsEnabled = true;
@@ -1123,9 +1176,13 @@ namespace Charlie
                 // 先按 / 拆再按 \ 拼，避开在 C# 字符串里写 JS 正则的双重转义。
                 string fsProbe = "<script>window.__CHARLIE_FS__={exists:function(p){try{" +
                     "if(!p||typeof p!=='string')return false;" +
-                    "p=p.split('/').join(String.fromCharCode(92));" +
-                    "return System.IO.Directory.Exists(p)||System.IO.File.Exists(p);" +
-                    "}catch(e){return false;}}};</script>";
+                    "return window.chrome.webview.hostObjects.sync.charlieFs.Exists(p)===true;" +
+                    "}catch(e){return false;}}," +
+                    "getItem:function(k){try{var v=window.chrome.webview.hostObjects.sync.charlieFs.GetItem(String(k));return v==null?null:String(v);}catch(e){return null;}}," +
+                    "setItem:function(k,v){try{window.chrome.webview.hostObjects.sync.charlieFs.SetItem(String(k),String(v));}catch(e){}}," +
+                    "removeItem:function(k){try{window.chrome.webview.hostObjects.sync.charlieFs.RemoveItem(String(k));}catch(e){}}};" +
+                    "try{Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:function(k){return window.__CHARLIE_FS__.getItem(k);},setItem:function(k,v){window.__CHARLIE_FS__.setItem(k,v);},removeItem:function(k){window.__CHARLIE_FS__.removeItem(k);},clear:function(){}}});}catch(e){}" +
+                    "</script>";
                 html = html.Replace("</head>", "<script>window.__CHARLIE_HOME__=" + homeJson + ";</script>" + fsProbe + "</head>");
                 core.NavigateToString(html);
                 Paths.Log("界面已加载（page.html " + html.Length + " 字节）");
