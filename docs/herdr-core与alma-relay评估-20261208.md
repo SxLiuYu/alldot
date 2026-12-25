@@ -36,7 +36,7 @@ AGENTS.md 里把这条写成硬规则，还专门防它被「好心」改回去�
 > no vendor-specific logic. **This is the one most likely to be helpfully
 > added; don't.**
 
-这条对 alldot 有用。alldot 现在判「工人是不是在做事」靠的是账本里的步骤、模型自述、打转检测这些旁证。
+这条对 charlie 有用。charlie 现在判「工人是不是在做事」靠的是账本里的步骤、模型自述、打转检测这些旁证。
 herdr 的做法是让被运行的程序通过 OSC 7501 转义序列主动上报自己是 idle / working / done / blocked / error，运行时只记录，不推断。
 
 配套的三条约定：
@@ -44,17 +44,17 @@ herdr 的做法是让被运行的程序通过 OSC 7501 转义序列主动上报�
 - `blocked` 的定义是「需要人（权限或提问）」，这时候 `send` 默认拒绝，要 `--force` 才能发，而且明确说「don't use it to bypass a permission decision」。
 - 状态未知就是未知：「A program that does not report status has none.」
 
-### 其他机制（alldot 已有或不需要）
+### 其他机制（charlie 已有或不需要）
 
-| herdr 机制 | alldot 现状 |
+| herdr 机制 | charlie 现状 |
 |---|---|
-| `hc wait --children all/any` 等子任务不阻塞 | alldot 的 delegate 子任务是阻塞的（记忆已记「delegate 真机派子任务已验但阻塞非并行」）。这条有参考价值，但改造面大。 |
-| `hc run --bg` 慢命令丢后台 | alldot 有后台队列 `background-queue.ts` 和 `background-agent.ts` |
-| 模板（`hc templates`）给 agent 预置角色 | alldot 有 skills 和 dispatch profile |
-| `hc machine add` / `--on box` 远程执行 | alldot 没有。但记忆里 sx123 服务器 11-23 重装后数据取不回、fleet 未重建，远程这条路现在没有目标机器。 |
-| `hc --skill` 把手册一次性喂给 agent | alldot 的 ZCode 接入是 MCP，性质不同 |
+| `hc wait --children all/any` 等子任务不阻塞 | charlie 的 delegate 子任务是阻塞的（记忆已记「delegate 真机派子任务已验但阻塞非并行」）。这条有参考价值，但改造面大。 |
+| `hc run --bg` 慢命令丢后台 | charlie 有后台队列 `background-queue.ts` 和 `background-agent.ts` |
+| 模板（`hc templates`）给 agent 预置角色 | charlie 有 skills 和 dispatch profile |
+| `hc machine add` / `--on box` 远程执行 | charlie 没有。但记忆里 sx123 服务器 11-23 重装后数据取不回、fleet 未重建，远程这条路现在没有目标机器。 |
+| `hc --skill` 把手册一次性喂给 agent | charlie 的 ZCode 接入是 MCP，性质不同 |
 | `hc keep` 程序丢了起新 shell，**绝不重跑任务** | 这个口径值得记：恢复时不重跑，只给一个新 shell。 |
-| 单文件 32 KB 软上限、48 KB 硬上限（读工具在 50 KB 处会停） | alldot 没有这类约束，但这是它自己的工程纪律，不是能力 |
+| 单文件 32 KB 软上限、48 KB 硬上限（读工具在 50 KB 处会停） | charlie 没有这类约束，但这是它自己的工程纪律，不是能力 |
 
 ### 它的工程纪律（可作参考，不是能力）
 
@@ -79,16 +79,16 @@ Alma 远程访问的自架中继。桌面 Alma 主动连中继（WSS），手机
 
 ### 为什么不建议用
 
-1. **它是 Alma 的配套件，绑死 Alma 协议。** 桌面端必须主动连它、说它的协议版本（`RELAY_PROTOCOL` 1/2/3）。alldot 的桥是 8799 本地 HTTP + 桥 token，两套东西接不上。
-2. **alldot 已经解决了同一个问题。** 桥 8799 已有双层 token、`/bridge/*` 转发网关、界面 exe 读账本；手机端走桥。要做成手机远程访问，缺的是手机端入口，不是中继。
-3. **推送这条路自建走不通。** 官方 iOS App 收不到自建中继的推送。alldot 的飞书/微信推送已经是现成通道。
+1. **它是 Alma 的配套件，绑死 Alma 协议。** 桌面端必须主动连它、说它的协议版本（`RELAY_PROTOCOL` 1/2/3）。charlie 的桥是 8799 本地 HTTP + 桥 token，两套东西接不上。
+2. **charlie 已经解决了同一个问题。** 桥 8799 已有双层 token、`/bridge/*` 转发网关、界面 exe 读账本；手机端走桥。要做成手机远程访问，缺的是手机端入口，不是中继。
+3. **推送这条路自建走不通。** 官方 iOS App 收不到自建中继的推送。charlie 的飞书/微信推送已经是现成通道。
 4. **引入一个 625 star 的第三方服务进用户网络路径。** 用户的铁律是费用、权限、发布、破坏性操作要先问；让流量绕经一个外部服务属于这一类。
 
 ## 四、建议
 
 1. **不集成 herdr-core，不集成 alma-relay。** herdr-core 建仓一个月只推过 35 分钟，2 star，不是能依赖的底座。
-2. **抄一条口径：状态由程序自己报，不靠猜。** 写进 alldot 的施工记录，作为以后判「工人是不是在做事」的备选方案。现在先不动代码。
-3. **抄一条恢复口径：`hc keep` 程序丢了起新 shell，绝不重跑任务。** alldot 的恢复协议（`recovery_report`）值得对照一遍是不是也守住了这条。
+2. **抄一条口径：状态由程序自己报，不靠猜。** 写进 charlie 的施工记录，作为以后判「工人是不是在做事」的备选方案。现在先不动代码。
+3. **抄一条恢复口径：`hc keep` 程序丢了起新 shell，绝不重跑任务。** charlie 的恢复协议（`recovery_report`）值得对照一遍是不是也守住了这条。
 4. **不追 herdr 的远程执行。** sx123 那边没有可用目标机器，等有真需求再说。
 
 ## 五、没查的

@@ -58,10 +58,10 @@ class TtsConfigTest(unittest.TestCase):
             self.assertEqual(limb.resolve_tts_voice_rate({"XIAOZHI_TTS_RATE": ""}, cfg),
                              ("zh-CN-XiaoyiNeural", ""))
 
-    def test_alldot_voice_env_still_wins_over_config(self) -> None:
+    def test_charlie_voice_env_still_wins_over_config(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             cfg = self._write(Path(d), {"voice": {"voice": "zh-CN-XiaoyiNeural", "rate": "+10%"}})
-            self.assertEqual(limb.resolve_tts_voice_rate({"ALLDOT_TTS_VOICE": "zh-CN-YunxiNeural"}, cfg),
+            self.assertEqual(limb.resolve_tts_voice_rate({"CHARLIE_TTS_VOICE": "zh-CN-YunxiNeural"}, cfg),
                              ("zh-CN-YunxiNeural", "+10%"))
 
     def test_config_rate_empty_means_edge_default(self) -> None:

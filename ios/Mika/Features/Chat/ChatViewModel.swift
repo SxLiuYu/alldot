@@ -4,7 +4,7 @@ import Foundation
 @MainActor
 final class ChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = [
-        ChatMessage(role: .system, text: "连接电脑上的 alldot：输入文字、点麦克风，或让它去办事。")
+        ChatMessage(role: .system, text: "连接电脑上的 charlie：输入文字、点麦克风，或让它去办事。")
     ]
     @Published var draft = ""
     @Published var isSending = false

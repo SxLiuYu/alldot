@@ -299,7 +299,7 @@ test("user 候选缺 quote → 丢弃，落 profile_candidate_rejected(reason=qu
   }
 });
 
-test("user 候选的 quote 来自 alldot 回话 → 丢弃", async () => {
+test("user 候选的 quote 来自 charlie 回话 → 丢弃", async () => {
   const f = fixture();
   try {
     const cap = fakeComplete('[{"kind":"user","content":"我平时用浅色主题","quote":"我平时用浅色主题","confidence":0.8}]');

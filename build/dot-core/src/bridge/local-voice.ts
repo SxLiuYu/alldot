@@ -20,7 +20,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 /** build/dot-core/src/bridge → build/tools */
 const HELPER = join(HERE, "..", "..", "..", "tools", "local-voice.py");
 /** 系统 python（edge-tts / faster-whisper 装在这里；用 PATH 里的裸名，部署时若不在 PATH 可用环境变量覆盖）。 */
-const PYTHON = process.env.ALLDOT_VOICE_PYTHON || "python";
+const PYTHON = process.env.CHARLIE_VOICE_PYTHON || process.env.ALLDOT_VOICE_PYTHON || "python";
 const RUN_TIMEOUT_MS = 120_000;
 
 interface PythonOpts {
@@ -226,7 +226,7 @@ export function createLocalVoiceUpstream(
         }
       }, runTimeoutMs);
       inflight = { id, resolve, reject, timer };
-      // 空 rate 不发字段：让 worker 沿用进程环境里的 ALLDOT_TTS_RATE，与单次路径行为一致。
+      // 空 rate 不发字段：让 worker 沿用进程环境里的 CHARLIE_TTS_RATE，与单次路径行为一致。
       const payload = rate === "" ? { id, text, out: outPath, voice } : { id, text, out: outPath, voice, rate };
       try {
         child.stdin?.write(`${JSON.stringify(payload)}\n`);
@@ -263,7 +263,7 @@ export function createLocalVoiceUpstream(
       const outPath = join(dir, "voice.mp3");
       try {
         // 总是显式设音色：不依赖进程环境（可能残留 alloy 等旧值导致 edge-tts 报 NoAudioReceived）。
-        // 语速非空才传；空串留给 edge-tts 默认（进程环境里的 ALLDOT_TTS_RATE 仍可兜底）。
+        // 语速非空才传；空串留给 edge-tts 默认（进程环境里的 CHARLIE_TTS_RATE 仍可兜底）。
         const chosen = voice ?? defaultVoice;
         const rate = defaultRate.trim();
 
@@ -276,8 +276,8 @@ export function createLocalVoiceUpstream(
           }
         } catch { /* 回落单次路径 */ }
 
-        const extraEnv: Record<string, string> = { ALLDOT_TTS_VOICE: chosen };
-        if (rate !== "") extraEnv.ALLDOT_TTS_RATE = rate;
+        const extraEnv: Record<string, string> = { CHARLIE_TTS_VOICE: chosen };
+        if (rate !== "") extraEnv.CHARLIE_TTS_RATE = rate;
         const r = await run(["tts", outPath, text], extraEnv);
         j = lastJson<{ ok?: boolean; error?: string; engine?: string }>(r.stdout);
         if (j?.ok !== true) throw new Error(j?.error ?? `本地 TTS 失败（exit ${r.code}）：${r.stderr.slice(0, 160)}`);

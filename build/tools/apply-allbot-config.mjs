@@ -15,11 +15,11 @@ import { dirname, join } from "node:path";
 
 // 路径默认按本机写死（2026-11-25 装机实测值），但允许环境变量覆盖：
 // 别的机器 clone 到哪里都能装，setup.mjs 一键装也靠这两个变量传进来。
-const HOME = (process.env.ALLDOT_HOME ?? homedir()).replace(/\\/g, "/").replace(/\/$/, "");
+const HOME = (process.env.CHARLIE_HOME ?? homedir()).replace(/\\/g, "/").replace(/\/$/, "");
 const CFG = `${HOME}/.allbot/allbot.json`;
-const REPO_ROOT = (process.env.ALLDOT_REPO_ROOT ?? dirname(dirname(dirname(fileURLToPath(import.meta.url))))).replace(/\\/g, "/");
+const REPO_ROOT = (process.env.CHARLIE_REPO_ROOT ?? dirname(dirname(dirname(fileURLToPath(import.meta.url))))).replace(/\\/g, "/");
 const PLUGIN_DIR = `${REPO_ROOT}/build/dot-core`;
-const PRACTICE_ROOT = (process.env.ALLDOT_PRACTICE_ROOT ?? `${HOME}/Documents/练习`).replace(/\\/g, "/");
+const PRACTICE_ROOT = (process.env.CHARLIE_PRACTICE_ROOT ?? `${HOME}/Documents/练习`).replace(/\\/g, "/");
 const checkOnly = process.argv.includes("--check");
 const apiKeyIdx = process.argv.indexOf("--api-key");
 const apiKeyArg = apiKeyIdx >= 0 ? (process.argv[apiKeyIdx + 1] ?? "") : "";

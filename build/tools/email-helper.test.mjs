@@ -16,7 +16,7 @@ const CRLF = "\r\n";
 const WELCOME = `* OK [CAPABILITY IMAP4rev1] fake imap ready${CRLF}`;
 
 // Node runner 端到端用例走真实 spawn（不传自定义 env），这里先关掉登录间隔。
-process.env.ALLDOT_EMAIL_MIN_LOGIN_GAP = "0";
+process.env.CHARLIE_EMAIL_MIN_LOGIN_GAP = "0";
 
 // 三封邮件：1 已读、2 未读、3 未读但 RFC822 头里伪造了 Flags: \Seen。
 // 第 3 封专门钉住「seen 只能来自 FETCH FLAGS，不能来自 RFC822 头」这个 bug。
@@ -606,9 +606,9 @@ async function withHarness(fn, messages = defaultMessages(), opts = {}) {
   const helperCopy = join(tmp, "email-helper.py");
   copyFileSync(HELPER, helperCopy);
   // C3 的一次性标记目录隔离到本次临时目录；Node runner 的 spawn 继承 process.env。
-  const previousStateDir = process.env.ALLDOT_EMAIL_RETRY_STATE_DIR;
+  const previousStateDir = process.env.CHARLIE_EMAIL_RETRY_STATE_DIR;
   const stateDir = join(tmp, "retry-state");
-  process.env.ALLDOT_EMAIL_RETRY_STATE_DIR = stateDir;
+  process.env.CHARLIE_EMAIL_RETRY_STATE_DIR = stateDir;
   let imap;
   let smtp;
   try {
@@ -636,8 +636,8 @@ async function withHarness(fn, messages = defaultMessages(), opts = {}) {
   } finally {
     if (imap) await imap.close();
     if (smtp) await smtp.close();
-    if (previousStateDir === undefined) delete process.env.ALLDOT_EMAIL_RETRY_STATE_DIR;
-    else process.env.ALLDOT_EMAIL_RETRY_STATE_DIR = previousStateDir;
+    if (previousStateDir === undefined) delete process.env.CHARLIE_EMAIL_RETRY_STATE_DIR;
+    else process.env.CHARLIE_EMAIL_RETRY_STATE_DIR = previousStateDir;
     rmSync(tmp, { recursive: true, force: true });
   }
 }
@@ -655,8 +655,8 @@ function runHelperWith(helper, config, home, { args = [], env = {}, killAfterMs 
         USERPROFILE: home,
         PYTHONPATH: "",
         // 登录间隔是给亿邮防限流的；假 IMAP 不限流，测试里关掉免得每次登录白等 3 秒。
-        ALLDOT_EMAIL_MIN_LOGIN_GAP: "0",
-        ALLDOT_EMAIL_RETRY_STATE_DIR: process.env.ALLDOT_EMAIL_RETRY_STATE_DIR ?? "",
+        CHARLIE_EMAIL_MIN_LOGIN_GAP: "0",
+        CHARLIE_EMAIL_RETRY_STATE_DIR: process.env.CHARLIE_EMAIL_RETRY_STATE_DIR ?? "",
         ...env,
       },
     });
@@ -1282,14 +1282,14 @@ test("M1：5/20/50 封分别用 1/1/2 次批量 FETCH，FLAGS 合并在信封里
   }
 });
 
-test("M1：批量结果与 ALLDOT_EMAIL_LIST_BATCH_SIZE=1 的逐封路径逐字段相等", async () => {
+test("M1：批量结果与 CHARLIE_EMAIL_LIST_BATCH_SIZE=1 的逐封路径逐字段相等", async () => {
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const batch = await runHelper(helperCopy, config, home, "list");
     assert.equal(batch.ok, true, batch.message);
     const before = fetchCommands(imap).length;
     const { out: legacy } = await runHelperWith(helperCopy, config, home, {
       args: ["list"],
-      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "1" },
+      env: { CHARLIE_EMAIL_LIST_BATCH_SIZE: "1" },
     });
     assert.equal(legacy.ok, true, legacy.message);
     assert.deepEqual(legacy, batch);
@@ -1370,7 +1370,7 @@ test("M1：零成功时只碰 limit 封，fetch_failed 与旧的封顶口径一�
   await withHarness(async ({ config, home, helperCopy }) => {
     const { out } = await runHelperWith(helperCopy, config, home, {
       args: ["list", "--limit", "5"],
-      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "3" },
+      env: { CHARLIE_EMAIL_LIST_BATCH_SIZE: "3" },
     });
     assert.equal(out.ok, false);
     assert.equal(out.error, "imap_fetch_all_failed");
@@ -1387,7 +1387,7 @@ test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；�
     await withHarness(async ({ config, home, helperCopy, imap }) => {
       const { out } = await runHelperWith(helperCopy, config, home, {
         args: ["list"],
-        env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: value },
+        env: { CHARLIE_EMAIL_LIST_BATCH_SIZE: value },
       });
       assert.equal(out.ok, true, `${value}: ${out.message}`);
       assert.equal(out.count, 3);
@@ -1397,7 +1397,7 @@ test("M1：批量开关 0/负数/非数字都回到逐封，空串走批量；�
   await withHarness(async ({ config, home, helperCopy, imap }) => {
     const { out } = await runHelperWith(helperCopy, config, home, {
       args: ["list"],
-      env: { ALLDOT_EMAIL_LIST_BATCH_SIZE: "" },
+      env: { CHARLIE_EMAIL_LIST_BATCH_SIZE: "" },
     });
     assert.equal(out.ok, true);
     assert.equal(fetchCommands(imap).filter((line) => /,/.test(line.split(" ")[2] ?? "")).length, 1);
@@ -1564,21 +1564,21 @@ test("M2：登录间隔等不完报 imap_busy；等得完时两次登录戳至�
     await runHelper(helperCopy, config, home, "list", "--limit", "1");
     const { out } = await runHelperWith(helperCopy, config, home, {
       args: ["--budget-ms", "1000", "list"],
-      env: { ALLDOT_EMAIL_MIN_LOGIN_GAP: "3" },
+      env: { CHARLIE_EMAIL_MIN_LOGIN_GAP: "3" },
     });
     assertCtx(out, "imap_busy", "连接", "登录间隔保护", "list");
-    const stamp = join(tmpdir(), "alldot-email-127.0.0.1.login.json");
+    const stamp = join(tmpdir(), "charlie-email-127.0.0.1.login.json");
     assert.ok(existsSync(stamp), "第一次登录确实写了时间戳");
   });
 
   await withHarness(async ({ config, home, helperCopy }) => {
     const first = await runHelper(helperCopy, config, home, "list", "--limit", "1");
     assert.equal(first.ok, true, first.message);
-    const stamp = join(tmpdir(), "alldot-email-127.0.0.1.login.json");
+    const stamp = join(tmpdir(), "charlie-email-127.0.0.1.login.json");
     const before = JSON.parse(readFileSync(stamp, "utf8")).login_ts;
     const { out } = await runHelperWith(helperCopy, config, home, {
       args: ["--budget-ms", "6000", "list", "--limit", "1"],
-      env: { ALLDOT_EMAIL_MIN_LOGIN_GAP: "3" },
+      env: { CHARLIE_EMAIL_MIN_LOGIN_GAP: "3" },
     });
     assert.equal(out.ok, true, out.message);
     const after = JSON.parse(readFileSync(stamp, "utf8")).login_ts;
@@ -2223,7 +2223,7 @@ test("C3：整批完全沉默报出步骤/模式/最后响应类型，不给半�
     assert.equal(out.fetch_responses_seen, 0);
     assert.equal(out.retry_fallback_armed, true);
     assert.equal(Object.hasOwn(out, "messages"), false, "不能回半份清单");
-    assert.ok(existsSync(stateDir) && readdirSync(stateDir).some((f) => f.startsWith("alldot-email-retry-")));
+    assert.ok(existsSync(stateDir) && readdirSync(stateDir).some((f) => f.startsWith("charlie-email-retry-")));
     assert.doesNotMatch(JSON.stringify(out), /fake-password|已读邮件|伪造头邮件/);
   }, defaultMessages(), { stallOn: (c) => c.command === "FETCH" });
 });
@@ -2237,7 +2237,7 @@ test("C3：整批回一封后卡住，只记类型与条数；标记内容无凭
     assert.equal(out.fetch_responses_seen, 1);
     assert.match(out.message, /取信方式：整批/);
     assert.match(out.message, /已安排下一次重试改用逐封取/);
-    const name = readdirSync(stateDir).find((f) => f.startsWith("alldot-email-retry-"));
+    const name = readdirSync(stateDir).find((f) => f.startsWith("charlie-email-retry-"));
     assert.ok(name, "写了一次性标记");
     const raw = readFileSync(join(stateDir, name), "utf8");
     const marker = JSON.parse(raw);
@@ -2453,7 +2453,7 @@ test("C3：状态目录不可写时保留原始错误，retry_fallback_armed=fal
     writeFileSync(badDir, "x");
     const { out } = await runHelperWith(helperCopy, config, home, {
       args: ["--budget-ms", "1000", "list"],
-      env: { ALLDOT_EMAIL_RETRY_STATE_DIR: badDir },
+      env: { CHARLIE_EMAIL_RETRY_STATE_DIR: badDir },
     });
     assertCtx(out, "imap_timeout", "取信", "连接超时", "list");
     assert.equal(out.retry_fallback_armed, false);
@@ -2578,7 +2578,7 @@ test("C3（F2）：过期的一次性标记不生效并被删除，第二次仍�
   await withHarness(async ({ config, home, helperCopy, imap, stateDir }) => {
     const first = await runHelperWith(helperCopy, config, home, { args: ["--budget-ms", "1000", "list"] });
     assert.equal(first.out.retry_fallback_armed, true, "第一次整批卡住写标记");
-    const name = readdirSync(stateDir).find((f) => f.startsWith("alldot-email-retry-"));
+    const name = readdirSync(stateDir).find((f) => f.startsWith("charlie-email-retry-"));
     assert.ok(name, "标记文件存在");
     const markerPath = join(stateDir, name);
     const marker = JSON.parse(readFileSync(markerPath, "utf8"));

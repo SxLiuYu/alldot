@@ -61,7 +61,7 @@ static class VerifyMerge
             var asmPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "setup.exe");
             // 字节加载，绕开 .NET Framework 对含中文路径 Assembly.LoadFrom 的 CAS 限制。
             var asm = Assembly.Load(File.ReadAllBytes(asmPath));
-            var type = asm.GetType("AlldotInstaller.SetupForm", true);
+            var type = asm.GetType("CharlieInstaller.SetupForm", true);
             var method = type.GetMethod("MergeAndWriteConfig", BindingFlags.NonPublic | BindingFlags.Static);
             if (method == null) throw new Exception("找不到 MergeAndWriteConfig");
 

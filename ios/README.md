@@ -1,6 +1,6 @@
 # 言出 iOS（SwiftUI 源码草稿）
 
-本目录是言出（Mika）的 iOS 原生客户端源码，**只做电脑上 alldot 的入口**：聊天、派任务、查进度、审批、语音输入/朗读、Siri 快捷指令。
+本目录是言出（Mika）的 iOS 原生客户端源码，**只做电脑上 charlie 的入口**：聊天、派任务、查进度、审批、语音输入/朗读、Siri 快捷指令。
 
 > 现状：**源码草稿，尚未在 Mac/Xcode 上编译过**。本机（Windows）没有 Swift 编译器，只做了文件/类型/plist 的静态自检。第一次在 Mac 或 GitHub Actions 上编译时请预留修错时间。
 
@@ -39,7 +39,7 @@ ios/
       Voice/VoiceController.swift SFSpeechRecognizer(zh-CN) 听写 + AVAudioRecorder 回退
       Voice/SpeechPlayer.swift    /api/voice/speech MP3 → AVSpeechSynthesizer 回退
     Intents/
-      AskAllDotIntent.swift       问言出
+      AskCharlieIntent.swift       问言出
       DispatchTaskIntent.swift    给电脑派活
       TaskStatusIntent.swift      电脑在干嘛
       ApproveIntent.swift         答复审批（不进 Siri 短语）
@@ -129,7 +129,7 @@ Xcode → File → New → Project → iOS App（SwiftUI、Swift）：
 
 TODO（接口未定/未验证，不要当成已有能力）：
 
-- `/api/shortcut/ask` 未接入；`AskAllDotIntent` 与聊天统一走 `/bridge/v2/messages`。
+- `/api/shortcut/ask` 未接入；`AskCharlieIntent` 与聊天统一走 `/bridge/v2/messages`。
 - 派任务没有传 `profile`（messages 入口没有该字段）；需要模型档时后续改走 `/mcp` 的 `brain_task`。
 - 任务列表只显示 `brain_status` 的文本，没有结构化任务卡（v2 `/tasks` 形状未逐字段核对）。
 
@@ -147,7 +147,7 @@ TODO（接口未定/未验证，不要当成已有能力）：
 
 Siri 短语在 `Intents/MikaShortcuts.swift`，三条 AppShortcut 的每一条短语都已包含 `\(.applicationName)`（安装后解析为 App 显示名「言出」）。这是 Apple AppShortcuts 的**硬性要求**，不是待办可选项：短语不含 App 名时 Siri/快捷指令不会识别。按新短语示例：
 
-- 问问题（AskAllDotIntent）：「问言出」「让言出回答」
+- 问问题（AskCharlieIntent）：「问言出」「让言出回答」
 - 派任务（DispatchTaskIntent）：「让言出办件事」「让言出给电脑派活」
 - 查进度（TaskStatusIntent）：「问言出电脑进度」「让言出查任务进度」
 

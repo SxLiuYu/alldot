@@ -1,4 +1,4 @@
-﻿# build/tools/dot-up.ps1 —— 一个入口，把 alldot 要的服务全拉起来（幂等）
+﻿# build/tools/dot-up.ps1 —— 一个入口，把 charlie 要的服务全拉起来（幂等）
 #
 # 为什么要有它：以前是「看门狗管六个服务、每个服务一条拉起命令、hands-up.ps1 里又抄一份
 # Playwright 的参数」。三处各写一遍，改端口就得改三处，忘了就出现「服务在跑、探针说没起」。

@@ -366,7 +366,7 @@ var NOTICES = [];
 var NOTICE_MAX = 30;
 function loadNotices() {
   try {
-    var raw = localStorage.getItem("alldot_notices");
+    var raw = localStorage.getItem("charlie_notices");
     if (raw) {
       var parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
@@ -377,7 +377,7 @@ function loadNotices() {
   renderNotices();
 }
 function saveNotices() {
-  try { localStorage.setItem("alldot_notices", JSON.stringify(NOTICES.slice(0, NOTICE_MAX))); } catch (e) {}
+  try { localStorage.setItem("charlie_notices", JSON.stringify(NOTICES.slice(0, NOTICE_MAX))); } catch (e) {}
 }
 function renderNotices() {
   var badge = $("noticeBadge");
@@ -426,7 +426,7 @@ function toast(msg, bad) {
 var WORKSPACE_DIRS = { "桌面": "Desktop", "下载": "Downloads", "文档": "Documents", "图片": "Pictures" };
 function resolveWorkspaceIntent(intent) {
   var text = String(intent || "");
-  var home = (window.__ALLDOT_HOME__ || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  var home = (window.__CHARLIE_HOME__ || "").replace(/\\/g, "/").replace(/\/+$/, "");
   // 绝对路径：Windows 盘符或 UNC；只匹配到空白/引号/中文标点为止。
   var abs = text.match(/[A-Za-z]:\/[^\s"'，。；、）)】]+|\/\/[^\s"'，。；、）)】]+/g) || [];
   if (abs.length > 1) return { kind: "needs-input", workspace: "", reason: "说了多个文件夹" };
@@ -449,8 +449,8 @@ function resolveWorkspaceIntent(intent) {
   return { kind: "none", workspace: "", reason: "" };
 }
 function workspaceExists(path) {
-  if (!window.__ALLDOT_FS__) return false; // 浏览器模式没有文件系统探针：不猜，交给用户填
-  try { return window.__ALLDOT_FS__.exists(path) === true; } catch (e) { return false; }
+  if (!window.__CHARLIE_FS__) return false; // 浏览器模式没有文件系统探针：不猜，交给用户填
+  try { return window.__CHARLIE_FS__.exists(path) === true; } catch (e) { return false; }
 }
 
 /* ══ 状态 ══ */
@@ -643,7 +643,7 @@ function doneText(t) {
   if (pc) {
     var pcText = "";
     if (typeof pc === "string") pcText = pc.trim();
-    // server.mjs / AlldotUi.cs 返回的形状是 { ts, payload }，why 在 payload 里；兼容裸 payload。
+    // server.mjs / CharlieUi.cs 返回的形状是 { ts, payload }，why 在 payload 里；兼容裸 payload。
     else if (pc.payload && typeof pc.payload.why === "string") pcText = pc.payload.why.trim();
     else if (typeof pc.why === "string") pcText = pc.why.trim();
     else if (typeof pc.reason === "string") pcText = pc.reason.trim();
@@ -663,7 +663,7 @@ function doneText(t) {
     var r = String(last.result), say = "";
     // 步骤结果是手写进 artifact 的结构化 JSON（files 的正文、exec 的 stdout 都在里面）。
     // 界面只显示给人看的那句 summary，不能把源码原样倒出来。
-    // 注意 AlldotUi.cs 只取 400 字，长 JSON 截断了 parse 会失败；那种情况同样不能显示原文
+    // 注意 CharlieUi.cs 只取 400 字，长 JSON 截断了 parse 会失败；那种情况同样不能显示原文
     // ——真实账本里 wechat 的 wx_sessions 结果含联系人/群名，feishu 的结果含日历 ID。
     if (/^\s*\{/.test(r)) {
       try {
@@ -1193,12 +1193,12 @@ $("clearNotices").onclick = function () {
   renderNotices();
 };
 function loadAutoSpeak() {
-  try { $("autoSpeak").checked = localStorage.getItem("alldot_auto_speak") === "1"; } catch (e) {}
+  try { $("autoSpeak").checked = localStorage.getItem("charlie_auto_speak") === "1"; } catch (e) {}
 }
 $("autoSpeak").onchange = function () {
-  try { localStorage.setItem("alldot_auto_speak", this.checked ? "1" : "0"); } catch (e) {}
+  try { localStorage.setItem("charlie_auto_speak", this.checked ? "1" : "0"); } catch (e) {}
 };
-$("useDesktop").onclick = function () { $("workspace").value = (window.__ALLDOT_HOME__ || "") + "/Desktop"; };
+$("useDesktop").onclick = function () { $("workspace").value = (window.__CHARLIE_HOME__ || "") + "/Desktop"; };
 
 /* 自动同意：读桥的 /settings（0=关，1..4=该档及以下不用人点）。
    真正的开关在 dot-core 里，改完 20 秒生效，关掉这个窗口也照样生效。 */

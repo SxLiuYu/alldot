@@ -1,4 +1,4 @@
-// build/installer/Setup.cs —— alldot 安装向导（C# WinForms 单文件）。
+// build/installer/Setup.cs —— charlie 安装向导（C# WinForms 单文件）。
 //
 // 编译：powershell -ExecutionPolicy Bypass -File compile-installer.ps1
 // 产出：setup.exe（约 150 KB），双击运行，引导用户完成安装。
@@ -22,7 +22,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace AlldotInstaller
+namespace CharlieInstaller
 {
     public class SetupForm : Form
     {
@@ -40,17 +40,17 @@ namespace AlldotInstaller
 
         public SetupForm()
         {
-            Text = "alldot 安装向导";
+            Text = "charlie 安装向导";
             Size = new Size(600, 480);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9F);
-            _installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "alldot");
+            _installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "charlie");
             _modelUrl = "https://api.deepseek.com/v1";
             _apiKey = "";
             _modelName = "deepseek-chat";
-            _workspace = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "alldot-workspace");
+            _workspace = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "charlie-workspace");
             BuildUI();
             ShowStep(0);
         }
@@ -60,7 +60,7 @@ namespace AlldotInstaller
             // 顶部标题
             var lblTitle = new Label
             {
-                Text = "alldot 个人 AI 助手",
+                Text = "charlie 个人 AI 助手",
                 Font = new Font("Microsoft YaHei UI", 18F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(41, 128, 185),
                 Location = new Point(30, 15),
@@ -129,8 +129,8 @@ namespace AlldotInstaller
         {
             var lbl = new Label
             {
-                Text = "欢迎使用 alldot 安装向导\n\n" +
-                       "alldot 是一个个人 AI 助手，可以帮你处理文件、\n" +
+                Text = "欢迎使用 charlie 安装向导\n\n" +
+                       "charlie 是一个个人 AI 助手，可以帮你处理文件、\n" +
                        "浏览器、桌面操作等日常任务。\n\n" +
                        "安装前需要准备：\n" +
                        "  • 一个 LLM API Key（DeepSeek、OpenAI 等）\n" +
@@ -146,7 +146,7 @@ namespace AlldotInstaller
         private void BuildModelConfig()
         {
             AddLabel("模型配置", 15, 10, 12F, FontStyle.Bold);
-            AddLabel("alldot 需要一个 LLM 接口。支持任何 OpenAI 兼容接口。", 15, 40);
+            AddLabel("charlie 需要一个 LLM 接口。支持任何 OpenAI 兼容接口。", 15, 40);
 
             AddLabel("API 地址：", 15, 75);
             _txtModelUrl = AddTextBox(_modelUrl, 15, 100, 490);
@@ -164,7 +164,7 @@ namespace AlldotInstaller
         private void BuildInstallDir()
         {
             AddLabel("安装位置", 15, 10, 12F, FontStyle.Bold);
-            AddLabel("选择 alldot 的安装目录：", 15, 45);
+            AddLabel("选择 charlie 的安装目录：", 15, 45);
 
             _txtInstallDir = AddTextBox(_installDir, 15, 75, 420);
             var btnBrowse = new Button { Text = "浏览...", Location = new Point(445, 73), Size = new Size(65, 26) };
@@ -199,13 +199,13 @@ namespace AlldotInstaller
         private void BuildFinish()
         {
             AddLabel("安装完成！", 15, 15, 14F, FontStyle.Bold, Color.Green);
-            AddLabel("alldot installed to:\n" + _installDir + "\n\n" +
+            AddLabel("charlie installed to:\n" + _installDir + "\n\n" +
                      "桌面和开始菜单已创建快捷方式。\n" +
                      "已配置开机自动启动。\n\n", 15, 55);
 
             _chkLaunch = new CheckBox
             {
-                Text = "立即启动 alldot",
+                Text = "立即启动 charlie",
                 Location = new Point(15, 185),
                 Checked = true,
                 AutoSize = true,
@@ -273,7 +273,7 @@ namespace AlldotInstaller
 
             if (string.IsNullOrEmpty(_apiKey))
             {
-                MessageBox.Show("请填写 API Key。如果不填，alldot 将无法调用模型。", "提示",
+                MessageBox.Show("请填写 API Key。如果不填，charlie 将无法调用模型。", "提示",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -283,9 +283,9 @@ namespace AlldotInstaller
             _installDir = _txtInstallDir.Text.Trim();
             _workspace = _txtWorkspace.Text.Trim();
             if (string.IsNullOrEmpty(_installDir))
-                _installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "alldot");
+                _installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "charlie");
             if (string.IsNullOrEmpty(_workspace))
-                _workspace = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "alldot-workspace");
+                _workspace = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "charlie-workspace");
         }
 
         private void WriteConfigs()
@@ -503,17 +503,17 @@ namespace AlldotInstaller
 
         private void CreateShortcuts()
         {
-            var uiExe = Path.Combine(_installDir, "app", "ui", "alldot-ui.exe");
+            var uiExe = Path.Combine(_installDir, "app", "ui", "charlie-ui.exe");
             if (!File.Exists(uiExe)) return;
 
             var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
             var startMenu = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "alldot");
+                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "charlie");
             Directory.CreateDirectory(startMenu);
 
-            CreateShortcut(Path.Combine(desktop, "alldot.lnk"), uiExe, _installDir, "");
-            CreateShortcut(Path.Combine(startMenu, "alldot.lnk"), uiExe, _installDir, "");
-            CreateShortcut(Path.Combine(startMenu, "卸载 alldot.lnk"), Assembly.GetExecutingAssembly().Location, _installDir, "--uninstall");
+            CreateShortcut(Path.Combine(desktop, "charlie.lnk"), uiExe, _installDir, "");
+            CreateShortcut(Path.Combine(startMenu, "charlie.lnk"), uiExe, _installDir, "");
+            CreateShortcut(Path.Combine(startMenu, "卸载 charlie.lnk"), Assembly.GetExecutingAssembly().Location, _installDir, "--uninstall");
         }
 
         private static void CreateShortcut(string path, string target, string workDir, string args)
@@ -540,7 +540,7 @@ $shortcut.Save()", path, target, workDir, args);
             var dotUp = Path.Combine(_installDir, "app", "tools", "dot-up.ps1");
             if (!File.Exists(dotUp)) return;
 
-            var ps = "schtasks /Create /TN \"alldot\" /TR \"powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"" + dotUp + "`\"\" /SC ONLOGON /F";
+            var ps = "schtasks /Create /TN \"charlie\" /TR \"powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"" + dotUp + "`\"\" /SC ONLOGON /F";
             Process.Start(new ProcessStartInfo
             {
                 FileName = "powershell",
@@ -611,19 +611,19 @@ $shortcut.Save()", path, target, workDir, args);
         static void Uninstall()
         {
             var result = MessageBox.Show(
-                "确定要卸载 alldot 吗？\n\n所有程序文件将被删除，但你的任务数据会保留。",
-                "卸载 alldot", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                "确定要卸载 charlie 吗？\n\n所有程序文件将被删除，但你的任务数据会保留。",
+                "卸载 charlie", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
 
             if (result != DialogResult.Yes) return;
 
             var installDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "alldot");
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "charlie");
 
             // 停服务
             try
             {
-                Process.Start("schtasks", "/End /TN \"alldot\"").WaitForExit(5000);
-                Process.Start("schtasks", "/Delete /TN \"alldot\" /F").WaitForExit(5000);
+                Process.Start("schtasks", "/End /TN \"charlie\"").WaitForExit(5000);
+                Process.Start("schtasks", "/Delete /TN \"charlie\" /F").WaitForExit(5000);
             }
             catch { }
 
@@ -641,14 +641,14 @@ $shortcut.Save()", path, target, workDir, args);
             // 删快捷方式
             try
             {
-                var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "alldot.lnk");
-                var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "alldot");
+                var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "charlie.lnk");
+                var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "charlie");
                 if (File.Exists(desktop)) File.Delete(desktop);
                 if (Directory.Exists(startMenu)) Directory.Delete(startMenu, true);
             }
             catch { }
 
-            MessageBox.Show("alldot 已卸载。任务数据保留在 ~/.allbot/dot/ 目录。", "卸载完成",
+            MessageBox.Show("charlie 已卸载。任务数据保留在 ~/.allbot/dot/ 目录。", "卸载完成",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
     }

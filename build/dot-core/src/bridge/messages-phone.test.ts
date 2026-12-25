@@ -1,7 +1,7 @@
 /**
  * src/bridge/messages-phone.test.ts —— phone 通道进语音通道（VOICE_VIA）的验收。
  *
- * phone 是 Stardive × alldot 的手机入口：和 xiaozhi / opensky 一样走语音回复
+ * phone 是 Stardive × charlie 的手机入口：和 xiaozhi / opensky 一样走语音回复
  * （口语短提示词、80 字上限、语音出口清洗、建任务回短确认）。走桥路由 handler 的
  * HTTP seam（进程内起 127.0.0.1:0，不连外网），临时账本/配置/状态文件，注入假 reply。
  */

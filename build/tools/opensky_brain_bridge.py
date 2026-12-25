@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""OpenSky（桌面语音前端）→ alldot 大脑 的本地 OpenAI 兼容桥。
+"""OpenSky（桌面语音前端）→ charlie 大脑 的本地 OpenAI 兼容桥。
 
 OpenSky 的 CustomGateway 会 POST {baseUrl}/chat/completions（带截图与 tools），
-本进程只取最后一条 user 文本转给 alldot 统一入口 POST /bridge/messages
+本进程只取最后一条 user 文本转给 charlie 统一入口 POST /bridge/messages
 （channel=opensky，endpoint_id 默认按机器名 opensky-<hostname>，conversation_id 默认 voice-main），
 把大脑返回的 text 包成 OpenAI chat.completion 回给 OpenSky。所有业务判断仍在大脑。
 
@@ -87,7 +87,7 @@ def log(*parts: object) -> None:
     print(time.strftime("%Y-%m-%dT%H:%M:%S"), "[opensky-brain]", *parts, flush=True)
 
 
-# OpenSky 会在用户原话后面（或单独一段）追加屏幕观察提示；alldot 大脑不需要它。
+# OpenSky 会在用户原话后面（或单独一段）追加屏幕观察提示；charlie 大脑不需要它。
 # 匹配用小写，容忍前导空白/换行和大小写变体；正常用户原话里若恰好包含这些短语，
 # 也会在首次出现处被截断（极端情况，可接受）。
 _SCREEN_PROMPT_MARKERS = (
@@ -179,7 +179,7 @@ def _ask_brain(text: str) -> tuple[str, str]:
 
 
 def _tts_mp3(text: str) -> bytes:
-    """把文字交给 alldot 桥的 /api/voice/speech（edge-tts，zh-CN-XiaoxiaoNeural）。"""
+    """把文字交给 charlie 桥的 /api/voice/speech（edge-tts，zh-CN-XiaoxiaoNeural）。"""
     req = urllib.request.Request(
         BRIDGE_BASE + "/api/voice/speech",
         data=json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
@@ -198,7 +198,7 @@ def _completion(content: str, model: str) -> dict:
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
-        "model": model or "alldot-brain",
+        "model": model or "charlie-brain",
         "choices": [
             {
                 "index": 0,
@@ -211,7 +211,7 @@ def _completion(content: str, model: str) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "alldot-opensky-brain/1.0"
+    server_version = "charlie-opensky-brain/1.0"
 
     def log_message(self, fmt: str, *args: object) -> None:  # silence default access log
         return
@@ -255,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                     "object": "list",
                     "data": [
                         {
-                            "id": "alldot-brain",
+                            "id": "charlie-brain",
                             "object": "model",
                             "created": 0,
                             "owned_by": "charlie",
@@ -309,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(400, {"error": {"message": f"bad json: {e}", "type": "invalid_request_error"}})
             return
-        model = str(req.get("model") or "alldot-brain")
+        model = str(req.get("model") or "charlie-brain")
         text = _last_user_text(req.get("messages"))
         if not text:
             self._send(200, _completion("我没有听清，请再说一遍。", model))

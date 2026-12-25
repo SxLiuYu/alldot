@@ -1,4 +1,4 @@
-// 真机判档测试：对照 Muse 的 Sentinel 权限系统，验 alldot 六档闸门判得对不对。
+// 真机判档测试：对照 Muse 的 Sentinel 权限系统，验 charlie 六档闸门判得对不对。
 // 只调 judgeTier 判档，不真执行任何动作，不碰账本、不开推送。
 // 跑法：node --experimental-strip-types build/tools/test-sentinel.mjs
 import { judgeTier } from "../dot-core/src/gate/judge.ts";

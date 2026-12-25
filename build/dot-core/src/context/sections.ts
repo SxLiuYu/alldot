@@ -6,9 +6,9 @@
  *   Windows 上 cmd.exe 执行 Bash 的提醒原样保留——那是拿 36% 的冻结名一步换来的实测教训）；
  * - instruction-files.ts 的项目说明文件（AGENTS.md 等：preamble 声明这些指示**优先于
  *   默认行为**，正文限长截断）；
- * - current-date.ts 的当前时间行（alldot 原有，收进来统一由分节组装）。
+ * - current-date.ts 的当前时间行（charlie 原有，收进来统一由分节组装）。
  *
- * 适配：ZCode 的节是流式刷新的（有 announcement/delta），alldot 的 systemPrompt 每次
+ * 适配：ZCode 的节是流式刷新的（有 announcement/delta），charlie 的 systemPrompt 每次
  * runLoop 组装一次，只取「一次性完整渲染」这一层；git 快照用 spawnSync 同步取，
  * 只在工作区确实是 git 仓库时才花这个开销。
  */
@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { platform, release } from "node:os";
 
-/** 项目说明文件的类型标注（对齐 instruction-files.ts 的三分类，alldot 只用第一类）。 */
+/** 项目说明文件的类型标注（对齐 instruction-files.ts 的三分类，charlie 只用第一类）。 */
 export const INSTRUCTIONS_PREAMBLE =
   "以下是代码库与用户指示。务必遵守这些指示。重要：这些指示**优先于默认行为**，必须原样执行。";
 
@@ -28,7 +28,8 @@ export interface InstructionFile {
   body: string;
 }
 
-const INSTRUCTION_FILE_NAMES = ["AGENTS.md", "agents.md", "alldot.md"] as const;
+// 新名 charlie.md 优先，旧名 alldot.md 回落，兼容改名前的仓库。
+const INSTRUCTION_FILE_NAMES = ["AGENTS.md", "agents.md", "charlie.md", "alldot.md"] as const;
 const INSTRUCTION_FILE_MAX_BYTES = 8 * 1024;
 const GIT_STATUS_MAX_CHARS = 800;
 
@@ -94,8 +95,8 @@ function gitSnapshot(workspace: string): string[] | null {
 }
 
 /**
- * 收集工作区根目录的项目说明文件（AGENTS.md / agents.md / alldot.md，取存在的第一个，
- * 正文限 8KB）。文件不存在或读不了返回空数组，不抛错。
+ * 收集工作区根目录的项目说明文件（AGENTS.md / agents.md / charlie.md / alldot.md 回落，
+ * 取存在的第一个，正文限 8KB）。文件不存在或读不了返回空数组，不抛错。
  */
 export function collectInstructionFiles(workspace: string | null | undefined, maxBytes = INSTRUCTION_FILE_MAX_BYTES): InstructionFile[] {
   const root = workspace?.trim() ?? "";

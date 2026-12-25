@@ -2,7 +2,7 @@
  * src/memory/index.ts —— 跨会话记忆（对标 Muse 的 persistent memory）。
  *
  * 2026-11-26：用户要求「实现 muse 那样的产品」。Muse 的核心体验之一是
- * AI 记得你之前说过什么、做过什么、偏好什么。alldot 之前每次会话都重来。
+ * AI 记得你之前说过什么、做过什么、偏好什么。charlie 之前每次会话都重来。
  *
  * 设计：
  * - 记忆存在 ~/.allbot/dot/memory.jsonl（每行一条记忆）

@@ -8,8 +8,8 @@ enum SecretStore {
         case openrouter, cerebras, gmi, soniox
         /// The JSON-encoded pairing with the on-phone runner.
         case runner
-        /// The alldot bridge token (never the invite link).
-        case alldotToken
+        /// The charlie bridge token (never the invite link).
+        case charlieToken
     }
 
     /// Named after the app, so each build signed with its own bundle identifier keeps its own.

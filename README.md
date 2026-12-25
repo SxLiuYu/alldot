@@ -18,7 +18,7 @@
 
 两种方式：
 
-**A. 用发布包（推荐）**：到 [Releases](https://github.com/SxLiuYu/alldot/releases) 下载 `alldot-0.3.0-win-x64.zip`，解压后双击 `setup.exe` 按向导装。包里自带便携 Node 24.22.3，不用另装 Node。
+**A. 用发布包（推荐）**：到 [Releases](https://github.com/SxLiuYu/charlie/releases) 下载 `charlie-0.3.0-win-x64.zip`，解压后双击 `setup.exe` 按向导装。包里自带便携 Node 24.22.3，不用另装 Node。
 
 **B. 从源码装**：先在本机装好 allbot 本体（要有 `~/.allbot/allbot.json`），克隆本仓库后跑一键初始化。它会备份并改写 allbot.json 成大脑形态、建 dot 配置与练习夹、生成 keeper-start.json，最后给出六组件红绿（需要本机已有 Node 24+）：
 
@@ -67,22 +67,22 @@ Charlie 支持任何 OpenAI 兼容接口：
 给外部 AI Agent 的根级入口见 [SKILL.md](SKILL.md)。两条只读命令（不启停服务、不输出密钥，输出可直接贴聊天或 `--json` 给机器）：
 
 ```bash
-node build/tools/alldot.mjs status            # 桥 8799、网关、模型三档、手机接入、语音
-node build/tools/alldot.mjs doctor            # 分节诊断；有严重问题时退出码 1
-node build/tools/alldot.mjs doctor --json     # 机器可读
+node build/tools/charlie.mjs status            # 桥 8799、网关、模型三档、手机接入、语音
+node build/tools/charlie.mjs doctor            # 分节诊断；有严重问题时退出码 1
+node build/tools/charlie.mjs doctor --json     # 机器可读
 ```
 
 **让我的 AI 安装**：把下面这段发给你的 AI（它支持 Skill 时会自动读 `SKILL.md`）：
 
-> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
+> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/charlie.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
 
-**问题反馈模板**（提交 Issue 时请附 `alldot doctor` 输出）：
+**问题反馈模板**（提交 Issue 时请附 `charlie doctor` 输出）：
 
 ```text
 期望行为：
 实际行为：
 复现步骤：
-请附 doctor 输出（node build/tools/alldot.mjs doctor，已脱敏）：
+请附 doctor 输出（node build/tools/charlie.mjs doctor，已脱敏）：
 ```
 
 `doctor` 只做只读探测，输出里不含 token / API key / webhook / chatId；若某节读不到会明确写「读不到」或「跳过」，不会编数。
@@ -199,7 +199,7 @@ Charlie 的 agent 能力是内嵌的：本机工人自带模型循环、工具�
 - 第 4 档走现有审批；90 秒内无人应答则任务停在 `awaiting_approval`，批准后从同一 epoch 续跑。第 5 档交人，第 6 档直接拒绝。
 - `--resume <sessionId>` 续跑同一里程碑；已成功步骤按 `subject_key` 防重做，usage 用确定性 ID 防重复计费。
 - ZCode 不可用或 guarded 进程未起来时，同一委派接口回落到进程内 `local_subagent`；两条路径的最终步骤与里程碑结构一致。
-- `alldot_desktop`、`alldot_browser`、`alldot_ledger_query` 通过 MCP 暴露给 ZCode，仍然过闸门、拿锁、记账。
+- `charlie_desktop`、`charlie_browser`、`charlie_ledger_query` 通过 MCP 暴露给 ZCode，仍然过闸门、拿锁、记账。
 
 真 ZCode 探测可用 `ZCODE_CJS`、`ZCODE_EXE`、`ZCODE_NODE` 指定；没有二进制时无需任何额外配置。进程与端口由 `stack-ctl.mjs` 统一管理，详见 `docs/运行拓扑与启动顺序.md`。
 
@@ -213,7 +213,7 @@ Charlie 的 agent 能力是内嵌的：本机工人自带模型循环、工具�
 {
   "mcp": {
     "servers": {
-      "alldot": {
+      "charlie": {
         "type": "http",
         "url": "http://127.0.0.1:8799/mcp",
         "headers": {

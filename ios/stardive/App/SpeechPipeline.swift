@@ -77,7 +77,7 @@ final class SpeechPipeline {
         guard running, let recognizer else { return }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["言出", "问言出", "让言出", "叫言出", "找言出", "跟言出说", "对言出说", "演出", "alldot", "Charlie"]
+        request.contextualStrings = ["言出", "问言出", "让言出", "叫言出", "找言出", "跟言出说", "对言出说", "演出", "charlie", "Charlie"]
         onDevice = recognizer.supportsOnDeviceRecognition
         request.requiresOnDeviceRecognition = onDevice
 

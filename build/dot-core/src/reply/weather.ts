@@ -237,7 +237,7 @@ export function createWeatherQueryToolRunner(opts: WeatherQueryOptions = {}): Re
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) alldot-readonly",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) charlie-readonly",
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.5",
         accept: "application/json;q=0.9,*/*;q=0.5",
       },

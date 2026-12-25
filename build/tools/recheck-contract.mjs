@@ -35,7 +35,7 @@ if (parsed.error !== null) {
 }
 const { dry, ids } = parsed;
 
-const dbPath = process.env.ALLDOT_LEDGER ?? join(homedir(), ".allbot", "dot", "ledger", "dot.db");
+const dbPath = process.env.CHARLIE_LEDGER ?? join(homedir(), ".allbot", "dot", "ledger", "dot.db");
 const db = new DatabaseSync(dbPath);
 try {
   const targets = ids.length > 0 ? ids : listRecheckable(db);

@@ -38,28 +38,77 @@ test("asrExtension：按 content-type 给扩展名，手机传 wav 不再被当�
 });
 
 test("PATH 里能找到 python（本地引擎依赖它跑 edge-tts / whisper）", () => {
-  const out = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["--version"], { encoding: "utf8" });
+  const out = execFileSync(process.env.CHARLIE_VOICE_PYTHON || "python", ["--version"], { encoding: "utf8" });
   assert.match(out, /Python 3\./);
 });
 
-test("local-voice.py：ALLDOT_TTS_RATE/PITCH 透传，清失效代理不动 NO_PROXY", () => {
+test("local-voice.py：CHARLIE_TTS_RATE/PITCH 透传，清失效代理不动 NO_PROXY", () => {
   const helper = fileURLToPath(new URL("../../../tools/local-voice.py", import.meta.url));
   const script = [
     "import importlib.util as u, json",
     `spec = u.spec_from_file_location("local_voice", ${JSON.stringify(helper)})`,
     "m = u.module_from_spec(spec); spec.loader.exec_module(m)",
-    'env = {"ALLDOT_TTS_RATE": "+15%", "ALLDOT_TTS_PITCH": "+2Hz", "ALLDOT_TTS_VOLUME": ""}',
+    'env = {"CHARLIE_TTS_RATE": "+15%", "CHARLIE_TTS_PITCH": "+2Hz", "CHARLIE_TTS_VOLUME": ""}',
     'proxy_env = {"HTTP_PROXY": "http://127.0.0.1:1081", "ALL_PROXY": "socks5://127.0.0.1:1080", "NO_PROXY": "localhost"}',
     "out = m.tts_options(env)",
     "m.clear_proxy_env(proxy_env)",
     'print(json.dumps({"opts": out, "proxy": proxy_env}, ensure_ascii=True))',
   ].join("\n");
-  const out = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["-I", "-c", script], {
+  const out = execFileSync(process.env.CHARLIE_VOICE_PYTHON || "python", ["-I", "-c", script], {
     encoding: "utf8",
   });
   assert.deepEqual(JSON.parse(out.trim()), {
     opts: { rate: "+15%", pitch: "+2Hz" },
     proxy: { NO_PROXY: "localhost" },
+  });
+});
+
+test("local-voice.py：旧 ALLDOT_TTS_* 回落，CHARLIE_* 优先（空串也回落），都没有保持默认", () => {
+  const helper = fileURLToPath(new URL("../../../tools/local-voice.py", import.meta.url));
+  const script = [
+    "import importlib.util as u, json",
+    `spec = u.spec_from_file_location("local_voice", ${JSON.stringify(helper)})`,
+    "m = u.module_from_spec(spec); spec.loader.exec_module(m)",
+    "out = {",
+    '  "legacy": m.tts_options({"ALLDOT_TTS_RATE": "+15%", "ALLDOT_TTS_PITCH": "+2Hz"}),',
+    '  "newWins": m.tts_options({"CHARLIE_TTS_RATE": "+5%", "ALLDOT_TTS_RATE": "+15%"}),',
+    '  "emptyNew": m.tts_options({"CHARLIE_TTS_RATE": "", "ALLDOT_TTS_RATE": "+15%"}),',
+    '  "none": m.tts_options({}),',
+    "}",
+    "print(json.dumps(out, ensure_ascii=True))",
+  ].join("\n");
+  const out = execFileSync(process.env.CHARLIE_VOICE_PYTHON || "python", ["-I", "-c", script], {
+    encoding: "utf8",
+  });
+  assert.deepEqual(JSON.parse(out.trim()), {
+    legacy: { rate: "+15%", pitch: "+2Hz" },
+    newWins: { rate: "+5%" },
+    emptyNew: { rate: "+15%" },
+    none: {},
+  });
+});
+
+test("local-voice.py：ALLDOT_TTS_VOICE 回落，CHARLIE_TTS_VOICE 优先，默认音色不变", () => {
+  const helper = fileURLToPath(new URL("../../../tools/local-voice.py", import.meta.url));
+  const script = [
+    "import importlib.util as u, json, os",
+    `spec = u.spec_from_file_location("local_voice", ${JSON.stringify(helper)})`,
+    "m = u.module_from_spec(spec); spec.loader.exec_module(m)",
+    'for k in ("CHARLIE_TTS_VOICE", "ALLDOT_TTS_VOICE", "CHARLIE_TTS_RATE", "ALLDOT_TTS_RATE"): os.environ.pop(k, None)',
+    "default_voice, default_opts = m.worker_tts_options({})",
+    'os.environ["ALLDOT_TTS_VOICE"] = "zh-CN-YunxiNeural"; os.environ["ALLDOT_TTS_RATE"] = "+15%"',
+    "legacy_voice, legacy_opts = m.worker_tts_options({})",
+    'os.environ["CHARLIE_TTS_VOICE"] = "zh-CN-XiaoyiNeural"; os.environ["CHARLIE_TTS_RATE"] = ""',
+    "new_voice, new_opts = m.worker_tts_options({})",
+    'print(json.dumps({"default": [default_voice, default_opts], "legacy": [legacy_voice, legacy_opts], "new": [new_voice, new_opts]}, ensure_ascii=True))',
+  ].join("\n");
+  const out = execFileSync(process.env.CHARLIE_VOICE_PYTHON || "python", ["-I", "-c", script], {
+    encoding: "utf8",
+  });
+  assert.deepEqual(JSON.parse(out.trim()), {
+    default: ["zh-CN-XiaoxiaoNeural", {}],
+    legacy: ["zh-CN-YunxiNeural", { rate: "+15%" }],
+    new: ["zh-CN-XiaoyiNeural", { rate: "+15%" }],
   });
 });
 
@@ -233,7 +282,7 @@ test("local-voice.py worker 模式：按行 JSON 协议，id 对应、音色/语
       JSON.stringify({ id: "r2", text: "第二条", out: out2, voice: "zh-CN-YunxiNeural", rate: "" }),
     ].join("\n") + "\n";
     const logPath = join(dir, "edge.log");
-    const res = execFileSync(process.env.ALLDOT_VOICE_PYTHON || "python", ["-I", "-c", runner, helper, fakeDir], {
+    const res = execFileSync(process.env.CHARLIE_VOICE_PYTHON || "python", ["-I", "-c", runner, helper, fakeDir], {
       input: requests,
       encoding: "utf8",
       env: { ...process.env, FAKE_EDGE_LOG: logPath },

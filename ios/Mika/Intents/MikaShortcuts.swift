@@ -6,7 +6,7 @@ struct MikaShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         return [
             AppShortcut(
-                intent: AskAllDotIntent(),
+                intent: AskCharlieIntent(),
                 phrases: ["问\(.applicationName)", "让\(.applicationName)回答"],
                 shortTitle: "问言出",
                 systemImageName: "bubble.left.and.bubble.right"

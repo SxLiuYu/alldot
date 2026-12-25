@@ -1,7 +1,7 @@
 /**
  * src/longtask/index.ts —— 长程任务管理（超时控制 + 断点续跑）。
  *
- * 2026-11-26：alldot 之前只靠 waitForRun 的 10 分钟默认超时，超时就 fail。
+ * 2026-11-26：charlie 之前只靠 waitForRun 的 10 分钟默认超时，超时就 fail。
  * Muse 的长程任务会自动断点续跑。此模块提供：
  *
  * - TaskCheckpoint: 任务执行到哪一步、中间产物是什么

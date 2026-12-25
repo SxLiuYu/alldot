@@ -40,9 +40,9 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart('v')
-          Compress-Archive -Path 'build/package/alldot-dist' -DestinationPath "alldot-$ver-win-x64.zip" -Force
-          $mb = [math]::Round((Get-Item "alldot-$ver-win-x64.zip").Length / 1MB, 1)
-          Write-Host "zip: alldot-$ver-win-x64.zip ($mb MB)"
+          Compress-Archive -Path 'build/package/charlie-dist' -DestinationPath "charlie-$ver-win-x64.zip" -Force
+          $mb = [math]::Round((Get-Item "charlie-$ver-win-x64.zip").Length / 1MB, 1)
+          Write-Host "zip: charlie-$ver-win-x64.zip ($mb MB)"
 
       - name: 从 CHANGELOG 生成 release notes
         shell: bash
@@ -51,11 +51,11 @@ jobs:
       - name: 建 release 并上传资产
         uses: softprops/action-gh-release@v2
         with:
-          name: alldot ${{ github.ref_name }}
+          name: charlie ${{ github.ref_name }}
           body_path: release-notes.md
           files: |
-            alldot-*.zip
-            build/ui/dist/alldot.exe
+            charlie-*.zip
+            build/ui/dist/charlie.exe
             build/installer/setup.exe
           fail_on_unmatched_files: true
           overwrite_files: true

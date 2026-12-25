@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 
 import { parseProfileCommand } from "./feishu-profile-commands.mjs";
 
-test("称呼自己：以后叫我小明 → 写 profile 记忆，不改 alldot 的名字", () => {
+test("称呼自己：以后叫我小明 → 写 profile 记忆，不改 charlie 的名字", () => {
   for (const text of ["以后叫我小明", "你以后叫我小明", "叫我小明就行", "以后喊我小明"]) {
     const cmd = parseProfileCommand(text);
     assert.ok(cmd, text);
@@ -18,7 +18,7 @@ test("称呼自己：以后叫我小明 → 写 profile 记忆，不改 alldot �
   }
 });
 
-test("改 alldot 名字 / 头像 / 风格 / 语气 / 语言 / 自定义指令", () => {
+test("改 charlie 名字 / 头像 / 风格 / 语气 / 语言 / 自定义指令", () => {
   for (const text of ["你以后叫小刘", "你的名字改成小刘", "以后你就叫小刘"]) {
     const cmd = parseProfileCommand(text);
     assert.ok(cmd, text);

@@ -1,9 +1,9 @@
 ﻿# deploy-wifi-watch.ps1 -- 把 wifi_watch 部署到 PC2，并可选启用 DNS 转发 / 恢复
 #
 # 默认 dry-run：只打印将做什么，不修改系统。加 -Apply 才真正执行。
-#   （不加动作开关）     复制 build\tools\wifi_watch 到 C:\ProgramData\alldot\wifi_watch\
+#   （不加动作开关）     复制 build\tools\wifi_watch 到 C:\ProgramData\charlie\wifi_watch\
 #   -Start               后台启动 dns_logger.py（127.0.0.1:5353 -> 192.168.1.1:53），
-#                        日志追加到 C:\ProgramData\alldot\pc2-ops\dns-logger.log
+#                        日志追加到 C:\ProgramData\charlie\pc2-ops\dns-logger.log
 #   -EnableDnsProxy      备份当前 DNS 到 dns-backup.txt，加 portproxy 53->5353，
 #                        加仅局域网的防火墙规则
 #   -Restore             删除 portproxy 和防火墙规则，停 dns_logger，提示把 DNS 改回原值
@@ -18,8 +18,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $SourceDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'wifi_watch'
-$DestDir = 'C:\ProgramData\alldot\wifi_watch'
-$OpsDir = 'C:\ProgramData\alldot\pc2-ops'
+$DestDir = 'C:\ProgramData\charlie\wifi_watch'
+$OpsDir = 'C:\ProgramData\charlie\pc2-ops'
 $LoggerLog = Join-Path $OpsDir 'dns-logger.log'
 $DnsBackup = Join-Path $OpsDir 'dns-backup.txt'
 $DnsProxyPort = 5353

@@ -34,7 +34,7 @@ function alive(pid) {
 }
 
 test("stack-ctl：统一拉起、探活、停止且不留子进程", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "alldot-stack-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-stack-test-"));
   const ports = [await freePort(), await freePort()];
   const configPath = join(dir, "stack.json");
   const config = {
@@ -89,7 +89,7 @@ test("describeKillGroup：win32 走 taskkill /T，POSIX 走进程组信号", () 
 
 test("stop()：supervisor 与组件都走 killGroup", async () => {
   const calls = [];
-  const dir = mkdtempSync(join(tmpdir(), "alldot-stop-inject-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-stop-inject-"));
   const supervisor = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
   const component = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
   try {
@@ -131,7 +131,7 @@ test("stop()：supervisor 与组件都走 killGroup", async () => {
 test("supervise：shutdown 经 killGroup 停止在跑的组件", async () => {
   // 直接调用 supervise 暴露的 shutdown，避免 Windows 下 child.kill("SIGTERM")
   // 变成 TerminateProcess、绕过 process.once 信号钩子。
-  const dir = mkdtempSync(join(tmpdir(), "alldot-supervise-shutdown-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-supervise-shutdown-"));
   const configPath = join(dir, "stack.json");
   const config = {
     runtimeDir: join(dir, "runtime"),
@@ -171,7 +171,7 @@ test("supervise：shutdown 经 killGroup 停止在跑的组件", async () => {
 
 test("stop()：死 PID 不调用底层执行器", async () => {
   const calls = [];
-  const dir = mkdtempSync(join(tmpdir(), "alldot-stop-dead-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-stop-dead-"));
   const deadPid = 2_147_483_647;
   try {
     writeFileSync(join(dir, "stack.pid"), String(deadPid));
@@ -189,7 +189,7 @@ test("stop()：死 PID 不调用底层执行器", async () => {
 });
 
 test("stack-ctl：Windows 停止杀掉父进程及其子进程（真实进程树）", { skip: process.platform !== "win32" && "仅 Windows" }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "alldot-stack-tree-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-stack-tree-"));
   const pidsFile = join(dir, "pids.txt");
   const configPath = join(dir, "stack.json");
   const config = {
@@ -240,7 +240,7 @@ test("stack-ctl：Windows 停止杀掉父进程及其子进程（真实进程树
 });
 
 test("supervise：健康超时经 killGroup", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "alldot-supervise-inject-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-supervise-inject-"));
   const configPath = join(dir, "stack.json");
   const port = await freePort();
   const config = {

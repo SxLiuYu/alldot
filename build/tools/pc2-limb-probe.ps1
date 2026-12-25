@@ -1,6 +1,7 @@
 # pc2-limb-probe.ps1 -- read-only probe for the PC2 limb (Windows PowerShell 5.1).
 #
-# Deployed to C:\ProgramData\alldot\limb-probe.ps1 and called by dot-core
+# Deployed to C:\ProgramData\alldot\limb-probe.ps1 (pre-rename path; PC2 has not
+# migrated to the charlie directory yet) and called by dot-core
 # (src/reply/computer-query.ts) over the existing `ssh pc2` tunnel:
 #   ssh pc2 powershell -NoProfile -File C:\ProgramData\alldot\limb-probe.ps1 status
 #

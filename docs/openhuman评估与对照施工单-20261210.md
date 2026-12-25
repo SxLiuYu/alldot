@@ -2,13 +2,13 @@
 
 > ⚠️ 本条已由 [ADR-0006](adr/0006-openhuman-gaps-abandoned-20261222.md) 替代，正文保留作历史。
 
-结论：**OpenHuman 是同路人，不是可复用的部件。alldot 已经把它的主机制做了七成，真缺口只有 4 条，都小。**
-GPL-3.0 + Rust/Tauri，代码不能进 alldot，只抄做法。
+结论：**OpenHuman 是同路人，不是可复用的部件。charlie 已经把它的主机制做了七成，真缺口只有 4 条，都小。**
+GPL-3.0 + Rust/Tauri，代码不能进 charlie，只抄做法。
 
 查证方式：GitHub API（`api.github.com/repos/tinyhumansai/openhuman`）+ 官方 GitBook 七页
 （readme、agent-harness、approval-gate、memory、token-compression、platform、performance、
 ios-companion、browser-and-computer）。`raw.githubusercontent.com` 本机不通，走 API 与 GitBook。
-alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
+charlie 一侧的结论全部来自本轮实际读源码，不是记忆。
 
 ---
 
@@ -18,7 +18,7 @@ alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
 |---|---|
 | 仓库 | `tinyhumansai/openhuman` |
 | star / fork | 43,110 / 4,253 |
-| 许可 | **GPL-3.0**（传染，不能链进 alldot 的 exe） |
+| 许可 | **GPL-3.0**（传染，不能链进 charlie 的 exe） |
 | 语言 | Rust（内核）+ Tauri v2（壳）+ React |
 | 建仓 / 最后推 | 2026-02-18 / 2026-12-10 |
 | 仓库大小 | 455,703 KB |
@@ -28,11 +28,11 @@ alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
 
 它和 12-10 评估的 microsoft/FreeHand 是两个相反的答案：FreeHand 说不要预设、全交给模型
 （200 词提示 + 单 bash 工具）；OpenHuman 把检查点、熔断、压缩、审批全做成字段级机制。
-**OpenHuman 这一侧和 alldot 同路，而且自测数据、字段设计都更细，值得当参照。**
+**OpenHuman 这一侧和 charlie 同路，而且自测数据、字段设计都更细，值得当参照。**
 
 ---
 
-## 二、它比 alldot 细的地方（抄做法，不抄代码）
+## 二、它比 charlie 细的地方（抄做法，不抄代码）
 
 1. **上下文压缩留句柄**：工具结果进模型前先压（七类：Json/Diff/Html/Search/Code/Log/Text），
    压不小就原样放行（"never makes things bigger"）；有损压缩且原文超约 500 token 时，原文进 CCR
@@ -58,11 +58,11 @@ alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
 
 ---
 
-## 三、alldot 已经有的（别重复造）
+## 三、charlie 已经有的（别重复造）
 
 逐条核过源码，以下都已实现，OpenHuman 只是措辞不同：
 
-| OpenHuman | alldot 对应 | 位置 |
+| OpenHuman | charlie 对应 | 位置 |
 |---|---|---|
 | CCR 缓存 + `juice_retrieve` | artifacts 表按内容哈希存全文，`dot_recall` 按 step_id/artifact/ref 取回，8000 字上限，过期返回「已回收·原因」 | `context/recall.ts`、`context/recall-tool.ts` |
 | Jev 分类器预筛工具 | `tool_search`，工具数超 30 才启用（现在休眠） | `context/tool-search.ts` |
@@ -127,12 +127,12 @@ alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
 
 ## 五、不碰
 
-1. **代码**：GPL-3.0。alldot 分发给用户的 exe 里链 GPL 代码，整个产品都得 GPL。思路抄，代码一行不进。
+1. **代码**：GPL-3.0。charlie 分发给用户的 exe 里链 GPL 代码，整个产品都得 GPL。思路抄，代码一行不进。
 2. **记忆后端**：它不登录不配 key 就没有记忆，记忆主体在 TinyHumans 托管的 CortexDB。
    用户要数据本地，方向相反。可抄的是「每轮 memory pack + 引用 chip + Explorer/Forget」这个交互形状，
-   不是它的云。alldot 真正缺的记忆问题是 12-04 核出来的那条（242 条里 0 条关于用户本人），
+   不是它的云。charlie 真正缺的记忆问题是 12-04 核出来的那条（242 条里 0 条关于用户本人），
    跟换后端无关。
-3. **Rust/Tauri 内核**：45 万 KB 仓、几百 crate，搬不动；alldot 的形态（allbot 插件 + C# 壳）
+3. **Rust/Tauri 内核**：45 万 KB 仓、几百 crate，搬不动；charlie 的形态（allbot 插件 + C# 壳）
    本来就轻，不必改成单进程高密度模型。
 
 ---
@@ -140,9 +140,9 @@ alldot 一侧的结论全部来自本轮实际读源码，不是记忆。
 ## 六、待确认
 
 - `features/ios-companion` 是实验性开发者预览：桌面核心为唯一事实源，手机只是瘦客户端 + 语音入口，
-  X25519 配对 + XChaCha20 帧，隧道单帧 64 KB，撤销设备只在本地生效。alldot 手机端已是 WebView 壳 +
+  X25519 配对 + XChaCha20 帧，隧道单帧 64 KB，撤销设备只在本地生效。charlie 手机端已是 WebView 壳 +
   `/dot` 反代，够用，不必照抄。
-- Windows 侧它的桌面控制**尚不支持**（只有浏览器走 CDP）；alldot 的 Windows-MCP 桌面手反而更强。
+- Windows 侧它的桌面控制**尚不支持**（只有浏览器走 CDP）；charlie 的 Windows-MCP 桌面手反而更强。
   这一块它没东西可抄。
 - 它的审批缺口写在自家文档里：后台挂起没有可决策界面，只能等超时失败，「提供的是审计轨迹，
-  不是可用的升级通道」。alldot 的界面审批抽屉正好补上了这个洞——这是 alldot 的强项，别丢。
+  不是可用的升级通道」。charlie 的界面审批抽屉正好补上了这个洞——这是 charlie 的强项，别丢。

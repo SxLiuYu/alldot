@@ -2,8 +2,8 @@
  * src/plan/contract.ts —— 长程任务契约（DesignAnything 的 task contract + controller）。
  *
  * 论文 arXiv:2610.24771 的核心思想：
- * 1. **任务契约**把约束和决策存在模型外面（alldot 的 tasks.declared_json 里）；
- * 2. **意图-执行图**把每个交付物绑定到产生它的步骤（alldot 的 steps + artifacts 已有）；
+ * 1. **任务契约**把约束和决策存在模型外面（charlie 的 tasks.declared_json 里）；
+ * 2. **意图-执行图**把每个交付物绑定到产生它的步骤（charlie 的 steps + artifacts 已有）；
  * 3. **确定性控制器**检查输出类型/数量、找未完成交付物、指导下一轮。
  *
  * 本模块只做三件事：

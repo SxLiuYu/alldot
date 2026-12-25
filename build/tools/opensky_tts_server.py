@@ -12,7 +12,7 @@
 端点：
   GET  /health                  {"status":"ok","engine":"theresa-vits",...}
   POST /tts                     JSON {"text":"...","sid":0,"speed":1.0} -> audio/mpeg
-  POST /api/voice/speech        同上（兼容 alldot 桥的路径）
+  POST /api/voice/speech        同上（兼容 charlie 桥的路径）
   POST /v1/audio/speech         同上（OpenAI 风格，body 用 "input" 或 "text"）
 
 环境变量：

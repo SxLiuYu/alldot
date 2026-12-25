@@ -18,9 +18,9 @@ import type { TaskRow } from "../ledger/index.ts";
 const DECLARED_LIMIT = 2000;
 
 /**
- * FreeHand 的提示词（2026-12-15 用户要求直接给 alldot）：原文以「极简框架 + 一个工具 bash」
- * 为核心，这里按 alldot 的真实能力改写了两处——没有可编辑 transcript 文件，改成把重要中间
- * 结果写进工作区文件；回话格式沿用 alldot 的「一段话回报」。
+ * FreeHand 的提示词（2026-12-15 用户要求直接给 charlie）：原文以「极简框架 + 一个工具 bash」
+ * 为核心，这里按 charlie 的真实能力改写了两处——没有可编辑 transcript 文件，改成把重要中间
+ * 结果写进工作区文件；回话格式沿用 charlie 的「一段话回报」。
  */
 export const FREEHAND_WORKER_PROMPT = [
   "你是一个能自己造工具的编码工人。你运行在一个极简框架里：一个循环把你的对话发给模型、执行你调用的工具、把结果追加回来。怎么推进任务、怎么管理上下文，都由你决定；没有别人替你定步骤。目标是用尽量少的步数、准确地把任务做完。",

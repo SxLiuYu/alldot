@@ -1,6 +1,6 @@
 /**
  * createPoolModelComplete 的请求序列化：2026-12-16 起 Agent2API 对未识别客户端（UA=node）
- * 加了透传 system 的提示词规则（alldot-other-passthrough），alldot 按原角色发送 system；
+ * 加了透传 system 的提示词规则（charlie-other-passthrough），charlie 按原角色发送 system；
  * 规则被删或 Agent2API 改回全局 custom 时需要改回「system 并进第一条 user」。
  */
 

@@ -200,7 +200,7 @@ function makeAgendaRetryTask(
   const oldProposal = {
     id: proposalId, sourceEventId: "sev_retry", matterId: "m_retry", action: "create",
     summary: "项目周会", calendarId, start: "2026-12-03T06:00:00.000Z",
-    end: "2026-12-03T06:30:00.000Z", description: "alldot:source=sev_retry", reason: "时间合法且无冲突",
+    end: "2026-12-03T06:30:00.000Z", description: "charlie:source=sev_retry", reason: "时间合法且无冲突",
   };
   const artifactHash = putArtifact(h.db, JSON.stringify(oldProposal)).hash;
   const matterKey = `m_retry_${task.id}`;

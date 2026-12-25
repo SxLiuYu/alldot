@@ -3,7 +3,7 @@ name: 网易163邮箱收发
 description: 163 netease 网易 邮箱 email mail IMAP SMTP 授权码 authorization code — email.json 默认账号（163 邮箱）收信、读信、发信前请示。IMAP 993 SSL + 登录后补 IMAP ID 命令，SMTP 465 SSL。收信只读直接做，发信走白名单+审批。
 ---
 
-# 网易163邮箱收发（alldot 本地技能）
+# 网易163邮箱收发（charlie 本地技能）
 
 ## 适用场景
 
@@ -25,7 +25,7 @@ description: 163 netease 网易 邮箱 email mail IMAP SMTP 授权码 authorizat
 
 1. **发信收件人必须在 `C:/Users/user/.allbot/dot/tools/mail-allow.json` 白名单里**（格式 `{"allow":["addr@x.y", ...]}`）。不在就停下来出请示卡，不许绕过、不许静默换收件人、不许先发后补批。
 2. **发信一律走第 4 档请示卡**，人点批准才发。收信是只读第 1 档，直接做。
-3. **登录后必须先发 IMAP ID 再 SELECT INBOX**。build/tools/email.py 已按 host 后缀 `.163.com/.126.com` 自动补发 `ID ("name" "alldot" ...)`（email.py:489-496），不要绕开 helper 直接拿裸 imaplib 连。
+3. **登录后必须先发 IMAP ID 再 SELECT INBOX**。build/tools/email.py 已按 host 后缀 `.163.com/.126.com` 自动补发 `ID ("name" "charlie" ...)`（email.py:489-496），不要绕开 helper 直接拿裸 imaplib 连。
 4. **不写、不打印账号密码/授权码明文**。报错只回异常类型名（如 `imap_connect_failed（OSError）`），防止服务器把用户名密码回显进错误。
 5. **只读操作不标已读**。取正文用 `BODY.PEEK[]`。
 
@@ -33,7 +33,7 @@ description: 163 netease 网易 邮箱 email mail IMAP SMTP 授权码 authorizat
 
 ### 收信 / 读信（1-3 档，只读直接做）
 
-1. 用 alldot email 手或直接调 helper：
+1. 用 charlie email 手或直接调 helper：
    ```bash
    python -I build/tools/email.py accounts          # 列账号（不连邮箱）
    python -I build/tools/email.py list --limit 20   # 默认账号；--account 可指定

@@ -1,6 +1,6 @@
-﻿# build/package/build-dist.ps1 —— build alldot 完整版分发包。
+﻿# build/package/build-dist.ps1 —— build charlie 完整版分发包。
 #
-# 产出：build/package/alldot-dist/ 目录，可直接压缩发给别人。
+# 产出：build/package/charlie-dist/ 目录，可直接压缩发给别人。
 # 用法：powershell -ExecutionPolicy Bypass -File build/package/build-dist.ps1
 #
 # 包含：
@@ -19,17 +19,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$DistDir = Join-Path $PSScriptRoot "alldot-dist"
+$DistDir = Join-Path $PSScriptRoot "charlie-dist"
 $AppDir = Join-Path $DistDir "app"
 
-Write-Host "=== alldot Distribution Build ===" -ForegroundColor Cyan
+Write-Host "=== charlie Distribution Build ===" -ForegroundColor Cyan
 Write-Host "Project root：$ProjectRoot"
 Write-Host "Output dir：$DistDir"
 
 # 1. 清理旧包
 if ($Clean -and (Test-Path $DistDir)) {
     Remove-Item $DistDir -Recurse -Force
-    Write-Host "[Clean] Old alldot-dist removed"
+    Write-Host "[Clean] Old charlie-dist removed"
 }
 
 # 2. 创建目录结构
@@ -107,11 +107,11 @@ foreach ($tf in $toolFiles) {
 
 # 6. Copy UI exe
 Write-Host "[Copy] UI..."
-$uiExe = "$ProjectRoot\build\ui\dist\alldot.exe"
+$uiExe = "$ProjectRoot\build\ui\dist\charlie.exe"
 if (Test-Path $uiExe) {
-    Copy-Item $uiExe "$AppDir\ui\alldot-ui.exe" -Force
+    Copy-Item $uiExe "$AppDir\ui\charlie-ui.exe" -Force
 } else {
-    Write-Warning "alldot-ui.exe not found, skip（Run first build/ui/compile.ps1 build）"
+    Write-Warning "charlie-ui.exe not found, skip（Run first build/ui/compile.ps1 build）"
 }
 
 # 7. 生成默认配置模板
@@ -144,6 +144,6 @@ Write-Host "Total size：$totalSize MB"
 Write-Host "输出：$DistDir"
 Write-Host ""
 Write-Host "Next steps：" -ForegroundColor Yellow
-Write-Host "  1. Zip alldot-dist and send"
+Write-Host "  1. Zip charlie-dist and send"
 Write-Host "  2. Recipient runs app\setup.ps1"
 Write-Host "  3. Or use build/installer/compile-installer.ps1 to create single setup.exe"

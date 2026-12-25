@@ -1,10 +1,10 @@
 ﻿# chisel-watchdog.ps1 -- PC2 chisel 反向隧道看门狗（Windows PowerShell 5.1）
 #
 # 作用：检查 chisel 客户端进程以及到 relay.sxliuyu.bond:443 的已建立连接；
-#       进程不在或连接断开时，重启计划任务 alldot-pc2-chisel。
+#       进程不在或连接断开时，重启计划任务 charlie-pc2-chisel。
 # 默认循环运行：健康时每 60s 检查一次；失败按 10s / 30s / 60s 退避后重试。
 # -Once 只检查并处理一次就退出。
-# 日志：C:\ProgramData\alldot\pc2-ops\chisel-watchdog.log（时间 / 动作 / 结果）。
+# 日志：C:\ProgramData\charlie\pc2-ops\chisel-watchdog.log（时间 / 动作 / 结果）。
 param(
     [switch]$Once,
     [int]$CheckIntervalSeconds = 60,
@@ -13,9 +13,9 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-$LogDir = 'C:\ProgramData\alldot\pc2-ops'
+$LogDir = 'C:\ProgramData\charlie\pc2-ops'
 $LogPath = Join-Path $LogDir 'chisel-watchdog.log'
-$TaskName = 'alldot-pc2-chisel'
+$TaskName = 'charlie-pc2-chisel'
 $RelayHost = 'relay.sxliuyu.bond'
 $RelayPort = 443
 $MaxLogLines = 500

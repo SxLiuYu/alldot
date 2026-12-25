@@ -314,7 +314,7 @@ test("价值 blocking 3：--wait 运行期间临时 home 里没有模型 key 副
   const scanning = setInterval(() => {
     try {
       for (const name of readdirSync(tmpdir())) {
-        if (!name.startsWith("alldot-wait-home-")) continue;
+        if (!name.startsWith("charlie-wait-home-")) continue;
         const home = join(tmpdir(), name);
         tempRoots.push(home);
         // 整个临时 home 树里不许出现 allbot.json。

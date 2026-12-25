@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""alldot email helper — IMAP 读取 + SMTP 发送，只用 Python 标准库。
+"""charlie email helper — IMAP 读取 + SMTP 发送，只用 Python 标准库。
 
 凭据从 ~/.allbot/dot/email.json 读。支持多个邮箱账号，读取和发送分开配置：
 
@@ -76,7 +76,7 @@ DEFAULT_TIMEOUT = 20
 MIN_BUDGET_MS = 200
 # 一次 FETCH 最多取多少封。limit 默认 20、上限 MAX_LIST=50，25 覆盖默认量；
 # 50 封最多两次 FETCH。运维开关：真实服务器整批被拒时设 1，回到逐封两段式路径。
-LIST_BATCH_SIZE = _env_int("ALLDOT_EMAIL_LIST_BATCH_SIZE", 25, 1)
+LIST_BATCH_SIZE = _env_int("CHARLIE_EMAIL_LIST_BATCH_SIZE", 25, 1)
 
 # list 的批量请求：头字段与 _LIST_FETCH 逐字相同，只在前面加 FLAGS。
 # 仍是 BODY.PEEK，不请求 RFC822，list 全程不标已读、不下载正文。
@@ -94,7 +94,7 @@ PROXY_DIRECT_SHARE = 2.0 / 3.0
 # C3：整批卡住后留给下一次 helper 的一次性标记。
 RETRY_MARKER_TTL_S = 120
 RETRY_MARKER_VERSION = 1
-RETRY_STATE_DIR_ENV = "ALLDOT_EMAIL_RETRY_STATE_DIR"
+RETRY_STATE_DIR_ENV = "CHARLIE_EMAIL_RETRY_STATE_DIR"
 _UNSET = object()
 _RESPONSE_TYPE_ALLOWLIST = frozenset((
     "OK", "NO", "BAD", "BYE", "PREAUTH", "FETCH", "EXISTS", "RECENT", "FLAGS",
@@ -105,7 +105,7 @@ _RESPONSE_TYPE_ALLOWLIST = frozenset((
 # 短时间多次登录/并发开连接，后续 FETCH 会卡 30 秒甚至整体回 NO parser message-set failed。
 # 这里的对策照 eyou_mail.py：同一 host 的 IMAP 会话用文件锁串行（绝不并发开连接），
 # 两次登录之间至少间隔 MIN_LOGIN_GAP 秒；失败不循环重试（重试在 Node 手里，最多一次）。
-MIN_LOGIN_GAP = float(os.environ.get("ALLDOT_EMAIL_MIN_LOGIN_GAP", "3"))
+MIN_LOGIN_GAP = float(os.environ.get("CHARLIE_EMAIL_MIN_LOGIN_GAP", "3"))
 _LOCK_WAIT_SECONDS = 8.0
 _LOCK_STALE_SECONDS = 90.0
 
@@ -718,7 +718,7 @@ def _bodystructure_has_attachments(data):
 
 def _guard_paths(host):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(host or "").strip() or "default")[:64]
-    base = os.path.join(tempfile.gettempdir(), "alldot-email-%s" % slug)
+    base = os.path.join(tempfile.gettempdir(), "charlie-email-%s" % slug)
     return base + ".lock", base + ".login.json"
 
 
@@ -918,7 +918,7 @@ def _retry_marker_context(action, account_name, section, folder, limit, criterio
     fingerprint = _retry_fingerprint(action, account_name, section, folder, limit, criterion)
     return {
         "fingerprint": fingerprint,
-        "path": os.path.join(_retry_state_dir(), "alldot-email-retry-%s.json" % fingerprint),
+        "path": os.path.join(_retry_state_dir(), "charlie-email-retry-%s.json" % fingerprint),
     }
 
 
@@ -930,7 +930,7 @@ def _cleanup_expired_retry_markers():
         return
     now = time.time()
     for name in names:
-        if not (name.startswith("alldot-email-retry-") and name.endswith(".json")):
+        if not (name.startswith("charlie-email-retry-") and name.endswith(".json")):
             continue
         path = os.path.join(directory, name)
         try:
@@ -958,7 +958,7 @@ def _arm_retry_fallback(retry_ctx, first_error_code, first_response_type, fetch_
             "first_response_type": str(first_response_type),
             "fetch_mode": str(fetch_mode),
         }
-        fd, tmp = tempfile.mkstemp(prefix=".alldot-retry-", suffix=".tmp", dir=directory)
+        fd, tmp = tempfile.mkstemp(prefix=".charlie-retry-", suffix=".tmp", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
@@ -1315,7 +1315,7 @@ class _ConnectControl:
 
 def _build_tracked_client(control, configured_timeout):
     base = imaplib.IMAP4_SSL if control.use_ssl else imaplib.IMAP4
-    cls = type("_AlldotIMAP4", (_ConnectMixin, base), {"_control": control})
+    cls = type("_CharlieIMAP4", (_ConnectMixin, base), {"_control": control})
     client = cls(control.host, control.port, timeout=configured_timeout)
     control.end_connect_phase()
     return client
@@ -1397,7 +1397,7 @@ def _connect_imap(section, deadline=None, imap_proxy=_UNSET):
             _begin_step(client, timeout, deadline, "登录")
             client.xatom(
                 "ID",
-                '("name" "alldot" "version" "1.0" "vendor" "alldot")',
+                '("name" "charlie" "version" "1.0" "vendor" "charlie")',
             )
         return client
     except _SessionFailure:

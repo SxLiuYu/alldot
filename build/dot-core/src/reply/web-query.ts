@@ -161,7 +161,7 @@ export function createWebQueryToolRunner(opts: WebQueryOptions = {}): ReplyToolR
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) alldot-readonly",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) charlie-readonly",
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.5",
         accept: "text/html,application/xhtml+xml,application/json;q=0.8,*/*;q=0.5",
       },

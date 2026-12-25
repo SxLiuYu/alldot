@@ -12,11 +12,11 @@ worker 模式：常驻进程，import edge_tts 只做一次；从 stdin 按行�
 每行处理完立刻向 stdout 写一行 JSON 响应（带原 id 与 ok/error/bytes/engine/ms），
 直到 stdin 关闭退出。单次 tts/asr 子命令保留，供回落与 ASR 用。
 
-TTS 可选环境变量：
-  ALLDOT_TTS_VOICE   音色（默认 zh-CN-XiaoxiaoNeural）
-  ALLDOT_TTS_RATE    语速（如 +10%；空=默认）
-  ALLDOT_TTS_PITCH   音高（如 +2Hz；空=默认）
-  ALLDOT_TTS_VOLUME  音量（如 +0%；空=默认）
+TTS 可选环境变量（旧名 ALLDOT_TTS_* / ALLDOT_HF_ENDPOINT / ALLDOT_ASR_MODEL 仍兼容，CHARLIE_* 优先）：
+  CHARLIE_TTS_VOICE   音色（默认 zh-CN-XiaoxiaoNeural）
+  CHARLIE_TTS_RATE    语速（如 +10%；空=回落 ALLDOT_TTS_RATE 或默认）
+  CHARLIE_TTS_PITCH   音高（如 +2Hz；空=回落 ALLDOT_TTS_PITCH 或默认）
+  CHARLIE_TTS_VOLUME  音量（如 +0%；空=回落 ALLDOT_TTS_VOLUME 或默认）
 """
 
 import json
@@ -24,9 +24,22 @@ import os
 import sys
 import time
 
+
+def _env(name, default=None, source=None):
+    """读 CHARLIE_* 环境变量；未设置或空串时回落改名前的 ALLDOT_*，都没有再给 default。"""
+    env = os.environ if source is None else source
+    legacy = name.replace("CHARLIE_", "ALLDOT_", 1)
+    keys = (name, legacy) if legacy != name else (name,)
+    for key in keys:
+        val = env.get(key)
+        if val is not None and str(val).strip() != "":
+            return val
+    return default
+
+
 # huggingface.co 在本机连不上（2026-12 实测 ConnectTimeout），模型只能走镜像；
-# ALLDOT_HF_ENDPOINT 可覆盖。必须在 import faster_whisper 之前设好，它读 env 决定去哪个 Hub。
-os.environ.setdefault("HF_ENDPOINT", os.environ.get("ALLDOT_HF_ENDPOINT", "https://hf-mirror.com"))
+# CHARLIE_HF_ENDPOINT（旧名 ALLDOT_HF_ENDPOINT）可覆盖。必须在 import faster_whisper 之前设好，它读 env 决定去哪个 Hub。
+os.environ.setdefault("HF_ENDPOINT", _env("CHARLIE_HF_ENDPOINT", "https://hf-mirror.com"))
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -53,11 +66,11 @@ def tts_options(env=None):
     source = os.environ if env is None else env
     opts = {}
     for env_name, key in (
-        ("ALLDOT_TTS_RATE", "rate"),
-        ("ALLDOT_TTS_PITCH", "pitch"),
-        ("ALLDOT_TTS_VOLUME", "volume"),
+        ("CHARLIE_TTS_RATE", "rate"),
+        ("CHARLIE_TTS_PITCH", "pitch"),
+        ("CHARLIE_TTS_VOLUME", "volume"),
     ):
-        val = str(source.get(env_name) or "").strip()
+        val = str(_env(env_name, "", source) or "").strip()
         if val:
             opts[key] = val
     return opts
@@ -70,8 +83,8 @@ def do_tts(out_path, text):
     import edge_tts
 
     async def go():
-        # zh-CN 女声，免费；音色/语速可由调用方通过 ALLDOT_TTS_* 环境变量覆盖。
-        voice = os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
+        # zh-CN 女声，免费；音色/语速可由调用方通过 CHARLIE_TTS_* 环境变量覆盖。
+        voice = _env("CHARLIE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
         await edge_tts.Communicate(text, voice, **tts_options()).save(out_path)
 
     asyncio.run(go())
@@ -93,7 +106,7 @@ def worker_tts_options(req):
                 opts[key] = val
             else:
                 opts.pop(key, None)
-    voice = str(req.get("voice") or "").strip() or os.environ.get("ALLDOT_TTS_VOICE") or "zh-CN-XiaoxiaoNeural"
+    voice = str(req.get("voice") or "").strip() or _env("CHARLIE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
     return voice, opts
 
 
@@ -152,7 +165,7 @@ def do_asr(audio_path):
     clear_proxy_env()
     from faster_whisper import WhisperModel
 
-    model_name = os.environ.get("ALLDOT_ASR_MODEL", "small")
+    model_name = _env("CHARLIE_ASR_MODEL", "small")
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
     segments, info = model.transcribe(audio_path, language="zh")
     text = "".join(seg.text for seg in segments).strip()

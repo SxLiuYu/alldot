@@ -3,7 +3,7 @@ name: 国内购物与外卖渠道操作
 description: shopping ecommerce food delivery Taobao JD Pinduoduo Douyin Meituan Eleme — 在抖音商城、拼多多、淘宝、京东、外卖平台搜商品、比价、加购物车、下单前请示。走已登录浏览器手，绝不自动付款。
 ---
 
-# 国内购物与外卖渠道操作（alldot 本地技能）
+# 国内购物与外卖渠道操作（charlie 本地技能）
 
 ## 适用渠道
 

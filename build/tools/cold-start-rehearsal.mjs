@@ -34,7 +34,7 @@ function parseTestSummary(stdout) {
 }
 
 for (let runNumber = 1; runNumber <= runs; runNumber += 1) {
-  const runTmp = mkdtempSync(join(tmpdir(), `alldot-cold-start-run${runNumber}-`));
+  const runTmp = mkdtempSync(join(tmpdir(), `charlie-cold-start-run${runNumber}-`));
   const runOut = join(outputDir, `run${runNumber}`);
   mkdirSync(runOut, { recursive: true });
   const records = [];

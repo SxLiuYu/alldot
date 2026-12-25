@@ -9,7 +9,7 @@
  * - microcompact.ts 的旧工具结果清理（保留最近 N 组，省不够 256 token 不动）；
  * - rounds.ts 的「assistant 起始轮」分组。
  *
- * 按 alldot 的现状做了三处适配，其余语义逐条对齐：
+ * 按 charlie 的现状做了三处适配，其余语义逐条对齐：
  * 1. 消息载体是 WorkerMessage（OpenAI 兼容、字符串 content、tool_calls 原样回传）；
  *    工具结果的角色是 "tool"，工具名不在消息里，由调用方用 resolver 提供。
  * 2. token 估算：CJK 字符按 1 token 计，其余字符除以 3（ZCode 的除数，对英文/代码
@@ -38,7 +38,7 @@ export const DEFAULT_MICROCOMPACT_MIN_TOKEN_SAVINGS = 256;
 export const DEFAULT_MICROCOMPACT_THRESHOLD_RATIO = 0.9;
 export const DEFAULT_MICROCOMPACT_THRESHOLD_BUFFER_TOKENS = 2_000;
 /**
- * alldot 工人里会产生大段结果的工具；recall/skillbook 是只读小结果，不参与清理。
+ * charlie 工人里会产生大段结果的工具；recall/skillbook 是只读小结果，不参与清理。
  * 2026-12-09 加 email：真机一单「读历史邮件建日程」读了 24 封（约 4.1 万字正文），
  * 之前 email 不在名单里，旧正文一条都清不掉，154 次模型调用每次都重发全部正文。
  * 2026-12-15 加 feishu/wecom/wechat：真机一单「把今天的日程整理成清单发我」翻了

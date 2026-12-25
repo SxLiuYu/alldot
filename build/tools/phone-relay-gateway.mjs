@@ -2,7 +2,7 @@
 /**
  * build/tools/phone-relay-gateway.mjs —— 言出手机「远程网关」中继（mika-relay.v2）。
  *
- * 用途：让手机上的言出（Mika）通过互联网主动连到公网网关，alldot 的 phone /
+ * 用途：让手机上的言出（Mika）通过互联网主动连到公网网关，charlie 的 phone /
  * phone_task 手把 MCP 地址指向网关就能 24/7 用，不再依赖局域网或 adb forward。
  *
  * 协议与 allbot-src/mobile/tools/relay/gateway.go 对齐（Apache-2.0 参考实现）：

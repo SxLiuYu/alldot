@@ -28,19 +28,19 @@ test("parseExecLimits：命令行覆盖环境变量，非法值回退默认", ()
     timeoutMs: DEFAULT_EXEC_TIMEOUT_MS, maxOutputBytes: DEFAULT_EXEC_MAX_OUTPUT_BYTES,
   });
   assert.deepEqual(
-    parseExecLimits(["--timeout-ms", "500", "--max-output-bytes", "1024"], { ALLDOT_EXEC_TIMEOUT_MS: "900", ALLDOT_EXEC_MAX_OUTPUT_BYTES: "2048" }),
+    parseExecLimits(["--timeout-ms", "500", "--max-output-bytes", "1024"], { CHARLIE_EXEC_TIMEOUT_MS: "900", CHARLIE_EXEC_MAX_OUTPUT_BYTES: "2048" }),
     { timeoutMs: 500, maxOutputBytes: 1024 },
   );
   assert.deepEqual(
-    parseExecLimits([], { ALLDOT_EXEC_TIMEOUT_MS: "abc", ALLDOT_EXEC_MAX_OUTPUT_BYTES: "0" }),
+    parseExecLimits([], { CHARLIE_EXEC_TIMEOUT_MS: "abc", CHARLIE_EXEC_MAX_OUTPUT_BYTES: "0" }),
     { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS, maxOutputBytes: DEFAULT_EXEC_MAX_OUTPUT_BYTES },
   );
 });
 
 test("resolveToken：--token 优先于环境变量，缺省为空串", () => {
   assert.equal(resolveToken([], {}), "");
-  assert.equal(resolveToken([], { ALLDOT_RUNTIME_TOKEN: "env-token" }), "env-token");
-  assert.equal(resolveToken(["--token", "cli-token"], { ALLDOT_RUNTIME_TOKEN: "env-token" }), "cli-token");
+  assert.equal(resolveToken([], { CHARLIE_RUNTIME_TOKEN: "env-token" }), "env-token");
+  assert.equal(resolveToken(["--token", "cli-token"], { CHARLIE_RUNTIME_TOKEN: "env-token" }), "cli-token");
 });
 
 async function startComponent(env, extraArgs = []) {
@@ -77,7 +77,7 @@ async function stop(child, dir) {
 }
 
 test("runtime-component：/health 免鉴权，缺 token 时 /execute 返回 token_not_configured", async () => {
-  const started = await startComponent({ ALLDOT_RUNTIME_TOKEN: "" });
+  const started = await startComponent({ CHARLIE_RUNTIME_TOKEN: "" });
   const { port, dir, child } = started;
   try {
     const health = await waitHealth(port, started);

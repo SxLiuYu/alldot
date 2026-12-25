@@ -1,8 +1,8 @@
-# 交接文档：WorkBuddy 国内版与 alldot 控制手机端言出（2026-12-17）
+# 交接文档：WorkBuddy 国内版与 charlie 控制手机端言出（2026-12-17）
 
 ## 一句话现状
 
-言出 APK 0.1.6 已装到真机，WorkBuddy 只保留国内版，已从本机 Agent2API 账号池导入 13 个国内版账号、22 个模型，主模型 `cn:deepseek-v4.1-flash`，真机对话已回复「好」。alldot 控制手机端言出的路线已研判：**下发任务为主，只读数据核验，不做逐动作远程控屏**；alldot 侧的任务调用封装尚未实现。
+言出 APK 0.1.6 已装到真机，WorkBuddy 只保留国内版，已从本机 Agent2API 账号池导入 13 个国内版账号、22 个模型，主模型 `cn:deepseek-v4.1-flash`，真机对话已回复「好」。charlie 控制手机端言出的路线已研判：**下发任务为主，只读数据核验，不做逐动作远程控屏**；charlie 侧的任务调用封装尚未实现。
 
 ## 已完成
 
@@ -35,25 +35,25 @@
 
 ### 研判（只做了分析，没有实现）
 
-- 文档：[研判-alldot控制手机端言出-20261217.md](C:\Users\user\Documents\研究\dot\docs\研判-alldot控制手机端言出-20261217.md)
-- 结论：alldot 通过言出已有的 MCP 任务工具 `mika_run_task / mika_wait_task / mika_task_status / mika_steer_task / mika_answer / mika_cancel_task / mika_list_tasks` 下发任务；用现有只读 `phone` 手和 `query_phone` 取数据/核验；不做逐动作直接控制 App 的远程控屏。
+- 文档：[研判-charlie控制手机端言出-20261217.md](C:\Users\user\Documents\研究\dot\docs\研判-charlie控制手机端言出-20261217.md)
+- 结论：charlie 通过言出已有的 MCP 任务工具 `mika_run_task / mika_wait_task / mika_task_status / mika_steer_task / mika_answer / mika_cancel_task / mika_list_tasks` 下发任务；用现有只读 `phone` 手和 `query_phone` 取数据/核验；不做逐动作直接控制 App 的远程控屏。
 - 关键证据：
   - `allbot-src/mobile/core/.../mcp/McpTaskTools.kt:23,41-82,176-183`：任务工具与「交给手机 Mika」的设计意图。
   - `core/.../remote/RemoteTaskService.kt`：`goal`/`conversation`、等待、回答、steer、取消；付款/确认不能经 MCP 批准。
   - `core/.../remote/RemoteTasks.kt`：`waiting_on_phone` / `waiting_for_answer` 状态。
   - `app/.../task/RemoteTaskHub.kt`：任务走手机原任务服务并在手机上留对话。
-  - `build/dot-core/src/hands/phone.ts:40-53`：alldot 目前只有 5 个只读动作；`phone-mcp.ts` 默认超时 30 秒，`mika_wait_task` 最长 50 秒，需要单独处理。
-- alldot 侧缺口：没有引用任何 `mika_run_task` 等任务工具的代码；需要新增任务调用封装、审批闸门和超时策略。
+  - `build/dot-core/src/hands/phone.ts:40-53`：charlie 目前只有 5 个只读动作；`phone-mcp.ts` 默认超时 30 秒，`mika_wait_task` 最长 50 秒，需要单独处理。
+- charlie 侧缺口：没有引用任何 `mika_run_task` 等任务工具的代码；需要新增任务调用封装、审批闸门和超时策略。
 
 ## 下一步（新会话直接接）
 
-1. ~~**alldot 实现手机任务动作**~~（2026-12-17 已实现，未真机验）：新增 `phone_task` 工具，动作 `run / status / wait / answer / steer / cancel / list`；只读三动作 1 档放行，写四动作每次出卡（审批策略 always，不吃自动同意）；验收见 `docs/验收-手机任务动作-20261217.md`。原要求：复用 `build/dot-core/src/phone-mcp.ts` 的 `createPhoneMcpClient` 和 token 文件；任务类动作不能沿用 `phone_readonly` 的 1 档自动放行，要按高风险走审批；`wait` 限 20 秒内。
+1. ~~**charlie 实现手机任务动作**~~（2026-12-17 已实现，未真机验）：新增 `phone_task` 工具，动作 `run / status / wait / answer / steer / cancel / list`；只读三动作 1 档放行，写四动作每次出卡（审批策略 always，不吃自动同意）；验收见 `docs/验收-手机任务动作-20261217.md`。原要求：复用 `build/dot-core/src/phone-mcp.ts` 的 `createPhoneMcpClient` 和 token 文件；任务类动作不能沿用 `phone_readonly` 的 1 档自动放行，要按高风险走审批；`wait` 限 20 秒内。
 2. **接通手机 MCP 数据通道**（真机尚未做）：
    - 手机开 USB 电脑连接：`adb shell am start-foreground-service -n com.suoshou.yide/com.wangzan101.mika.mcp.McpService -a com.wangzan101.mika.mcp.USB_ON`
    - `adb forward tcp:8765 tcp:8765`
    - `node build/tools/import-phone-token.mjs --adb <adb路径>` 写 `~/.allbot/dot/phone-mcp-token`（不打印 token）
-   - 确认 alldot 配置 `phone.enabled=true`、`mcp_url=http://127.0.0.1:8765/mcp`、`token_file=~/.allbot/dot/phone-mcp-token`
-   - 重启 alldot 网关需用户同意，用 `C:\Users\user\.allbot\gateway.cmd` 或 `build/tools/dot-up.ps1`
+   - 确认 charlie 配置 `phone.enabled=true`、`mcp_url=http://127.0.0.1:8765/mcp`、`token_file=~/.allbot/dot/phone-mcp-token`
+   - 重启 charlie 网关需用户同意，用 `C:\Users\user\.allbot\gateway.cmd` 或 `build/tools/dot-up.ps1`
 3. **端到端验证**：先用只读 5 动作；再 `mika_run_task("打开设置")` 看状态到 done；测追问回答、运行中 steer、取消、锁屏唤醒、USB 断开重连。
 4. **24/7 连接**：USB 依赖 adb forward，无线调试断开就断；需要评估局域网 `http://<手机IP>:8765/mcp` 或 relay 配对。
 
@@ -71,5 +71,5 @@
 
 - `docs/方案-WorkBuddy集成进言出APK-20261217.md`
 - `docs/验收-WorkBuddy集成进言出APK-20261217.md`（含真机 0.1.6 实测段）
-- `docs/研判-alldot控制手机端言出-20261217.md`
+- `docs/研判-charlie控制手机端言出-20261217.md`
 - `docs/INDEX.md`

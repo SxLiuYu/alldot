@@ -528,7 +528,7 @@ export function defaultConfig(): DotCoreConfig {
     voice: {
       enabled: false,
       base_url: "https://www.example.com",
-      api_key_env: "ALLDOT_VOICE_API_KEY",
+      api_key_env: "CHARLIE_VOICE_API_KEY",
       voice: "alloy",
       rate: "",
       max_asr_seconds: 58,

@@ -1,7 +1,7 @@
 /**
  * 模型池 system 透传自检（Agent2API 提示词规则 + 真机口令探测）。
  *
- * 背景：alldot 发给 127.0.0.1:3065 的请求靠 Agent2API 的提示词规则
+ * 背景：charlie 发给 127.0.0.1:3065 的请求靠 Agent2API 的提示词规则
  * `client is other → passthrough` 才保得住 system 角色。规则被删、Agent2API
  * 升级重置配置、全局兜底改回非 custom、或进入降级期时，system 会被替换成
  * Agent2API 自带的提示词，而且不报错。这里提供同一份判定，供：
@@ -86,11 +86,11 @@ function conditionCouldMatchOther(c: PoolSystemRuleCondition): boolean {
     if (c.op === "is_not") return !hasOther;
     return false;
   }
-  // provider / model / upstream_model：不知道 alldot 每次实际走哪家、哪个模型，按「存在可能命中」算。
+  // provider / model / upstream_model：不知道 charlie 每次实际走哪家、哪个模型，按「存在可能命中」算。
   return true;
 }
 
-/** 这条启用的规则是否可能命中某个 client=other 的 alldot 请求。 */
+/** 这条启用的规则是否可能命中某个 client=other 的 charlie 请求。 */
 function ruleCouldMatchOther(rule: PoolSystemRule): boolean {
   if (rule.enabled === false) return false;
   const conditions = Array.isArray(rule.conditions) ? rule.conditions : [];
@@ -249,7 +249,7 @@ export interface LiveProbeOptions extends CheckPoolSystemOptions {
 }
 
 /**
- * 真机口令探测：带 system 口令的请求走与 alldot 相同的协议与 UA（Node fetch → other），
+ * 真机口令探测：带 system 口令的请求走与 charlie 相同的协议与 UA（Node fetch → other），
  * 模型必须复述出口令才算 system 真透传；没有复述就是失败。
  */
 export async function liveProbePoolSystem(opts: LiveProbeOptions): Promise<PoolSystemLiveProbe> {
@@ -284,7 +284,7 @@ export async function liveProbePoolSystem(opts: LiveProbeOptions): Promise<PoolS
         headers: {
           authorization: `Bearer ${opts.apiKey}`,
           "content-type": "application/json",
-          // 与 alldot 的 Node fetch 一致：Agent2API 识别为未识别客户端（other）。
+          // 与 charlie 的 Node fetch 一致：Agent2API 识别为未识别客户端（other）。
           "user-agent": "node",
         },
         body: JSON.stringify(body),

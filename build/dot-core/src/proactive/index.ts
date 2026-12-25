@@ -1,7 +1,7 @@
 /**
  * src/proactive/index.ts —— 主动监控（对标 Muse 的 proactive behavior）。
  *
- * 2026-11-26：Muse 会主动监控并行动，alldot 之前只被动响应。
+ * 2026-11-26：Muse 会主动监控并行动，charlie 之前只被动响应。
  * 此模块提供触发器系统：文件变化、定时、网页变化 → 自动派任务。
  *
  * 设计：

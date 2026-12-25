@@ -27,8 +27,8 @@ export function arg(argv, name, fallback = null) {
 
 /** 执行超时与输出上限：命令行覆盖环境变量，非法值回退到适配器默认值。 */
 export function parseExecLimits(argv, env = process.env) {
-  const timeout = Number(arg(argv, "--timeout-ms", env.ALLDOT_EXEC_TIMEOUT_MS ?? String(DEFAULT_EXEC_TIMEOUT_MS)));
-  const maxOutput = Number(arg(argv, "--max-output-bytes", env.ALLDOT_EXEC_MAX_OUTPUT_BYTES ?? String(DEFAULT_EXEC_MAX_OUTPUT_BYTES)));
+  const timeout = Number(arg(argv, "--timeout-ms", env.CHARLIE_EXEC_TIMEOUT_MS ?? String(DEFAULT_EXEC_TIMEOUT_MS)));
+  const maxOutput = Number(arg(argv, "--max-output-bytes", env.CHARLIE_EXEC_MAX_OUTPUT_BYTES ?? String(DEFAULT_EXEC_MAX_OUTPUT_BYTES)));
   return {
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_EXEC_TIMEOUT_MS,
     maxOutputBytes: Number.isFinite(maxOutput) && maxOutput > 0 ? maxOutput : DEFAULT_EXEC_MAX_OUTPUT_BYTES,
@@ -42,7 +42,7 @@ export function parseExecLimits(argv, env = process.env) {
  * 所以它的启动参数里传 --token 是无效的装饰（2026-12-01 审查）。
  */
 export function resolveToken(argv, env = process.env) {
-  return arg(argv, "--token", env.ALLDOT_RUNTIME_TOKEN ?? "");
+  return arg(argv, "--token", env.CHARLIE_RUNTIME_TOKEN ?? "");
 }
 
 export async function startRuntime(argv = process.argv.slice(2), env = process.env) {
@@ -50,7 +50,7 @@ export async function startRuntime(argv = process.argv.slice(2), env = process.e
   const port = Number(arg(argv, "--port", role === "executor" ? 18800 : 18801));
   const dbPath = resolve(arg(argv, "--db", join(env.ALLBOT_HOME || join(env.HOME || env.USERPROFILE || ".", ".allbot"), "dot", "ledger", "dot.db")));
   const snapshotsRoot = resolve(arg(argv, "--snapshots", join(dirname(dbPath), "..", "snapshots")));
-  const runtimeDir = resolve(arg(argv, "--runtime-dir", join(env.TMPDIR || env.TEMP || ".", "alldot-runtime-component")));
+  const runtimeDir = resolve(arg(argv, "--runtime-dir", join(env.TMPDIR || env.TEMP || ".", "charlie-runtime-component")));
   const token = resolveToken(argv, env);
   const limits = parseExecLimits(argv, env);
   mkdirSync(dirname(dbPath), { recursive: true });

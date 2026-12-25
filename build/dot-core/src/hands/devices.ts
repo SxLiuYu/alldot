@@ -1,9 +1,9 @@
 /**
- * src/hands/devices.ts —— 客厅设备手（alldot -> 电视 / 天猫精灵音箱）。
+ * src/hands/devices.ts —— 客厅设备手（charlie -> 电视 / 天猫精灵音箱）。
  *
  * 网关侧只通过 HTTP 调 PC2（192.168.1.11）：
  *   - 电视服务 18901（tv_service.py）：/api/play?name= / /api/play?url=
- *   - 设备扩展 18902（build/tools/alldot-devices/tv_ext.py）：
+ *   - 设备扩展 18902（build/tools/charlie-devices/tv_ext.py）：
  *       POST /api/render {text}  → PIL 渲染 PNG 写入 media 再 /api/play?name=
  *       POST /api/say {text, target:"tv"|"genie"} → 本机 18803 TTS 生成 mp3，
  *            tv 走电视播放，genie 在 PC2 本机播放（默认输出是方糖R）

@@ -2,7 +2,7 @@
 
 | 编号 | 标题 | 日期 | 状态 | 替代者 |
 | --- | --- | --- | --- | --- |
-| [ADR-0001](0001-one-brain-limbs-20261218.md) | 一个大脑：alldot 独占判断，飞书 charlie / 言出 / 本机 MCP 只做肢体 | 2026-12-18 | Accepted | — |
+| [ADR-0001](0001-one-brain-limbs-20261218.md) | 一个大脑：charlie 独占判断，飞书 charlie / 言出 / 本机 MCP 只做肢体 | 2026-12-18 | Accepted | — |
 | [ADR-0002](0002-no-token-budget-cap-20261222.md) | 不设 token 预算上限，任务不因成本硬停 | 2026-12-22 | Accepted | — |
 | [ADR-0003](0003-multi-entry-unified-message-20261222.md) | 多入口 + 统一消息入口，取消「只做飞书单入口」 | 2026-12-22 | Accepted | — |
 | [ADR-0004](0004-phone-task-virtual-display-20261222.md) | 手机路线改为 phone_task + 虚拟屏，移除主屏无障碍回退 | 2026-12-22 | Accepted | — |

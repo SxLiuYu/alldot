@@ -50,7 +50,7 @@ function loadActions() {
     } catch { /* use built-in scenario */ }
   }
   if (scenario === "deny-bash") {
-    return { actions: [{ tool: "Bash", input: { command: "rm -rf /tmp/alldot-fixture-denied" } }] };
+    return { actions: [{ tool: "Bash", input: { command: "rm -rf /tmp/charlie-fixture-denied" } }] };
   }
   if (scenario === "approval-push") {
     return { actions: [{ tool: "Bash", input: { command: "git push origin main" }, permissionRequest: true }] };
@@ -187,8 +187,8 @@ function executeLocal(action) {
 
 async function executeMcp(action) {
   const mcp = action.mcp || {};
-  const url = process.env.ALLDOT_ZCODE_HOOK_URL?.replace(/\/hooks$/, "/mcp") || "";
-  const token = process.env.ALLDOT_ZCODE_HOOK_TOKEN || "";
+  const url = process.env.CHARLIE_ZCODE_HOOK_URL?.replace(/\/hooks$/, "/mcp") || "";
+  const token = process.env.CHARLIE_ZCODE_HOOK_TOKEN || "";
   // 不用 fetch：它的 keep-alive 连接在进程 exit 时仍处于关闭中，Windows 上会触发
   // libuv 断言（exit=0xC0000409）。这里显式 Connection: close，读完即断。
   const { request } = url.startsWith("https:") ? await import("node:https") : await import("node:http");

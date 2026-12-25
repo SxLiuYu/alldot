@@ -678,7 +678,7 @@
           },
           "api_key_env": {
             "type": "string",
-            "default": "ALLDOT_VOICE_API_KEY"
+            "default": "CHARLIE_VOICE_API_KEY"
           },
           "voice": {
             "type": "string",

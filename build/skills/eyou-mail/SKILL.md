@@ -3,7 +3,7 @@ name: 公司亿邮邮箱收发
 description: eyou eYou 亿邮 公司邮箱 corporate mail IMAP SMTP STARTTLS 监管通报 邮件收发 — 公司亿邮邮箱收信、读信、查监管通报与通知。IMAP 143 + STARTTLS、SMTP 25 + STARTTLS，WebMail :32035 兜底。单连接串行、严格限流纪律。账号是配置在 email.json 的公司账号，发信走白名单+审批。
 ---
 
-# 公司亿邮邮箱收发（alldot 本地技能）
+# 公司亿邮邮箱收发（charlie 本地技能）
 
 ## 适用场景
 
@@ -25,7 +25,7 @@ description: eyou eYou 亿邮 公司邮箱 corporate mail IMAP SMTP STARTTLS 监
 
 ### 现在哪条路能走通（2026-12-09 复核）
 
-- **收信：当前无凭据，先配置**。alldot 邮箱手（build/tools/email.py 的 `_connect_imap`）只有 IMAP4_SSL(993) 和裸 IMAP4(143) 两条路，**没有 IMAP STARTTLS 分支**，裸 143 会撞上面那条明文 LOGIN 被拒。带 STARTTLS 的实现是 eyou-regulatory-mailroom 的 `scripts/eyou_mail.py`，但它的 `read_credentials()`（scripts/eyou_mail.py:61-75）只认 `EYOU_MAIL_USER/EYOU_MAIL_PASSWORD`、`EYOU_PASSWORD_FILE` 和三处 `.eyou_password`（运行目录、技能根、用户主目录，credential_paths() eyou_mail.py:51-58），**不读 email.json**——email.json 里有公司账号也不会自动生效。本机这些环境变量和文件全缺（2026-12-09 复核：echo 为空、三处 ls 均 No such file），直接跑 `mailroom.py status` 在 eyou_mail.py:74 抛「未配置凭据」非零退出（实跑 EXIT=1）。**先配置凭据**：设环境变量 `EYOU_MAIL_USER/EYOU_MAIL_PASSWORD`，或写 `.eyou_password`（第1行账号、第2行密码）。配好前收信只有人工开 WebMail 一条路。
+- **收信：当前无凭据，先配置**。charlie 邮箱手（build/tools/email.py 的 `_connect_imap`）只有 IMAP4_SSL(993) 和裸 IMAP4(143) 两条路，**没有 IMAP STARTTLS 分支**，裸 143 会撞上面那条明文 LOGIN 被拒。带 STARTTLS 的实现是 eyou-regulatory-mailroom 的 `scripts/eyou_mail.py`，但它的 `read_credentials()`（scripts/eyou_mail.py:61-75）只认 `EYOU_MAIL_USER/EYOU_MAIL_PASSWORD`、`EYOU_PASSWORD_FILE` 和三处 `.eyou_password`（运行目录、技能根、用户主目录，credential_paths() eyou_mail.py:51-58），**不读 email.json**——email.json 里有公司账号也不会自动生效。本机这些环境变量和文件全缺（2026-12-09 复核：echo 为空、三处 ls 均 No such file），直接跑 `mailroom.py status` 在 eyou_mail.py:74 抛「未配置凭据」非零退出（实跑 EXIT=1）。**先配置凭据**：设环境变量 `EYOU_MAIL_USER/EYOU_MAIL_PASSWORD`，或写 `.eyou_password`（第1行账号、第2行密码）。配好前收信只有人工开 WebMail 一条路。
 - **发信**：email.json 的公司账号 smtp 段已带 `starttls/tls_insecure/tls_seclevel=0`，email.py 的 SMTP 有 STARTTLS 分支（email.py:820-832），理论上可发；但 email.py → 亿邮 SMTP 这条链路**没实测过**。第一次用先出请示卡人工盯。
 
 ## 硬规矩（违反即停）
@@ -51,7 +51,7 @@ description: eyou eYou 亿邮 公司邮箱 corporate mail IMAP SMTP STARTTLS 监
    （配好凭据后的 status/scan 未实测，第一次跑人工盯。）
 3. 读一封：`BODY.PEEK[]` 整段取回后本地挑 Subject/From/Date。不要发 `BODY.PEEK[HEADER.FIELDS (Subject From)]`。
 4. 要附件/正文时再取整封，落地到 runs/ 目录留证。
-5. alldot email 手的 IMAP STARTTLS 接入后，改走 email 手（见 `_refactor/三个邮箱技能-20261209.md` 的接入方案），本节再更新。
+5. charlie email 手的 IMAP STARTTLS 接入后，改走 email 手（见 `_refactor/三个邮箱技能-20261209.md` 的接入方案），本节再更新。
 
 ### 发信 / 回信（4 档，必须人批）
 
@@ -79,7 +79,7 @@ description: eyou eYou 亿邮 公司邮箱 corporate mail IMAP SMTP STARTTLS 监
 9. **读信 BODY.PEEK[]**，否则监管邮件被标已读。
 10. **SMTP 250 不等于送达**：确认看 250 + message_id；Sent 副本不可靠。`DATA` 收到 354 之后发 `RSET` 会让连接挂住。
 11. **证书链不自洽**：IMAP/SMTP 都 `check_hostname=False` + `CERT_NONE`（只加密不校验 CA），配置里 `tls_insecure=true` 就是为这个。
-12. **alldot email.py 无 IMAP STARTTLS**：公司账号走邮箱手收信会撞坑 1，收信走 mailroom 脚本也得先配凭据（见上文「现在哪条路能走通」）。
+12. **charlie email.py 无 IMAP STARTTLS**：公司账号走邮箱手收信会撞坑 1，收信走 mailroom 脚本也得先配凭据（见上文「现在哪条路能走通」）。
 
 ## 常见坑
 

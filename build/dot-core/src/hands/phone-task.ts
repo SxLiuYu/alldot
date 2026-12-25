@@ -18,7 +18,7 @@
  * 模型判安全且非不可逆时自动同意并落 model_judge_approved 账本事件；不可逆、高影响、
  * 模型超时/出错/没结论、模型审批开关关闭或不可用时一律出请示卡（不吃 auto_approve_max_tier
  * 自动同意，也不吃「同类只问一次」）；强制人批与四类敏感数据仍直接出卡。
- * 手机上付款/确认/交接本人的步骤永远留在手机上（手机回 waiting_on_phone），alldot 只如实转述，
+ * 手机上付款/确认/交接本人的步骤永远留在手机上（手机回 waiting_on_phone），charlie 只如实转述，
  * 不替用户批准。
  */
 
@@ -97,7 +97,7 @@ export const PHONE_TASK_WRITE_ACTIONS: readonly PhoneTaskAction[] = Object.freez
   ...PHONE_TASK_DETERMINISTIC_ACTIONS,
 ]);
 
-/** alldot 动作 → 言出 MCP 工具名。 */
+/** charlie 动作 → 言出 MCP 工具名。 */
 export const PHONE_TASK_TOOL_MAP: Readonly<Record<PhoneTaskAction, string>> = Object.freeze({
   list: "mika_list_tasks",
   status: "mika_task_status",

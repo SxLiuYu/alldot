@@ -3,7 +3,10 @@
  *
  * 主防线是 SourceEventStore + 提案状态；这一层是兜底：
  * 飞书创建成功但响应丢失时，按 description 里的双标记
- * `alldot:source=<id>` + `alldot:proposal=<id>` 查日历，避免同轮重试造成重复日程。
+ * `charlie:source=<id>` + `charlie:proposal=<id>` 查日历，避免同轮重试造成重复日程。
+ * 兼容：历史事件里写的是旧标记 `alldot:source=<id>` / `alldot:proposal=<id>`，
+ * 新写只用 charlie:，查重（createDescription / findExistingEvent / sourceOnlyHint）
+ * 同时认新旧两种，旧标记常量见 legacySourceMarker / legacyProposalMarker。
  *
  * 阶段 C：查重窗口覆盖提案时间前后 7 天，分页拉全；任何一页失败、has_more
  * 但无 page_token、token 不前进、超页数上限或结果被截断都视为查询失败，
@@ -55,10 +58,20 @@ export type DedupeFetchResult =
   | { ok: false; reason: string };
 
 export function sourceMarker(sourceEventId: string): string {
-  return `alldot:source=${sourceEventId}`;
+  return `charlie:source=${sourceEventId}`;
 }
 
 export function proposalMarker(proposalId: string): string {
+  return `charlie:proposal=${proposalId}`;
+}
+
+/** 旧标记：改名前已写进历史日历事件的 `alldot:source=`，只读兼容，不再新写。 */
+export function legacySourceMarker(sourceEventId: string): string {
+  return `alldot:source=${sourceEventId}`;
+}
+
+/** 旧标记：改名前已写进历史日历事件的 `alldot:proposal=`，只读兼容，不再新写。 */
+export function legacyProposalMarker(proposalId: string): string {
   return `alldot:proposal=${proposalId}`;
 }
 
@@ -67,10 +80,23 @@ export function createDescription(base: string | undefined, sourceId: string, pr
   const clean = (base ?? "").replace(/\s+$/, "");
   const withoutOldMarks = clean
     .split("\n")
-    .filter((line) => !line.startsWith(sourceMarker("")) && !line.startsWith(proposalMarker("")))
+    .filter((line) => !startsWithAny(line, ALL_MARKER_PREFIXES))
     .join("\n")
     .replace(/\s+$/, "");
   return [withoutOldMarks, sourceMarker(sourceId), proposalMarker(proposalId)].filter(Boolean).join("\n");
+}
+
+/** 全部标记前缀（新 charlie: + 旧 alldot:）；旧前缀只用于识别历史日历事件。 */
+const ALL_MARKER_PREFIXES = [sourceMarker(""), proposalMarker(""), legacySourceMarker(""), legacyProposalMarker("")];
+/** proposal 标记前缀（新 + 旧）。 */
+const PROPOSAL_MARKER_PREFIXES = [proposalMarker(""), legacyProposalMarker("")];
+
+function startsWithAny(text: string, prefixes: readonly string[]): boolean {
+  return prefixes.some((prefix) => text.startsWith(prefix));
+}
+
+function includesAny(text: string, marks: readonly string[]): boolean {
+  return marks.some((mark) => text.includes(mark));
 }
 
 function timestampOf(value: unknown): number | null {
@@ -162,14 +188,11 @@ export function findExistingEvent(
   sourceEventId: string,
   proposalId?: string,
 ): CalendarEventLike | null {
-  const source = sourceMarker(sourceEventId);
-  const proposal = proposalId === undefined || proposalId === "" ? null : proposalMarker(proposalId);
   const descriptionOf = (event: CalendarEventLike): string =>
     typeof event["description"] === "string" ? event["description"] : "";
-  if (proposal !== null) {
-    return events.find((e) => descriptionOf(e).includes(proposal)) ?? null;
-  }
-  return null;
+  if (proposalId === undefined || proposalId === "") return null;
+  const marks = [proposalMarker(proposalId), legacyProposalMarker(proposalId)];
+  return events.find((e) => includesAny(descriptionOf(e), marks)) ?? null;
 }
 
 /**
@@ -186,10 +209,10 @@ export function findExistingEventByMarks(
 
 /** 旧 source-only 事件的提示信息（不参与自动调度）。 */
 export function sourceOnlyHint(events: CalendarEventLike[], sourceId: string): string | null {
-  const source = sourceMarker(sourceId);
+  const sourceMarks = [sourceMarker(sourceId), legacySourceMarker(sourceId)];
   const hit = events.find((e) => {
     const description = typeof e["description"] === "string" ? e["description"] : "";
-    return description.includes(source) && !description.includes(proposalMarker(""));
+    return includesAny(description, sourceMarks) && !includesAny(description, PROPOSAL_MARKER_PREFIXES);
   });
   return hit === undefined ? null : `发现旧来源标记日程 ${eventIdOf(hit) || "(缺 event_id)"}，需人工确认`;
 }

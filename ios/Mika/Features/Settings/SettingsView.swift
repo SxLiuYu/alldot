@@ -76,7 +76,7 @@ struct SettingsView: View {
 
                 Section("能力边界") {
                     Text("""
-                    • 只做电脑 alldot 的入口：聊天、派任务、查进度、审批、语音。
+                    • 只做电脑 charlie 的入口：聊天、派任务、查进度、审批、语音。
                     • iOS 不能跨 App 自动点击、不能后台常驻麦克风、不能读取其他 App。
                     • 本地 Agent2API/沙箱不能在本机运行；结果通知沿用电脑端飞书机器人。
                     """)

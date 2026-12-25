@@ -156,6 +156,8 @@ export interface DotCoreOptions {
   config?: DotCoreConfig;
   /** 测试用：替掉邮箱探针，不启动 Python、不连接邮箱。 */
   proactiveEmailRunner?: ReturnType<typeof createEmailRunner>;
+  /** 测试用：替掉工作巡检采集器的邮箱读取（默认直读本机 email.json 调 listEmailMessages）。 */
+  collectorEmailReader?: (sinceMs: number) => Promise<EmailReadResult>;
   /** 测试用：覆盖主动心跳自检的通知发送（默认走桥 /notify 的 text 直发）。 */
   proactiveNotifier?: (text: string) => Promise<void>;
 }
@@ -546,6 +548,8 @@ interface WorkMonitorCollectorInput {
   log: LogLineFn;
   wecomTodoPaths: ReturnType<typeof resolveWecomPaths>;
   wecomTodoDbPresent: () => boolean;
+  /** 注入的邮箱读取（测试用）；缺省走 readEmailItems。 */
+  emailReader?: (sinceMs: number) => Promise<EmailReadResult>;
 }
 
 function readCollectorCursor(cursorPath: string, nowD: Date, everyMin: number): { sinceMs: number; prevSinceIso: string | null; prevHealthRaw: unknown } {
@@ -724,11 +728,15 @@ interface CollectorRoundResult {
   failureNotices: string[];
 }
 
+async function readCollectorEmail(input: WorkMonitorCollectorInput, sinceMs: number): Promise<EmailReadResult> {
+  return input.emailReader !== undefined ? await input.emailReader(sinceMs) : await readEmailItems(sinceMs);
+}
+
 async function readCollectorSources(input: WorkMonitorCollectorInput, cursor: { sinceMs: number; prevHealthRaw: unknown }): Promise<CollectorRoundResult> {
   const notes: string[] = [];
   const wecom = readWecomItems(input, cursor.sinceMs);
   if (wecom.lagNote !== undefined) notes.push(wecom.lagNote);
-  const email = await readEmailItems(cursor.sinceMs);
+  const email = await readCollectorEmail(input, cursor.sinceMs);
   const allSettled = (email.ok || email.notConfigured) && (wecom.ok || wecom.notConfigured);
   const roundStatus: Partial<Record<PatrolSource, boolean>> = {};
   if (email.attempted) roundStatus.email = email.ok;
@@ -1584,7 +1592,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
   });
 
   // ── 8b) 模型池 system 透传自检（只打日志，不阻塞启动）───────────────────
-  // 2026-12-16：alldot 的 system 消息靠 Agent2API 的提示词规则 `client is other → passthrough`
+  // 2026-12-16：charlie 的 system 消息靠 Agent2API 的提示词规则 `client is other → passthrough`
   // 透传；规则被删 / Agent2API 升级重置 / 全局兜底改成非 custom / 降级期都会悄悄把 system 换掉。
   // 只在主份做（同一个进程会装多份 dot-core）；没有 local 配置（隔离测试环境）时静默跳过。
   if (isPrimary) {
@@ -1855,6 +1863,7 @@ export function registerDotCore(api: PluginApiLike, opts: DotCoreOptions = {}): 
     log,
     wecomTodoPaths,
     wecomTodoDbPresent,
+    emailReader: opts.collectorEmailReader,
   });
   const { monitor: proactiveMonitor } = installProactiveMonitor({
     db,

@@ -56,8 +56,8 @@ class TestChiselWatchdog(unittest.TestCase):
 
     def test_runs_scheduled_task(self):
         self.assertRegex(self.text, r"schtasks(\.exe)?\s+/Run\s+/TN\s+\$?TaskName")
-        self.assertIn("alldot-pc2-chisel", self.text)
-        self.assertNotIn("alldot-pc2-chisel-watchdog", self.text)
+        self.assertIn("charlie-pc2-chisel", self.text)
+        self.assertNotIn("charlie-pc2-chisel-watchdog", self.text)
 
     def test_once_flag_and_loop(self):
         self.assertIn("[switch]$Once", self.text)
@@ -70,7 +70,7 @@ class TestChiselWatchdog(unittest.TestCase):
         self.assertIn("CheckIntervalSeconds = 60", self.text)
 
     def test_log_path_and_dir_creation(self):
-        self.assertIn(r"C:\ProgramData\alldot\pc2-ops", self.text)
+        self.assertIn(r"C:\ProgramData\charlie\pc2-ops", self.text)
         self.assertIn("chisel-watchdog.log", self.text)
         self.assertIn("New-Item -ItemType Directory -Force", self.text)
         self.assertIn("Add-Content", self.text)
@@ -93,7 +93,7 @@ class TestInstallScript(unittest.TestCase):
         self.assertIn("exit 1", self.text)
 
     def test_task_name_and_registration(self):
-        self.assertIn("alldot-pc2-chisel-watchdog", self.text)
+        self.assertIn("charlie-pc2-chisel-watchdog", self.text)
         self.assertIn("Register-ScheduledTask", self.text)
         self.assertIn("-TaskName $TaskName", self.text)
 
@@ -131,7 +131,7 @@ class TestDeployWifiWatch(unittest.TestCase):
 
     def test_copies_wifi_watch(self):
         self.assertIn("wifi_watch", self.text)
-        self.assertIn(r"C:\ProgramData\alldot\wifi_watch", self.text)
+        self.assertIn(r"C:\ProgramData\charlie\wifi_watch", self.text)
         self.assertIn("Copy-Item", self.text)
         self.assertIn("dns_logger.py", self.text)
         self.assertIn("report.py", self.text)

@@ -107,7 +107,7 @@ test("终审 1：恢复命中多事项时仅终结当前提案，任务重排继
         if (req.action === "events") {
           return { ok: true, data: { items: [{
             event_id: "evt_only_first",
-            description: `alldot:proposal=${rows[0]!.id}`,
+            description: `charlie:proposal=${rows[0]!.id}`,
           }] } };
         }
         return { ok: true, data: {} };

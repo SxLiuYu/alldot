@@ -17,7 +17,7 @@ allbot.json
 config.json
 
 # build artifacts
-build/package/alldot-dist/
+build/package/charlie-dist/
 build/package/*.zip
 build/installer/setup.exe
 build/ui/dist/
@@ -71,5 +71,5 @@ dist/
 # 根目录的临时产物和误建的保留名文件（2026-12-13）
 /nul
 /.dot-news-fetch-*.mjs
-/alldot-*.zip
+/charlie-*.zip
 /众测*.zip

@@ -28,9 +28,9 @@ const CREDENTIAL_FILES = [
 export type ConfigHashes = Record<string, { exists: boolean; files: Record<string, string> }>;
 
 /**
- * 这条哈希要回答的问题只有一个：「alldot（含它派出去的 ZCode 工头）有没有改用户配置」。
+ * 这条哈希要回答的问题只有一个：「charlie（含它派出去的 ZCode 工头）有没有改用户配置」。
  * 所以只把真正的配置文件算进来——常驻应用（桌面端、状态条插件）每分钟都在写日志、
- * shell 快照、诊断文件，把它们算进去会让这条检查在任何开着 alldot 的机器上恒为假红。
+ * shell 快照、诊断文件，把它们算进去会让这条检查在任何开着 charlie 的机器上恒为假红。
  * 白名单按路径匹配，写法刻意收紧：新出现的运行态文件不会误伤，新出现的配置文件会被抓到。
  */
 const CONFIG_FILE_PATTERNS: RegExp[] = [

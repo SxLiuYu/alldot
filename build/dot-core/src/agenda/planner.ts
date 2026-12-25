@@ -7,6 +7,7 @@
 
 import type { Matter } from "./matter-extractor.ts";
 import { validateIsoStrict } from "./date-parser.ts";
+import { sourceMarker } from "./dedupe.ts";
 
 export type ProposalAction = "create" | "confirm_time" | "ignore" | "already_scheduled";
 
@@ -188,7 +189,7 @@ export async function plan(
     `来源事件：${input.sourceEventId}`,
     `原文依据：${matter.evidence.slice(0, 3).join(" | ") || "无"}`,
     ...(overlaps.length > 0 ? [`冲突：${conflictText}`] : []),
-    `alldot:source=${input.sourceEventId}`,
+    sourceMarker(input.sourceEventId),
   ].join("\n");
 
   if (overlaps.length === 0) {

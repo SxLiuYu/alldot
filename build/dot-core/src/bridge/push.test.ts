@@ -418,7 +418,7 @@ test("pickPushEvents：取消不推、子任务不推、完成的结论跟正文
       `只该推那条完成的任务：${JSON.stringify(out.map((e) => e.key))}`,
     );
     // 说人话（2026-12-11）：完成推送就是正文，不再拼「做完了：意图」标题和「结论：」前缀；
-    // 2026-12-14：连【alldot】前缀也去掉。
+    // 2026-12-14：连【charlie】前缀也去掉。
     assert.match(untagResult(out[0]?.text, done), /^最新是 auction_2026-12-07\.json/);
     assert.equal(out[0]?.text.includes("做完了"), false, "完成推送不带「做完了：」");
     assert.equal(out[0]?.text.includes("结论："), false, "完成推送不带「结论：」");
@@ -1055,6 +1055,71 @@ test("pickPushEvents：还没落一步的长任务不显示步数字样、不出
     assert.equal(/步/.test(p.text), false, `0 步任务不该出现步数字样：${p.text}`);
     assert.match(p.text, /花了 1000 token/);
     assert.match(p.text, /已跑 6 分钟/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ── 主动任务默认不推「还在办」进度（2026-12-25）：主动监控只推结论不推进度。
+//    真机反馈「交易时段行情监控」跑着还在推「还在办：…已跑 N 分钟」；
+//    proactive 来源默认静默进度，显式写 [push:progress] 才开。 ─────────────────
+
+test("pickPushEvents：proactive 任务跑超 5 分钟也不推 progress（只推结论，不推「还在办」）", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, {
+      intent: "交易时段 A 股行情监控",
+      state: "running",
+      source: "proactive",
+    });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "succeeded");
+    addSpend(t.db, id, 16000, 0);
+    const out = pickPushEvents(t.path, FIXED_NOW);
+    assert.equal(out.filter((e) => e.kind === "progress").length, 0, "主动任务默认不报进度");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：proactive 任务显式写 [push:progress] 才照原规则推 progress", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const id = createTask(t.db, {
+      intent: "交易时段 A 股行情监控 [push:progress]",
+      state: "running",
+      source: "proactive",
+    });
+    setTimestamps(t.db, id, isoAgo(6 * 60_000), isoAgo(60_000));
+    addStep(t.db, id, 1, "started");
+    const p = pickPushEvents(t.path, FIXED_NOW).find((e) => e.kind === "progress");
+    assert.ok(p, "显式 [push:progress] 要开进度");
+    assert.equal(p.key, `progress:${id}:${bucketOf(FIXED_NOW)}`);
+    assert.match(p.text, /还在办：/);
+    assert.match(p.text, /已跑 6 分钟/, "仍受 5 分钟门槛与 10 分钟桶约束");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("pickPushEvents：非 proactive 任务（默认 / feishu）无标记仍照常推 progress", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const plain = createTask(t.db, { intent: "整理季度报表", state: "running" });
+    setTimestamps(t.db, plain, isoAgo(6 * 60_000), isoAgo(60_000));
+    const feishu = createTask(t.db, { intent: "飞书来的长任务", state: "running", source: "feishu" });
+    setTimestamps(t.db, feishu, isoAgo(6 * 60_000), isoAgo(60_000));
+    const keys = pickPushEvents(t.path, FIXED_NOW)
+      .filter((e) => e.kind === "progress")
+      .map((e) => e.key)
+      .sort();
+    assert.deepEqual(
+      keys,
+      [`progress:${plain}:${bucketOf(FIXED_NOW)}`, `progress:${feishu}:${bucketOf(FIXED_NOW)}`].sort(),
+    );
   } finally {
     t.cleanup();
   }
@@ -1905,9 +1970,9 @@ test("D14 消费者：notify.child_result_max_per_parent=1 → 同一父 3 个�
   }
 });
 
-// ── 2026-12-14：去掉【alldot】前缀，失败推送写真实原因 ───────────────────────
+// ── 2026-12-14：去掉【charlie】前缀，失败推送写真实原因 ───────────────────────
 
-test("推送文案：审批/结果/进度/孤儿卡都不带【alldot】前缀", () => {
+test("推送文案：审批/结果/进度/孤儿卡都不带【charlie】前缀", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1937,7 +2002,7 @@ test("推送文案：审批/结果/进度/孤儿卡都不带【alldot】前缀",
       assert.ok(kinds.includes(kind), `要覆盖 ${kind} 文案：${JSON.stringify(kinds)}`);
     }
     for (const e of out) {
-      assert.equal(e.text.includes("【alldot】"), false, `${e.key} 不该带前缀：${e.text}`);
+      assert.equal(e.text.includes("【charlie】"), false, `${e.key} 不该带前缀：${e.text}`);
     }
   } finally {
     t.cleanup();

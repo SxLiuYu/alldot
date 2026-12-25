@@ -48,7 +48,7 @@ export type PhoneAction = (typeof PHONE_ACTIONS)[number];
 /** 全部只读：没有写手机的动作，所以这张表与 PHONE_ACTIONS 一致。 */
 export const PHONE_READONLY_ACTIONS: readonly PhoneAction[] = Object.freeze([...PHONE_ACTIONS]);
 
-/** alldot 动作 → 言出 MCP 工具名。旧 status 保持兼容，新详情走 device_status，文件列表走 files。 */
+/** charlie 动作 → 言出 MCP 工具名。旧 status 保持兼容，新详情走 device_status，文件列表走 files。 */
 export const PHONE_TOOL_MAP: Readonly<Record<PhoneAction, string>> = Object.freeze({
   status: "mika_device_state",
   device_status: "mika_phone_device_status",

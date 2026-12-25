@@ -1,5 +1,5 @@
 /**
- * src/bridge/ios-routes.test.ts —— Stardive × alldot 手机屏幕动作规划接口验收：
+ * src/bridge/ios-routes.test.ts —— Stardive × charlie 手机屏幕动作规划接口验收：
  * `POST /dot/bridge/v2/ios/action`（非流式 JSON）。
  *
  * 走桥路由 handler 的 HTTP seam（进程内起 127.0.0.1:0，不连外网），临时账本 +

@@ -135,7 +135,7 @@ test("coordinator：审批卡六项字段齐全（来源/事项/时间/冲突/�
   const fields = approvalFieldsOf({
     id: "spp_1", sourceEventId: "sev_9", matterId: "m1", action: "create",
     summary: "项目周会", start: "2026-12-03T06:00:00.000Z", end: "2026-12-03T06:30:00.000Z",
-    description: "来源事件：sev_9\n原文依据：后天下午两点开项目周会\nalldot:source=sev_9",
+    description: "来源事件：sev_9\n原文依据：后天下午两点开项目周会\ncharlie:source=sev_9",
     reason: "与「设计评审」冲突；不覆盖，按备选时间处理",
   }, "后天下午两点开项目周会");
   const labels = fields.map((f) => f.label);
@@ -217,7 +217,7 @@ test("handler：查重发现同一来源已建过，补 proposal scheduled + eve
           data: {
             items: [{
               event_id: "fs_existing", summary: "项目周会",
-              description: `alldot:source=${sourceId}\nalldot:proposal=${proposal.id}`,
+              description: `charlie:source=${sourceId}\ncharlie:proposal=${proposal.id}`,
               start_time: { timestamp: String(Math.floor(Date.parse("2026-12-03T06:00:00.000Z") / 1000)) },
               end_time: { timestamp: String(Math.floor(Date.parse("2026-12-03T06:30:00.000Z") / 1000)) },
             }],
@@ -259,7 +259,7 @@ test("handler：source-only 旧标记不误判已建，仍转人工", async () =
           data: {
             items: [{
               event_id: "fs_source_only", summary: "项目周会",
-              description: `alldot:source=${sourceId}`,
+              description: `charlie:source=${sourceId}`,
               start_time: { timestamp: String(Math.floor(Date.parse("2026-12-03T06:00:00.000Z") / 1000)) },
               end_time: { timestamp: String(Math.floor(Date.parse("2026-12-03T06:30:00.000Z") / 1000)) },
             }],
@@ -420,7 +420,7 @@ test("coordinator：retry_create 生成新提案，旧提案保留且新标记�
     }), taskId);
     const retry = await runCoordinator(taskId, makeDeps(t.db, MATTER_JSON));
     assert.notEqual(retry.proposal.id, first.proposal.id, "重试必须新建提案，不能复用旧 id");
-    assert.match(retry.proposal.description ?? "", new RegExp(`alldot:proposal=${retry.proposal.id}`));
+    assert.match(retry.proposal.description ?? "", new RegExp(`charlie:proposal=${retry.proposal.id}`));
     assert.equal(retry.toolCall?.action, "create");
     const store = new AgendaStore(t.db);
     assert.equal(store.getProposal(first.proposal.id)?.status, oldRow.status, "旧提案只读保留");
@@ -565,7 +565,7 @@ test("recoverAgendaSideEffects：命中补记 scheduled，未命中留 uncertain
             data: {
               items: item.eventId === "" ? [] : [{
                 event_id: item.eventId,
-                description: `alldot:source=${result.proposal.sourceEventId}\nalldot:proposal=${result.proposal.id}`,
+                description: `charlie:source=${result.proposal.sourceEventId}\ncharlie:proposal=${result.proposal.id}`,
               }],
             },
           };

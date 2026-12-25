@@ -271,6 +271,22 @@ function pushMute(intent: string, declaredJson: string | null | undefined): "sil
   return null;
 }
 
+/** 进度显式开关（2026-12-25）：主动/触发器任务默认只推结论、不推「还在办」进度；
+ *  intent 或 declared_json 写了 [push:progress] 才按原规则报进度。 */
+function progressOptIn(intent: string, declaredJson: string | null | undefined): boolean {
+  return `${intent}\n${declaredJson ?? ""}`.includes("[push:progress]");
+}
+
+/** 长任务进度抑制（拆出循环，保持 pickPushEvents 圈复杂度只减不增）：
+ *  - 等人批的不推「还在跑」，那是在等你；
+ *  - [push:silent]/[push:changes_only] 的任务不推进度；
+ *  - 主动任务（source=proactive）默认不推进度，显式 [push:progress] 才例外。 */
+function progressSuppressed(t: TaskRow, awaitingIds: ReadonlySet<string>): boolean {
+  if (awaitingIds.has(t.id)) return true;
+  if (pushMute(t.intent, t.declared_json) !== null) return true;
+  return t.source === "proactive" && !progressOptIn(t.intent, t.declared_json);
+}
+
 /** 无变化结论的约定标记：结论以「【无新增】」或「本轮无新增」开头就是这轮没东西可看。
  *  巡检模板要求没新增时必须用这个开头，推送侧认它、不推结果（2026-12-10 审查修复）。
  *  两个补丁（真机 task_2b4874b8 暴露）：结论可能写成 **【无新增】**——先剥掉开头的
@@ -732,7 +748,7 @@ export function pickPushEvents(
     }
     // 长任务进度：顶层 running 任务跑超 5 分钟后每 10 分钟报一条。终态由上面的 result 负责，
     // 这里只挑 running，两者不重叠；桶号进 key，seen 保证同一桶只推一次。
-    // 等人批的不推「还在跑」：那不是在跑，是在等你，审批推文已经叫过一次了。
+    // 等人批、带静默标记、以及主动任务（除显式 [push:progress]）的进度由 progressSuppressed 挡掉。
     const awaitingIds = new Set(
       ap.items.filter((it) => !it.expired && it.taskId != null && it.taskId !== "").map((it) => String(it.taskId)),
     );
@@ -740,9 +756,7 @@ export function pickPushEvents(
     const runningTasks = listTasks(db, { state: "running", parent_id: null, limit: 1000 });
     for (const t of runningTasks) {
       if (t.parent_id !== null && t.parent_id !== undefined && t.parent_id !== "") continue;
-      if (awaitingIds.has(t.id)) continue;
-      // [push:silent]/[push:changes_only] 的任务不推「还在跑」：巡检轮要的是有变化才说话。
-      if (pushMute(t.intent, t.declared_json) !== null) continue;
+      if (progressSuppressed(t, awaitingIds)) continue;
       const started = startedAtMs(t, listSteps(db, t.id));
       if (!Number.isFinite(started)) continue;
       if (now.getTime() - started <= PROGRESS_AFTER_MS) continue;

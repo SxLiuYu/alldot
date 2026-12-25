@@ -1,5 +1,5 @@
 # build/tools/opensky-frontend.ps1 - start/check the OpenSky voice frontend on this Windows PC.
-# It brings up 8178 (SenseVoice ASR), 18802 (alldot brain bridge) through dot-up.ps1,
+# It brings up 8178 (SenseVoice ASR), 18802 (charlie brain bridge) through dot-up.ps1,
 # then launches the installed OpenSky tray app (--login) if it is not already running.
 #
 # Usage:

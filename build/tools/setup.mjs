@@ -15,7 +15,7 @@
  *      探到就填真命令，探不到留空并在最后列「还要手动填哪些」；
  *   4) check-env 六组件红绿 + 提示下一步（keeper 计划任务要管理员，交给 keeper-install.ps1）。
  *
- * 环境变量：ALLDOT_HOME / ALLDOT_REPO_ROOT / ALLDOT_PRACTICE_ROOT（测试与异机安装用），
+ * 环境变量：CHARLIE_HOME / CHARLIE_REPO_ROOT / CHARLIE_PRACTICE_ROOT（测试与异机安装用），
  * 透传给子进程 apply-allbot-config.mjs 用。
  * 退出码：0 全绿（或 --check 全过）/ 1 有红项。
  */
@@ -26,15 +26,15 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const REPO_ROOT = (process.env.ALLDOT_REPO_ROOT ?? dirname(dirname(dirname(fileURLToPath(import.meta.url))))).replace(/\\/g, "/");
-const HOME = (process.env.ALLDOT_HOME ?? homedir()).replace(/\\/g, "/").replace(/\/$/, "");
+const REPO_ROOT = (process.env.CHARLIE_REPO_ROOT ?? dirname(dirname(dirname(fileURLToPath(import.meta.url))))).replace(/\\/g, "/");
+const HOME = (process.env.CHARLIE_HOME ?? homedir()).replace(/\\/g, "/").replace(/\/$/, "");
 const DOT_DIR = `${HOME}/.allbot/dot`;
 const ALLBOT_JSON = `${HOME}/.allbot/allbot.json`;
 const KEEPER_START = join(DOT_DIR, "keeper-start.json");
 const DOT_CONFIG = join(DOT_DIR, "config.json");
 
 export function parseArgs(argv) {
-  const o = { check: false, apiKey: "", practiceRoot: process.env.ALLDOT_PRACTICE_ROOT ?? `${HOME}/Documents/练习` };
+  const o = { check: false, apiKey: "", practiceRoot: process.env.CHARLIE_PRACTICE_ROOT ?? `${HOME}/Documents/练习` };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--check") o.check = true;

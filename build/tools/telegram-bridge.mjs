@@ -3,7 +3,7 @@
  * build/tools/telegram-bridge.mjs —— Telegram 渠道适配器（桥的第四个入口）。
  *
  * 不动 allbot 网关与 dot-bridge 的任何代码：它是一个**独立长轮询适配器**，
- * 把 Telegram 的消息转成对既有 alldot 桥（POST /mcp）的调用：
+ * 把 Telegram 的消息转成对既有 charlie 桥（POST /mcp）的调用：
  *
  *   Telegram getUpdates ──> 允许名单校验 ──> 桥 MCP tools/call
  *       ↑                                        │
@@ -11,7 +11,7 @@
  *
  * 工具选择：`--mode task`（默认）走 brain_task 真派活；`--mode reply` 走
  * brain_reply 只回答不派活。鉴权用桥 token（默认 ~/.allbot/dot/bridge-token），
- * 与手机桥同一份。Telegram 消息是用户通道（可信），但派活前仍过 alldot 的
+ * 与手机桥同一份。Telegram 消息是用户通道（可信），但派活前仍过 charlie 的
  * 六档闸门与审批——渠道不改变治理。
  *
  * 配置（环境变量或参数，参数优先）：

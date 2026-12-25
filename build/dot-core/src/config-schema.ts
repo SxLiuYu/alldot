@@ -555,7 +555,7 @@ export const DOT_CORE_CONFIG_SCHEMA = {
         api_key_env: {
           type: "string",
           default: D.voice.api_key_env,
-          description: "上游 API key 的环境变量名（默认 ALLDOT_VOICE_API_KEY）",
+          description: "上游 API key 的环境变量名（默认 CHARLIE_VOICE_API_KEY）",
         },
         voice: { type: "string", default: D.voice.voice, description: "TTS 音色" },
         rate: {

@@ -10,7 +10,7 @@
 
 ## 期望行为
 
-期望 alldot 怎么做。
+期望 charlie 怎么做。
 
 ## 实际行为
 
@@ -20,7 +20,7 @@
 
 - 系统：Windows 版本
 - Node.js 版本：
-- alldot 版本 / commit：
+- charlie 版本 / commit：
 - 模型 / 档位：
 
 ## 补充

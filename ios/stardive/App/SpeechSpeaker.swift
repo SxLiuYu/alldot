@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// Reads alldot replies aloud.
+/// Reads charlie replies aloud.
 ///
 /// When the bridge offers MP3 speech it plays that with `AVAudioPlayer`; otherwise, or when
 /// playback can’t start, it falls back to `AVSpeechSynthesizer` in Mandarin.
@@ -29,7 +29,7 @@ final class SpeechSpeaker: NSObject {
 
     /// Speaks `text`, preferring the bridge’s MP3 voice and degrading to on-device Mandarin.
     /// Cancelling the calling task (or calling `stop()`) silences playback.
-    func speak(_ text: String, using client: AlldotClient?) async {
+    func speak(_ text: String, using client: CharlieClient?) async {
         stop()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }

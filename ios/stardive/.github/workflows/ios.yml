@@ -77,7 +77,7 @@ jobs:
             find build/DerivedData/Build/Products -maxdepth 2 -type d || true
             exit 1
           fi
-          rm -rf build/Payload build/Stardive-alldot-unsigned.ipa
+          rm -rf build/Payload build/Stardive-charlie-unsigned.ipa
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/Stardive.app
           # 未签名产物里不留签名残留
@@ -85,15 +85,15 @@ jobs:
           find build/Payload/Stardive.app -name 'embedded.mobileprovision' -delete
           # 确认扩展在 PlugIns 里
           ls -la build/Payload/Stardive.app build/Payload/Stardive.app/PlugIns 2>/dev/null || true
-          (cd build && zip -qry Stardive-alldot-unsigned.ipa Payload)
-          ls -lh build/Stardive-alldot-unsigned.ipa
-          shasum -a 256 build/Stardive-alldot-unsigned.ipa | tee build/Stardive-alldot-unsigned.sha256
+          (cd build && zip -qry Stardive-charlie-unsigned.ipa Payload)
+          ls -lh build/Stardive-charlie-unsigned.ipa
+          shasum -a 256 build/Stardive-charlie-unsigned.ipa | tee build/Stardive-charlie-unsigned.sha256
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Stardive-alldot-unsigned
+          name: Stardive-charlie-unsigned
           path: |
-            build/Stardive-alldot-unsigned.ipa
-            build/Stardive-alldot-unsigned.sha256
+            build/Stardive-charlie-unsigned.ipa
+            build/Stardive-charlie-unsigned.sha256
           if-no-files-found: error

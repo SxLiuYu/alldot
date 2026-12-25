@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""天猫精灵语音技能 webhook（入口：精灵 -> alldot）。
+"""天猫精灵语音技能 webhook（入口：精灵 -> charlie）。
 
 链路（官方合法路径，见 .scratch/tmall-borrow-research/REPORT.md）：
   天猫精灵说调用词 -> 阿里云端 ASR/NLU -> POST 意图+槽位到本服务 -> 路由到

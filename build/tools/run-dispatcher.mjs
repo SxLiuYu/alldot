@@ -211,7 +211,7 @@ export async function dispatchAndWait(input) {
 
   // 保存真 home，再把 homedir() 派生的一切写入挪到临时 home。
   const realHome = realHomeInput ?? homedir();
-  const tempHome = mkdtempSync(join(tmpdir(), "alldot-wait-home-"));
+  const tempHome = mkdtempSync(join(tmpdir(), "charlie-wait-home-"));
   const savedUserProfile = process.env.USERPROFILE;
   const savedHome = process.env.HOME;
   process.env.USERPROFILE = tempHome;
@@ -231,7 +231,7 @@ export async function dispatchAndWait(input) {
   };
   // 价值 blocking 3：Ctrl+C / SIGTERM / 未捕获异常时也必须删临时 home——里面有
   // allbot.json（模型 key）副本。只在正常/异常返回路径调 cleanup 的话，进程被打断时
-  // key 副本就留在 %TEMP%\alldot-wait-home-* 了。
+  // key 副本就留在 %TEMP%\charlie-wait-home-* 了。
   const onSignal = (signal) => {
     cleanup();
     // 保留 128+信号码 的约定，让外层知道是被信号打断而不是正常退出。

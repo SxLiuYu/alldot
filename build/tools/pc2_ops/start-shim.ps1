@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Continue'
 $env:DOT_BRIDGE_BASE = 'https://relay.sxliuyu.bond/dot'
-$env:DOT_BRIDGE_TOKEN_FILE = 'C:\Users\alldot\.allbot\dot\bridge-token'
+$env:DOT_BRIDGE_TOKEN_FILE = 'C:\Users\charlie\.allbot\dot\bridge-token'
 $env:OPENSKY_ENDPOINT_ID = 'opensky-pc2'
 $log = 'C:\ProgramData\opensky-voice\shim.log'
 $py = 'C:\ProgramData\opensky-voice\venv\Scripts\python.exe'

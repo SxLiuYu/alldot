@@ -15,7 +15,7 @@ function defaultInstallRoot(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * alldot 内嵌的 agent 引擎：把 zcode.cjs 放进 build/runtime/zcode/ 即视为自带组件，
+ * charlie 内嵌的 agent 引擎：把 zcode.cjs 放进 build/runtime/zcode/ 即视为自带组件，
  * 不需要用户安装 ZCode 桌面软件（zcode.cjs 是单文件 bundle，裸 node 就能跑）。
  * 探测顺序：env 显式指定 → 内嵌 → 标准安装路径。
  */
@@ -50,7 +50,7 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
   const env = options.env ?? process.env;
   const home = options.realHome ?? homedir();
   const timeoutMs = options.probeTimeoutMs ?? 8_000;
-  const baseDir = options.baseDir ?? join(tmpdir(), "alldot-zcode-detect");
+  const baseDir = options.baseDir ?? join(tmpdir(), "charlie-zcode-detect");
   mkdirSync(baseDir, { recursive: true });
   const isolated = mkdtempSync(join(baseDir, "zcode-probe-"));
   const isolatedHome = join(isolated, "home");
@@ -58,7 +58,7 @@ export function detectZCode(options: DetectZCodeOptions = {}): ZCodeCapability {
 
   const installRoot = defaultInstallRoot(env);
   const node = env.ZCODE_NODE || process.execPath;
-  // 探测顺序即优先级：env 显式 → alldot 内嵌引擎 → 标准安装路径。
+  // 探测顺序即优先级：env 显式 → charlie 内嵌引擎 → 标准安装路径。
   const sources: Array<{ cjs: string; exe: string | null }> = [];
   if (env.ZCODE_CJS) {
     sources.push({ cjs: env.ZCODE_CJS, exe: env.ZCODE_EXE || null });

@@ -6,7 +6,7 @@ $action = New-ScheduledTaskAction -Execute $exe -Argument '--login'
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName 'alldot-pc2-opensky' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Register-ScheduledTask -TaskName 'charlie-pc2-opensky' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Output 'task registered'
 # Desktop shortcut for mi
 $desktop = 'C:\Users\mi\Desktop'
@@ -19,7 +19,7 @@ if (Test-Path $desktop) {
   Write-Output 'shortcut created'
 }
 # Start immediately
-Start-ScheduledTask -TaskName 'alldot-pc2-opensky'
+Start-ScheduledTask -TaskName 'charlie-pc2-opensky'
 Start-Sleep -Seconds 3
-Get-ScheduledTask -TaskName 'alldot-pc2-opensky' | Select-Object TaskName, State | Format-List
+Get-ScheduledTask -TaskName 'charlie-pc2-opensky' | Select-Object TaskName, State | Format-List
 Get-Process Opensky -ErrorAction SilentlyContinue | Select-Object Id, SessionId, Path | Format-List

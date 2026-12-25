@@ -2150,8 +2150,11 @@ function newTask() {
 
 /* ══ 设置抽屉：工作区/认真度/智能审批/模型/记忆/待部署 ═══════════════ */
 
-const SET_WORKSPACE_KEY = 'alldot.workspace';
-const SET_PROFILE_KEY = 'alldot.profile';
+const SET_WORKSPACE_KEY = 'charlie.workspace';
+const SET_PROFILE_KEY = 'charlie.profile';
+// 改名前的本地存储键，读取时回落，写回仍只写新键。
+const LEGACY_WORKSPACE_KEY = 'alldot.workspace';
+const LEGACY_PROFILE_KEY = 'alldot.profile';
 let settingsOpen = false;
 let settingsBusy = false;
 let settingsErr = '';
@@ -2159,8 +2162,8 @@ let settingsData = { autoTier: 0, models: null, memory: [], patches: [] };
 
 function taskDefaults() {
   return {
-    workspace: (localStorage.getItem(SET_WORKSPACE_KEY) || '').trim(),
-    profile: localStorage.getItem(SET_PROFILE_KEY) || 'balanced',
+    workspace: (localStorage.getItem(SET_WORKSPACE_KEY) || localStorage.getItem(LEGACY_WORKSPACE_KEY) || '').trim(),
+    profile: localStorage.getItem(SET_PROFILE_KEY) || localStorage.getItem(LEGACY_PROFILE_KEY) || 'balanced',
   };
 }
 

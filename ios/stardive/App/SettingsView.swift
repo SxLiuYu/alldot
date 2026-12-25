@@ -54,7 +54,7 @@ struct SettingsView: View {
                     NavigationLink("Recent taps") { RecentTapsView() }
                         .accessibilityIdentifier("recent-taps")
                 }
-                AlldotSection()
+                CharlieSection()
             }
             .navigationTitle("Settings")
             .toolbar {
@@ -67,18 +67,18 @@ struct SettingsView: View {
     }
 }
 
-private struct AlldotSection: View {
+private struct CharlieSection: View {
     @EnvironmentObject private var session: SessionController
-    @State private var baseURL = AlldotSettings.baseURL
+    @State private var baseURL = CharlieSettings.baseURL
     @State private var tokenDraft = ""
-    @State private var configured = AlldotSettings.isConfigured
+    @State private var configured = CharlieSettings.isConfigured
     @State private var testing = false
     @State private var testPassed = false
     @State private var testMessage: String?
     @State private var storageError: String?
 
     private var draftToken: String? {
-        (try? AlldotSettings.parseTokenInput(tokenDraft))
+        (try? CharlieSettings.parseTokenInput(tokenDraft))
     }
 
     var body: some View {
@@ -87,7 +87,7 @@ private struct AlldotSection: View {
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .accessibilityIdentifier("alldot-base-url")
+                .accessibilityIdentifier("charlie-base-url")
                 .onChange(of: baseURL) { resetFeedback() }
             HStack {
                 Image(systemName: "key.fill").foregroundStyle(.secondary)
@@ -95,11 +95,11 @@ private struct AlldotSection: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .privacySensitive()
-                    .accessibilityIdentifier("alldot-token")
+                    .accessibilityIdentifier("charlie-token")
                     .onChange(of: tokenDraft) { resetFeedback() }
             }
             Button("Save", action: save)
-                .accessibilityIdentifier("alldot-save")
+                .accessibilityIdentifier("charlie-save")
             if configured {
                 Label("Saved in Keychain", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -120,7 +120,7 @@ private struct AlldotSection: View {
                 }
             }
             .disabled(testing)
-            .accessibilityIdentifier("alldot-test")
+            .accessibilityIdentifier("charlie-test")
             if let testMessage {
                 Label(testMessage, systemImage: testPassed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(testPassed ? Color.green : Color.orange)
@@ -134,19 +134,19 @@ private struct AlldotSection: View {
         .disabled(testing)
         .task(id: testing) {
             guard testing else { return }
-            guard let base = AlldotSettings.normalizedBaseURL(baseURL) else {
+            guard let base = CharlieSettings.normalizedBaseURL(baseURL) else {
                 testPassed = false
                 testMessage = String(localized: "Enter a valid http(s) base URL.")
                 testing = false
                 return
             }
-            guard let token = draftToken ?? AlldotSettings.token else {
+            guard let token = draftToken ?? CharlieSettings.token else {
                 testPassed = false
                 testMessage = String(localized: "Add a bridge token first.")
                 testing = false
                 return
             }
-            let client = AlldotClient(baseURL: base, token: token, endpointID: AlldotSettings.endpointID)
+            let client = CharlieClient(baseURL: base, token: token, endpointID: CharlieSettings.endpointID)
             let ok = await client.health()
             guard !Task.isCancelled else { return }
             testPassed = ok
@@ -162,23 +162,23 @@ private struct AlldotSection: View {
 
     private func save() {
         guard session.canConfigure else { return }
-        guard let base = AlldotSettings.normalizedBaseURL(baseURL) else {
+        guard let base = CharlieSettings.normalizedBaseURL(baseURL) else {
             storageError = String(localized: "Enter a valid http(s) base URL.")
             return
         }
         if !tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draftToken == nil {
-            storageError = AlldotSettings.TokenInputError.linkMissingToken.description
+            storageError = CharlieSettings.TokenInputError.linkMissingToken.description
             return
         }
-        guard let token = draftToken ?? AlldotSettings.token else {
-            storageError = AlldotSettings.TokenInputError.emptyInput.description
+        guard let token = draftToken ?? CharlieSettings.token else {
+            storageError = CharlieSettings.TokenInputError.emptyInput.description
             return
         }
-        guard SecretStore.set(token, for: .alldotToken) else {
+        guard SecretStore.set(token, for: .charlieToken) else {
             storageError = String(localized: "Couldn’t save the token. Try again.")
             return
         }
-        AlldotSettings.baseURL = base
+        CharlieSettings.baseURL = base
         baseURL = base
         tokenDraft = ""
         configured = true

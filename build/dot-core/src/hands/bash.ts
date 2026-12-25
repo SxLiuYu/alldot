@@ -1,7 +1,7 @@
 /**
  * src/hands/bash.ts —— FreeHand 风格的 bash 手：在工作区里用 `bash -lc` 执行一条完整 shell 命令。
  *
- * 2026-12-15 用户要求：「直接把 freehand 的提示词和 bash 给 alldot，让他自己制造工具」。
+ * 2026-12-15 用户要求：「直接把 freehand 的提示词和 bash 给 charlie，让他自己制造工具」。
  * 与 exec 手的分工：
  * - exec 是不带 shell 的白名单命令手（只读/跑测试，改东西会出卡）；
  * - bash 是完整的 shell（支持管道、重定向、&&、脚本、python/node/自己写的工具），

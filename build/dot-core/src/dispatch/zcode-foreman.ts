@@ -7,7 +7,7 @@
  * - 探测不到 ZCode 时返回 unavailable，调用方回落到原来的本机子工人。
  *
  * 这里只注册编码任务真正需要的手：files / read / exec。
- * 桌面与浏览器仍由 alldot 自己的手负责（本机工人路径），不在这条链路上。
+ * 桌面与浏览器仍由 charlie 自己的手负责（本机工人路径），不在这条链路上。
  */
 
 import { existsSync, mkdirSync } from "node:fs";
@@ -68,7 +68,7 @@ export interface ZCodeForemanDeps {
    *  unavailable。上两轮改成默认开是为了「忘设 env 时钩子失效仍静默」——本轮已把
    *  eventCount<1/超时/异常改成 fail-closed（价值 blocking 2），探测开了就真的会拦住，
    *  默认关不再等于静默放行：显式开的人拿到的是强校验，不开的人走的是原来的 noNewSteps 降级。
-   *  开关：deps.probeEnabled 显式传 true，或环境变量 ALLDOT_ZCODE_PROBE=1。 */
+   *  开关：deps.probeEnabled 显式传 true，或环境变量 CHARLIE_ZCODE_PROBE=1。 */
   probeEnabled?: boolean;
   /** 负向测试用：写盘前篡改钩子配置形状。 */
   corruptConfig?: (config: unknown) => void;
@@ -188,7 +188,7 @@ export function createZCodeForeman(deps: ZCodeForemanDeps): ZCodeForeman {
         const result = await ready.delegate(contract, {
           prefer: "zcode",
           delegationId: request.delegationId,
-          probe: deps.probeEnabled ?? process.env.ALLDOT_ZCODE_PROBE === "1",
+          probe: deps.probeEnabled ?? process.env.CHARLIE_ZCODE_PROBE === "1",
           corruptConfig: deps.corruptConfig,
           ...(request.usageSemantics === undefined ? {} : { usageSemantics: request.usageSemantics }),
           ...(request.liveUsage === undefined ? {} : { liveUsage: request.liveUsage }),

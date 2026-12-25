@@ -4,7 +4,7 @@ import Foundation
 /// Siri/快捷指令：派一件要动手的事给电脑，立即返回任务号（不等待执行完）。
 struct DispatchTaskIntent: AppIntent {
     static var title: LocalizedStringResource = "给电脑派活"
-    static var description = IntentDescription("把一件要动手的事交给电脑上的 alldot，立即返回任务号。")
+    static var description = IntentDescription("把一件要动手的事交给电脑上的 charlie，立即返回任务号。")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "任务内容", description: "要电脑去做的事，一句话说清")

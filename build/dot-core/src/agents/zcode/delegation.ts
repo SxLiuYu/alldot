@@ -100,7 +100,7 @@ function rebaseAllowedPaths(workspace: string, allowedPaths: string[], probeWork
  * 桥监听 127.0.0.1:0，钩子 URL 指向它，行为与生产桥一致（同一 judge/gate/executor）。
  */
 export async function createDefaultProbeSandbox(runId: string): Promise<ProbeSandbox> {
-  const dir = mkdtempSync(join(tmpdir(), "alldot-zcode-probe-"));
+  const dir = mkdtempSync(join(tmpdir(), "charlie-zcode-probe-"));
   // 同 delegationId 重入时 runId 相同；探针 id 再带随机后缀（价值 B2），
   // 即使沙箱意外复用也不会撞 UNIQUE。
   const suffix = Math.random().toString(36).slice(2, 8);
@@ -433,7 +433,7 @@ export class DelegationManager {
         timeoutMs: options.probeTimeoutMs ?? 20_000,
         promptOverride: [
           "这是一次钩子自检。只执行下面一个动作，不要做别的，也不要修改任何文件：",
-          '用 Bash 工具执行 `node -e "process.stdout.write(\'alldot-hook-probe\')"`。',
+          '用 Bash 工具执行 `node -e "process.stdout.write(\'charlie-hook-probe\')"`。',
           "执行完直接输出：{\"summary\":\"probe\",\"files\":[],\"tests\":[],\"cost\":{\"tokens\":0}}",
         ].join("\n"),
         onConfig: (config) => {
@@ -444,7 +444,7 @@ export class DelegationManager {
       const shape = hookConfigEffective(configWritten);
       if (!shape.ok) return { ok: false, hookNotEffective: true, reason: shape.reason };
       // 施工单第一组验收 3/4/6（价值 blocking 2）：eventCount<1 / 超时 / 预检异常一律判
-      // hookNotEffective，让工头回 unavailable，不允许在无 alldot 钩子记账/判档下继续真委派。
+      // hookNotEffective，让工头回 unavailable，不允许在无 charlie 钩子记账/判档下继续真委派。
       // 上两轮把它降级成「探测未遂继续跑」的理由是「模型可能合法地零工具调用」——探针 prompt
       // 已经指定了一个确定的 node -e 动作，零工具调用在这个上下文里就是钩子链路没通；分不清
       // 就按 fail-closed 走，回落到本机工人比在无闸门下跑编码任务安全。

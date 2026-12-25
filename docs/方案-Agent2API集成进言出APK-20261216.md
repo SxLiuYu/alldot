@@ -10,7 +10,7 @@
 
 - 本机运行 `D:\APP\Agent2API\agent2api.exe`（v3.6.10），监听 `127.0.0.1:3065`，OpenAI 兼容接口在 `/v1`，当前可用模型 6 个（`deepseek-v4.1-flash`、`minimax-m4`、`sensenova-6-9-flash`、`flash`、`agnes-2.5-flash`、`agnes-3.0-flash`）。
 - 鉴权：`/v1/chat/completions` 等模型调用必须带网关 Key（`Authorization: Bearer sk-a2a…`）；`/v1/models` 不带 Key 也能读，带 Key 时按 Key 的模型白名单过滤。
-- 实测：用 alldot 现有的本机 Key 调 `deepseek-v4.1-flash` 带 `get_time` 工具，返回 `tool_calls=[get_time]`，说明工具调用可用（0.01 credits）。
+- 实测：用 charlie 现有的本机 Key 调 `deepseek-v4.1-flash` 带 `get_time` 工具，返回 `tool_calls=[get_time]`，说明工具调用可用（0.01 credits）。
 - 许可：Agent2API 是 AGPL-3.0。本次只通过 HTTP 接口调用，不复制它的源码进言出（言出是 Apache-2.0），没有许可污染。
 - 它的 Android APK / `/m` 是管理面板客户端，不是模型服务；手机端要跑模型只能调电脑或服务器上的网关。
 
@@ -26,7 +26,7 @@
 1. 不把网关 Key 打进公开分发的 APK，避免被下载 APK 的人提取后消耗额度。
 2. 不把 Agent2API 的管理接口 `/api/*`、`/m`、`/` 暴露到公网，只暴露 `/v1/*`。
 3. 公网入口必须带网关 Key 才能调模型；Key 按模型白名单收窄，并设并发上限。
-4. 不改动 alldot 现有 `~/.allbot/allbot.json` 的本机 Key，新 Key 独立可撤销。
+4. 不改动 charlie 现有 `~/.allbot/allbot.json` 的本机 Key，新 Key 独立可撤销。
 
 ## 二、实现方案
 

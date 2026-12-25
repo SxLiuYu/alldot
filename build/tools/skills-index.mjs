@@ -133,7 +133,7 @@ for (const file of walk(join(CATALOG, "plugins", "plugins-main"), [], (p) => bas
 }
 
 // 3) 项目本地技能：仓库 build/skills/<名字>/SKILL.md
-//    （2026-11-26 加：购物渠道等 alldot 专属做法放这里，和下载来的 openai 技能分开）
+//    （2026-11-26 加：购物渠道等 charlie 专属做法放这里，和下载来的 openai 技能分开）
 const REPO_SKILLS = join(SCRIPT_DIR, "..", "skills");for (const file of walk(REPO_SKILLS, [], (p) => basename(p) === "SKILL.md")) {
   const parsed = parseSkill(file);
   if (parsed === null) {

@@ -1,6 +1,6 @@
 ﻿# install-chisel-watchdog.ps1 -- 注册 / 删除 chisel 看门狗计划任务
 #
-# 注册计划任务 alldot-pc2-chisel-watchdog：
+# 注册计划任务 charlie-pc2-chisel-watchdog：
 #   - 开机启动（AtStartup）+ 每 5 分钟重复触发
 #   - 默认以 SYSTEM 最高权限运行；-CurrentUser 改为当前用户最高权限
 #   - 执行 powershell -NoProfile -ExecutionPolicy Bypass -File <chisel-watchdog.ps1>
@@ -8,7 +8,7 @@
 param(
     [switch]$Uninstall,
     [switch]$CurrentUser,
-    [string]$TaskName = 'alldot-pc2-chisel-watchdog',
+    [string]$TaskName = 'charlie-pc2-chisel-watchdog',
     [string]$WatchdogPath = ''
 )
 

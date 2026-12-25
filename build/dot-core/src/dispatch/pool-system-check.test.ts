@@ -13,8 +13,8 @@ import {
 } from "./pool-system-check.ts";
 
 const goodRule = {
-  id: "alldot-other-passthrough",
-  name: "alldot（未识别客户端）透传 system",
+  id: "charlie-other-passthrough",
+  name: "charlie（未识别客户端）透传 system",
   enabled: true,
   logic: "all",
   conditions: [{ id: "c-client-other", field: "client", op: "is", values: ["other"] }],
@@ -30,7 +30,7 @@ const goodPayload = {
 test("evaluatePoolSystemConfig：当前配置判定通过（也接受 {data:...} 包装）", () => {
   const a = evaluatePoolSystemConfig(goodPayload);
   assert.equal(a.ok, true);
-  assert.equal(a.ruleId, "alldot-other-passthrough");
+  assert.equal(a.ruleId, "charlie-other-passthrough");
   assert.equal(a.fallbackMode, "custom");
   assert.equal(a.degradeActive, false);
   assert.deepEqual(a.problems, []);
@@ -68,7 +68,7 @@ test("evaluatePoolSystemConfig：规则缺失/停用/模式不对/有额外条�
       fallback: { mode: "custom" },
     },
   });
-  assert.equal(extraCondition.ok, false, "多了 model 条件就不是所有 alldot 请求都匹配");
+  assert.equal(extraCondition.ok, false, "多了 model 条件就不是所有 charlie 请求都匹配");
 
   const anyLogic = evaluatePoolSystemConfig({
     config: {
@@ -115,7 +115,7 @@ test("evaluatePoolSystemConfig：排在前面的规则会先命中 other，能�
     config: { rules: [providerCustom, goodRule], fallback: { mode: "custom" } },
     degradeActive: false,
   });
-  assert.equal(providerShadowed.ok, false, "前面按 provider 命中的 custom 规则会盖掉走该家的 alldot 请求");
+  assert.equal(providerShadowed.ok, false, "前面按 provider 命中的 custom 规则会盖掉走该家的 charlie 请求");
 
   const zcodeCustom = {
     ...shadowCustom,
@@ -327,7 +327,7 @@ test("checkPoolSystemAtStartup：缺配置文件返回 null；占位符 key 和�
       })) as typeof fetch;
     const ok = await checkPoolSystemAtStartup({ configPath: cfgPath, fetchImpl: okFetch });
     assert.equal(ok?.ok, true);
-    assert.equal(ok?.ruleId, "alldot-other-passthrough");
+    assert.equal(ok?.ruleId, "charlie-other-passthrough");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,14 +1,14 @@
-﻿# alldot 与 Agent2API 公网入口隧道守护（每分钟由计划任务调用）
+﻿# charlie 与 Agent2API 公网入口隧道守护（每分钟由计划任务调用）
 #
 # 作用：维持两条 SSH 反向隧道：
-#       203.0.113.10:18799 -> 本机 127.0.0.1:8799（alldot 桥，https://relay.example.com/dot/）
+#       203.0.113.10:18799 -> 本机 127.0.0.1:8799（charlie 桥，https://relay.example.com/dot/）
 #       203.0.113.10:18800 -> 本机 127.0.0.1:3065（Agent2API 网关，https://relay.example.com/agent2api/v1/）
 # 判活：在 123 上看两个本地端口是否都在监听；都在就什么都不做，
 #       缺一个就杀掉本机残留 ssh 隧道进程、重连一条（两条转发一起重建）。
 # 幂等：多次运行不会叠加多条隧道（每次先清同端口的 ssh -R）。
 $ErrorActionPreference = 'SilentlyContinue'
 
-$sshKey = Join-Path $env:USERPROFILE '.ssh\alldot_relay'
+$sshKey = Join-Path $env:USERPROFILE '.ssh\charlie_relay'
 $remote = ''
 $remoteFile = Join-Path $env:USERPROFILE '.allbot\dot\tunnel-remote.txt'
 $sshExe = 'C:\Windows\System32\OpenSSH\ssh.exe'
@@ -24,7 +24,7 @@ function Write-Log($msg) {
 }
 
 # 0) 远端地址从环境变量或本机文件读（不进仓库）；密钥文件不在就跳过
-if (-not $remote) { $remote = $env:ALLDOT_TUNNEL_REMOTE }
+if (-not $remote) { $remote = $env:CHARLIE_TUNNEL_REMOTE }
 if (-not $remote -and (Test-Path $remoteFile)) {
     $remote = (Get-Content -Raw -Encoding UTF8 $remoteFile).Trim()
 }

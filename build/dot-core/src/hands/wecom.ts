@@ -95,7 +95,7 @@ export const WECOM_SELF_ID = "10000000000003";
 
 function localWecomSelfIds(): string[] {
   const out: string[] = [];
-  const env = process.env.ALLDOT_WECOM_SELF_IDS;
+  const env = process.env.CHARLIE_WECOM_SELF_IDS;
   if (env) out.push(...env.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean));
   try {
     const file = join(homedir(), ".allbot", "dot", "wecom-self-ids.txt");
@@ -109,8 +109,8 @@ function localWecomSelfIds(): string[] {
 }
 
 /**
- * alldot 自己往企微发消息用的**应用账号**（不是真人：user_table 1084 人里查不到它）。
- * 它发的消息在库里同样是「别人发的」，2026-12-21 查出 alldot 的一条回话因此被当成
+ * charlie 自己往企微发消息用的**应用账号**（不是真人：user_table 1084 人里查不到它）。
+ * 它发的消息在库里同样是「别人发的」，2026-12-21 查出 charlie 的一条回话因此被当成
  * 别人派的活落成待办（todo_1e884a5d4b0d7c73）。这是企业级应用 id，同企业内一致。
  */
 export const WECOM_ASSISTANT_ID = "36131023332812341";

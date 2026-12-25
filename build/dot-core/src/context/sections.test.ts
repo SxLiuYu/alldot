@@ -67,6 +67,27 @@ test("指示文件：AGENTS.md 带优先级声明、8KB 截断、不存在为空
   }
 });
 
+test("指示文件：charlie.md 优先，旧名 alldot.md 回落", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-instructions-charlie-"));
+  try {
+    // 只有旧名 alldot.md 时回落读取
+    writeFileSync(join(dir, "alldot.md"), "旧名指示。");
+    const legacy = collectInstructionFiles(dir);
+    assert.equal(legacy.length, 1);
+    assert.match(legacy[0]!.body, /旧名指示/);
+    assert.ok(legacy[0]!.path.endsWith("alldot.md"));
+
+    // 新旧都在时取 charlie.md
+    writeFileSync(join(dir, "charlie.md"), "新名指示。");
+    const fresh = collectInstructionFiles(dir);
+    assert.equal(fresh.length, 1);
+    assert.match(fresh[0]!.body, /新名指示/);
+    assert.ok(fresh[0]!.path.endsWith("charlie.md"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("systemPrompt：声明了工作区时，环境块与 AGENTS.md 指示进入系统提示词", () => {
   const t = makeTempDb();
   const dir = mkdtempSync(join(tmpdir(), "dot-sysprompt-"));
@@ -97,7 +118,7 @@ const SAMPLE_DECLS = [
   { type: "function", function: { name: "exec", description: "跑一次 shell 命令（跑测试、构建）", parameters: {} } },
 ];
 
-test("tool-search：阈值门控——alldot 当前 ~10 个工具不启用", () => {
+test("tool-search：阈值门控——charlie 当前 ~10 个工具不启用", () => {
   assert.equal(TOOL_SEARCH_THRESHOLD, 30);
   assert.equal(shouldEnableToolSearch(["a", "b", "practice"]), false);
   assert.equal(shouldEnableToolSearch(Array.from({ length: 31 }, (_, i) => `t${i}`)), true);

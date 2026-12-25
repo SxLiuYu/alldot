@@ -2,7 +2,7 @@
  * src/sentinel/index.ts —— Sentinel 权限系统（对标 Muse 的 Sentinel permissions）。
  *
  * 2026-11-26：Muse 的 Sentinel 按服务粒度控制读/写/无 三级权限。
- * alldot 已有的 gate/policy.ts 管的是「动作安不安全」（六档），
+ * charlie 已有的 gate/policy.ts 管的是「动作安不安全」（六档），
  * Sentinel 管的是「这个服务能不能做这类事」——更粗粒度、先于 gate 生效。
  *
  * 设计：

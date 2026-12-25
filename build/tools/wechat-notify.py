@@ -5,7 +5,7 @@
   UIA ValuePattern.SetValue 写输入框 + PostMessage WM_KEYDOWN(VK_RETURN) 发送，
 两样都不要求窗口可见——实测微信在别的虚拟桌面也能发出去，你的屏幕不会闪。
 
-安全阀：发之前用最近几条消息里的标记文字确认当前会话对不对（默认 "alldot"），
+安全阀：发之前用最近几条消息里的标记文字确认当前会话对不对（默认 "charlie"），
 对不上就不发，返回 ok=false 说明原因。宁可漏推一条，也不要把审批内容发到别人那里。
 """
 import json
@@ -57,7 +57,7 @@ def main() -> int:
 
     recent = " ".join(((m.get("name") or "") + (m.get("text") or "")) for m in msgs[-8:])
     # 标记支持多个（用 | 隔开），任一命中就算对上：
-    # 只认一个字面词太脆——推送内容本身一般不含「alldot」，用户一换词就永远发不出去。
+    # 只认一个字面词太脆——推送内容本身一般不含「charlie」，用户一换词就永远发不出去。
     markers = [m.strip() for m in marker.split("|") if m.strip() != ""]
     if markers and not any(m in recent for m in markers):
         out(False, f"当前会话里没有标记「{marker}」，没发（避免发错人）")

@@ -9,7 +9,7 @@ import {
   isReadOnlyDataQuestion,
 } from "./feishu-reply-triage.mjs";
 
-test("设备状态问句不算 alldot 任务状态（不秒回），只读设备数据走 direct", () => {
+test("设备状态问句不算 charlie 任务状态（不秒回），只读设备数据走 direct", () => {
   assert.equal(isDataSourceStatusQuestion("本机电脑状态"), true);
   assert.equal(isDataSourceStatusQuestion("ESP32 小智连上没有"), true);
   assert.equal(isDataSourceStatusQuestion("现在有哪些还没做完"), false);

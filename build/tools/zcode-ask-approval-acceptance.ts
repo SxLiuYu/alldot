@@ -29,7 +29,7 @@ import {
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const ZCODE_CJS =
-  process.env.ALLDOT_REAL_ZCODE_CJS ??
+  process.env.CHARLIE_REAL_ZCODE_CJS ??
   "C:/Users/user/Documents/研究/dot/research/_src/ZCode/apps/zcode-cli/packages/cli/dist/zcode.cjs";
 const HOOK_SCRIPT = join(ROOT, "build", "tools", "zcode-hook.mjs");
 const PERSONAL_CONFIG = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? join(homedir(), ".zcode", "v2", "provider_config.json");

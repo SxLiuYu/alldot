@@ -5,7 +5,7 @@
  *   - host=local：用 Node 的 os/fs + 固定只读命令（tasklist / arp / PowerShell 蓝牙查询）
  *     采集本机状态/蓝牙/局域网/进程/白名单目录；不拼用户输入进命令行，query 只用于过滤输出。
  *   - host=pc2：复用现有 `ssh pc2` 隧道 + 固定只读探针脚本（build/tools/pc2-limb-probe.ps1，
- *     部署到 PC2 C:\ProgramData\alldot\limb-probe.ps1），只支持 status/bluetooth/lan；
+ *     默认部署在 PC2 改名前的 C:\ProgramData\alldot\limb-probe.ps1，远端迁移后用 probePath 覆盖），只支持 status/bluetooth/lan；
  *     connect+probe 总超时 ≤9s，结果缓存 15s 并单飞。
  *
  * 只读契约：run 永不抛；失败一律折成 `电脑查询失败：…`（匹配 isToolFailureText），
@@ -71,7 +71,7 @@ export interface ComputerQueryOptions {
   sshConfigPath?: string;
   /** ssh 可执行文件（默认优先系统自带 C:\Windows\System32\OpenSSH\ssh.exe；Git Bash 的 msys ssh 会吃反斜杠参数）。 */
   sshBinary?: string;
-  /** PC2 上的探针脚本路径。 */
+  /** PC2 上的探针脚本路径（默认沿用改名前的 alldot 部署目录；远端迁到新目录后传新路径覆盖）。 */
   probePath?: string;
   /** 用户主目录（测试可换）。 */
   home?: string;
@@ -1205,6 +1205,7 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
   const home = opts.home ?? os.homedir();
   const sshConfigPath = opts.sshConfigPath ?? join(home, ".ssh", "config");
   const sshBinary = opts.sshBinary ?? (existsSync(SYSTEM_SSH) ? SYSTEM_SSH : "ssh");
+  // 远端 PC2 尚未部署改名后的 charlie 目录，默认继续用旧路径；需要时用 probePath 覆盖。
   const probePath = opts.probePath ?? "C:\\ProgramData\\alldot\\limb-probe.ps1";
   const localTimeoutMs = opts.localTimeoutMs ?? 3000;
   const pc2TimeoutMs = opts.pc2TimeoutMs ?? 9000;

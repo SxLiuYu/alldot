@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 从言出（Mika）的 USB 连接信息里导入 MCP token 到 alldot 的 phone-mcp-token 文件。
+ * 从言出（Mika）的 USB 连接信息里导入 MCP token 到 charlie 的 phone-mcp-token 文件。
  *
  * 言出 USB 连接脚本会写 /sdcard/Android/data/com.wangzan101.mika/files/mcp-usb.json，
  * 里面有 url、port、token。这里用 adb 读出它，只把 token 写进

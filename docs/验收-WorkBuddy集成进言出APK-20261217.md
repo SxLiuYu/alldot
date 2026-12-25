@@ -77,7 +77,7 @@
   - `MikaApp` 改为调用 `ensureStartedAsync()`，去掉重复的后台启动写法。
   - `WorkBuddyLocal` 内部目录字段改为私有。
 - 保留判断项：
-  - WorkBuddy 页与设置入口中文写死在代码里（与既有「电脑 alldot」等页面一致，未扩多语言资源）。
+  - WorkBuddy 页与设置入口中文写死在代码里（与既有「电脑 charlie」等页面一致，未扩多语言资源）。
   - 按显示名 `WorkBuddy（本机）` 查找服务商（Provider 没有稳定的来源标记，暂用常量名）。
 
 ### Spec 轴
@@ -88,7 +88,7 @@
   3. `sync` 的 `mainSet` 改为 `store.use(...)` 的真实返回值，不再在 `option == null` 或 `use` 返回 false 时误报。
   4. `injectPanelKey` 的 `--app-vh` 初始值改为 `8px`（800px 视口兜底），脚本里 `innerHeight` 为 0 时用 `clientHeight`/800。
   5. 方案文档补充版本号基线说明：0.1.1/0.1.2 版本号改动在本次之前未提交，`git diff HEAD` 起点是 0.1.0/1。
-- 说明：审查提到的 `MikaApp/MainActivity/SettingsScreen/Navigation` 里大量 alldot 改动是工作区此前已有的未提交改动，不属于本次 WorkBuddy 集成，未回退。
+- 说明：审查提到的 `MikaApp/MainActivity/SettingsScreen/Navigation` 里大量 charlie 改动是工作区此前已有的未提交改动，不属于本次 WorkBuddy 集成，未回退。
 - 0.1.4 新增的凭证导入（`WorkBuddyAuthImport`、`WorkBuddyLocal.importCredentials`、文件选择器按钮）已补单测并在模拟器实测，未单独重跑两轴审查。
 
 ## 未验证项

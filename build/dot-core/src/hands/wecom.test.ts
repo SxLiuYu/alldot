@@ -596,7 +596,7 @@ test("端到端：send 先出请示卡，等批准前不碰驱动", async () => 
     const out = await hand.run({
       taskId,
       action: "send",
-      params: { to: "5.245推送群", text: "alldot 写手单测" },
+      params: { to: "5.245推送群", text: "charlie 写手单测" },
     });
     assert.equal(out.ok, false);
     assert.equal(out.code, "awaiting_approval", out.text);
@@ -703,7 +703,7 @@ test("chats/read 不受影响：照旧不走审批、照常执行", async () => 
 
 test("微信手：自回话应用账号仍在名单里，源码没有 v1 桥路径", () => {
   assert.equal(WECOM_ASSISTANT_ID, "36131023332812341");
-  assert.ok(WECOM_SELF_IDS.includes(WECOM_ASSISTANT_ID), "alldot 自己发的消息不能被当成别人派的活");
+  assert.ok(WECOM_SELF_IDS.includes(WECOM_ASSISTANT_ID), "charlie 自己发的消息不能被当成别人派的活");
   assert.ok(WECOM_SELF_IDS.includes(WECOM_SELF_ID));
   // 这只手读写本地解密库 + 调 wecom-driver.exe，不直连桥；没有 v1 路径可改，也没有 DOT_BRIDGE_API 开关可用。
   const src = readFileSync(new URL("./wecom.ts", import.meta.url), "utf8");

@@ -70,7 +70,7 @@ final class SessionController: ObservableObject {
     private var log = SessionLog()
     /// Short-lived cache of the runner's lock state, refreshed on voice input.
     private var lockState: (checkedAt: Date, locked: Bool)?
-    private var pendingResults: [AlldotClient.PhoneResult] = []
+    private var pendingResults: [CharlieClient.PhoneResult] = []
     private var handledResultIDs: Set<String> = []
 
     private init() {
@@ -240,7 +240,7 @@ final class SessionController: ObservableObject {
 
     // MARK: - Parts
 
-    /// With an alldot bridge token, the bridge's action model decides first; hosted models
+    /// With an charlie bridge token, the bridge's action model decides first; hosted models
     /// (OpenRouter, Cerebras, GMI) are the fallback. Only Automatic may send a request to a
     /// different model after a failure.
     private func makeModel() throws -> any ActionModel {
@@ -248,8 +248,8 @@ final class SessionController: ObservableObject {
         func logged(_ model: ChatCompletionsActionModel) -> LoggedActionModel {
             LoggedActionModel(model: model, log: log)
         }
-        let alldot: (any ActionModel)? = AlldotSettings.client().map { client in
-            RetryingActionModel(LoggedActionModel(model: AlldotActionModel(client: client), log: log))
+        let charlie: (any ActionModel)? = CharlieSettings.client().map { client in
+            RetryingActionModel(LoggedActionModel(model: CharlieActionModel(client: client), log: log))
         }
         let hosted: (any ActionModel)?
         let backup: (any ActionModel)?
@@ -257,7 +257,7 @@ final class SessionController: ObservableObject {
             let models = actionCatalog.actionModels(for: actionChoice, apiKey: openRouter)
             hosted = RetryingActionModel(logged(models.primary))
             backup = models.fallback.map(logged)
-        } else if actionChoice != .automatic && alldot == nil {
+        } else if actionChoice != .automatic && charlie == nil {
             throw Failure.missingKey("OpenRouter")
         } else if actionChoice == .automatic {
             hosted = SecretStore.get(.cerebras).map { RetryingActionModel(logged(.inkling(apiKey: $0))) }
@@ -272,7 +272,7 @@ final class SessionController: ObservableObject {
         case let (model?, nil), let (nil, model?): secondary = model
         case (nil, nil): secondary = nil
         }
-        switch (alldot, secondary) {
+        switch (charlie, secondary) {
         case let (first?, second?): return FallbackActionModel(primary: first, secondary: second)
         case let (model?, nil), let (nil, model?): return model
         case (nil, nil): throw Failure.noModelKey
@@ -370,7 +370,7 @@ final class SessionController: ObservableObject {
                 self?.log.add("task \(metrics.outcome): \(metrics.actions) actions, \(metrics.modelCalls) model calls, \(String(format: "%.2f", metrics.totalTime)) s after the sentence\(early)")
             }
         })
-        if let client = AlldotSettings.client() {
+        if let client = CharlieSettings.client() {
             work.append(Task { [weak self] in
                 await self?.pollPhoneResults(client: client, loop: loop)
             })
@@ -385,9 +385,9 @@ final class SessionController: ObservableObject {
         case .partial(let text):
             // While a reply is read aloud the microphone hears us; don’t feed the echo to the loop.
             if speaker.isEchoWindow { return }
-            // A partial that starts with a trigger belongs to alldot, not to the on-phone loop;
+            // A partial that starts with a trigger belongs to charlie, not to the on-phone loop;
             // feeding it here could start an early action before the sentence is finished.
-            if AlldotSettings.client() != nil, AlldotCommand.isAddressed(text) {
+            if CharlieSettings.client() != nil, CharlieCommand.isAddressed(text) {
                 if phase == .listening { show(.listening, String(localized: "Listening"), heard: text) }
                 return
             }
@@ -404,17 +404,17 @@ final class SessionController: ObservableObject {
             }
             utterances.append(text)
             log.add("heard: \(text)")
-            // Requests addressed to alldot go to the brain instead of the on-phone loop.
+            // Requests addressed to charlie go to the brain instead of the on-phone loop.
             // Without a saved token the trigger is ignored and the local loop handles it.
-            if let request = AlldotCommand.parse(text), let client = AlldotSettings.client() {
+            if let request = CharlieCommand.parse(text), let client = CharlieSettings.client() {
                 log.add("Charlie: \(request)")
-                askAlldot(request, client: client, loop: loop)
+                askCharlie(request, client: client, loop: loop)
                 return
             }
             if await phoneLocked() {
                 log.add("phone locked: \(text)")
                 show(.listening, String(localized: "Locked"), heard: String(localized: "Unlock the iPhone first."))
-                await speaker.speak("手机锁着，请先解锁再操作。", using: AlldotSettings.client())
+                await speaker.speak("手机锁着，请先解锁再操作。", using: CharlieSettings.client())
                 guard self.loop === loop, isRunning else { return }
                 show(.listening, String(localized: "Listening"), heard: "")
                 return
@@ -441,8 +441,8 @@ final class SessionController: ObservableObject {
         return locked
     }
 
-    /// Hands `text` to the alldot brain and reads the reply aloud. The on-phone loop never sees it.
-    private func askAlldot(_ text: String, client: AlldotClient, loop: AgentLoop) {
+    /// Hands `text` to the charlie brain and reads the reply aloud. The on-phone loop never sees it.
+    private func askCharlie(_ text: String, client: CharlieClient, loop: AgentLoop) {
         show(.thinking, "Charlie", heard: text)
         let voiceSessionId = self.voiceSessionId
         work.append(Task { [weak self] in
@@ -471,7 +471,7 @@ final class SessionController: ObservableObject {
     }
 
     /// Polls the bridge for finished background tasks while this session is running.
-    private func pollPhoneResults(client: AlldotClient, loop: AgentLoop) async {
+    private func pollPhoneResults(client: CharlieClient, loop: AgentLoop) async {
         while !Task.isCancelled {
             do {
                 try await Task.sleep(nanoseconds: 5_000_000_000)
@@ -489,7 +489,7 @@ final class SessionController: ObservableObject {
     }
 
     /// Speaks queued results once the phone is idle, then acknowledges each one.
-    private func flushPhoneResults(client: AlldotClient, loop: AgentLoop) async {
+    private func flushPhoneResults(client: CharlieClient, loop: AgentLoop) async {
         while !pendingResults.isEmpty, !Task.isCancelled, isRunning, self.loop === loop {
             guard phase == .listening, !speaker.isEchoWindow else { return }
             let result = pendingResults.removeFirst()

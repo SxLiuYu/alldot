@@ -8,7 +8,7 @@
  *
  * 两处适配：
  * 1. ZCode 的记忆是「目录 + markdown 文件 + manifest」，提炼由一个只读子代理
- *    改文件；alldot 的记忆是 JSONL 结构化条目（kind/scope/confidence），所以
+ *    改文件；charlie 的记忆是 JSONL 结构化条目（kind/scope/confidence），所以
  *    提炼产物约定为 JSON 数组，由 parseMemoryCandidates 校验后入库。
  * 2. dream 的整理执行不移植子代理循环，移植它的时机门槛 + 确定性去重合并
  *    （内容规范化后完全相同才合并，保留置信度高的、scope 并集——「宁多勿漏」
@@ -215,7 +215,7 @@ const STRONG_COMMIT = /(?:以后|之后|今后|总是|一直|每次|都要|记�
  * （实测粘住时缓存命中 82.5%，没粘住 5.5%）。提炼提示词的稳定前缀（角色行 + 已有记忆清单
  * + 规则）每次都一样，固定会话标识让请求一直落在同一账号上，才吃得到前缀缓存。
  */
-export const MEMORY_EXTRACT_SESSION_ID = "alldot-memory-extract";
+export const MEMORY_EXTRACT_SESSION_ID = "charlie-memory-extract";
 
 export interface LlmExtractContext {
   userMessages: readonly string[];

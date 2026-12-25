@@ -1,4 +1,4 @@
-﻿# build/installer/compile-installer.ps1 —— 编译 alldot 安装器。
+﻿# build/installer/compile-installer.ps1 —— 编译 charlie 安装器。
 #
 # 产出：build/installer/setup.exe（单文件，约 150 KB）
 # 用法：powershell -ExecutionPolicy Bypass -File build/installer/compile-installer.ps1
@@ -28,7 +28,7 @@ if (-not $csc) {
     exit 1
 }
 
-Write-Host "=== 编译 alldot 安装器 ===" -ForegroundColor Cyan
+Write-Host "=== 编译 charlie 安装器 ===" -ForegroundColor Cyan
 Write-Host "编译器：$csc"
 Write-Host "源文件：$SrcFile"
 Write-Host "输出：$OutFile"

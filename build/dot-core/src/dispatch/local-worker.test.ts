@@ -3708,7 +3708,7 @@ test("后台子任务做完也落一条 worker_conclusion：界面结论卡从�
 
     const childId = childIds[0]!;
     assert.equal(getTask(f.db.db, childId)?.state, "done");
-    // 结论卡读的是 worker_conclusion 事件（AlldotUi.cs:429-438），state_reason 不进结论卡。
+    // 结论卡读的是 worker_conclusion 事件（CharlieUi.cs:429-438），state_reason 不进结论卡。
     const conclusions = f.db.db
       .prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'worker_conclusion'")
       .all(childId) as Array<{ payload_json: string }>;

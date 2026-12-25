@@ -4,8 +4,9 @@
 //   DEVELOPMENT_TEAM        your Apple developer team identifier
 //   STARDIVE_BUNDLE_PREFIX  a reverse-domain prefix you own; the app becomes <prefix>.stardive
 
-// This fork defaults to an alldot bundle prefix: the app becomes com.alldot.stardive and the
-// widget extension com.alldot.stardive.widgets. Override them in Config/Local.xcconfig.
+// This fork defaults to a com.alldot bundle prefix (legacy App ID, kept for signing): the app
+// becomes com.alldot.stardive and the widget extension com.alldot.stardive.widgets. Override
+// them in Config/Local.xcconfig.
 STARDIVE_BUNDLE_PREFIX = com.alldot
 DEVELOPMENT_TEAM =
 

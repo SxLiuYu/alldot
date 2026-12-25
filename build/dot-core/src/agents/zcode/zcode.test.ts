@@ -192,7 +192,7 @@ test("runner 生成的配置是 ZCode 0.18.3 嵌套钩子 + mcp.servers，扁平
   assert.equal(hooks.events.PreToolUse?.[0]?.hooks?.[0]?.type, "process");
   assert.equal(hookConfigEffective(config).ok, true);
   const mcp = config.mcp as { servers: Record<string, { type: string }> };
-  assert.equal(mcp.servers.alldot?.type, "http");
+  assert.equal(mcp.servers.charlie?.type, "http");
   assert.equal(config.mcpServers, undefined, "顶层 mcpServers 在 ZCode 0.18.3 不生效");
 
   const flat = JSON.parse(JSON.stringify(config));
@@ -344,7 +344,7 @@ test("前置探测：钩子配置被写坏时 delegate 报 hook_not_effective，
 test("前置探测：模型零工具调用判 hook_not_effective，工头回 unavailable（施工单验收 3/4，价值 blocking 2）", async () => {
   // 假 CLI 立刻返回结构化收尾、零工具调用：探针 prompt 已指定一个确定的 node -e 动作，
   // eventCount=0 就是钩子链路没通。按 fail-closed 判 hookNotEffective，让工头回 unavailable，
-  // 不许在无 alldot 钩子记账/判档下继续真委派。
+  // 不许在无 charlie 钩子记账/判档下继续真委派。
   const dir = mkdtempSync(join(tmpdir(), "zcode-probe-inconclusive-"));
   const silentCli = join(dir, "silent.mjs");
   writeFileSync(silentCli, [
@@ -444,7 +444,7 @@ test("前置探测：探针工作区是临时目录，模型违背 prompt 写文
       false,
       `探针工作区不能落在真工作区内：${seen[0].probeWorkspace}`,
     );
-    assert.match(seen[0].probeWorkspace, /alldot-zcode-probe-/, "探针工作区应在探针临时目录下");
+    assert.match(seen[0].probeWorkspace, /charlie-zcode-probe-/, "探针工作区应在探针临时目录下");
     // 真工作区没被探针动过。
     assert.deepEqual(readdirSync(h.workspace).sort(), before, "探针不许在真工作区留文件");
   } finally {

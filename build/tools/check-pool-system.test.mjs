@@ -9,7 +9,7 @@ const configOk = {
   ok: true,
   reachable: true,
   problems: [],
-  ruleId: "alldot-other-passthrough",
+  ruleId: "charlie-other-passthrough",
   fallbackMode: "custom",
   degradeActive: false,
 };

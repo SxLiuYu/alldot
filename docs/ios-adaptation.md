@@ -1,4 +1,4 @@
-# 言出（alldot）iOS 适配：PWA + 快捷指令
+# 言出（charlie）iOS 适配：PWA + 快捷指令
 
 日期：2026-12-24
 范围：第一批落地 T1–T4（PWA 登录壳、语音/TTS、布局与前台刷新、快捷指令接口）。
@@ -21,7 +21,7 @@
 2. iPhone **Safari** 打开专属链接：`https://relay.sxliuyu.bond/dot/chat?token=<桥 token>`（`<桥 token>` 换成电脑上的真实值；这是唯一一次把 token 放进 URL）。
    - 服务端校验通过后种 `dot_bridge_token` Cookie（`HttpOnly; SameSite=Lax; Max-Age=2592000` 即 30 天；HTTPS 下加 `Secure`；局域网 http 调试按请求协议决定），前端把 token 存进 `localStorage['dot-bridge-token']` 并用 `history.replaceState` 清掉网址里的 `?token=`，避免留在历史记录或分享文本里。
 3. 点 Safari 分享按钮 →「添加到主屏幕」→ 完成。
-4. 从主屏图标打开「alldot」。iOS 主屏 Web App 与 Safari 的 Cookie/localStorage 不共享，首次会看到「连接言出」登录页：粘贴第 2 步的专属链接或桥 token → 点「登录」。之后重启手机也不用重输。
+4. 从主屏图标打开「charlie」。iOS 主屏 Web App 与 Safari 的 Cookie/localStorage 不共享，首次会看到「连接言出」登录页：粘贴第 2 步的专属链接或桥 token → 点「登录」。之后重启手机也不用重输。
 5. 令牌失效或轮换后，页面会在 401 时弹回登录页，重新粘贴新令牌即可，不需要再重新添加主屏图标。
 6. 用错误的 `?token=...` 链接打开时，页面只提示「链接令牌不对」，不会覆盖这台设备已保存的有效登录；粘贴不含 `?token=` 的普通网址会提示「链接里没有 token」，不会把整条 URL 当令牌保存。
 
@@ -93,7 +93,7 @@ x-dot-bridge-token: <桥 token>
 
 | Android 言出能力 | iOS 现状 |
 |---|---|
-| 被控端：无障碍跨 App 自动点击、虚拟屏/接管、读通知/电话、沙箱 shell、自更新 | **不可用**。iOS 没有对应 API；alldot 不能远程操作 iPhone |
+| 被控端：无障碍跨 App 自动点击、虚拟屏/接管、读通知/电话、沙箱 shell、自更新 | **不可用**。iOS 没有对应 API；charlie 不能远程操作 iPhone |
 | 后台常驻离线唤醒（Vosk）、后台 AgentLoop | **不可用**。Siri 短语、快捷指令、小组件、轻点背面替代入口；执行与任务循环仍在电脑 |
 | 本地语音/TTS | 录音上传到电脑 whisper、电脑 edge-tts 合成 MP3 回传；TTS 首次播放需用户手势解锁 |
 | 推送通知 | 沿用飞书 App 机器人推送审批/结果；快捷指令通道不主动推回任务结果（用查进度或飞书通知）；Web Push（iOS 16.4+ VAPID）与 APNs 未实现 |

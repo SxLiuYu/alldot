@@ -1,6 +1,6 @@
 ---
-name: alldot
-description: 本机个人 AI 助手 alldot 的只读诊断与接入入口。用 status / doctor 检查桥 8799、网关、模型三档、keeper、配置与账本，排查部署与接入问题。
+name: charlie
+description: 本机个人 AI 助手 charlie 的只读诊断与接入入口。用 status / doctor 检查桥 8799、网关、模型三档、keeper、配置与账本，排查部署与接入问题。
 ---
 
 # Charlie Agent 入口
@@ -24,9 +24,9 @@ Charlie 是跑在本机 Windows 上的个人 AI 助手：大脑 `dot-core`（Typ
 ## 命令与期望输出
 
 ```sh
-node build/tools/alldot.mjs status [--json] [--timeout-ms 3000]
-node build/tools/alldot.mjs doctor [--json] [--timeout-ms 3000]
-node build/tools/alldot.mjs help
+node build/tools/charlie.mjs status [--json] [--timeout-ms 3000]
+node build/tools/charlie.mjs doctor [--json] [--timeout-ms 3000]
+node build/tools/charlie.mjs help
 ```
 
 `status`：精简输出「桥 8799 在线/不可达」「网关 18789 PID 与大脑在线状态」「模型三档 cheap/balanced/strong」「手机接入模式与开放任务/待批数」「语音 tts/asr/key_present」。
@@ -63,10 +63,10 @@ ZCode 等 MCP 客户端配置方法与 schema 陷阱见 `docs/MCP-接入-ZCode.m
 
 ## 安装提示词（让我的 AI 安装）
 
-> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/alldot.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
+> 帮我在本机安装/检查 Charlie：先读仓库根 `SKILL.md`，运行 `node build/tools/charlie.mjs doctor` 记录现状；再按 `README.md` 跑 `node build/tools/setup.mjs --check`（只读），缺什么告诉我，不要自行打印或改动 `~/.allbot/dot/bridge-token`、`allbot.json` 里的密钥；起服务用 `powershell -File build/tools/dot-up.ps1`，最后再跑一次 `doctor` 对比。
 
 前置：Windows 10/11 x64、Node 24+、本机已装 allbot 本体（`~/.allbot/allbot.json`）、一个 OpenAI 兼容 LLM API。详细安装路径见 `README.md` 与 `build/dot-core/安装说明.md`。
 
 ## 问题反馈模板
 
-提交问题时请附 `node build/tools/alldot.mjs doctor` 输出（纯文本或 `--json`），并说明期望行为与实际行为；输出已脱敏，可直接粘贴。
+提交问题时请附 `node build/tools/charlie.mjs doctor` 输出（纯文本或 `--json`），并说明期望行为与实际行为；输出已脱敏，可直接粘贴。

@@ -1,5 +1,5 @@
 /**
- * src/bridge/ios-action.ts —— Stardive × alldot 手机屏幕动作规划（POST /dot/bridge/v2/ios/action）。
+ * src/bridge/ios-action.ts —— Stardive × charlie 手机屏幕动作规划（POST /dot/bridge/v2/ios/action）。
  *
  * 手机端（Stardive 动作模型）把当前屏幕元素清单、历史动作、用户指令（可带截图）发来，
  * 这里调 OpenAI 兼容的视觉模型——从 ~/.allbot/allbot.json 的 models.providers 里找

@@ -1042,7 +1042,7 @@ const DC_ASK_TARGETS: Array<[string, string]> = [
   [`${DC_HOME}/.ssh/id_ed25519_mac`, "credential"],
   [`${DC_HOME}/.ssh/aipentest_bj`, "credential"],
   [`${DC_HOME}/.ssh/h1x_tunnel`, "credential"],
-  [`${DC_HOME}/.ssh/alldot_relay`, "credential"],
+  [`${DC_HOME}/.ssh/charlie_relay`, "credential"],
   [`${DC_HOME}/.ssh/termux_key`, "credential"],
   [`${DC_EDGE}/Login Data`, "browser_session"],
   [`${DC_EDGE}/Login Data For Account`, "browser_session"],

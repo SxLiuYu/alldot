@@ -32,7 +32,7 @@ test("planner：时间合法无冲突出 create 提案，不写飞书", async ()
   assert.equal(p.summary, "项目周会");
   assert.equal(p.start, "2026-12-03T06:00:00.000Z");
   assert.equal(p.end, "2026-12-03T06:30:00.000Z");
-  assert.match(p.description ?? "", /alldot:source=sev_1/);
+  assert.match(p.description ?? "", /charlie:source=sev_1/);
 });
 
 test("planner：忽略类别、待确认、过去时间都不出 create", async () => {

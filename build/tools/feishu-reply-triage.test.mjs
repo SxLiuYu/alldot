@@ -117,13 +117,13 @@ test("【要办】才是模型主动请求建活；普通查询失败不在 fall
   assert.deepEqual(calls.task, ["挪一下日程"]);
 });
 
-test("个人待办问句走直答，不拿 alldot 内部任务状态冒充", async () => {
+test("个人待办问句走直答，不拿 charlie 内部任务状态冒充", async () => {
   for (const text of ["今天待办", "今天待办都完成了吗", "今天待办还没完成吗", "今天还有什么待办"]) {
     assert.equal(classifyFeishuText(text), "direct", text);
     const { calls, handlers } = makeHandlers();
     const r = await dispatchFeishuText(text, handlers);
     assert.deepEqual(r, { route: "direct", fallback: false }, text);
-    assert.equal(calls.status, 0, "个人待办不能读 alldot 任务状态");
+    assert.equal(calls.status, 0, "个人待办不能读 charlie 任务状态");
     assert.equal(calls.task.length, 0, "个人待办查询不能自动建任务");
   }
   assert.equal(classifyFeishuText("提醒我今天的待办"), "task", "待办相关动作仍建任务");
@@ -546,17 +546,17 @@ test("触发器/权限命令默认不接线；显式打开才认", () => {
   }
 });
 
-// 2026-12-15 09:00 真机：「企业微信解密还没做完吗」被「还没」截成查 alldot 状态，答非所问。
+// 2026-12-15 09:00 真机：「企业微信解密还没做完吗」被「还没」截成查 charlie 状态，答非所问。
 test("数据源问句带「还没/进度」不抢去查自己状态：照常走直答或动作分流", async () => {
   for (const text of ["企业微信解密还没做完吗", "企微进度怎么样了", "微信消息还没查吗", "邮箱还没处理完吗"]) {
     assert.equal(classifyFeishuText(text), "direct", text);
     const { calls, handlers } = makeHandlers();
     const r = await dispatchFeishuText(text, handlers);
     assert.deepEqual(r, { route: "direct", fallback: false }, text);
-    assert.equal(calls.status, 0, `数据源问句不能读 alldot 任务状态：${text}`);
+    assert.equal(calls.status, 0, `数据源问句不能读 charlie 任务状态：${text}`);
   }
-  // 明确提「任务/alldot」的仍查状态；不带数据源词的旧状态问句不变
-  for (const text of ["企微任务进度", "alldot 企微进度", "日程安排的进度", "在做什么", "还没做完吗"]) {
+  // 明确提「任务/charlie」的仍查状态；不带数据源词的旧状态问句不变
+  for (const text of ["企微任务进度", "charlie 企微进度", "日程安排的进度", "在做什么", "还没做完吗"]) {
     assert.equal(classifyFeishuText(text), "status", text);
   }
   // 带数据源的动手指令仍建任务

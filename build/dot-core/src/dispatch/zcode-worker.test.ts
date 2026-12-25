@@ -570,7 +570,7 @@ test("PreToolUse 同步等审批（deferApproval=false）：批单出卡 → 批
 });
 
 test("ask 档拒绝：拒绝理由走 permissionDecisionReason（exit 0 的 JSON deny，不是 exit 2 壳）", async () => {
-  const reason = "实验拒绝：alldot 闸门说这个动作不行（deny-reason-xyz）";
+  const reason = "实验拒绝：charlie 闸门说这个动作不行（deny-reason-xyz）";
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk: Buffer) => { raw += chunk; });

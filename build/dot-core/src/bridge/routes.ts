@@ -340,7 +340,7 @@ export interface BridgeRouteDeps {
   messagesStatePath?: string;
   /** 共享近期对话文件；默认 <dot>/state/conversation.json（测试传临时路径）。 */
   conversationPath?: string;
-  /** Stardive × alldot 手机动作规划（/ios/action）：视觉模型调用注入（测试用；不传走全局 fetch）。 */
+  /** Stardive × charlie 手机动作规划（/ios/action）：视觉模型调用注入（测试用；不传走全局 fetch）。 */
   iosActionFetch?: typeof fetch;
   /** 优先视觉模型 id（不传读环境变量 DOT_IOS_ACTION_MODEL，再默认 qwen3.5-plus）。 */
   iosActionModel?: string;
@@ -993,7 +993,7 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
   }
 
   /**
-   * Stardive × alldot 手机屏幕动作规划：POST /dot/bridge/v2/ios/action（非流式 JSON）。
+   * Stardive × charlie 手机屏幕动作规划：POST /dot/bridge/v2/ios/action（非流式 JSON）。
    * 校验入参 → 找 allbot.json 里的视觉模型 → 调 OpenAI 兼容 chat/completions → 回动作行纯文本。
    * 不记 key / 截图 / 完整提示词；账本只记一条脱敏事件，记不进去也不挡响应。
    */

@@ -3,12 +3,12 @@ name: Gmail 邮箱（当前受限）
 description: gmail google email mail IMAP SMTP proxy 代理 应用专用密码 app password — Gmail 账号可达性、受限现状与启用条件。当前 imap.gmail.com 直连被拦读不了信，smtp 465/587 直连 TLS 通但发信未实测；127.0.0.1:7890 代理隧道可行但 email.py 尚无代理支持。连不上就说清受限，不许假装能用。
 ---
 
-# Gmail 邮箱（当前受限）（alldot 本地技能）
+# Gmail 邮箱（当前受限）（charlie 本地技能）
 
 ## 适用场景
 
 - 用户问「Gmail 里有没有……」「用 Gmail 发一封……」时，先按本技能判断可达性，再回答能不能做。
-- 评估「把 Gmail 接进 alldot」要改什么（见「启用条件」）。
+- 评估「把 Gmail 接进 charlie」要改什么（见「启用条件」）。
 
 **现状（2026-12-09 实测）：读信不可用，发信未验证。** 本技能的任务是把受限说清楚，不是把流程跑通。
 

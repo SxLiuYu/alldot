@@ -1,5 +1,5 @@
 /*
- * alldot PWA service worker。
+ * charlie PWA service worker。
  * 只缓存应用外壳（聊天页 + 图标 + manifest），让「添加到主屏幕」后能秒开。
  * 接口（/api/*、/mcp、/health）一律不走缓存，保证任务状态是实时的。
  *
@@ -10,7 +10,7 @@
  *   版本号，忘了升就出现「代码改了、手机上还是旧页面」，实测踩过一次。
  * - 图标和 manifest 走缓存优先、后台更新，它们几乎不改。
  */
-const CACHE = 'alldot-shell-v3';
+const CACHE = 'charlie-shell-v3';
 const BASE = new URL('./', self.location.href).pathname.replace(/\/$/, '');
 const CHAT = BASE + '/chat';
 const SHELL = ['/chat', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'].map((p) => BASE + p);

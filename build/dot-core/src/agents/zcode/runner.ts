@@ -64,7 +64,7 @@ export function buildZCodeRunConfig(
   // 顶层 mcpServers 只在 fallbackPaths 里被兼容读取；自生成的配置必须写 mcp.servers。
   return {
     hooks: { enabled: true, timeoutMs: hookTimeoutMs, maxOutputBytes: 32_768, events },
-    mcp: { servers: { alldot: { type: "http", url: registered.mcpUrl, headers: registered.headers } } },
+    mcp: { servers: { charlie: { type: "http", url: registered.mcpUrl, headers: registered.headers } } },
   };
 }
 
@@ -317,12 +317,12 @@ export class ZCodeProcessManager {
       ...process.env,
       ...options.env,
       ...home.env,
-      ALLDOT_ZCODE_HOOK_URL: registered.hookUrl,
-      ALLDOT_ZCODE_HOOK_TOKEN: registered.token,
-      ALLDOT_ZCODE_RUN_ID: registered.runId,
-      ALLDOT_TASK_ID: contract.taskId,
-      ALLDOT_MILESTONE_ID: contract.milestoneId,
-      ALLDOT_SESSION_KEY: contract.sessionKey ?? `zcode:${registered.runId}`,
+      CHARLIE_ZCODE_HOOK_URL: registered.hookUrl,
+      CHARLIE_ZCODE_HOOK_TOKEN: registered.token,
+      CHARLIE_ZCODE_RUN_ID: registered.runId,
+      CHARLIE_TASK_ID: contract.taskId,
+      CHARLIE_MILESTONE_ID: contract.milestoneId,
+      CHARLIE_SESSION_KEY: contract.sessionKey ?? `zcode:${registered.runId}`,
     };
     if (isFixture) {
       command = process.execPath;

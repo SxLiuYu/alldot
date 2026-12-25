@@ -2,10 +2,12 @@
 /** ZCode -> dot-core 的薄转发钩子。判定不在本文件，网络/解析失败一律 exit 2。 */
 
 const args = process.argv.slice(2);
-let url = process.env.ALLDOT_ZCODE_HOOK_URL || "";
-let token = process.env.ALLDOT_ZCODE_HOOK_TOKEN || "";
+let url = process.env.CHARLIE_ZCODE_HOOK_URL || process.env.ALLDOT_ZCODE_HOOK_URL || "";
+let token = process.env.CHARLIE_ZCODE_HOOK_TOKEN || process.env.ALLDOT_ZCODE_HOOK_TOKEN || "";
 // 与 runner.ts 的钩子 timeoutMs 同口径：必须大于桥的审批等待，否则审批没等到 fetch 先断。
-let timeoutMs = Number(process.env.ALLDOT_ZCODE_HOOK_TIMEOUT_MS || 120_000);
+let timeoutMs = Number(
+  process.env.CHARLIE_ZCODE_HOOK_TIMEOUT_MS || process.env.ALLDOT_ZCODE_HOOK_TIMEOUT_MS || 120_000,
+);
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === "--url") url = args[++i] || "";
   else if (args[i] === "--token") token = args[++i] || "";

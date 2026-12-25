@@ -160,7 +160,7 @@ test("PWA 资源：manifest / sw / 图标免鉴权可取（外壳不含业务数
     const sw = await fetch(`${url}/sw.js`);
     assert.equal(sw.status, 200);
     assert.match(sw.headers.get("content-type") ?? "", /javascript/);
-    assert.match(await sw.text(), /alldot-shell/);
+    assert.match(await sw.text(), /charlie-shell/);
 
     for (const icon of ["/icon-192.png", "/icon-512.png"]) {
       const r = await fetch(`${url}${icon}`);

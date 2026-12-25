@@ -3,7 +3,7 @@
  *
  * 跑法：node build/tools/run-tests.mjs --only ui-bridge-api
  * 覆盖：默认打 /dot/bridge/v2；DOT_BRIDGE_API=v1 打 v1；下单请求体字段不变。
- * exe 宿主 AlldotUi.cs 用同一个环境变量、同一段路径拼法，源码断言一并钉住。
+ * exe 宿主 CharlieUi.cs 用同一个环境变量、同一段路径拼法，源码断言一并钉住。
  */
 
 import test from "node:test";
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const SERVER = join(ROOT, "build", "ui", "server.mjs");
-const CSHARP = join(ROOT, "build", "ui", "AlldotUi.cs");
+const CSHARP = join(ROOT, "build", "ui", "CharlieUi.cs");
 
 async function freePort() {
   const s = createServer();
@@ -60,10 +60,10 @@ async function startUi(version, gatewayPort) {
     env: {
       ...process.env,
       DOT_BRIDGE_API: version,
-      ALLDOT_GATEWAY: `http://127.0.0.1:${gatewayPort}`,
-      ALLDOT_ALLBOT: join(dir, "allbot.json"),
-      ALLDOT_DIR: dir,
-      ALLDOT_UI_PORT: String(port),
+      CHARLIE_GATEWAY: `http://127.0.0.1:${gatewayPort}`,
+      CHARLIE_ALLBOT: join(dir, "allbot.json"),
+      CHARLIE_DIR: dir,
+      CHARLIE_UI_PORT: String(port),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -138,7 +138,7 @@ test("未设置 DOT_BRIDGE_API 时 exe 界面服务默认 v2", async () => {
     writeFileSync(join(dir, "allbot.json"), JSON.stringify({ gateway: { auth: { token: "fake-gw-token" } } }));
     writeFileSync(join(dir, "bridge-token"), "fake-bridge-token\n");
     const port = await freePort();
-    const env = { ...process.env, ALLDOT_GATEWAY: `http://127.0.0.1:${gateway.address().port}`, ALLDOT_ALLBOT: join(dir, "allbot.json"), ALLDOT_DIR: dir, ALLDOT_UI_PORT: String(port) };
+    const env = { ...process.env, CHARLIE_GATEWAY: `http://127.0.0.1:${gateway.address().port}`, CHARLIE_ALLBOT: join(dir, "allbot.json"), CHARLIE_DIR: dir, CHARLIE_UI_PORT: String(port) };
     delete env.DOT_BRIDGE_API;
     const child = spawn(process.execPath, [SERVER], { cwd: ROOT, env, stdio: "ignore" });
     ui = { child, dir, base: `http://127.0.0.1:${port}` };
@@ -160,7 +160,7 @@ test("未设置 DOT_BRIDGE_API 时 exe 界面服务默认 v2", async () => {
   }
 });
 
-test("exe 宿主 AlldotUi.cs 用同一个开关且源码里没有 v1 字面量", () => {
+test("exe 宿主 CharlieUi.cs 用同一个开关且源码里没有 v1 字面量", () => {
   const src = readFileSync(CSHARP, "utf8");
   assert.match(src, /GetEnvironmentVariable\("DOT_BRIDGE_API"\)/);
   assert.match(src, /Paths\.Gateway \+ "\/dot\/bridge\/" \+ Paths\.BridgeApi \+ path/);

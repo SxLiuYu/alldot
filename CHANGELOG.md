@@ -78,7 +78,7 @@
 - 安装器生成的 config 用 `practice.root` 而非旧顶层 `workspace`，新用户装完文件手不再被拒；显式写 microcompact 阈值 24000
 
 ### 文档
-- 修正三处过时描述：飞书写权限已开通并真机验证（建/查/取消 code 0），不再说「只有读权限 / scope_missing 卡住」；语音改为本地免费引擎（edge-tts + faster-whisper），不再说「必须配 `ALLDOT_VOICE_API_KEY` 才能开」；记忆提炼改为模型为主、规则兜底，不再说「只有规则提取、不是模型理解」。同步 `docs/alldot-features.md`、`docs/对标Muse待补项现状.md`、`docs/手机端与语音接入.md`、`docs/飞书日历权限开通.md`、`docs/外部依赖待补清单.md`
+- 修正三处过时描述：飞书写权限已开通并真机验证（建/查/取消 code 0），不再说「只有读权限 / scope_missing 卡住」；语音改为本地免费引擎（edge-tts + faster-whisper），不再说「必须配 `CHARLIE_VOICE_API_KEY` 才能开」；记忆提炼改为模型为主、规则兜底，不再说「只有规则提取、不是模型理解」。同步 `docs/charlie-features.md`、`docs/对标Muse待补项现状.md`、`docs/手机端与语音接入.md`、`docs/飞书日历权限开通.md`、`docs/外部依赖待补清单.md`
 - 补 `docs/真实使用指南.md`（六节）、`docs/契约重验工具.md`、`docs/契约结算与重验-速览.md`、`docs/dogfood-2026-12-01.md`（当晚真机踩坑与修复对照）、`docs/飞书日历权限开通.md`（建/取消日程的权限开通步骤）；INDEX 收录，README 指向
 - README 说清源码安装需先装 allbot 本体；补全桥路由清单注释
 

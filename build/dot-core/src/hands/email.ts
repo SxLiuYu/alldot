@@ -386,7 +386,7 @@ export function describeEmailCall(
  * 输出只取最后一行 JSON，累计超过上限就杀掉子进程，避免把内存/账本撑爆。
  */
 export function createEmailRunner(opts: EmailRunnerOptions = {}): (action: EmailAction, params: EmailParams) => Promise<HelperOutcome> {
-  const python = opts.python ?? process.env.ALLDOT_EMAIL_PYTHON ?? "python";
+  const python = opts.python ?? process.env.CHARLIE_EMAIL_PYTHON ?? "python";
   const configPath = opts.configPath ?? EMAIL_CREDENTIALS_PATH;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const helperPath = opts.helperPath ?? HELPER;

@@ -1,10 +1,10 @@
-﻿# build/ui/build-ui.ps1 —— 一条命令重建 alldot.exe（编译 → 签名 → 去下载标记）
+﻿# build/ui/build-ui.ps1 —— 一条命令重建 charlie.exe（编译 → 签名 → 去下载标记）
 #
 # 为什么要有这个脚本：编译参数很长（四个内嵌资源、两个 SDK 引用、清单），手敲一次就错一次；
 # 而且签名必须在编译之后，漏了这一步 Windows 就会显示「未知发布者」。
 #
 # 参数：
-#   -NoInstall   只编译，不复制到 %USERPROFILE%\alldot、也不动桌面快捷方式
+#   -NoInstall   只编译，不复制到 %USERPROFILE%\charlie、也不动桌面快捷方式
 #   -SkipSign    跳过签名（CI/release 用：发布包不该带本机自签证书，也不碰 runner 证书库）
 #
 # 用法（在任意目录）：
@@ -17,7 +17,7 @@ param([switch]$NoInstall, [switch]$SkipSign)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$out = Join-Path $here 'dist\alldot.exe'
+$out = Join-Path $here 'dist\charlie.exe'
 $lib = Join-Path $here 'lib'
 
 if (-not (Test-Path $csc)) { throw "找不到编译器：$csc（这台机器缺 .NET Framework 4.x）" }
@@ -56,7 +56,7 @@ if ($missing.Count -gt 0) {
 New-Item -ItemType Directory -Force -Path (Join-Path $here 'dist') | Out-Null
 if (Test-Path $out) { Remove-Item $out -Force }
 & $csc -nologo -target:winexe -platform:x64 -optimize+ `
-    "-win32manifest:$here\alldot.manifest" `
+    "-win32manifest:$here\charlie.manifest" `
     "-out:$out" `
     "-resource:$here\page.html,page.html" `
     "-resource:$lib\WebView2Loader.dll,WebView2Loader.dll" `
@@ -66,8 +66,8 @@ if (Test-Path $out) { Remove-Item $out -Force }
     "-r:$lib\Microsoft.Web.WebView2.WinForms.dll" `
     -r:System.Web.Extensions.dll `
     -r:System.Net.Http.dll `
-    (Join-Path $here 'AlldotUi.cs') `
-    (Join-Path $here 'AlldotJudge.cs')
+    (Join-Path $here 'CharlieUi.cs') `
+    (Join-Path $here 'CharlieJudge.cs')
 if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
 
 # 3) 签名：本机用自签证书，免得双击弹「未知发布者」；-SkipSign 给 CI/release 用。
@@ -75,12 +75,16 @@ if ($SkipSign) {
     Unblock-File $out
     Write-Host "编好了：$out（$( [math]::Round((Get-Item $out).Length / 1KB, 1) ) KB，未签名——release 资产预期如此）"
 } else {
-    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=alldot local' } | Select-Object -First 1
+    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=charlie local' } | Select-Object -First 1
     if (-not $cert) {
-        Write-Host '建一张本机代码签名证书（CN=alldot local）…'
-        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=alldot local' `
+        # Compat: hosts still carrying the pre-rename cert keep using it instead of creating a new one.
+        $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=alldot local' } | Select-Object -First 1
+    }
+    if (-not $cert) {
+        Write-Host '建一张本机代码签名证书（CN=charlie local）…'
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=charlie local' `
             -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
-        $cer = Join-Path $here 'alldot-local.cer'
+        $cer = Join-Path $here 'charlie-local.cer'
         Export-Certificate -Cert $cert -FilePath $cer -Force | Out-Null
         Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
         Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\TrustedPublisher | Out-Null
@@ -98,18 +102,18 @@ if ($NoInstall) {
     Write-Host '按 -NoInstall 跳过安装。'
     exit 0
 }
-if (Get-Process alldot -ErrorAction SilentlyContinue) {
+if (Get-Process charlie -ErrorAction SilentlyContinue) {
     Write-Warning 'Charlie 正在运行，跳过安装与快捷方式：先关掉窗口再重跑本脚本'
     exit 0
 }
-$target = Join-Path $env:USERPROFILE 'alldot'
+$target = Join-Path $env:USERPROFILE 'charlie'
 New-Item -ItemType Directory -Force -Path $target | Out-Null
-Copy-Item $out (Join-Path $target 'alldot.exe') -Force
+Copy-Item $out (Join-Path $target 'charlie.exe') -Force
 $desk = [Environment]::GetFolderPath('Desktop')
-$lnkPath = Join-Path $desk 'alldot.lnk'
+$lnkPath = Join-Path $desk 'charlie.lnk'
 $ws = New-Object -ComObject WScript.Shell
 $lnk = $ws.CreateShortcut($lnkPath)
-$lnk.TargetPath = Join-Path $target 'alldot.exe'
+$lnk.TargetPath = Join-Path $target 'charlie.exe'
 $lnk.WorkingDirectory = $target
 $lnk.Description = 'Charlie 本地助手'
 $lnk.Save()

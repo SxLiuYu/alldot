@@ -97,7 +97,7 @@ test("提炼请求：传给 complete 的入参带固定 sessionId（模型池账
       "test-model",
     );
     assert.equal(captured?.sessionId, MEMORY_EXTRACT_SESSION_ID, "提炼请求必须带固定 sessionId");
-    assert.equal(MEMORY_EXTRACT_SESSION_ID, "alldot-memory-extract");
+    assert.equal(MEMORY_EXTRACT_SESSION_ID, "charlie-memory-extract");
   } finally {
     cleanup();
   }
@@ -109,7 +109,7 @@ test("模型池请求头：传了 sessionId 才有 X-Session-Id，没传与旧�
   assert.equal("X-Session-Id" in plain, false, "没传 sessionId 不能多出头");
 
   const withSession = buildPoolRequestHeaders("k", MEMORY_EXTRACT_SESSION_ID);
-  assert.equal(withSession["X-Session-Id"], "alldot-memory-extract");
+  assert.equal(withSession["X-Session-Id"], "charlie-memory-extract");
   assert.equal(withSession["content-type"], "application/json");
   assert.equal(withSession["authorization"], "Bearer k");
 });

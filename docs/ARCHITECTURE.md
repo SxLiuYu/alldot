@@ -1,4 +1,4 @@
-# alldot 模块架构（C4 L2 容器图）
+# charlie 模块架构（C4 L2 容器图）
 
 什么时候看这页：第一次接手、要找某件事归哪个模块、改动前确认影响面时看。源码根是 `build/dot-core/src/`，下图每个框首行的 `src/<模块>` 都相对这里；测试文件不单独画。根文件（`config.ts`、`config-schema.ts`、`phone-mcp.ts`、`task-declared.ts`、`plugin-api.ts`）和接线入口 `build/dot-core/index.ts` 不属于 29 个模块目录，不画进图。
 

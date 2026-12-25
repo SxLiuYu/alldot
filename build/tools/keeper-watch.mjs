@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const KEEPER = process.env.ALLDOT_KEEPER_BIN || join(HERE, "keeper-portable.mjs");
+const KEEPER = process.env.CHARLIE_KEEPER_BIN || join(HERE, "keeper-portable.mjs");
 const argv = process.argv.slice(2);
 function option(name, fallback) {
   const index = argv.indexOf(name);
@@ -57,7 +57,7 @@ function runOnce() {
 
 const timer = setInterval(runOnce, intervalMs);
 const server = createServer((req, res) => {
-  if (req.url === "/__shutdown" && process.env.ALLDOT_WATCH_TEST === "1") {
+  if (req.url === "/__shutdown" && process.env.CHARLIE_WATCH_TEST === "1") {
     res.writeHead(200); res.end("ok");
     shutdown();
     return;

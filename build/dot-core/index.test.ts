@@ -23,6 +23,7 @@ import { StartupAssertionError } from "./src/config.ts";
 import { BRIDGE_ROUTE_BASE } from "./src/bridge/index.ts";
 import { SOURCE_EVENT_TYPE } from "./src/proactive/source-event-store.ts";
 import { weeklyDigestSlot } from "./src/proactive/weekly-digest.ts";
+import { pendingDigestSlot } from "./src/proactive/pending-digest.ts";
 import { beginStep, createTask, endStep, getArtifact, listSteps, listTasks, putArtifact, queryEvents, type LedgerDb } from "./src/ledger/index.ts";
 import type { AgentToolLike, PluginApiLike, PluginLoggerLike } from "./src/plugin-api.ts";
 
@@ -106,6 +107,16 @@ const BASE_ALLBOT = { tasks: { enabled: false }, agents: { defaults: { compactio
 function writeDotConfig(h: Harness, value: unknown): void {
   mkdirSync(h.dotDir, { recursive: true });
   writeFileSync(join(h.dotDir, "config.json"), JSON.stringify(value), "utf8");
+}
+
+/** 预写「需要你」清单状态：临时 dotDir 已推送当前时段，避免时段到点后多查邮箱/多建主动任务。 */
+function writePendingDigestState(h: Harness): void {
+  mkdirSync(join(h.dotDir, "state"), { recursive: true });
+  writeFileSync(
+    join(h.dotDir, "state", "pending-digest.json"),
+    JSON.stringify({ lastSlot: pendingDigestSlot(new Date()) ?? "none" }),
+    "utf8",
+  );
 }
 
 test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/钩子/路由", () => {
@@ -359,6 +370,7 @@ test("主动监控生产接线：开启后启动，邮箱探针故障不建基�
     taskTemplate: "处理邮件 {{uid}}：{{subject}}", cooldownSec: 0,
   };
   writeFileSync(join(h.dotDir, "triggers.json"), JSON.stringify([{ ...trigger, id: "trg_test_mail", created_at: new Date().toISOString() }]), "utf8");
+  writePendingDigestState(h);
   let mode: "fail" | "ok" = "fail";
   let listCalls = 0;
   const emails = [{ uid: "101", subject: "历史邮件", from: "a@b.com", date: "Mon" }];
@@ -557,6 +569,7 @@ test("主动监控接线：定时触发器建任务时带上工作区（触发�
   }]), "utf8");
   mkdirSync(join(h.dotDir, "state"), { recursive: true });
   writeFileSync(join(h.dotDir, "state", "weekly-digest.json"), JSON.stringify({ lastSlot: weeklyDigestSlot(new Date()) ?? "" }), "utf8");
+  writePendingDigestState(h);
   try {
     const handle = registerDotCore(h.api, {
       home: h.dir,
@@ -945,22 +958,83 @@ test("工作巡检采集器：无新增（来源没配/没新增）不建任务�
     ]),
     "utf8",
   );
+  // 采集器的邮箱读取默认直读本机 home 的 email.json；测试注入 reader 按「未配置邮箱」返回，不碰真实邮箱。
+  writePendingDigestState(h);
+  const stateFile = join(h.dotDir, "state", "collector-trg_test_patrol.json");
   try {
     const handle = registerDotCore(h.api, {
       home: h.dir,
       dotDir: h.dotDir,
       heartbeatIntervalMs: 0,
       proactiveEmailRunner: async () => ({ ok: true, messages: [] }),
+      collectorEmailReader: async () => ({ ok: true, attempted: false, notConfigured: true, emails: [], failureDetail: "" }),
     });
     h.db = handle.db;
     h.stop = handle.stop;
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    const deadline = Date.now() + 2000;
+    while (!existsSync(stateFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     const rows = listTasks(handle.db).filter((t) => t.source === "proactive");
     assert.equal(rows.length, 0, "采集阶段没有新增就不建巡检任务、不推送");
-    const stateFile = join(h.dotDir, "state", "collector-trg_test_patrol.json");
     assert.ok(existsSync(stateFile), "采集状态文件（游标+来源健康）要写出");
     const state = JSON.parse(readFileSync(stateFile, "utf8")) as { sourceHealth?: { failures?: Record<string, number> } };
     assert.deepEqual(state.sourceHealth?.failures ?? {}, {});
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("工作巡检采集器：邮箱读取走注入的 collectorEmailReader，失败进来源健康状态", async () => {
+  const h = makeHarness(BASE_ALLBOT);
+  const practiceRoot = join(h.dir, "练习");
+  mkdirSync(practiceRoot, { recursive: true });
+  writeDotConfig(h, {
+    practice: { root: practiceRoot },
+    wecom: { enabled: false },
+    proactive: { enabled: true, poll_interval_ms: 600000 },
+  });
+  writeFileSync(
+    join(h.dotDir, "triggers.json"),
+    JSON.stringify([
+      {
+        id: "trg_test_patrol_injected",
+        name: "企微+邮箱工作巡检",
+        type: "schedule",
+        enabled: true,
+        condition: { everyMinutes: 10, collector: "work_monitor", workspace: practiceRoot },
+        taskTemplate: "企微+邮箱工作巡检：看有没有新活",
+        cooldownSec: 0,
+        created_at: new Date().toISOString(),
+      },
+    ]),
+    "utf8",
+  );
+  writePendingDigestState(h);
+  const stateFile = join(h.dotDir, "state", "collector-trg_test_patrol_injected.json");
+  let readerCalls = 0;
+  try {
+    const handle = registerDotCore(h.api, {
+      home: h.dir,
+      dotDir: h.dotDir,
+      heartbeatIntervalMs: 0,
+      proactiveEmailRunner: async () => ({ ok: true, messages: [] }),
+      collectorEmailReader: async () => {
+        readerCalls += 1;
+        return { ok: false, attempted: true, notConfigured: false, emails: [], failureDetail: "测试注入" };
+      },
+    });
+    h.db = handle.db;
+    h.stop = handle.stop;
+    const deadline = Date.now() + 2000;
+    while (!existsSync(stateFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(readerCalls, 1, "采集器必须调用注入的邮箱 reader");
+    assert.ok(existsSync(stateFile), "采集状态文件要写出");
+    const state = JSON.parse(readFileSync(stateFile, "utf8")) as { sourceHealth?: { failures?: Record<string, number> } };
+    assert.ok((state.sourceHealth?.failures?.["email"] ?? 0) >= 1, "注入的失败要记进来源健康状态");
+    assert.equal(listTasks(handle.db).filter((t) => t.source === "proactive").length, 0, "邮箱失败不建任务");
   } finally {
     h.cleanup();
   }

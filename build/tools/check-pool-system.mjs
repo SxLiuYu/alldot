@@ -2,7 +2,7 @@
 /**
  * 上线前检查：模型池 system 透传是否还开着（Agent2API 提示词规则 + 可选真机口令）。
  *
- * 背景：alldot 发给 127.0.0.1:3065 的 system 消息靠 Agent2API 的提示词规则
+ * 背景：charlie 发给 127.0.0.1:3065 的 system 消息靠 Agent2API 的提示词规则
  * `client is other → passthrough` 才原样到达模型。规则被删、Agent2API 升级重置配置、
  * 兜底模式改掉或进入降级期，system 会被悄悄替换；这个脚本把它们查出来。
  *

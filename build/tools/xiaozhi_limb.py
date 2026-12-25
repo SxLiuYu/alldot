@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESP32 语音肢体（xiaozhi v2.1.0 固件协议）——Opus 音频 ↔ alldot 大脑。
+"""ESP32 语音肢体（xiaozhi v2.1.0 固件协议）——Opus 音频 ↔ charlie 大脑。
 
 架构：
   ESP32（charlie-esp32 固件）─wss─> Caddy /dot/* ─隧道─> dot-bridge 8799
@@ -21,7 +21,7 @@
   DOT_BRIDGE_TOKEN_FILE   桥 token 文件（默认 ~/.allbot/dot/bridge-token）
   DOT_FFMPEG              ffmpeg 可执行文件（默认 PATH 里的 ffmpeg）
   XIAOZHI_IDLE_GOODBYE_S  回复后静默多久发 goodbye 让设备回唤醒态（默认 0 = 不断开，保持长连接，下次唤醒立即进入聆听）
-  XIAOZHI_TTS_VOICE       音色（优先级：XIAOZHI_TTS_VOICE > ALLDOT_TTS_VOICE > config.json voice.voice > zh-CN-XiaoxiaoNeural）
+  XIAOZHI_TTS_VOICE       音色（优先级：XIAOZHI_TTS_VOICE > CHARLIE_TTS_VOICE > config.json voice.voice > zh-CN-XiaoxiaoNeural）
   XIAOZHI_TTS_RATE        语速（优先级：XIAOZHI_TTS_RATE > config.json voice.rate > +35%；显式设空串为 edge 默认语速）
   XIAOZHI_TTS_VOLUME      音量（优先级：XIAOZHI_TTS_VOLUME > config.json voice.volume > 空 = edge 默认；如 "+50%"）
   XIAOZHI_OPUS_BITRATE    下行 Opus 码率（默认 64000；AUDIO 模式 24k 单声道，实测 SNR 比 VOIP 默认高 13dB）
@@ -212,7 +212,7 @@ def resolve_tts_voice_rate(env=None, config_file: Path | None = None) -> tuple[s
     source = os.environ if env is None else env
     path = config_file if config_file is not None else resolve_dot_config_file(source)
     cfg_voice, cfg_rate = _read_voice_config(path)
-    env_voice = str(source.get("XIAOZHI_TTS_VOICE") or "").strip() or str(source.get("ALLDOT_TTS_VOICE") or "").strip()
+    env_voice = str(source.get("XIAOZHI_TTS_VOICE") or "").strip() or str(source.get("CHARLIE_TTS_VOICE") or "").strip()
     voice = env_voice or cfg_voice or DEFAULT_TTS_VOICE
     if "XIAOZHI_TTS_RATE" in source:
         rate = str(source.get("XIAOZHI_TTS_RATE") or "").strip()

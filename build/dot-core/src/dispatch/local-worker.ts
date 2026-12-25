@@ -1633,7 +1633,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
           .catch(function rememberRunError(err: unknown) { run.outcome = { status: "error", error: (err as Error).message }; })
           .finally(function settleBackgroundRun(): void {
             // 后台子任务也落一条 worker_conclusion（2026-12-03）：界面任务详情只从这条事件
-            // 取结论（AlldotUi.cs:429-438），state_reason 不进结论卡。以前子任务的成功结论只写进
+            // 取结论（CharlieUi.cs:429-438），state_reason 不进结论卡。以前子任务的成功结论只写进
             // state_reason（closeBackgroundChild 截 1200 字），详情页 conclusion 是 null，
             // done 卡退回「做完了。」。落账失败只 warn，不打断收尾。
             const childConclusion = run.outcome?.status === "ok" ? run.outcome.text : undefined;
@@ -2425,7 +2425,7 @@ function taskIdOf(sessionKey: string | undefined, message: string): string {
 /**
  * 模型池（127.0.0.1:3065）的 Agent2API 默认把 system 消息替换成它内置的编码助手提示词。
  * 2026-12-16 已在本机 Agent2API 的「系统提示词规则」里加了一条 `client is other → passthrough`
- * （规则 id `alldot-other-passthrough`），alldot 的 Node 请求（UA=node，识别为 other）现在原样透传
+ * （规则 id `charlie-other-passthrough`），charlie 的 Node 请求（UA=node，识别为 other）现在原样透传
  * system。所以这里按原角色发出，不再把 system 并进第一条 user。
  * 如果那条规则被删掉或 Agent2API 改回全局 custom，system 会再次被替换，需要改回并进 user 的写法。
  * 只有 system 没有对话消息时仍补一条 user，避免发出没有 user 消息的请求。

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * build/tools/pack-governance.mjs —— 把 alldot 的治理内核组装成可独立发布的包。
+ * build/tools/pack-governance.mjs —— 把 charlie 的治理内核组装成可独立发布的包。
  *
  * 治理内核 = 六档闸门（src/gate）+ 哈希链账本（src/ledger）+ 统一执行器与审批
  * （src/runtime/execution.ts、approval-service）+ 声明范围快照（src/hands/snapshot）
- * + 数据边界（src/security/untrusted）。市面消费级产品没有这套东西——它是 alldot
+ * + 数据边界（src/security/untrusted）。市面消费级产品没有这套东西——它是 charlie
  * 最有开源价值的部分（市面评估 2026-11-29 的结论）。
  *
- * 做法（不挪动 alldot 的任何文件）：
+ * 做法（不挪动 charlie 的任何文件）：
  * 1. 从种子模块出发，沿相对导入走完可达闭包（只在 build/dot-core/src 内）；
  * 2. 把闭包按原相对布局镜像到 dist/governance-kernel/src/（相对导入保持有效）；
  * 3. 生成 package.json、README.md（六档表与审计口径）、NOTICE、LICENSE，以及一个
@@ -86,7 +86,7 @@ function walkClosure(seeds) {
 function buildPackageJson(fileCount) {
   return JSON.stringify(
     {
-      name: "alldot-governance-kernel",
+      name: "charlie-governance-kernel",
       version: "0.1.0",
       description: "六档权限闸门 + 哈希链账本 + 审批状态机 + 声明范围快照 —— Charlie 的 agent 治理内核（可独立使用）",
       type: "module",
@@ -102,7 +102,7 @@ function buildPackageJson(fileCount) {
 }
 
 function buildKernelReadme(fileCount) {
-  return `# alldot-governance-kernel
+  return `# charlie-governance-kernel
 
 Charlie 的 agent 治理内核，从 [Charlie](https://github.com/) 的 dot-core 中按导入闭包
 原样组装（${fileCount} 个文件，未改一行逻辑）。零 npm 依赖，只用 node:sqlite / node:test /

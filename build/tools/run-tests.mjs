@@ -174,7 +174,7 @@ function main() {
   }
 
   console.log(`跑 ${files.length} 个测试文件${args.only ? `（--only ${args.only}）` : ""}`);
-  const testTmpRoot = mkdtempSync(join(tmpdir(), "alldot-run-tests-"));
+  const testTmpRoot = mkdtempSync(join(tmpdir(), "charlie-run-tests-"));
   // 并发上限见 resolveTestConcurrency 的注释：默认 8，避免 63 路并发把墙钟断言压线。
   const concurrency = resolveTestConcurrency(process.env.DOT_TEST_CONCURRENCY);
   const testArgs = [

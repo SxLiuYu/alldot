@@ -4,7 +4,7 @@ Status: Accepted
 Date: 2026-12-22
 Supersedes: `docs/方案-工人自己报状态-20261208.md` 第 3 件「预算刹车」（250–289 行）
 
-起因：2026-12-08 的 `docs/方案-工人自己报状态-20261208.md` 第 3 件「预算刹车」给没声明预算的任务用 `config.budget.tokens` 兜底，重新启用了 `budgetGate` 硬停（257 行表格：硬停 `local-worker.ts:1299` `budgetGate`；274 行「**已修（2026-12-08）**：`budgetGate`……在任务没声明预算时用 `config.budget.tokens` 兜底」）。2026-12-16 用户改口径为不设预算上限（`docs/方案-飞书单入口-像人成本可控彻底解决-20261216.md` 86 行「不设 token 预算上限，不加会让任务停下的新审批」；`docs/架构审计-alldot十二层-20261216.md` 14 行用户原话「不想设置预算，设置预算任务完不成了，影响体验」）。按新口径，`budgetGate` 已在代码里移除：2026-12-22 核对 `build/dot-core/src` 全树 `budgetGate` 0 处。
+起因：2026-12-08 的 `docs/方案-工人自己报状态-20261208.md` 第 3 件「预算刹车」给没声明预算的任务用 `config.budget.tokens` 兜底，重新启用了 `budgetGate` 硬停（257 行表格：硬停 `local-worker.ts:1299` `budgetGate`；274 行「**已修（2026-12-08）**：`budgetGate`……在任务没声明预算时用 `config.budget.tokens` 兜底」）。2026-12-16 用户改口径为不设预算上限（`docs/方案-飞书单入口-像人成本可控彻底解决-20261216.md` 86 行「不设 token 预算上限，不加会让任务停下的新审批」；`docs/架构审计-charlie十二层-20261216.md` 14 行用户原话「不想设置预算，设置预算任务完不成了，影响体验」）。按新口径，`budgetGate` 已在代码里移除：2026-12-22 核对 `build/dot-core/src` 全树 `budgetGate` 0 处。
 
 ## Considered Options
 

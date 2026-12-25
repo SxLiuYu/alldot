@@ -194,7 +194,7 @@ export function parseStreamEvent(rawValue: unknown): ZCodeStreamEvent {
 }
 
 class LedgerQueryAdapter implements ExecutionAdapter {
-  readonly name = "alldot_ledger_query";
+  readonly name = "charlie_ledger_query";
   private readonly db: LedgerDb;
   constructor(db: LedgerDb) { this.db = db; }
 
@@ -610,7 +610,7 @@ export class ZCodeBridge {
         result: {
           protocolVersion: "2025-03-26",
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "alldot-governed-tools", version: "1.0.0" },
+          serverInfo: { name: "charlie-governed-tools", version: "1.0.0" },
         },
       });
       return;
@@ -631,7 +631,7 @@ export class ZCodeBridge {
     const params = asRecord(message.params);
     const name = text(params.name) ?? "";
     const args = asRecord(params.arguments);
-    // MCP 直调也过同一条打转闸（钩子计数只看见内置工具，这里补上 alldot 工具面）。
+    // MCP 直调也过同一条打转闸（钩子计数只看见内置工具，这里补上 charlie 工具面）。
     const mcpSpin = this.countCallSpin(run, `mcp:${String(message.id ?? run.countedCalls.size)}`, name, args);
     if (mcpSpin !== null) {
       const reason = typeof mcpSpin["reason"] === "string" ? mcpSpin["reason"] : "同调用重复，判打转";
@@ -646,8 +646,8 @@ export class ZCodeBridge {
       });
       return;
     }
-    const tool = name === "alldot_desktop" ? "desktop" : name === "alldot_browser" ? "logged_browser" : "alldot_ledger_query";
-    const action = text(args.action) ?? (tool === "alldot_ledger_query" ? "read" : "execute");
+    const tool = name === "charlie_desktop" ? "desktop" : name === "charlie_browser" ? "logged_browser" : "charlie_ledger_query";
+    const action = text(args.action) ?? (tool === "charlie_ledger_query" ? "read" : "execute");
     const result = await this.options.executor.execute({
       taskId: run.contract.taskId,
       milestoneId: run.contract.milestoneId,
@@ -711,17 +711,17 @@ function mapAction(name: string, input: Record<string, unknown>): string {
 
 const MCP_TOOLS = [
   {
-    name: "alldot_desktop",
+    name: "charlie_desktop",
     description: "通过 dot-core 六档闸门操作 fake/真实桌面执行器；每次调用记账。",
     inputSchema: { type: "object", additionalProperties: true, required: ["action"], properties: { action: { type: "string" } } },
   },
   {
-    name: "alldot_browser",
+    name: "charlie_browser",
     description: "通过 dot-core 六档闸门操作浏览器执行器；每次调用记账并使用单例锁。",
     inputSchema: { type: "object", additionalProperties: true, required: ["action"], properties: { action: { type: "string" } } },
   },
   {
-    name: "alldot_ledger_query",
+    name: "charlie_ledger_query",
     description: "只读查询当前任务的 status/steps/milestones/approvals；查询本身也过闸门并记账。",
     inputSchema: {
       type: "object",

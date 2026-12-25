@@ -169,8 +169,8 @@ function loadPage(router = baseRouter) {
       },
     },
     confirm: () => false,
-    __ALLDOT_HOME__: "C:/Users/test",
-    __ALLDOT_FS__: { exists: () => false },
+    __CHARLIE_HOME__: "C:/Users/test",
+    __CHARLIE_FS__: { exists: () => false },
     setTimeout(fn, ms = 0, ...args) {
       const id = ++timerSeq;
       timers.set(id, { fn, args, at: now + Math.max(0, Number(ms) || 0) });
@@ -316,7 +316,7 @@ test("桌面页：通知中心记录宿主通知、未读徽标、点开清零�
   const html = h.elements.get("noticeList").innerHTML;
   assert.match(html, /该吃药了/);
   assert.match(html, /做完了：查天气/);
-  const saved = JSON.parse(h.sandbox.localStorage.getItem("alldot_notices"));
+  const saved = JSON.parse(h.sandbox.localStorage.getItem("charlie_notices"));
   assert.equal(saved.length, 2);
   assert.equal(saved[0].title, "Charlie");
 
@@ -328,7 +328,7 @@ test("桌面页：通知中心记录宿主通知、未读徽标、点开清零�
   h.elements.get("clearNotices").click();
   assert.equal(h.sandbox.NOTICES.length, 0);
   assert.match(h.elements.get("noticeList").innerHTML, /还没有通知/);
-  assert.equal(h.sandbox.localStorage.getItem("alldot_notices"), "[]");
+  assert.equal(h.sandbox.localStorage.getItem("charlie_notices"), "[]");
 });
 
 test("桌面页：朗读走本机 TTS 接口，关掉本机 TTS 时回退浏览器语音", async () => {

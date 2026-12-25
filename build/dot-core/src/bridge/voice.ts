@@ -1,5 +1,5 @@
 /**
- * src/bridge/voice.ts —— alldot 的语音层（ASR / TTS）。
+ * src/bridge/voice.ts —— charlie 的语音层（ASR / TTS）。
  *
  * 上游复用 nanoMuse 已实测的免费语音接口（百度主引擎 + Edge/Whisper 兜底）：
  *   POST /v1/audio/transcriptions  multipart，文件字段 file，返回 {text: "..."}
@@ -7,7 +7,7 @@
  *
  * 这一层只做转发和兜底，不在本机跑模型：
  * - 上游 base URL 从配置读（默认 https://www.example.com），密钥从环境变量
- *   ALLDOT_VOICE_API_KEY 读。都不硬编码进仓库。
+ *   CHARLIE_VOICE_API_KEY 读。都不硬编码进仓库。
  * - 没配 key 或上游不可用时，TTS 回落到浏览器 Web Speech，ASR 回落到浏览器
  *   Web Speech Recognition（由 chat.html 负责），桥只回 503 + reason，
  *   让前端自己切，不假装成功。
@@ -34,7 +34,7 @@ export interface VoiceConfig {
 export const DEFAULT_VOICE: VoiceConfig = {
   enabled: false,
   base_url: "https://www.example.com",
-  api_key_env: "ALLDOT_VOICE_API_KEY",
+  api_key_env: "CHARLIE_VOICE_API_KEY",
   voice: "alloy",
   rate: "",
   max_asr_seconds: 58,

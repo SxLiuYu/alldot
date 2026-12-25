@@ -42,7 +42,7 @@ export type LocalMcpAction = (typeof LOCALMCP_ACTIONS)[number];
 export const LOCALMCP_READONLY_ACTIONS: readonly LocalMcpAction[] = Object.freeze(["agents", "result"]);
 export const LOCALMCP_WRITE_ACTIONS: readonly LocalMcpAction[] = Object.freeze(["dispatch", "cancel"]);
 
-/** alldot 动作 → LocalMCP 工具名。 */
+/** charlie 动作 → LocalMCP 工具名。 */
 export const LOCALMCP_TOOL_MAP: Readonly<Record<LocalMcpAction, string>> = Object.freeze({
   agents: "agent_list",
   result: "agent_result",

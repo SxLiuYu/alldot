@@ -1,5 +1,5 @@
 /**
- * build/ui/server.mjs —— alldot 的界面服务（单文件，页面内联，可整体编进 exe）。
+ * build/ui/server.mjs —— charlie 的界面服务（单文件，页面内联，可整体编进 exe）。
  *
  * 为什么是这个形状（2026-11-25 用户要求）：「做成 windows exe，用 html 做好页面，嵌入到 exe 里」。
  * 所以这一份文件必须满足三条硬约束：
@@ -20,11 +20,11 @@ import { DatabaseSync } from "node:sqlite";
 
 const VERSION = "0.1.0";
 const HOME = process.env.USERPROFILE ?? "C:/Users/user";
-const DOT_DIR = process.env.ALLDOT_DIR ?? `${HOME}/.allbot/dot`;
-const LEDGER_PATH = process.env.ALLDOT_LEDGER ?? `${DOT_DIR}/ledger/dot.db`;
-const ALLBOT_JSON = process.env.ALLDOT_ALLBOT ?? `${HOME}/.allbot/allbot.json`;
-const GATEWAY = process.env.ALLDOT_GATEWAY ?? "http://127.0.0.1:18789";
-const PORT = Number(process.env.ALLDOT_UI_PORT ?? 18790);
+const DOT_DIR = process.env.CHARLIE_DIR ?? `${HOME}/.allbot/dot`;
+const LEDGER_PATH = process.env.CHARLIE_LEDGER ?? `${DOT_DIR}/ledger/dot.db`;
+const ALLBOT_JSON = process.env.CHARLIE_ALLBOT ?? `${HOME}/.allbot/allbot.json`;
+const GATEWAY = process.env.CHARLIE_GATEWAY ?? "http://127.0.0.1:18789";
+const PORT = Number(process.env.CHARLIE_UI_PORT ?? 18790);
 /** 桥版本：默认 v2；只有显式写 v1 才回退，值写错按 v2 处理。 */
 const BRIDGE_API = String(process.env.DOT_BRIDGE_API ?? "v2").trim().toLowerCase() === "v1" ? "v1" : "v2";
 
@@ -203,7 +203,7 @@ function taskDetail(id) {
     "select seq, title, done_when, state, summary from milestones where task_id = ? order by seq asc",
     [id],
   );
-  // 事件表只回最近 60 条，长任务的结论与做事审查会被后续事件挤掉，照 AlldotUi.cs 的
+  // 事件表只回最近 60 条，长任务的结论与做事审查会被后续事件挤掉，照 CharlieUi.cs 的
   // worker_conclusion 先例单独查最新一条；page.html 读这两个独立字段。
   const conclusionRow = one(
     "select payload_json from events where task_id = ? and type = 'worker_conclusion' order by seq desc limit 1",
@@ -315,7 +315,7 @@ const server = createServer(async (req, res) => {
       // 用户目录由服务端注入，不在页面里写死本机路径（对外发布用）。
       const injected = PAGE.replace(
         "</head>",
-        `<script>window.__ALLDOT_HOME__=${JSON.stringify(HOME)};</script></head>`,
+        `<script>window.__CHARLIE_HOME__=${JSON.stringify(HOME)};</script></head>`,
       );
       const body = Buffer.from(injected, "utf8");
       res.writeHead(200, {
@@ -390,7 +390,7 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    // 四类数据开关：真身是 dot-core 的 /data-classes，走桥（路径名与 AlldotUi.cs 约定一致）
+    // 四类数据开关：真身是 dot-core 的 /data-classes，走桥（路径名与 CharlieUi.cs 约定一致）
     if (req.method === "GET" && path === "/api/dataclasses") {
       const r = await bridge("GET", "/data-classes");
       sendJson(res, r.status, r.json);

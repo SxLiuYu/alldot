@@ -143,7 +143,7 @@ const IDENTITY_TAIL = "飞书、语音、手机只是入口，背后是同一个
 function replyIdentityLine(persona?: PersonaSegments | null): string {
   if (persona === undefined || persona === null) return `你是 Charlie，${IDENTITY_TAIL}`;
   const named = persona.name.trim().toLowerCase();
-  if (named === "" || named === "charlie" || named === "alldot") {
+  if (named === "" || named === "charlie" || named === "charlie") {
     return `你是 Charlie（${persona.avatar}），${IDENTITY_TAIL}`;
   }
   return `你是 ${persona.name}（${persona.avatar}），也就是 Charlie；${IDENTITY_TAIL}`;

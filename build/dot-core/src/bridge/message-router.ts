@@ -102,7 +102,7 @@ export interface ProcessMessageInput {
 
 function sameSelfName(name: string): boolean {
   const lower = name.trim().toLowerCase();
-  return lower === "charlie" || lower === "alldot";
+  return lower === "charlie" || lower === "charlie";
 }
 
 /** 该入口的历史分桶键（2026-12-24 前写入用；共享桶为空时回落读）。 */

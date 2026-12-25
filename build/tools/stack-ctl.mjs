@@ -16,7 +16,7 @@ function parseArgs(argv) {
     if (argv[i] === "--config") out.config = argv[++i];
     else if (argv[i] === "--json") out.json = true;
   }
-  if (!out.config) out.config = process.env.ALLDOT_STACK_CONFIG || join(ROOT, "build", "tools", "stack.json");
+  if (!out.config) out.config = process.env.CHARLIE_STACK_CONFIG || join(ROOT, "build", "tools", "stack.json");
   out.config = resolve(out.config);
   return out;
 }
@@ -33,7 +33,7 @@ export function loadConfig(path) {
   };
   const raw = expand(parsed);
   const base = dirname(path);
-  const runtimeDir = resolve(base, raw.runtimeDir ?? join(tmpdir(), "alldot-stack"));
+  const runtimeDir = resolve(base, raw.runtimeDir ?? join(tmpdir(), "charlie-stack"));
   const components = Array.isArray(raw.components)
     ? Object.fromEntries(raw.components.map((c) => [c.name, c]))
     : raw.components ?? {};

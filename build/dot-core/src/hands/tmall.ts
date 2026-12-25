@@ -1,5 +1,5 @@
 /**
- * src/hands/tmall.ts —— 天猫精灵出口手（alldot -> 精灵）：主动播报 / 建提醒。
+ * src/hands/tmall.ts —— 天猫精灵出口手（charlie -> 精灵）：主动播报 / 建提醒。
  *
  * 走阿里云 AliGenie IAP 1.0 OpenAPI（openapi.aligenie.com，ACS3-HMAC-SHA256 签名）：
  *   notify → PushNotifications  PUT  /v1.0/iap/notifications

@@ -182,7 +182,7 @@ test("发消息：注入驱动后也只是先出请示卡，批准前一次都�
     const out = await hand.run({
       taskId,
       action: "send",
-      params: { to: "文件传输助手", text: "alldot 驱动单测" },
+      params: { to: "文件传输助手", text: "charlie 驱动单测" },
     });
     assert.equal(out.ok, false);
     assert.equal(out.code, "awaiting_approval", out.text);

@@ -37,9 +37,9 @@ function makeFakeKeeper(dir) {
 }
 
 function startWatch(port, fake, env) {
-  const interval = env.ALLDOT_WATCH_INTERVAL || "60000";
+  const interval = env.CHARLIE_WATCH_INTERVAL || "60000";
   return spawn(process.execPath, [WATCH, "--port", String(port), "--interval-ms", interval, "--", "-JsonOut", join(env.FAKE_DIR, "out.json")], {
-    env: { ...process.env, ALLDOT_WATCH_TEST: "1", ALLDOT_KEEPER_BIN: fake, ...env },
+    env: { ...process.env, CHARLIE_WATCH_TEST: "1", CHARLIE_KEEPER_BIN: fake, ...env },
     stdio: "ignore",
   });
 }
@@ -102,7 +102,7 @@ test("keeper-watch：巡检期间重复触发不产生并发", async () => {
   const marker = join(dir, "marker.log");
   const out = join(dir, "out.json");
   // 巡检 5 秒，interval 最小 1 秒；期间多次触发都不应叠加。
-  const watch = startWatch(port, fake, { FAKE_DIR: dir, FAKE_KEEPER_MARKER: marker, FAKE_KEEPER_DELAY: "5000", ALLDOT_WATCH_INTERVAL: "1000" });
+  const watch = startWatch(port, fake, { FAKE_DIR: dir, FAKE_KEEPER_MARKER: marker, FAKE_KEEPER_DELAY: "5000", CHARLIE_WATCH_INTERVAL: "1000" });
   try {
     const first = await waitFor(async () => {
       try { return await health(port); } catch { return null; }
