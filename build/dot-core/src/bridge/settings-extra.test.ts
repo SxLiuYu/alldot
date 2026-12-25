@@ -212,6 +212,56 @@ test("GET /triggers 列表；POST /triggers/<序号或名字>/state 暂停恢复
   }
 });
 
+test("POST /triggers 带 type 支持全部触发器类型与条件（复用 trigger-admin 校验）", async () => {
+  const h = await startHarness();
+  try {
+    const once = await call(h, "POST", "/triggers", {
+      name: "盘前提醒",
+      type: "schedule",
+      once_at: "2026-12-26 09:00",
+      task_template: "提醒看盘前",
+    });
+    assert.equal(once.status, 201, JSON.stringify(once.json));
+    assert.equal(once.json.trigger.type, "schedule");
+
+    const http = await call(h, "POST", "/triggers", {
+      name: "站点监控",
+      type: "http_watch",
+      url: "https://example.com/health",
+      expect_status: 200,
+      task_template: "站点挂了",
+    });
+    assert.equal(http.status, 201, JSON.stringify(http.json));
+    assert.equal(http.json.trigger.type, "http_watch");
+
+    const saved = JSON.parse(readFileSync(h.triggersPath, "utf8")) as Array<Record<string, unknown>>;
+    const onceRow = saved.find((t) => t.name === "盘前提醒");
+    assert.deepEqual((onceRow?.condition as Record<string, unknown>).onceAt, "2026-12-26 09:00");
+    const httpRow = saved.find((t) => t.name === "站点监控");
+    assert.equal((httpRow?.condition as Record<string, unknown>).url, "https://example.com/health");
+    assert.equal((httpRow?.condition as Record<string, unknown>).expectStatus, 200);
+
+    const bad = await call(h, "POST", "/triggers", { name: "坏", type: "nope", task_template: "x" });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error, "bad_type");
+
+    const dup = await call(h, "POST", "/triggers", { name: "每日体检", type: "task_failed", task_template: "x" });
+    assert.equal(dup.status, 400);
+    assert.equal(dup.json.error, "name_exists");
+
+    const upd = await call(h, "POST", "/triggers", {
+      key: "每日体检",
+      type: "schedule",
+      once_at: "2026-12-26 09:00",
+      task_template: "x",
+    });
+    assert.equal(upd.status, 400);
+    assert.equal(upd.json.error, "unsupported_update");
+  } finally {
+    await h.close();
+  }
+});
+
 test("GET /memory?kinds=profile,user&limit=N 只回人物档案和偏好；不带参数照旧全量", async () => {
   const h = await startHarness();
   try {

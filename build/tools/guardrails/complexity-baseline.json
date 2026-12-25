@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-25T00:08:31.749Z",
+  "generatedAt": "2026-12-25T00:38:04.547Z",
   "note": "认知复杂度存量基线：新函数 ≤15，存量函数不得高于基线（只减不增）；由 build/tools/check-complexity.mjs 维护",
   "thresholds": {
     "newFunctionMax": 15
@@ -1080,6 +1080,7 @@
     "bridge/push.ts::tickInner/anon#1": 0,
     "bridge/push.ts::toPushBody": 0,
     "bridge/routes.ts::admissionNow": 2,
+    "bridge/routes.ts::allowedToolsOf": 6,
     "bridge/routes.ts::anon#1": 0,
     "bridge/routes.ts::anon#2": 0,
     "bridge/routes.ts::anon#3": 0,
@@ -1150,7 +1151,7 @@
     "bridge/routes.ts::handleTriggerDelete": 4,
     "bridge/routes.ts::handleTriggerDelete/anon#1": 0,
     "bridge/routes.ts::handleTriggerDelete/anon#2": 0,
-    "bridge/routes.ts::handleTriggers": 90,
+    "bridge/routes.ts::handleTriggers": 81,
     "bridge/routes.ts::handleTriggers/anon#1": 0,
     "bridge/routes.ts::handleTriggers/anon#2": 0,
     "bridge/routes.ts::handleTriggers/anon#3": 0,
@@ -1204,6 +1205,9 @@
     "bridge/routes.ts::readTriggersFile": 2,
     "bridge/routes.ts::readTriggersFile/anon#1": 2,
     "bridge/routes.ts::registerBridgeRoutes": 2,
+    "bridge/routes.ts::resolvePostTriggerTarget": 6,
+    "bridge/routes.ts::resolvePostTriggerTarget/anon#1": 0,
+    "bridge/routes.ts::resolvePostTriggerTarget/anon#2": 0,
     "bridge/routes.ts::resolveTokenState": 3,
     "bridge/routes.ts::run": 0,
     "bridge/routes.ts::run#2": 0,
@@ -1213,6 +1217,8 @@
     "bridge/routes.ts::run#6": 0,
     "bridge/routes.ts::taskSummary": 2,
     "bridge/routes.ts::taskSummary/anon#1": 0,
+    "bridge/routes.ts::tryAdminTriggerPost": 9,
+    "bridge/routes.ts::tryAdminTriggerPost/anon#1": 1,
     "bridge/routes.ts::writeDotConfigDoc": 3,
     "bridge/routes.ts::writeHead": 0,
     "bridge/routes.ts::writeTriggersFile": 2,

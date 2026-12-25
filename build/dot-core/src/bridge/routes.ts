@@ -59,6 +59,7 @@ import { planIosAction } from "./ios-action.ts";
 import { ackPhoneResults, listPhoneResults } from "./phone-results.ts";
 import { resolveDotPaths } from "./paths.ts";
 import { clampAutoApproveTier } from "../runtime/live-config.ts";
+import { addAdminTrigger } from "../trigger-admin.ts";
 import { setDataClasses, type DataClassMode } from "../gate/types.ts";
 import {
   DEFAULT_MODEL,
@@ -1690,6 +1691,84 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     };
   }
 
+  async function tryAdminTriggerPost(
+    _req: IncomingMessage,
+    res: ServerResponse,
+    body: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (typeof body["type"] !== "string") return false;
+    const keyRaw = optionalString(body.key) ?? optionalString(body.id) ?? optionalString(body.target);
+    if (keyRaw !== undefined && keyRaw.trim() !== "") {
+      sendJson(res, 400, {
+        ok: false,
+        error: "unsupported_update",
+        message: "带 type 的 POST 只支持新建触发器；要改条件请先 DELETE 再 POST",
+      });
+      return true;
+    }
+    const added = addAdminTrigger(triggersPath, body);
+    if (!added.ok) {
+      const status = added.error === "write_failed" ? 500 : 400;
+      sendJson(res, status, { ok: false, error: added.error, message: added.message });
+      return true;
+    }
+    const list = readTriggersFile();
+    const createdId = String(added.data.trigger?.id ?? "");
+    const idx = list.findIndex((row) => String(row["id"] ?? "") === createdId);
+    const pub = idx >= 0 ? publicTrigger(list[idx]!, idx) : publicTrigger({ name: added.data.trigger?.name }, 0);
+    appendEvent(dbOf(), {
+      type: "trigger_created",
+      task_id: null,
+      payload: { trigger_id: pub.id, name: pub.name, type: pub.type, via: "bridge" },
+    });
+    sendJson(res, 201, {
+      ok: true,
+      trigger: pub,
+      created: true,
+      backup_path: added.data.backup,
+      message: added.data.message,
+    });
+    return true;
+  }
+
+  type PostTriggerTarget =
+    | { ok: true; idx: number }
+    | { ok: false; status: number; body: Record<string, unknown> };
+
+  function resolvePostTriggerTarget(
+    list: Array<Record<string, unknown>>,
+    body: Record<string, unknown>,
+  ): PostTriggerTarget {
+    const keyRaw = optionalString(body.key) ?? optionalString(body.id) ?? optionalString(body.target);
+    if (keyRaw === undefined || keyRaw.trim() === "") return { ok: true, idx: -1 };
+    const matches = matchTriggerIndices(list, keyRaw.trim());
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        body: {
+          ok: false,
+          error: "trigger_not_found",
+          message: `没找到触发器「${keyRaw}」`,
+          triggers: list.map((t, i) => publicTrigger(t, i)),
+        },
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          error: "trigger_ambiguous",
+          message: `「${keyRaw}」对上了多个触发器，请说序号或全名`,
+          triggers: matches.map((i) => publicTrigger(list[i]!, i)),
+        },
+      };
+    }
+    return { ok: true, idx: matches[0]! };
+  }
+
   function readTriggersFile(): Array<Record<string, unknown>> {
     try {
       const parsed = JSON.parse(readFileSync(triggersPath, "utf8")) as unknown;
@@ -1740,6 +1819,17 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
     return Math.max(10, Math.floor(raw));
   }
 
+  function allowedToolsOf(raw: unknown): { ok: true; value?: string[] } | { ok: false } {
+    if (raw === undefined) return { ok: true };
+    if (!Array.isArray(raw)) return { ok: false };
+    const out: string[] = [];
+    for (const x of raw) {
+      if (typeof x !== "string" || x.trim() === "") return { ok: false };
+      out.push(x.trim());
+    }
+    return { ok: true, value: out };
+  }
+
   /** 触发器子路径（/triggers/:key/state 与 /triggers/:key）：命中就处理并回 true。 */
   async function handleTriggerSubRoute(
     req: IncomingMessage,
@@ -1787,21 +1877,14 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       return;
     }
     const body = bodyRecord(await readJsonBody(req));
+    if (await tryAdminTriggerPost(req, res, body)) return;
     const list = readTriggersFile();
-    const keyRaw = optionalString(body.key) ?? optionalString(body.id) ?? optionalString(body.target);
-    let idx = -1;
-    if (keyRaw !== undefined && keyRaw.trim() !== "") {
-      const matches = matchTriggerIndices(list, keyRaw.trim());
-      if (matches.length === 0) {
-        sendJson(res, 404, { ok: false, error: "trigger_not_found", message: `没找到触发器「${keyRaw}」`, triggers: list.map((t, i) => publicTrigger(t, i)) });
-        return;
-      }
-      if (matches.length > 1) {
-        sendJson(res, 409, { ok: false, error: "trigger_ambiguous", message: `「${keyRaw}」对上了多个触发器，请说序号或全名`, triggers: matches.map((i) => publicTrigger(list[i]!, i)) });
-        return;
-      }
-      idx = matches[0]!;
+    const target = resolvePostTriggerTarget(list, body);
+    if (!target.ok) {
+      sendJson(res, target.status, target.body);
+      return;
     }
+    const idx = target.idx;
     const every = clampEveryMinutes(body.every_minutes ?? body.everyMinutes);
     if (every === null) {
       sendJson(res, 400, { ok: false, error: "bad_every_minutes", message: "every_minutes 要是分钟数（至少 10）" });
@@ -1818,15 +1901,12 @@ export function createBridgeRouteHandler(deps: BridgeRouteDeps): BridgeRouteHand
       }
       cooldownSec = Math.floor(cooldownRaw);
     }
-    const allowedRaw = body.allowed_tools ?? body.allowedTools;
-    let allowedTools: string[] | undefined;
-    if (allowedRaw !== undefined) {
-      if (!Array.isArray(allowedRaw) || allowedRaw.some((x) => typeof x !== "string" || x.trim() === "")) {
-        sendJson(res, 400, { ok: false, error: "bad_allowed_tools", message: "allowed_tools 要是非空字符串数组" });
-        return;
-      }
-      allowedTools = (allowedRaw as string[]).map((x) => x.trim());
+    const allowedParsed = allowedToolsOf(body.allowed_tools ?? body.allowedTools);
+    if (!allowedParsed.ok) {
+      sendJson(res, 400, { ok: false, error: "bad_allowed_tools", message: "allowed_tools 要是非空字符串数组" });
+      return;
     }
+    const allowedTools = allowedParsed.value;
     const workspaceRaw = body.workspace;
     let workspace: string | undefined;
     if (workspaceRaw !== undefined) {
