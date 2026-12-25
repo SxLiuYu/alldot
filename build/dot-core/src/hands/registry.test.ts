@@ -51,12 +51,13 @@ const OLD_DOT_HAND_TOOL_NAMES = [
   "bash",
   "todo_rules",
   "proactive_triggers",
+  "personal_todo",
 ];
 
-test("HAND_REGISTRY：24 项（18 手 + 6 虚拟/直答），工具名唯一", () => {
+test("HAND_REGISTRY：24 项（19 手 + 5 虚拟/直答），工具名唯一", () => {
   assert.equal(HAND_REGISTRY.length, 24);
-  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "hand").length, 18);
-  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "reply-only").length, 6);
+  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "hand").length, 19);
+  assert.equal(HAND_REGISTRY.filter((h) => h.kind === "reply-only").length, 5);
   const names = HAND_REGISTRY.map(toToolName);
   assert.equal(new Set(names).size, names.length, `工具名必须唯一：${names.join(",")}`);
   for (const reg of HAND_REGISTRY) {
@@ -88,9 +89,10 @@ test("派生名单与现状快照逐项一致", () => {
     "email",
     "todo_rules",
     "proactive_triggers",
+    "personal_todo",
   ]);
 
-  assert.equal(IDENTITY_TRACKED_TOOLS.size, 19, "18 只手 + dot_recall");
+  assert.equal(IDENTITY_TRACKED_TOOLS.size, 20, "19 只手 + dot_recall");
   for (const name of OLD_DOT_HAND_TOOL_NAMES) assert.ok(IDENTITY_TRACKED_TOOLS.has(name), `身份表缺 ${name}`);
   assert.ok(IDENTITY_TRACKED_TOOLS.has("dot_recall"));
   assert.deepEqual([...toIdentityTracked()], [...IDENTITY_TRACKED_TOOLS]);

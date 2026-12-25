@@ -49,7 +49,13 @@ import {
 import { WEB_QUERY_TOOL_NAME, WEB_READONLY_ACTIONS, createWebQueryToolRunner } from "../reply/web-query.ts";
 import { WEATHER_QUERY_TOOL_NAME, WEATHER_READONLY_ACTIONS, createWeatherQueryToolRunner } from "../reply/weather.ts";
 
+import { listTodoItems } from "../ledger/index.ts";
 import type { HandCatalogEntry, ReplyHandMountEnv } from "./catalog.ts";
+import {
+  createPersonalTodoHand,
+  PERSONAL_TODO_TOOL_DESCRIPTION,
+  PERSONAL_TODO_TOOL_PARAMETERS,
+} from "./personal-todo.ts";
 import type { HandDeps } from "./shell.ts";
 import { PRACTICE_TOOL_DESCRIPTION, PRACTICE_TOOL_PARAMETERS } from "./tool.ts";
 import type { HandToolSpec } from "./hand-tool.ts";
@@ -225,6 +231,12 @@ function createTodoRunner(env: ReplyHandMountEnv): ReplyToolRunner {
   return createPersonalTodoToolRunner({
     db: env.db,
     rulesPath: env.todoRulesPath,
+    local: async () => ({
+      ok: true as const,
+      items: listTodoItems(env.db)
+        .filter((r) => r.source === "local" && r.status === "open")
+        .map((r) => ({ id: r.id, title: r.title, occurredAt: r.occurred_at })),
+    }),
     email: () => listEmailMessages({ since: todoSinceDate(), limit: 50 }),
     wechat: () =>
       fetchWechatRecentMessages({
@@ -399,9 +411,18 @@ export const HAND_REGISTRY: readonly HandRegistration[] = Object.freeze([
   },
   {
     name: PERSONAL_TODO_HAND_NAME,
-    kind: "reply-only",
-    summary: "个人待办（邮箱/微信/企微/飞书四个来源，只读）",
-    readOnlyActions: ["query"],
+    kind: "hand",
+    registrationOrder: 18,
+    summary: "个人待办（本机记/看/完成 + 邮箱/微信/企微/飞书只读）",
+    description: PERSONAL_TODO_TOOL_DESCRIPTION,
+    parameters: PERSONAL_TODO_TOOL_PARAMETERS,
+    actions: ["list", "add", "done"],
+    readOnlyActions: ["list", "query"],
+    handOrder: 19,
+    createTool: (handDeps) => {
+      const hand = createPersonalTodoHand(handDeps);
+      return { run: (req, overrides) => hand.run(req, overrides) };
+    },
     reply: {
       tools: [
         {

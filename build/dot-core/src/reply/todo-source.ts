@@ -31,6 +31,7 @@ export const TODO_SOURCE_LABELS = {
   wechat: "微信",
   wecom: "企业微信",
   feishu: "飞书",
+  local: "本机待办",
 } as const;
 export type TodoSourceName = keyof typeof TODO_SOURCE_LABELS;
 export type TodoSourceStatus = "ok" | "not_configured" | "failed" | "timeout" | "unparsed" | "partial";
@@ -67,6 +68,7 @@ export const TODO_SOURCE_TIMEOUTS: Readonly<Record<TodoSourceName, number>> = Ob
   wecom: 8_000,
   feishu: 15_000,
   wechat: 30_000,
+  local: 1_000,
 });
 
 /** 规则文件大小上限：默认读取器读前先看大小，超过就不读，避免请求路径同步读大文件。 */
@@ -1068,6 +1070,11 @@ export interface FeishuLikeRow {
   text: string;
   occurredAt: string;
 }
+export interface LocalTodoLikeRow {
+  id: string;
+  title: string;
+  occurredAt: string;
+}
 
 /** 邮箱主题去掉回复前缀后当归一化线程键（同一串来回只算一条）。 */
 export function emailThreadSubject(subject: string): string {
@@ -1094,6 +1101,8 @@ export interface PersonalTodoDeps {
   wechat?: () => Promise<SourceFetch<WechatLikeRow>>;
   wecom?: () => Promise<SourceFetch<WecomLikeRow>>;
   feishu?: () => Promise<SourceFetch<FeishuLikeRow>>;
+  /** 本机手动记的待办（ledger todo_items，source=local）；不接就不列这一来源。 */
+  local?: () => Promise<SourceFetch<LocalTodoLikeRow>>;
   /** 用户口径规则直接注入（测试用）；传 null 表示显式不启用。不传时按 rulesPath 读文件。 */
   rules?: TodoRules | null;
   /** 规则文件路径；生产接 ~/.allbot/dot/todo-rules.json。不传就不读文件。 */
@@ -1104,65 +1113,160 @@ export interface PersonalTodoDeps {
   ruleWarning?: (message: string) => void;
 }
 
+function mapLocalRow(row: Record<string, unknown>): TodoRawRow {
+  const r = row as unknown as LocalTodoLikeRow;
+  return {
+    source: "local",
+    sourceRef: `local:${r.id}`,
+    threadKey: `local:${r.id}`,
+    conversationName: "本机待办",
+    text: r.title,
+    sender: "",
+    occurredAt: r.occurredAt,
+  };
+}
+
+function mapEmailRow(row: Record<string, unknown>): TodoRawRow {
+  const r = row as unknown as EmailLikeRow;
+  const subject = String(r.subject ?? "");
+  const from = Array.isArray(r.from) ? r.from.map((v) => String(v)) : [];
+  return {
+    source: "email",
+    sourceRef: `email:${r.accountLabel ?? ""}/${r.folder ?? "INBOX"}/uid:${String(r.uid ?? "")}`,
+    threadKey: `email:${emailThreadSubject(subject)}`,
+    conversationName: String(r.folder ?? "INBOX"),
+    text: subject,
+    sender: from[0] ?? "",
+    occurredAt: dateToIso(r.date ?? ""),
+  };
+}
+
+function mapWecomRow(row: Record<string, unknown>): TodoRawRow | null {
+  const r = row as unknown as WecomLikeRow;
+  if (r.isSelf === true) return null; // 企微能判「是不是我发的」：自己发的不算别人派给我的活
+  return {
+    source: "wecom",
+    sourceRef: `wecom:${r.conversationId}/${String(r.messageId)}`,
+    threadKey: `wecom:${r.conversationId}`,
+    conversationName: String(r.conversationName ?? ""),
+    text: String(r.text ?? ""),
+    sender: String(r.sender ?? ""),
+    occurredAt: Number.isFinite(r.sendTime) ? new Date(r.sendTime * 1000).toISOString() : "",
+  };
+}
+
+function mapFeishuRow(row: Record<string, unknown>): TodoRawRow {
+  const r = row as unknown as FeishuLikeRow;
+  return {
+    source: "feishu",
+    sourceRef: `feishu:${r.chatId}/${String(r.messageId)}`,
+    threadKey: `feishu:${r.chatId}`,
+    conversationName: String(r.chatName ?? ""),
+    text: String(r.text ?? ""),
+    sender: String(r.sender ?? ""),
+    occurredAt: String(r.occurredAt ?? ""),
+  };
+}
+
+function mapWechatRow(row: Record<string, unknown>): TodoRawRow | null {
+  const r = row as unknown as WechatLikeRow;
+  if (r.isMe === true) return null; // 自己发的不算别人派给我的活（与企业微信同一口径）
+  return {
+    source: "wechat",
+    sourceRef: `wechat:${r.conversationName}#L${String(r.line)}`,
+    threadKey: `wechat:${r.conversationName}`,
+    conversationName: String(r.conversationName ?? ""),
+    text: String(r.text ?? ""),
+    sender: String(r.sender ?? ""),
+    occurredAt: String(r.occurredAt ?? ""),
+  };
+}
+
 function mapRows(source: TodoSourceName, items: readonly unknown[]): TodoRawRow[] {
   const out: TodoRawRow[] = [];
   for (const raw of items) {
     const row = raw as Record<string, unknown>;
-    if (source === "email") {
-      const r = row as unknown as EmailLikeRow;
-      const subject = String(r.subject ?? "");
-      const from = Array.isArray(r.from) ? r.from.map((v) => String(v)) : [];
-      out.push({
-        source,
-        sourceRef: `email:${r.accountLabel ?? ""}/${r.folder ?? "INBOX"}/uid:${String(r.uid ?? "")}`,
-        threadKey: `email:${emailThreadSubject(subject)}`,
-        conversationName: String(r.folder ?? "INBOX"),
-        text: subject,
-        sender: from[0] ?? "",
-        occurredAt: dateToIso(r.date ?? ""),
-      });
-      continue;
-    }
-    if (source === "wecom") {
-      const r = row as unknown as WecomLikeRow;
-      if (r.isSelf === true) continue; // 企微能判「是不是我发的」：自己发的不算别人派给我的活
-      out.push({
-        source,
-        sourceRef: `wecom:${r.conversationId}/${String(r.messageId)}`,
-        threadKey: `wecom:${r.conversationId}`,
-        conversationName: String(r.conversationName ?? ""),
-        text: String(r.text ?? ""),
-        sender: String(r.sender ?? ""),
-        occurredAt: Number.isFinite(r.sendTime) ? new Date(r.sendTime * 1000).toISOString() : "",
-      });
-      continue;
-    }
-    if (source === "feishu") {
-      const r = row as unknown as FeishuLikeRow;
-      out.push({
-        source,
-        sourceRef: `feishu:${r.chatId}/${String(r.messageId)}`,
-        threadKey: `feishu:${r.chatId}`,
-        conversationName: String(r.chatName ?? ""),
-        text: String(r.text ?? ""),
-        sender: String(r.sender ?? ""),
-        occurredAt: String(r.occurredAt ?? ""),
-      });
-      continue;
-    }
-    const r = row as unknown as WechatLikeRow;
-    if (r.isMe === true) continue; // 自己发的不算别人派给我的活（与企业微信同一口径）
-    out.push({
-      source,
-      sourceRef: `wechat:${r.conversationName}#L${String(r.line)}`,
-      threadKey: `wechat:${r.conversationName}`,
-      conversationName: String(r.conversationName ?? ""),
-      text: String(r.text ?? ""),
-      sender: String(r.sender ?? ""),
-      occurredAt: String(r.occurredAt ?? ""),
-    });
+    const mapped =
+      source === "local"
+        ? mapLocalRow(row)
+        : source === "email"
+          ? mapEmailRow(row)
+          : source === "wecom"
+            ? mapWecomRow(row)
+            : source === "feishu"
+              ? mapFeishuRow(row)
+              : mapWechatRow(row);
+    if (mapped !== null) out.push(mapped);
   }
   return out;
+}
+
+function windowTodoRows(
+  results: readonly TodoSourceResult[],
+  hasRules: boolean,
+  rules: NormalizedTodoRules,
+  sinceIso: string,
+): TodoRawRow[] {
+  // 窗口内的原始行（完成证据也要在这里面找：窗口外的完成消息看不到 → 保持 open）。
+  // 被忽略会话的行在这里整段丢掉：既不进候选，也不进完成证据池。
+  const allRows: TodoRawRow[] = [];
+  for (const res of results) {
+    for (const row of res.rows) {
+      if (hasRules && isIgnoredConversation(row, rules)) continue;
+      if (row.occurredAt === "" || row.occurredAt >= sinceIso) allRows.push(row);
+    }
+  }
+  return allRows;
+}
+
+function localCandidate(row: TodoRawRow): TodoCandidate {
+  const text = row.text.trim();
+  return {
+    ...row,
+    title: text.slice(0, 80),
+    snippet: text.slice(0, 200),
+    matched: { addressee: "", action: "", due: "" },
+    dedupeKey: `local:${text.toLowerCase()}`,
+    mergedRefs: [row.sourceRef],
+    latestOccurredAt: row.occurredAt,
+    status: "open",
+  };
+}
+
+function judgeNonLocalRow(
+  row: TodoRawRow,
+  text: string,
+  hasRules: boolean,
+  explicitKeywords: readonly string[],
+  alwaysKeywords: readonly string[],
+): TodoCandidate | null {
+  if (!hasRules) return judgeTodoRow(row);
+  if (row.sourceRef.trim() === "" || text === "") return null;
+  const alwaysHit = matchesTopic(text, alwaysKeywords);
+  // 党支部优先：先处理「总是提醒」，再让「只有明确要求时才提醒」拦掉没有请求信号的其余行。
+  if (alwaysHit && canRuleRemind(text)) return ruleReminderCandidate(row, text);
+  if (matchesTopic(text, explicitKeywords) && requestSignals(text) === null) return null;
+  return judgeTodoRow(row);
+}
+
+function judgeTodoRows(
+  allRows: readonly TodoRawRow[],
+  hasRules: boolean,
+  explicitKeywords: readonly string[],
+  alwaysKeywords: readonly string[],
+): TodoCandidate[] {
+  const judged: TodoCandidate[] = [];
+  for (const row of allRows) {
+    const text = row.text.trim();
+    const candidate =
+      row.source === "local"
+        ? text === ""
+          ? null
+          : localCandidate(row)
+        : judgeNonLocalRow(row, text, hasRules, explicitKeywords, alwaysKeywords);
+    if (candidate !== null) judged.push(candidate);
+  }
+  return judged;
 }
 
 /**
@@ -1178,6 +1282,7 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
     wechat: deps.wechat,
     wecom: deps.wecom,
     feishu: deps.feishu,
+    local: deps.local,
   };
 
   const runOne = async (source: TodoSourceName): Promise<TodoSourceResult> => {
@@ -1216,13 +1321,15 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
     }
   };
 
-  const settled = await Promise.allSettled(SOURCE_ORDER.map((s) => runOne(s)));
+  const sourceOrder: readonly TodoSourceName[] =
+    deps.local === undefined ? SOURCE_ORDER : [...SOURCE_ORDER, "local"];
+  const settled = await Promise.allSettled(sourceOrder.map((s) => runOne(s)));
   const results: TodoSourceResult[] = settled.map((r, i) =>
     r.status === "fulfilled"
       ? r.value
       : {
-          source: SOURCE_ORDER[i]!,
-          label: TODO_SOURCE_LABELS[SOURCE_ORDER[i]!],
+          source: sourceOrder[i]!,
+          label: TODO_SOURCE_LABELS[sourceOrder[i]!],
           status: "failed" as const,
           detail: r.reason instanceof Error ? r.reason.message : String(r.reason),
           rows: [],
@@ -1236,34 +1343,8 @@ export async function collectPersonalTodos(deps: PersonalTodoDeps): Promise<Todo
   const hasRules =
     rules.ignoreConversations.length > 0 || explicitKeywords.length > 0 || alwaysKeywords.length > 0;
 
-  // 窗口内的原始行（完成证据也要在这里面找：窗口外的完成消息看不到 → 保持 open）。
-  // 被忽略会话的行在这里整段丢掉：既不进候选，也不进完成证据池。
-  const allRows: TodoRawRow[] = [];
-  for (const res of results) {
-    for (const row of res.rows) {
-      if (hasRules && isIgnoredConversation(row, rules)) continue;
-      if (row.occurredAt === "" || row.occurredAt >= sinceIso) allRows.push(row);
-    }
-  }
-  const judged: TodoCandidate[] = [];
-  for (const row of allRows) {
-    const text = row.text.trim();
-    if (!hasRules) {
-      const candidate = judgeTodoRow(row);
-      if (candidate !== null) judged.push(candidate);
-      continue;
-    }
-    if (row.sourceRef.trim() === "" || text === "") continue;
-    const alwaysHit = matchesTopic(text, alwaysKeywords);
-    // 党支部优先：先处理「总是提醒」，再让「只有明确要求时才提醒」拦掉没有请求信号的其余行。
-    if (alwaysHit && canRuleRemind(text)) {
-      judged.push(ruleReminderCandidate(row, text));
-      continue;
-    }
-    if (matchesTopic(text, explicitKeywords) && requestSignals(text) === null) continue;
-    const candidate = judgeTodoRow(row);
-    if (candidate !== null) judged.push(candidate);
-  }
+  const allRows = windowTodoRows(results, hasRules, rules, sinceIso);
+  const judged = judgeTodoRows(allRows, hasRules, explicitKeywords, alwaysKeywords);
   const items = dedupeCandidates(judged);
   // 完成证据只可能在「含硬完成词，或只含客套词且请求信号不完整」的行里：先筛一遍，
   // 避免每个待办都全表扫（PERF-1）。
@@ -1370,7 +1451,7 @@ export function createPersonalTodoToolRunner(
     function: {
       name: PERSONAL_TODO_TOOL_NAME,
       description:
-        "查个人待办（只读，四来源近 7 天）；按口径转述，没查成的来源点名说清。",
+        "查个人待办（只读，多来源近 7 天）；按口径转述，没查成的来源点名说清。",
       parameters: { type: "object", properties: {}, required: [] },
     },
   };

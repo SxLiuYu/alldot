@@ -35,6 +35,15 @@ export {
 } from "./hand.ts";
 
 export {
+  PERSONAL_TODO_HAND_NAME,
+  PERSONAL_TODO_TOOL_DESCRIPTION,
+  PERSONAL_TODO_TOOL_PARAMETERS,
+  createPersonalTodoHand,
+  createPersonalTodoTool,
+  type PersonalTodoHandOptions,
+} from "./personal-todo.ts";
+
+export {
   TODO_RULES_TOOL_NAME,
   TODO_RULES_TOOL_DESCRIPTION,
   TODO_RULES_TOOL_PARAMETERS,
