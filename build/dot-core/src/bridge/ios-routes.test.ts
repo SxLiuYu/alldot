@@ -552,6 +552,7 @@ test("phone/results：按 endpoint_id 拉取终态结果并确认，鉴权与 40
       id: "task_phone_1",
       state: "done",
       intent: "查一下快递",
+      declared: {},
       source: "phone",
       source_ref: { channel: "phone", endpoint_id: "ios-stardive-1" },
     });

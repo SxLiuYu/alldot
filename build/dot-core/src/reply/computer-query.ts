@@ -1458,6 +1458,8 @@ export function createComputerQueryToolRunner(opts: ComputerQueryOptions = {}): 
         out = finalize(formatDir(listing, "本机"));
         break;
       }
+      default:
+        throw new ComputerFailure(`本机不支持动作：${String(action)}`);
     }
     localCache.set(key, { value: out, expires: now() + localTtlMs });
     return out;

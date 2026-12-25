@@ -129,7 +129,6 @@ test("admin：add/list/toggle/remove 落盘与 .bak 备份；重名拒绝", () =
       task_template: "读一下新到的重要邮件",
       cooldown_sec: 600,
     });
-    assert.equal(added.ok, true);
     if (!added.ok) throw new Error(added.message);
     assert.equal(added.data.triggers.length, 1);
     assert.equal(added.data.triggers[0]?.type, "email");

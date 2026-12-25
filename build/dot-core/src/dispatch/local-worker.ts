@@ -1591,6 +1591,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
     // background 路径暂不接 ZCode 工头：0.18 无钩子通道时后台 ZCode 没法
     // 逐工具记账，也拿不到结构化收尾；后台只走本机子工人。
     if (backgroundRun && background !== null) {
+      const bg = background;
       const nowMs = Date.now();
       const childPrompt =
         agentType === "explore"
@@ -1667,9 +1668,9 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
               log,
               run.outcome?.text,
             );
-            background.queue.done(child.id);
+            bg.queue.done(child.id);
           });
-        background.runs.set(child.id, run);
+        bg.runs.set(child.id, run);
         try {
           appendEvent(deps.db, {
             task_id: task.id,
@@ -1687,7 +1688,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       let text: string;
       // D5b：general 与 explore 都进同一个队列（上限取配置 background_max_parallel）。
       if (backgroundRun) {
-        const submitted = background.queue.submit(startRun, child.id);
+        const submitted = bg.queue.submit(startRun, child.id);
         if (submitted.status === "started") {
           text = commonText;
         } else if (submitted.status === "queued") {
@@ -2029,10 +2030,11 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       }
       const fullExtra = await buildRunContext({ db: deps.db, task, params, log });
       const entry: LocalRun = { promise: Promise.resolve({ status: "error", error: "runLoop 尚未启动" }), aborted: false };
+      const taskRow: TaskRow = task;
       async function finishRun(result: { status: "ok" | "error"; error?: string; text?: string }): Promise<{ status: "ok" | "error"; error?: string; text?: string }> {
         return await finalizeRun({
           db: deps.db,
-          task,
+          task: taskRow,
           result,
           log,
           completeInjected: deps.complete !== undefined,

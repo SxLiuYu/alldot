@@ -29,6 +29,7 @@ function phoneTask(
     ...(opts.id === undefined ? {} : { id: opts.id }),
     state: (opts.state ?? "done") as "done",
     intent: opts.intent ?? "查一下快递",
+    declared: {},
     ...(opts.stateReason === undefined ? {} : { state_reason: opts.stateReason }),
     source: "phone",
     source_ref: {

@@ -35,7 +35,7 @@ import type { GateInput, TierVerdict } from "../gate/types.ts";
 import type { HandOutcome } from "../hands/hand.ts";
 import type { HandToolSpec } from "../hands/hand-tool.ts";
 import type { DotCoreConfig } from "../config.ts";
-import type { ProfileModelDetailed } from "./profile-models.ts";
+import type { ResolveTierResult } from "./profile-models.ts";
 import type { LocalWorkerDeps } from "./local-worker.ts";
 import {
   BASH_TOOL_NAME,
@@ -53,6 +53,7 @@ import {
   WECHAT_TOOL_NAME,
   WECOM_TOOL_NAME,
 } from "../hands/tool-names.ts";
+import type { ToolDeclarationLike } from "../context/tool-search.ts";
 import { formatToolSearchResults, searchToolDeclarations, TOOL_SEARCH_TOOL_NAME } from "../context/tool-search.ts";
 import { RECALL_TOOL_NAME } from "../context/index.ts";
 import { SKILLBOOK_TOOL_NAME } from "../skills/index.ts";
@@ -1434,11 +1435,11 @@ export interface WorkerLoopContext {
   handDeps: LocalWorkerDeps["handDeps"];
   complete: ModelComplete;
   activeModel: string;
-  detailed: ProfileModelDetailed;
+  detailed: ResolveTierResult;
   fallbackModel: string;
   surface: WorkerLoopSurface;
   handByName: Map<string, HandToolSpec>;
-  toolSearchDecls: unknown[];
+  toolSearchDecls: ToolDeclarationLike[];
   maxSteps: number;
   backgroundStartLimit: number;
   backgroundNotifyWaitMs: number;
