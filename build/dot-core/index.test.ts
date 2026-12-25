@@ -22,6 +22,7 @@ import plugin, { PLUGIN_ID, PLUGIN_VERSION, registerDotCore } from "./index.ts";
 import { StartupAssertionError } from "./src/config.ts";
 import { BRIDGE_ROUTE_BASE } from "./src/bridge/index.ts";
 import { SOURCE_EVENT_TYPE } from "./src/proactive/source-event-store.ts";
+import { weeklyDigestSlot } from "./src/proactive/weekly-digest.ts";
 import { beginStep, createTask, endStep, getArtifact, listSteps, listTasks, putArtifact, queryEvents, type LedgerDb } from "./src/ledger/index.ts";
 import type { AgentToolLike, PluginApiLike, PluginLoggerLike } from "./src/plugin-api.ts";
 
@@ -138,7 +139,7 @@ test("装载：断言 → 配置 → 账本迁移 → 心跳 → 注册工具/�
     // 所以给宿主 agent 用的 practice / dot_recall 必须 optional:false，其余六只只给本机工人用。
     assert.deepEqual(
       h.tools.map((t) => t.name).sort(),
-      ["bash", "clean_browser", "desktop", "devices", "dot_recall", "email", "exec", "files", "localmcp", "logged_browser", "phone", "phone_task", "practice", "tmall", "todo_rules", "wechat", "wecom"],
+      ["bash", "clean_browser", "desktop", "devices", "dot_recall", "email", "exec", "files", "localmcp", "logged_browser", "personal_todo", "phone", "phone_task", "practice", "proactive_triggers", "tmall", "todo_rules", "wechat", "wecom"],
     );
     const optionalOf = (name: string): boolean | undefined => {
       const idx = h.tools.findIndex((t) => t.name === name);
@@ -554,6 +555,8 @@ test("主动监控接线：定时触发器建任务时带上工作区（触发�
     cooldownSec: 3600,
     created_at: new Date().toISOString(),
   }]), "utf8");
+  mkdirSync(join(h.dotDir, "state"), { recursive: true });
+  writeFileSync(join(h.dotDir, "state", "weekly-digest.json"), JSON.stringify({ lastSlot: weeklyDigestSlot(new Date()) ?? "" }), "utf8");
   try {
     const handle = registerDotCore(h.api, {
       home: h.dir,

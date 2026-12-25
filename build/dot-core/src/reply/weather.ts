@@ -23,8 +23,7 @@ const WEATHER_QUERY_TOOL_DEF = {
   function: {
     name: WEATHER_QUERY_TOOL_NAME,
     description:
-      "只读天气查询：查中文城市的当前天气（温度、体感、天气现象、湿度、风）和 1–3 天预报；" +
-      "city 传中文城市名（如北京、上海），days 可选 1–3 天预报；查不到如实说。",
+      "只读天气：当前（温度/体感/天气/湿度/风）+1–3 天预报；city 中文城市名，days 可选；查不到说。",
     parameters: {
       type: "object",
       properties: {

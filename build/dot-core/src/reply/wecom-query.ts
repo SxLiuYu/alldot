@@ -38,7 +38,7 @@ const WECOM_QUERY_TOOL_DEF = {
   function: {
     name: WECOM_QUERY_TOOL_NAME,
     description:
-      "查企微消息（只读，快照可能滞后）：status/chats/read/history/search；read/history 需 name，search 需 keyword。",
+      "企微只读：status/chats/read/history/search；read/history:name，search:keyword。",
     parameters: {
       type: "object",
       properties: {

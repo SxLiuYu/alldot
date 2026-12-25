@@ -23,8 +23,7 @@ const WEB_QUERY_TOOL_DEF = {
   function: {
     name: WEB_QUERY_TOOL_NAME,
     description:
-      "联网只读查询：action=search 用 query 搜网页（返回标题+摘要）；action=fetch 用 url 读 http/https 网页正文摘要；" +
-      "只读、不登录不提交；查不到如实说。",
+      "联网只读：action=search 用 query 搜网页（标题+摘要）/fetch 用 url 读正文；不登录不提交；查不到说。",
     parameters: {
       type: "object",
       properties: {

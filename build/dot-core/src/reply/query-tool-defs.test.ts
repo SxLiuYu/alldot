@@ -98,7 +98,7 @@ test("12 个直答只读工具定义：总字符 ≤4500，动作枚举/必填�
 
   const byName = new Map(defs.map((d) => [d.function.name, d]));
   const actions = (name: string): string[] => byName.get(name)?.function.parameters.properties["action"]?.enum ?? [];
-  assert.deepEqual(actions("query_computer"), ["status", "bluetooth", "lan", "processes", "dir"]);
+  assert.deepEqual(actions("query_computer"), ["status", "bluetooth", "lan", "processes", "dir", "window", "clipboard", "search", "power", "windows"]);
   assert.deepEqual(actions("query_phone"), ["status", "device_status", "files", "screen", "apps", "notifications", "notification_history", "app_usage", "calls"]);
   assert.deepEqual(actions("query_esp32"), ["status"]);
   assert.deepEqual(actions("query_wecom"), ["status", "chats", "read", "history", "search"]);

@@ -27,7 +27,7 @@ const PHONE_QUERY_TOOL_DEF = {
   function: {
     name: PHONE_QUERY_TOOL_NAME,
     description:
-      "查手机只读：status（状态）/device_status（电量/内存/存储/网络）/files（共享文件，需 path）/screen/apps/notifications/notification_history（通知历史/时间/包名/关键词，需通知权）/app_usage（使用记录/时间/包名，需授权）/calls；查不到如实说。",
+      "手机只读：status/device_status/files(需 path)/screen/apps/notifications/notification_history/app_usage/calls；查不到说。",
     parameters: {
       type: "object",
       properties: {

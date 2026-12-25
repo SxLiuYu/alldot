@@ -38,9 +38,8 @@ const COMPUTER_QUERY_TOOL_DEF = {
   function: {
     name: COMPUTER_QUERY_TOOL_NAME,
     description:
-      "查电脑只读数据：host=local 本机/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search/power/windows；" +
-      "dir 需 path；window/clipboard/power/windows 只支持本机；windows 列可见窗口（可选 query 过滤标题/进程/PID）；search 需 query（文件名关键词；content=true 搜文本文件内容），可选 path 缩到某个白名单目录；" +
-      "limit≤20；PC2 仅 status/bluetooth/lan；查不到如实说。",
+      "电脑只读：host=local/pc2；action=status/bluetooth/lan/processes/dir/window/clipboard/search/power/windows；" +
+      "dir/search 需 path（search 要 query，content=true 搜内容）；window 等仅本机；PC2 仅 status/bluetooth/lan；查不到说。",
     parameters: {
       type: "object",
       properties: {
