@@ -334,6 +334,17 @@ test("recover：后台 delegate 子任务一律 failed；dsbot 的 running 任�
     const saved = latestRecoveryReport(t.db) as { delegate_children_failed?: number; headline?: string } | null;
     assert.equal(saved?.delegate_children_failed, 2);
     assert.match(String(saved?.headline), /2 个后台子任务随进程重启判失败/);
+    // 父任务收到一条被重启打断的事件，知道哪些子任务可重派（不刷屏）。
+    const interrupted = t.db
+      .prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'delegate_children_interrupted'")
+      .all(parent) as Array<{ payload_json?: string }>;
+    assert.equal(interrupted.length, 1);
+    const payload = JSON.parse(String(interrupted[0]?.payload_json ?? "{}")) as {
+      children?: Array<{ child_id?: string; brief?: string }>;
+      hint?: string;
+    };
+    assert.deepEqual((payload.children ?? []).map((c) => c.child_id).sort(), [childQueued, childRunning].sort());
+    assert.match(String(payload.hint), /重新 delegate/);
     assert.equal(verifyChain(t.db).ok, true);
 
     function getTaskState(id: string): string {

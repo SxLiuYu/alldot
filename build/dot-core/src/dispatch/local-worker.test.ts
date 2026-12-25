@@ -4504,6 +4504,27 @@ test("checkRootAllowed：根落在 denied 系统目录仍被拒", () => {
   // 对照：普通可写位置放行（tmpdir 与 c:\users 前缀都在白名单）。
   assert.equal(checkRootAllowed(tmpdir()), null);
   assert.equal(checkRootAllowed("C:/Users/user/Documents"), null);
+  // 文案带替代建议（默认工作区或 D 盘项目目录）。
+  const refused = checkRootAllowed("C:/Windows/System32");
+  assert.match(String(refused), /默认工作区|D 盘项目目录/);
+});
+
+test("workspaceGateRefusal：系统路径在工作区闸就拒，用户目录不误伤", () => {
+  for (const ws of ["C:\\Windows", "C:\\Windows\\System32", "C:\\Program Files\\App", "C:\\Program Files (x86)\\App"]) {
+    const refusal = workspaceGateRefusal("把文件写到工作区里", { workspace: ws });
+    assert.ok(refusal !== null, `${ws} 必须被拒`);
+    assert.match(String(refusal), /不允许系统路径/);
+    assert.match(String(refusal), /默认工作区|D 盘项目目录/);
+    const resolved = resolveDelegateWorkspace(ws, null, null);
+    assert.equal(resolved.ok, false, `${ws} 不能当 delegate 工作区`);
+  }
+  // 原话里点名系统路径同样提前拒。
+  const fromIntent = workspaceGateRefusal("把文件写到 C:\\Windows\\System32\\a.txt", {});
+  assert.ok(fromIntent !== null);
+  assert.match(fromIntent, /不允许系统路径/);
+  // 对照：用户目录与 D 盘项目目录不误伤。
+  assert.equal(workspaceGateRefusal("把文件写到工作区里", { workspace: "C:\\Users\\1\\Documents" }), null);
+  assert.equal(workspaceGateRefusal("把文件写到 D:\\项目\\x", {}), null);
 });
 
 test("resolveDelegateWorkspace：常见文件夹名/相对路径归一化，系统路径明确拒绝", () => {

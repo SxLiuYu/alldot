@@ -237,16 +237,92 @@ function isSafeSimpleCommand(program: string, args: readonly string[]): boolean 
   return false;
 }
 
-/** 整条命令是否是严格只读低风险的纯计算/打印命令。 */
-export function isLowRiskReadOnlyCommand(command: string): boolean {
-  const cmd = String(command ?? "").trim();
-  if (cmd === "" || cmd.length > MAX_COMMAND_CHARS) return false;
+/**
+ * 复合只读 shell（2026-12-25）：`ls ... | head; echo ---; ls ...` 这类整条由
+ * 只读程序拼起来、没有写操作的命令，逐段判只读后放行；读文件内容的程序
+ * （cat/sed/rg 等）不进这份名单，维持原判 4 档。
+ */
+const SHELL_PIPE_PROGRAMS = new Set(["ls", "echo", "head", "tail", "wc", "pwd", "printf"]);
+/** 只认重定向到 /dev/null、NUL 和 fd 复制（2>&1）。 */
+const SHELL_REDIRECT_RE = /\d*>\s*(?:\/dev\/null|nul)\b|\d*>&\d+/gi;
+
+/** 分隔符长度（1 或 2）；不是分隔符 0；单独 `&`（后台运行）返回 -1。 */
+function shellSeparatorLength(command: string, i: number): number {
+  const c = command[i] as string;
+  if (c === "\n" || c === "\r" || c === ";") return 1;
+  if (c === "|") return command[i + 1] === "|" ? 2 : 1;
+  if (c === "&") return command[i + 1] === "&" ? 2 : -1;
+  return 0;
+}
+
+/** 按引号外的 ; && || | 换行拆段；命令替换/反引号/后台运行返回 null。 */
+function splitShellSegments(command: string): string[] | null {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const c = command[i] as string;
+    if (quote === null && (c === '"' || c === "'")) {
+      quote = c;
+      continue;
+    }
+    if (quote !== null) {
+      if (c === quote) quote = null;
+      else cur += c;
+      continue;
+    }
+    const sep = shellSeparatorLength(command, i);
+    if (sep < 0) return null;
+    if (sep > 0) {
+      out.push(cur);
+      cur = "";
+      i += sep - 1;
+      continue;
+    }
+    cur += c;
+  }
+  if (quote !== null) return null;
+  out.push(cur);
+  return out;
+}
+
+/** 单段转词：只认只读程序，剥掉允许的重定向；还有 < > 就当写操作拒。 */
+function tokenizeReadOnlySegment(segment: string): string[] | null {
+  if (segment.includes("`") || segment.includes("$(")) return null;
+  const cleaned = segment.replace(SHELL_REDIRECT_RE, " ");
+  if (cleaned.includes("<") || cleaned.includes(">")) return null;
+  const tokens = splitQuoted(cleaned);
+  if (tokens.length === 0) return null;
+  const program = normalizeProgramName(tokens[0] ?? "");
+  return SHELL_PIPE_PROGRAMS.has(program) ? tokens : null;
+}
+
+/** 整条复合 shell 是否只由只读程序组成且没有写操作。 */
+export function isReadOnlyShellPipeline(command: string): boolean {
+  const text = String(command ?? "").trim();
+  if (text === "" || text.length > MAX_COMMAND_CHARS) return false;
+  const segments = splitShellSegments(text);
+  if (segments === null) return false;
+  return segments.every((seg) => {
+    const tokens = tokenizeReadOnlySegment(seg);
+    return tokens !== null && tokens.slice(1).every((t) => !t.includes("`") && !t.includes("$("));
+  });
+}
+
+function isLowRiskSingleCommand(cmd: string): boolean {
   if (hasUnquotedShellMeta(cmd)) return false;
   const argv = splitQuoted(cmd);
   if (argv.length === 0) return false;
   const program = normalizeProgramName(argv[0] ?? "");
   if (PYTHON_PROGRAMS.has(program)) return isSafeInlinePythonCommand(argv);
   return isSafeSimpleCommand(program, argv.slice(1));
+}
+
+/** 整条命令是否是严格只读低风险的纯计算/打印命令。 */
+export function isLowRiskReadOnlyCommand(command: string): boolean {
+  const cmd = String(command ?? "").trim();
+  if (cmd === "" || cmd.length > MAX_COMMAND_CHARS) return false;
+  return isReadOnlyShellPipeline(cmd) || isLowRiskSingleCommand(cmd);
 }
 
 /** 放行事实：结果消息里可以原样列一行，说明哪条命令被自动放行了。 */

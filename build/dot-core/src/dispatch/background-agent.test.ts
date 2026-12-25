@@ -26,6 +26,7 @@ import {
   nextStallIntervalMs,
 } from "./background-agent.ts";
 import { createLocalWorkerRuntime, type ModelComplete, type ModelTurn, type WorkerMessage } from "./local-worker.ts";
+import { formatFailedChildSummary } from "./local-worker-loop.ts";
 
 const ALLOW_JUDGE = () => ({
   tier: 1 as const,
@@ -435,5 +436,89 @@ test("explore 只读代理：工具面收窄、写动作被拒、结论照常回
     assert.equal(child.state, "failed");
   } finally {
     f.cleanup();
+  }
+});
+
+test("失败子任务清单纯逻辑：空列表返回空串，最多 3 条、去重、标出剩余数量", () => {
+  assert.equal(formatFailedChildSummary([]), "");
+  const many = Array.from({ length: 5 }, (_, i) => ({ id: `task_c${i}`, brief: `简报${i}`, reason: "炸了" }));
+  const text = formatFailedChildSummary([...many, many[0]!]);
+  assert.match(text, /本次有 5 个子任务失败/);
+  assert.match(text, /另有 2 个/);
+  assert.equal((text.match(/task_c\d（简报\d）/g) ?? []).length, 3);
+});
+
+test("失败子任务清单：父收口时同步+后台失败都单列，无失败不加", async () => {
+  const judge = (input: { action?: string }) =>
+    input.action === "write"
+      ? { tier: 2 as const, reason: "写练习夹", rule: "test.write", handling: "allow" as const, sideEffect: "replayable" as const, judgeNeeded: false }
+      : { tier: 1 as const, reason: "读放行", rule: "test.read", handling: "allow" as const, sideEffect: "safe" as const, judgeNeeded: false };
+
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "派两个会失败的子任务" });
+    let parentTurn = 0;
+    const complete: ModelComplete = async ({ tools }) => {
+      if (isParentCall(tools)) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "后台调研一段", background: true, agent: "explore" }) }] };
+        }
+        if (parentTurn === 2) {
+          return { text: "", toolCalls: [{ id: "p2", name: "delegate", arguments: JSON.stringify({ brief: "同步调研一段", background: false, agent: "explore" }) }] };
+        }
+        return { text: "都处理完了，收工", toolCalls: [] };
+      }
+      return { text: "", toolCalls: [{ id: "c1", name: "practice", arguments: JSON.stringify({ action: "write", path: "x.txt", content: "x" }) }] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge },
+      extraHands: [],
+      maxSteps: 10,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "开始" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    const text = (result as unknown as { text?: string }).text ?? "";
+    assert.match(text, /都处理完了，收工/);
+    assert.match(text, /本次有 2 个子任务失败/);
+    assert.match(text, /后台调研一段/);
+    assert.match(text, /同步调研一段/);
+  } finally {
+    f.cleanup();
+  }
+
+  const f2 = fixture();
+  try {
+    const taskId = createTask(f2.db.db, { intent: "派个成功的" });
+    let parentTurn = 0;
+    const complete: ModelComplete = async ({ tools }) => {
+      if (isParentCall(tools)) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "查一下", background: true }) }] };
+        }
+        return { text: "收工", toolCalls: [] };
+      }
+      return { text: "查完了", toolCalls: [] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f2.db.db,
+      config: f2.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [],
+      maxSteps: 6,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "开始" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    const text = (result as unknown as { text?: string }).text ?? "";
+    assert.doesNotMatch(text, /本次有 \d+ 个子任务失败/);
+  } finally {
+    f2.cleanup();
   }
 });

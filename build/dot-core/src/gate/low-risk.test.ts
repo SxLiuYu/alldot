@@ -52,6 +52,24 @@ test("只读低风险：echo/date/pwd 等无副作用的只读命令放行", () 
   }
 });
 
+test("只读低风险：复合只读 shell（ls/echo/head）放行，写重定向与读文件程序仍拒", () => {
+  for (const cmd of [
+    "ls -la ~/.allbot/dot/ 2>/dev/null | head -50; echo ---; ls C:/Users/1/Documents/监控 2>/dev/null",
+    'ls -la "$USERPROFILE/.allbot/dot/" 2>/dev/null | head -60',
+    "echo hi && pwd",
+  ]) {
+    assert.equal(isLowRiskReadOnlyCommand(cmd), true, `应放行：${cmd}`);
+  }
+  for (const cmd of [
+    "cat C:/Users/1/.allbot/dot/config.json 2>&1 | sed -E 's/token/x/' | head -80",
+    "echo hi > ~/.allbot/dot/config.json",
+    "ls -la | xargs rm",
+    "cat a.txt | head -5",
+  ]) {
+    assert.equal(isLowRiskReadOnlyCommand(cmd), false, `不能放行：${cmd}`);
+  }
+});
+
 test("只读低风险：写/删除/网络/外部脚本/命令替换一律不放行", () => {
   for (const cmd of [
     "echo hi > out.txt",

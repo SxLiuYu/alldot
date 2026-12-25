@@ -24,7 +24,7 @@
 import { isAbsolute, resolve, win32 } from "node:path";
 import { DEFAULT_EXEC_WHITELIST, classifySideEffect, isDeniedTool, isProtectedApp } from "./policy.ts";
 import { execArgVerdict, gitSubcommandOf } from "./exec.ts";
-import { isLowRiskReadOnlyCommand, lowRiskAllowLine } from "./low-risk.ts";
+import { isLowRiskReadOnlyCommand, isReadOnlyShellPipeline, lowRiskAllowLine } from "./low-risk.ts";
 import {
   DANGER,
   IDENTITY_MONEY,
@@ -213,8 +213,13 @@ function dirnameAbs(abs: string): string {
  * （方案 :668 的「拒读 ~/.dsh/bot/ 与账本 db」原文是「这条本次没加，需要你点头」，
  * 没点头就不拒读）。
  */
-function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string): boolean {
-  if (isExecTool) return exec.tier === 1;
+function isReadOnlyExecAction(exec: ExecVerdict, command: string | undefined): boolean {
+  if (exec.tier === 1) return true;
+  return command !== undefined && isReadOnlyShellPipeline(command);
+}
+
+function isReadOnlyAction(isExecTool: boolean, exec: ExecVerdict, labels: string, command?: string): boolean {
+  if (isExecTool) return isReadOnlyExecAction(exec, command);
   return !matchesWords(labels, WRITE_ACTION) && matchesWords(labels, READ);
 }
 
@@ -706,7 +711,7 @@ export function judgeTier(input: GateInput): TierVerdict {
     return v(6, "protected_app", `受保护程序 ${protectedName} 不许碰，直接拒`, "deny", "unknown");
   }
 
-  const readOnly = isReadOnlyAction(isExecTool, exec, labels);
+  const readOnly = isReadOnlyAction(isExecTool, exec, labels, command);
   // 凭据/dot_self 的检测文本：相对 target 按 workspace 绝对根解析后再测（见函数注释）。
   const protectedPaths = protectedPathText(input, args, paths);
 
@@ -732,7 +737,7 @@ export function judgeTier(input: GateInput): TierVerdict {
   // approvalPolicy=always 只关掉自动同意和规则 3，不能当成「强制出卡」的实现。
   // 不要把补丁/路径透传进 args，也不要把 todo_rules 加进 DENY 来「修」这条。
   if (!readOnly && (DOT_SELF_PATH_RE.test(protectedPaths) || DOT_SELF_TEXT_RE.test(labels))) {
-    return v(6, "dot_self", "改这套系统自己的配置、账本或口闸文件，直接拒且记账", "deny", "unknown");
+    return v(6, "dot_self", "改这套系统自己的配置、账本或口闸文件，直接拒且记账。不要读写 dot 自己的配置目录，结论会自动推送，不需要自己找发送通道。", "deny", "unknown");
   }
 
   // 2a) 四类敏感数据：读与改写都要先批准（用户决定 2 + 12-06 追加）。

@@ -277,6 +277,63 @@ test("dot 自己的记忆/账本只读也不许通过工具读（6 档拒），c
   assert.equal(configRead.tier, 1, "dot config.json 只读仍放行（诊断用）");
 });
 
+test("复合只读 shell 列 dot 目录放行；凭据/dot 用户数据/读配置文件/写命令仍拒", () => {
+  // 2026-12-25 真机两条被 dot_self 误拒的只读列举（steps.args_ref 原文）。
+  for (const command of [
+    "ls -la ~/.allbot/dot/ 2>/dev/null | head -50; echo ---; ls C:/Users/1/Documents/监控 2>/dev/null",
+    'ls -la "$USERPROFILE/.allbot/dot/" 2>/dev/null | head -60',
+  ]) {
+    const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });
+    assert.equal(verdict.tier, 1, `${command} → ${verdict.tier}/${verdict.rule}`);
+    assert.equal(verdict.handling, "allow", command);
+  }
+  // 读 config.json 再 sed 处理密钥：仍按 dot_self 拒（读文件内容的复合命令不放行）。
+  const configComposite = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: {
+      command:
+        "cat \"C:/Users/1/.allbot/dot/config.json\" 2>&1 | sed -E 's/(\"(token|secret|key|password|appSecret)[^\"]*\": *\")[^\"]*/\\1***/g' | head -80",
+    },
+    inWorkspace: true,
+  });
+  assert.equal(configComposite.tier, 6);
+  assert.equal(configComposite.rule, "dot_self");
+  // 写命令合成到复合 shell 里照样 6 档拒。
+  const writeComposite = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "echo x > ~/.allbot/dot/config.json" },
+    inWorkspace: true,
+  });
+  assert.equal(writeComposite.tier, 6);
+  assert.equal(writeComposite.rule, "dot_self");
+  // credential_file / dot_user_data 不放宽：带管道的 cat 仍拒。
+  const credential = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "cat ~/.allbot/dot/bridge-token | head -5" },
+  });
+  assert.equal(credential.tier, 6);
+  assert.equal(credential.rule, "credential_file");
+  const userData = judgeTier({
+    tool: "exec",
+    action: "exec",
+    args: { command: "cat ~/.allbot/dot/memory.jsonl | head -5" },
+  });
+  assert.equal(userData.tier, 6);
+  assert.equal(userData.rule, "dot_user_data");
+  // dot_self 拒绝文案带可操作提示。
+  const denied = judgeTier({
+    tool: "write",
+    action: "write",
+    args: { path: "C:/Users/user/.allbot/dot/config.json" },
+    inWorkspace: true,
+  });
+  assert.equal(denied.rule, "dot_self");
+  assert.match(denied.reason, /不要读写 dot 自己的配置目录/);
+});
+
 test("exec 正文里的危险/身份词先于命令白名单生效：rm -rf、del /f → 6；密码 → 5", () => {
   for (const command of ["rm -rf build", "del /f /q data.db"]) {
     const verdict = judgeTier({ tool: "exec", action: "exec", args: { command }, inWorkspace: true });

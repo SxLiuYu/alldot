@@ -1410,6 +1410,13 @@ export interface WorkerLoopSurface {
   readOnlyNames: string[];
 }
 
+/** 本次 run 里派出去且失败了的子任务（同步 + 后台），父收口时单列。 */
+export interface FailedChildRecord {
+  id: string;
+  brief: string;
+  reason: string;
+}
+
 export interface WorkerLoopExecutors {
   argsOf(call: ToolCallRequest): Record<string, unknown>;
   executePractice(taskId: string, call: ToolCallRequest, handDeps: LocalWorkerDeps["handDeps"]): Promise<HandOutcome>;
@@ -1422,7 +1429,7 @@ export interface WorkerLoopExecutors {
   wrapUp(task: TaskRow, messages: WorkerMessage[], detail: string, complete: ModelComplete, activeModel: string): Promise<RunResult>;
   runSubagentSend(task: TaskRow, call: ToolCallRequest, step: number, background: BackgroundState | null): Promise<string>;
   runSubagentStop(task: TaskRow, call: ToolCallRequest, step: number, background: BackgroundState | null): Promise<string>;
-  runDelegate(task: TaskRow, call: ToolCallRequest, step: number, background: BackgroundState | null): Promise<string>;
+  runDelegate(task: TaskRow, call: ToolCallRequest, step: number, background: BackgroundState | null, failedChildren: FailedChildRecord[]): Promise<string>;
 }
 
 export interface WorkerLoopContext {
@@ -1487,6 +1494,8 @@ interface WorkerLoopState {
   budgetExtensions: number;
   delegated: boolean;
   onlyBackgroundResearch: boolean;
+  /** 本次 run 里已失败的子任务（同步 + 后台），收口时附一行清单。 */
+  failedChildren: FailedChildRecord[];
 }
 
 type StepFlow = { kind: "continue" } | { kind: "return"; result: RunResult };
@@ -1585,6 +1594,7 @@ function createWorkerLoopState(ctx: WorkerLoopContext): WorkerLoopState {
     budgetExtensions: 0,
     delegated: false,
     onlyBackgroundResearch: false,
+    failedChildren: [],
   };
 }
 
@@ -1768,7 +1778,29 @@ async function handleNoToolCalls(ctx: WorkerLoopContext, state: WorkerLoopState,
     tail = drained.tail;
   }
   ctx.log("info", `工人（${ctx.task.id}）第 ${step} 步没有要工具，收工：${turn.text.slice(0, 120)}`);
-  return { kind: "return", result: { status: "ok", text: tail === "" ? turn.text : `${turn.text}\n\n${tail}` } };
+  return { kind: "return", result: { status: "ok", text: finishText(turn.text, tail, state.failedChildren) } };
+}
+
+function finishText(turnText: string, tail: string, failedChildren: readonly FailedChildRecord[]): string {
+  const failed = formatFailedChildSummary(failedChildren);
+  return [turnText, tail, failed].filter((part) => part !== "").join("\n\n");
+}
+
+/** 失败子任务清单：数量 + 最多 3 条（id、brief 片段、失败原因摘要），一两行。 */
+export function formatFailedChildSummary(records: readonly FailedChildRecord[]): string {
+  const seen = new Map<string, FailedChildRecord>();
+  for (const r of records) {
+    if (r.id !== "" && !seen.has(r.id)) seen.set(r.id, r);
+  }
+  const all = [...seen.values()];
+  if (all.length === 0) return "";
+  const parts = all.slice(0, 3).map((r) => {
+    const brief = r.brief.replace(/\s+/g, " ").trim().slice(0, 40);
+    const reason = r.reason.replace(/\s+/g, " ").trim().slice(0, 80);
+    return `${r.id}${brief === "" ? "" : `（${brief}）`}：${reason === "" ? "失败" : reason}`;
+  });
+  const more = all.length > 3 ? `；另有 ${all.length - 3} 个` : "";
+  return `（本次有 ${all.length} 个子任务失败：${parts.join("；")}${more}。可换参数或工作区重派，别重复同样派法。）`;
 }
 
 function applyFinishPushback(
@@ -1914,7 +1946,7 @@ async function handleToolSearchCall(ctx: WorkerLoopContext, state: WorkerLoopSta
 async function handleDelegateCall(ctx: WorkerLoopContext, state: WorkerLoopState, step: number, call: ToolCallRequest): Promise<void> {
   state.realActionCalls += 1;
   state.delegated = true;
-  const text = await ctx.executors.runDelegate(ctx.task, call, step, state.background);
+  const text = await ctx.executors.runDelegate(ctx.task, call, step, state.background, state.failedChildren);
   const wrappedText = wrapUntrusted(ctx.names.delegate, text);
   const injectionHit = scanUntrusted(ctx.names.delegate, text);
   if (injectionHit !== null) {

@@ -90,6 +90,7 @@ import {
   USER_CONTROL_ERR_PREFIX,
   type BackgroundChildRun,
   type BackgroundState,
+  type FailedChildRecord,
   type ModelComplete,
   type ModelPoolErrorKind,
   type ModelTurn,
@@ -1466,6 +1467,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
     call: ToolCallRequest,
     step: number,
     background: BackgroundState | null,
+    failedChildren: FailedChildRecord[],
   ): Promise<string> {
     const args = argsOf(call);
     const brief = typeof args["brief"] === "string" ? args["brief"].trim() : "";
@@ -1485,12 +1487,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
     const agentType: "general" | "explore" = args["agent"] === "explore" ? "explore" : "general";
     const subMaxSteps = subMaxStepsOf(args);
     const budgetExplicit = args["max_steps"] !== undefined;
-    const explicitBackground = args["background"];
-    const backgroundRule = deps.config.dispatch.delegate_default_background;
-    const backgroundRun =
-      explicitBackground === true ||
-      (explicitBackground === undefined &&
-        (backgroundRule === "general" || (backgroundRule === "explore" && agentType === "explore")));
+    const backgroundRun = delegateRunsInBackground(args, agentType, deps.config.dispatch.delegate_default_background);
     if (backgroundRun && background === null) {
       return refuse("后台子任务只在父工人里可用（子工人不能再派后台任务）。");
     }
@@ -1648,10 +1645,12 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
                 log("warn", `后台子任务 ${child.id} 结论落账本失败：${(err as Error).message}`);
               }
             }
+            const finalStatus = run.outcome?.status === "ok" ? "completed" : run.aborted ? "killed" : "failed";
+            collectFailedChild(failedChildren, child.id, brief, finalStatus, run.outcome?.error);
             closeBackgroundChild(
               deps.db,
               child.id,
-              run.outcome?.status === "ok" ? "completed" : run.aborted ? "killed" : "failed",
+              finalStatus,
               run.outcome?.error,
               log,
               run.outcome?.text,
@@ -1812,6 +1811,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
           : `子任务 ${child.id} 交给 ZCode 工头没做成（${zcodeMinutes} 分钟）：${result.error ?? "没有结论"}`;
         if (!finished) {
           await rememberDelegateFailure(brief, result.error ?? "没有结论", log);
+          collectFailedChild(failedChildren, child.id, brief, "failed", result.error ?? undefined);
         }
         recordCallStep(
           task,
@@ -1891,6 +1891,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       } catch (inner) {
         log("warn", `同步子任务 ${child.id} 异常收口失败：${(inner as Error).message}`);
       }
+      collectFailedChild(failedChildren, child.id, brief, "failed", `同步子任务异常：${(err as Error).message}`);
       throw err;
     }
     const done = outcome?.status === "ok";
@@ -1900,6 +1901,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       : `子任务 ${child.id} 没做成（${minutes} 分钟）：${outcome?.error ?? "没有结论"}`;
     if (!done) {
       await rememberDelegateFailure(brief, outcome?.error ?? "没有结论", log);
+      collectFailedChild(failedChildren, child.id, brief, "failed", outcome?.error);
     }
     // ZCode 起不来时回落到本机子工人：已经建好的里程碑要跟着这次本地执行收尾，
     // 不能留一条永远 active 的里程碑。
@@ -2313,11 +2315,34 @@ async function runMemoryPostProcess(input: FinalizeRunInput): Promise<void> {
   consolidateIfDue();
 }
 
-function hasDeclaredWorkspace(declared: Record<string, unknown>): boolean {
+function delegateRunsInBackground(
+  args: Record<string, unknown>,
+  agentType: "general" | "explore",
+  rule: string,
+): boolean {
+  const explicitBackground = args["background"];
+  if (explicitBackground === true) return true;
+  if (explicitBackground !== undefined) return false;
+  return rule === "general" || (rule === "explore" && agentType === "explore");
+}
+
+function collectFailedChild(
+  failedChildren: FailedChildRecord[],
+  id: string,
+  brief: string,
+  status: "completed" | "killed" | "failed",
+  error: string | undefined,
+): void {
+  if (status !== "failed") return;
+  if (failedChildren.some((r) => r.id === id)) return;
+  failedChildren.push({ id, brief, reason: error === undefined || error === "" ? "没有结论" : error });
+}
+
+function declaredWorkspaceRaw(declared: Record<string, unknown>): string | null {
   for (const k of ["workspace", "root", "workdir", "dir"]) {
-    if (typeof declared[k] === "string" && (declared[k] as string).trim() !== "") return true;
+    if (typeof declared[k] === "string" && (declared[k] as string).trim() !== "") return (declared[k] as string).trim();
   }
-  return false;
+  return null;
 }
 
 const DELEGATE_HOME_FOLDERS: ReadonlyArray<{ re: RegExp; name: string }> = [
@@ -2364,20 +2389,45 @@ export function resolveDelegateWorkspace(
  * 把 delegate 的 workspace 参数与兜底工作区落到子任务声明里；返回拒绝原因或 null。
  * 兜底只在父任务/参数都没给工作区时启用（配置 dispatch.default_workspace，过同一道白名单）。
  */
+function applyExplicitDelegateWorkspace(
+  task: TaskRow,
+  declared: Record<string, unknown>,
+  args: Record<string, unknown>,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  const ws = typeof args["workspace"] === "string" ? args["workspace"].trim() : "";
+  if (ws === "") return undefined;
+  const resolved = resolveDelegateWorkspace(ws, workspaceFromDeclared(task), fallback);
+  if (!resolved.ok) return `delegate workspace 不可用：${resolved.message}`;
+  declared["workspace"] = resolved.path;
+  return null;
+}
+
+/** 沿用父任务声明的工作区也要过同一道白名单：父任务声明是 C:\Windows\system32 时，
+ * 子任务不能带着系统路径开跑（真机曾 EPERM mkdir C:\Windows\system32\桌面）。 */
+function applyInheritedDelegateWorkspace(
+  declared: Record<string, unknown>,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  const inherited = declaredWorkspaceRaw(declared);
+  if (inherited === null) return undefined;
+  const resolved = resolveDelegateWorkspace(inherited, null, fallback);
+  if (!resolved.ok) return `delegate workspace 不可用：${resolved.message}`;
+  declared["workspace"] = resolved.path;
+  return null;
+}
+
 function applyDelegateWorkspace(
   task: TaskRow,
   declared: Record<string, unknown>,
   args: Record<string, unknown>,
   fallback: string | null | undefined,
 ): string | null {
-  const ws = typeof args["workspace"] === "string" ? args["workspace"].trim() : "";
-  if (ws !== "") {
-    const resolved = resolveDelegateWorkspace(ws, workspaceFromDeclared(task), fallback);
-    if (!resolved.ok) return `delegate workspace 不可用：${resolved.message}`;
-    declared["workspace"] = resolved.path;
-    return null;
-  }
-  if (!hasDeclaredWorkspace(declared) && typeof fallback === "string" && fallback.trim() !== "") {
+  const explicit = applyExplicitDelegateWorkspace(task, declared, args, fallback);
+  if (explicit !== undefined) return explicit;
+  const inherited = applyInheritedDelegateWorkspace(declared, fallback);
+  if (inherited !== undefined) return inherited;
+  if (typeof fallback === "string" && fallback.trim() !== "") {
     const resolved = resolveDelegateWorkspace(fallback, null, null);
     if (!resolved.ok) return `dispatch.default_workspace 配置不可用：${resolved.message}`;
     declared["workspace"] = resolved.path;

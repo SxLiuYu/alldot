@@ -210,10 +210,17 @@ function fileObjectEvidence(text: string): string {
  * 活走的是别的手；原话里没有 exec/files 的动作动词（判不清一律放行）。
  * 兼类词（移到/复制/统计…）必须同时带文件类宾语/路径线索才算文件活。
  */
+function prefixedRootRefusal(prefix: string, root: string): string | null {
+  const refusal = checkRootAllowed(resolve(root));
+  return refusal === null ? null : `${prefix}：${refusal}`;
+}
+
 export function workspaceGateRefusal(intent: string, declared: unknown): string | null {
-  if (declaredWorkspaceOfValue(declared) !== null) return null;
+  const declaredWs = declaredWorkspaceOfValue(declared);
+  if (declaredWs !== null) return prefixedRootRefusal("任务声明的工作区不可用", declaredWs);
   const text = typeof intent === "string" ? intent : "";
-  if (workspaceFromIntent(text) !== null) return null;
+  const inferred = workspaceFromIntent(text);
+  if (inferred !== null) return prefixedRootRefusal("任务原话里的工作区不可用", inferred.root);
   if (OTHER_HAND_INTENT_RE.test(text)) return null;
   const evidence = fileObjectEvidence(text);
   if (!EXEC_FILES_INTENT_RE.test(text) && !(AMBIGUOUS_FILE_VERB_RE.test(text) && FILE_OBJECT_RE.test(evidence))) return null;
@@ -289,13 +296,13 @@ export function checkRootAllowed(root: string): string | null {
   ];
   for (const d of denied) {
     if (r.startsWith(d)) {
-      return `工作区根目录不允许系统路径：${root}。可选：桌面 / 文档 / 下载 / 图片 / 练习夹 / D 盘项目目录。`;
+      return `工作区根目录不允许系统路径：${root}。请改用默认工作区（dispatch.default_workspace）或 D 盘项目目录（如 D:\\项目）；也可用桌面 / 文档 / 下载 / 图片 / 练习夹。`;
     }
   }
   for (const a of allowed) {
     if (r.startsWith(a)) return null;
   }
-  return `工作区根目录不在白名单内：${root}。可选：桌面 / 文档 / 下载 / 图片 / 练习夹 / D 盘项目目录。`;
+  return `工作区根目录不在白名单内：${root}。请改用默认工作区（dispatch.default_workspace）或 D 盘项目目录（如 D:\\项目）；也可用桌面 / 文档 / 下载 / 图片 / 练习夹。`;
 }
 
 /** 任务声明里写的工作区必须是绝对路径；相对值（如「桌面」「.」）会被解析到进程 cwd，直接拒。 */

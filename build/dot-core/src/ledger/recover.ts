@@ -202,6 +202,60 @@ function bumpEpoch(db: LedgerDb, at: Date): Array<{ taskId: string; from: number
 /**
  * 跑一遍恢复协议。幂等：同一份库连跑两次不会重复建审批、不会重复处理已归位的孤儿步。
  */
+/** 重启时把 queued/running 的 delegate 子任务判 failed；并在父任务上留一条被中断事件供重派。 */
+function failInterruptedDelegateChildren(db: LedgerDb): number {
+  const delegateChildren = db
+    .prepare(
+      `SELECT id, state, parent_id, intent FROM tasks
+       WHERE source = 'delegate' AND state IN ('queued','running','awaiting_approval','paused')
+       ORDER BY created_at ASC, id ASC`,
+    )
+    .all() as Array<{ id?: string; state?: string; parent_id?: string | null; intent?: string | null }>;
+  let failedCount = 0;
+  const interruptedByParent = new Map<string, Array<{ child_id: string; brief: string }>>();
+  for (const row of delegateChildren) {
+    const id = String(row.id ?? "");
+    if (id.length === 0) continue;
+    const changed = setTaskState(db, id, "failed", {
+      reason: "进程重启，后台子任务不独立续跑",
+      blocked_on: null,
+      expect: ["queued", "running", "awaiting_approval", "paused"],
+    });
+    if (changed === null) continue;
+    failedCount += 1;
+    const parentId = typeof row.parent_id === "string" ? row.parent_id : "";
+    if (parentId === "") continue;
+    const brief = String(row.intent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+    const list = interruptedByParent.get(parentId) ?? [];
+    list.push({ child_id: id, brief });
+    interruptedByParent.set(parentId, list);
+  }
+  for (const [parentId, children] of interruptedByParent) {
+    recordInterruptedChildrenEvent(db, parentId, children);
+  }
+  return failedCount;
+}
+
+function recordInterruptedChildrenEvent(
+  db: LedgerDb,
+  parentId: string,
+  children: Array<{ child_id: string; brief: string }>,
+): void {
+  const exists = db.prepare("SELECT 1 AS hit FROM tasks WHERE id = ?").get(parentId) as { hit?: number } | undefined;
+  if (exists === undefined) return;
+  try {
+    appendEvent(db, {
+      task_id: parentId,
+      type: "delegate_children_interrupted",
+      payload: {
+        children,
+        reason: "进程重启，后台子任务不独立续跑",
+        hint: "这些子任务已被重启打断，父任务需要的话按 brief 重新 delegate（去重对 failed 不挡）。",
+      },
+    });
+  } catch { /* 事件失败不影响恢复 */ }
+}
+
 export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport {
   const missing = missingTables(db);
   if (missing.length > 0) {
@@ -373,25 +427,7 @@ export function recover(db: LedgerDb, opts: RecoverOptions = {}): RecoveryReport
     // 后台子任务不独立续跑：进程重启后父 run 已经没了，子任务没人通知、没人收口。
     // 留在 queued/running 只会在下一 tick 撞上 claimTask 的 delegate 兜底闸（或永远卡住），
     // 直接判 failed；父任务重排后再 delegate 时，去重对 failed 不挡，能正常重派。
-    const delegateChildren = db
-      .prepare(
-        `SELECT id, state FROM tasks
-         WHERE source = 'delegate' AND state IN ('queued','running','awaiting_approval','paused')
-         ORDER BY created_at ASC, id ASC`,
-      )
-      .all() as Array<{ id?: string; state?: string }>;
-    let failedCount = 0;
-    for (const row of delegateChildren) {
-      const id = String(row.id ?? "");
-      if (id.length === 0) continue;
-      const changed = setTaskState(db, id, "failed", {
-        reason: "进程重启，后台子任务不独立续跑",
-        blocked_on: null,
-        expect: ["queued", "running", "awaiting_approval", "paused"],
-      });
-      if (changed !== null) failedCount += 1;
-    }
-    delegateChildrenFailed = failedCount;
+    delegateChildrenFailed = failInterruptedDelegateChildren(db);
 
     // awaiting_approval / paused：原样保留，只登记「要重发一次通知」。
     const keep = db

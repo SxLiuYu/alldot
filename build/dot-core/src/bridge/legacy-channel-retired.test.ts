@@ -16,7 +16,7 @@ const FORBIDDEN = [
 
 const TEXT_EXT = new Set([".ts", ".mjs", ".js", ".ps1", ".json", ".md", ".html", ".txt"]);
 // 历史审计记录（gitignored）冻结不改，和 docs/adr/ 一样；只扫现行源码与文档。
-const SKIP_DIR = new Set(["node_modules", ".git", "dist", "out", "记录"]);
+const SKIP_DIR = new Set(["node_modules", ".git", "dist", "out", "记录", "target"]);
 
 function sourceFiles(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
