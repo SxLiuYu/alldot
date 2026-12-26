@@ -20,13 +20,15 @@ import { join } from "node:path";
 
 import { createTask as createLedgerTask, listApprovals, migrate, recordSpend, setTaskState, type LedgerDb } from "../ledger/index.ts";
 import { beginStep, endStep, getArtifact, listMilestones, listSteps, putArtifact, updateMilestone } from "../ledger/index.ts";
-import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
+import { createApproval, createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { getTask } from "../ledger/records.ts";
 import { getLongTaskManager, resetLongTaskManager, type TaskCheckpoint } from "../longtask/index.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import { planTask } from "../plan/index.ts";
 import { createLocalWorkerRuntime, closeBackgroundChild, createPoolModelComplete, DEFAULT_MODEL, isSameResearch, isSimilarBrief, makeExploreJudge, ModelPoolError, resolveDelegateWorkspace, sentinelActionForCall, buildDelegateToolDecl, type ModelTurn, type ModelComplete, type WorkerMessage, wrapUpSaysIncomplete, intentExpectsDeliverable } from "./local-worker.ts";
 import { settleTask } from "./settle.ts";
+import { buildWorkerPrompt } from "./prompt.ts";
+import { SUBTASK_APPROVAL_FAILURE, SUBTASK_APPROVAL_REVOKE_REASON } from "./local-worker-loop.ts";
 import { type HandCode, DOT_HAND_TOOL_NAMES } from "../hands/hand.ts";
 import { IdentityTable } from "../hands/identity.ts";
 import { IDENTITY_TRACKED_TOOLS, registerIdentityHook } from "../hands/index.ts";
@@ -4967,6 +4969,175 @@ test("方案 B：systemPrompt 默认（不传 opts）不受影响，传 mainDele
     const forced = systemPrompt(f.db.db, task, names, { mainDelegateOnly: true });
     assert.match(forced, /强制 delegate 模式/);
     assert.doesNotMatch(forced, /按任务挑对手/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("方案 B（main_delegate_only）：aux_calls=false 的轻任务豁免强制 delegate，按 allowed_tools 直接拿手", async () => {
+  const f = fixture();
+  try {
+    f.config.dispatch.main_delegate_only = true;
+    const taskId = createTask(f.db.db, { intent: "AI 动态晨报" });
+    f.db.db.prepare("UPDATE tasks SET declared_json = ? WHERE id = ?").run(
+      JSON.stringify({ allowed_tools: ["exec"], aux_calls: false, proactive: true }),
+      taskId,
+    );
+    let seenTools: string[] = [];
+    let seenSystem = "";
+    let turns = 0;
+    const complete: ModelComplete = async ({ messages, tools }) => {
+      turns += 1;
+      if (turns === 1) {
+        seenTools = (tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+        seenSystem = messages[0]?.role === "system" ? messages[0].content : "";
+        return { text: "", toolCalls: [{ id: "e1", name: "exec", arguments: JSON.stringify({ cmd: "echo ok" }) }] };
+      }
+      return { text: "晨报汇总完了", toolCalls: [] };
+    };
+    const fakeExec = {
+      name: "exec",
+      description: "跑命令",
+      parameters: { type: "object", properties: { cmd: { type: "string" } } },
+      async run() {
+        return {
+          ok: true,
+          code: "ok" as const,
+          text: "ok",
+          taskId,
+          stepId: null,
+          approvalId: null,
+          tier: 1,
+          rule: "test.allow",
+          sideEffect: "replayable" as const,
+          resultRef: null,
+          snapshotRef: null,
+        } as never;
+      },
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeExec as never],
+      maxSteps: 4,
+    });
+    const forcedExtra = buildWorkerPrompt(getTask(f.db.db, taskId)!, [], { mainDelegateOnly: true }).extraSystemPrompt;
+    const { runId } = await rt.run({
+      sessionKey: `task:${taskId}`,
+      message: "跑晨报",
+      extraSystemPrompt: forcedExtra,
+    });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.deepEqual(seenTools, ["exec"], "轻任务按 allowed_tools 直接拿到 exec，不被迫 delegate");
+    assert.doesNotMatch(seenSystem, /强制 delegate 模式|你不能亲自执行/, "有效模式下提示词不能仍写强制 delegate");
+    assert.doesNotMatch(seenSystem, /强制 delegate 模式/, "调度层按配置塞进来的强制 delegate extraSystemPrompt 也要摘掉");
+    assert.match(seenSystem, /按任务挑对手/, "按正常手路由提示词渲染");
+    assert.match((result as unknown as { text?: string }).text ?? "", /晨报汇总完了/);
+    const childCount = (f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE parent_id = ?").get(taskId) as { n: number }).n;
+    assert.equal(childCount, 0, "不需要派子任务");
+
+    // 普通顶层任务仍受 main_delegate_only 约束：工具表只有 delegate + 子任务管理工具。
+    const normalId = createTask(f.db.db, { intent: "普通任务" });
+    let normalTools: string[] = [];
+    const normalComplete: ModelComplete = async ({ tools }) => {
+      normalTools = (tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+      return { text: "收工", toolCalls: [] };
+    };
+    const rt2 = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete: normalComplete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [fakeExec as never],
+      maxSteps: 1,
+    });
+    const normal = await rt2.run({ sessionKey: `task:${normalId}`, message: "普通任务" });
+    await rt2.waitForRun({ runId: normal.runId, timeoutMs: 5000 });
+    assert.deepEqual(normalTools, ["delegate", "subagent_send", "subagent_stop"], "普通任务仍只有 delegate/subagent 工具");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("同步 delegate：子任务出现 open approval → 撤回卡并按失败收口，不回报「等你批准」", async () => {
+  const f = fixture();
+  try {
+    const parentId = createTask(f.db.db, { intent: "派一个会要审批的活" });
+    let childTaskId = "";
+    let approvalId = "";
+    const approvalHand = {
+      name: "desktop",
+      description: "要审批的手",
+      parameters: { type: "object", properties: { action: { type: "string" } } },
+      async run(req: { taskId?: string }) {
+        const target = req.taskId ?? "";
+        childTaskId = target;
+        approvalId = createApproval(f.db.db, { taskId: target, title: "危险动作", subjectKey: `sub-${target}` });
+        setTaskState(f.db.db, target, "awaiting_approval", {
+          reason: `等审批 #${approvalId}`,
+          blocked_on: { type: "human", reason: `等审批 #${approvalId}`, approval_ids: [approvalId] },
+        });
+        return {
+          ok: false,
+          code: "awaiting_approval" as const,
+          errorCode: "awaiting_approval",
+          text: `已出请示卡 #${approvalId}（pending），批准后重新调用即可执行，任务还在等你批准。`,
+          taskId: target,
+          stepId: null,
+          approvalId,
+          tier: 4,
+          rule: "test.write",
+          sideEffect: "safe",
+          resultRef: null,
+          snapshotRef: null,
+        } as never;
+      },
+    };
+    let parentTurns = 0;
+    let delegateResult = "";
+    const complete: ModelComplete = async ({ messages, tools }) => {
+      const isParent = tools.some((t) => (t as { function?: { name?: string } }).function?.name === "delegate");
+      if (isParent) {
+        parentTurns += 1;
+        if (parentTurns === 1) {
+          return { text: "", toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "要做审批的活" }) }] };
+        }
+        delegateResult = messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n");
+        return { text: "收工", toolCalls: [] };
+      }
+      return { text: "", toolCalls: [{ id: "c1", name: "desktop", arguments: "{}" }] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [approvalHand as never],
+      maxSteps: 4,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${parentId}`, message: "派活" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 5000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+    assert.match(delegateResult, /不能等审批/, "父任务要拿到明确的失败原因");
+    assert.match(delegateResult, /换一个不需要审批的做法/, "要告诉父任务换不需审批的做法");
+    assert.doesNotMatch(delegateResult, /等你批准|批准后重新调用/, "不能回报假的「等你批准」");
+
+    const child = getTask(f.db.db, childTaskId);
+    assert.equal(child?.state, "failed", "子任务按失败收口，不能标 done");
+    assert.match(String(child?.state_reason), /不能等审批/);
+    const approval = f.db.db.prepare("SELECT status, decision_note FROM approvals WHERE id = ?").get(approvalId) as {
+      status: string; decision_note: string | null;
+    };
+    assert.equal(approval.status, "revoked", "请示卡要撤回");
+    assert.equal(approval.decision_note, SUBTASK_APPROVAL_REVOKE_REASON);
+
+    const text = (result as unknown as { text?: string }).text ?? "";
+    assert.match(text, /本次有 1 个子任务失败/, "failedChildren 要记录并汇总进父结果");
+    assert.match(text, /不能等审批/);
+    assert.doesNotMatch(text, /等你批准|awaiting_approval/, "父结果不能出现假等待");
   } finally {
     f.cleanup();
   }

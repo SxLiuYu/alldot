@@ -56,7 +56,8 @@ export interface OutboxEvent {
   /** progress / result 用：同一任务固定 20 秒节流、结果抢占进度。 */
   taskId?: string;
   /** 统一去重键（与 push 侧 seen 键同口径，全键：approval:<id> / orphan:<id> / progress:<id>:<桶号> / paused:<id>:<ts>）。
-   *  approval / pending approval_cleanup / paused 去重、approval_cleanup 折叠按它分组。 */
+   *  approval / pending approval_cleanup / paused 去重、approval_cleanup 折叠按它分组；
+   *  notice 带 key 时按持久 store 去重（调用方带命名空间前缀，如 notice:market:...），无 key 仍走正文 15 分钟内存去重。 */
   key?: string;
   /** result 必填：用户原话前 30 字，结果消息以它开头。 */
   userQuote?: string;
@@ -104,6 +105,8 @@ export interface OutboxOptions {
   store?: OutboxStore;
   /** 覆盖默认 seen 文件路径（旧 outbox/seen.json 会在启动时迁移进来）。 */
   seenPath?: string;
+  /** 观察日志（如 notice 带 key 命中持久去重时的 dedup_hit）；默认不打印。 */
+  log?: (message: string) => void;
 }
 
 export interface OutboxHandle {

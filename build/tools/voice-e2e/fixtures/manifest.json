@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "sample_rate": 16000,
+  "channels": 1,
+  "bits": 16,
+  "speech": [
+    {
+      "id": "speech-01",
+      "file": "fixtures/speech-01.wav",
+      "category": "短句",
+      "text": "打开工作区。",
+      "keywords": ["工作区"]
+    },
+    {
+      "id": "speech-02",
+      "file": "fixtures/speech-02.wav",
+      "category": "短句",
+      "text": "今天天气怎么样？",
+      "keywords": ["天气"]
+    },
+    {
+      "id": "speech-03",
+      "file": "fixtures/speech-03.wav",
+      "category": "短句",
+      "text": "帮我记一下这件事。",
+      "keywords": ["记一下", "这件事"]
+    },
+    {
+      "id": "speech-04",
+      "file": "fixtures/speech-04.wav",
+      "category": "数字时间",
+      "text": "明天下午三点半开会。",
+      "keywords": ["三点半", "开会"]
+    },
+    {
+      "id": "speech-05",
+      "file": "fixtures/speech-05.wav",
+      "category": "数字时间",
+      "text": "二零二六年十二月二十六日。",
+      "keywords": ["二零二六", "十二月", "二十六"]
+    },
+    {
+      "id": "speech-06",
+      "file": "fixtures/speech-06.wav",
+      "category": "数字时间",
+      "text": "把预算改成五千二百元。",
+      "keywords": ["预算", "五千"]
+    },
+    {
+      "id": "speech-07",
+      "file": "fixtures/speech-07.wav",
+      "category": "中英混合",
+      "text": "把 README 更新一下。",
+      "keywords": ["README", "更新"]
+    },
+    {
+      "id": "speech-08",
+      "file": "fixtures/speech-08.wav",
+      "category": "中英混合",
+      "text": "检查 cargo test 的结果。",
+      "keywords": ["cargo", "test"]
+    },
+    {
+      "id": "speech-09",
+      "file": "fixtures/speech-09.wav",
+      "category": "中英混合",
+      "text": "打开 GitHub 看看最新的 issue。",
+      "keywords": ["GitHub", "issue"]
+    },
+    {
+      "id": "speech-10",
+      "file": "fixtures/speech-10.wav",
+      "category": "长句",
+      "text": "请帮我把这个文件夹里超过二十四小时的临时文件清理掉。",
+      "keywords": ["二十四", "临时文件", "清理"]
+    },
+    {
+      "id": "speech-11",
+      "file": "fixtures/speech-11.wav",
+      "category": "长句",
+      "text": "明天上午十点提醒我给客户发一份包含报价单和项目进度的邮件。",
+      "keywords": ["十点", "邮件", "报价", "进度"]
+    },
+    {
+      "id": "speech-12",
+      "file": "fixtures/speech-12.wav",
+      "category": "长句",
+      "text": "把今天听到的会议内容整理成一份清单，列出负责人和完成时间。",
+      "keywords": ["会议", "清单", "负责人", "完成时间"]
+    }
+  ],
+  "silence": [
+    { "id": "silence-01", "file": "fixtures/silence-01.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-02", "file": "fixtures/silence-02.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-03", "file": "fixtures/silence-03.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-04", "file": "fixtures/silence-04.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-05", "file": "fixtures/silence-05.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-06", "file": "fixtures/silence-06.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-07", "file": "fixtures/silence-07.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-08", "file": "fixtures/silence-08.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-09", "file": "fixtures/silence-09.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-10", "file": "fixtures/silence-10.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-11", "file": "fixtures/silence-11.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-12", "file": "fixtures/silence-12.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-13", "file": "fixtures/silence-13.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-14", "file": "fixtures/silence-14.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-15", "file": "fixtures/silence-15.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-16", "file": "fixtures/silence-16.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-17", "file": "fixtures/silence-17.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-18", "file": "fixtures/silence-18.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-19", "file": "fixtures/silence-19.wav", "noise_dbfs": -45, "seconds": 2 },
+    { "id": "silence-20", "file": "fixtures/silence-20.wav", "noise_dbfs": -45, "seconds": 2 }
+  ]
+}

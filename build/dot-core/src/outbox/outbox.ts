@@ -117,11 +117,19 @@ interface CleanupGroup {
   dueAt: number;
 }
 
+/** 出口日志默认不打印；调用方（进程/测试）可注入 log 观察 dedup_hit 等。 */
+function noopLog(_message: string): void {}
+
+function resolveLog(opts: OutboxOptions): (message: string) => void {
+  return typeof opts.log === "function" ? opts.log : noopLog;
+}
+
 function buildOutbox(opts: OutboxOptions): OutboxHandle {
   const sender = opts.sender;
   const config: OutboxConfig = { ...DEFAULT_OUTBOX_CONFIG, ...opts.config };
   const clock = opts.clock ?? (() => Date.now());
   const store = opts.store ?? new SeenFileStore(opts.seenPath ?? defaultOutboxSeenPath());
+  const log = resolveLog(opts);
 
   const progress = new Map<string, ProgressWindow>();
   const running = new Set<string>();
@@ -192,6 +200,26 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
     if (prev !== undefined && at - prev < DEDUPE_WINDOW_MS) return true;
     noticeSeen.set(h, at);
     return false;
+  }
+
+  /**
+   * notice 两种去重：
+   * - 带显式 key（调用方带命名空间前缀，如 notice:market:...）：查持久 store，命中记 dedup_hit 跳过；
+   *   未命中先 store.add 再发（at-most-once：先落盘后发送，落盘后进程崩溃可能丢这一条，但不会重发）。
+   * - 不带 key：保持正文哈希 15 分钟进程内去重，不落盘。
+   */
+  function sendNotice(event: OutboxEvent, channel: OutboxChannel, at: number): void {
+    if (event.key) {
+      if (store.has(event.key)) {
+        log(`dedup_hit notice key=${event.key}`);
+        return;
+      }
+      store.add(event.key);
+      send(event.chatId, event.text, channel);
+      return;
+    }
+    if (noticeSuppressed(event, at)) return;
+    send(event.chatId, event.text, channel);
   }
 
   /** approval / pending cleanup / paused 共用：同 key 只发一次，已发标记落 store。 */
@@ -288,8 +316,7 @@ function buildOutbox(opts: OutboxOptions): OutboxHandle {
       }
 
       case "notice": {
-        if (noticeSuppressed(event, at)) break;
-        send(event.chatId, event.text, channel);
+        sendNotice(event, channel, at);
         break;
       }
     }

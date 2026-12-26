@@ -162,7 +162,8 @@ enum Update {
     TaskCreated { intent: String, result: Result<Value, String> },
     StopDone { ok: usize, total: usize },
     SpeakDone { result: Result<(), String> },
-    MicDone(Result<String, String>),
+    MicCaptureDone { id: u64 },
+    MicDone { id: u64, result: MicResult },
 }
 
 struct PendingWs {
@@ -206,6 +207,46 @@ struct Toast {
     text: String,
     error: bool,
     at: Instant,
+}
+
+/// 转写超时（秒）：到点释放单飞并忽略迟到结果；后端 api 的 120 秒只作兜底。
+const MIC_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MicStage {
+    Recording,
+    Transcribing,
+}
+
+struct MicJob {
+    id: u64,
+    draft_gen: u64,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    stage: MicStage,
+    started: Instant,
+    transcribe_started: Option<Instant>,
+}
+
+enum MicResult {
+    Text(String),
+    NoSpeech,
+    Cancelled,
+    Err(String),
+}
+
+fn mic_done_is_current(current_id: Option<u64>, done_id: u64) -> bool {
+    current_id == Some(done_id)
+}
+
+fn mic_draft_unchanged(current_gen: u64, start_gen: u64) -> bool {
+    current_gen == start_gen
+}
+
+fn mic_timed_out(transcribe_started: Option<Instant>, now: Instant, timeout: Duration) -> bool {
+    transcribe_started
+        .map(|t| now.saturating_duration_since(t) >= timeout)
+        .unwrap_or(false)
 }
 
 pub struct CharlieApp {
@@ -255,8 +296,9 @@ pub struct CharlieApp {
     confirm_delete: Option<String>,
     toast: Option<Toast>,
     goal_report_wanted: Option<String>,
-    mic_recording: Option<(Arc<AtomicBool>, Instant)>,
-    mic_transcribing: bool,
+    mic_job: Option<MicJob>,
+    mic_seq: u64,
+    draft_gen: u64,
 }
 
 impl CharlieApp {
@@ -266,6 +308,7 @@ impl CharlieApp {
         prefs = prefs.normalized();
         let notices = load_notices();
         let _ = tx.send(Cmd::RefreshAll);
+        let _ = mic::cleanup_stale_temp_wavs(mic::STALE_TEMP_WAV_AGE);
         Self {
             tx,
             upd_tx,
@@ -313,8 +356,9 @@ impl CharlieApp {
             confirm_delete: None,
             toast: None,
             goal_report_wanted: None,
-            mic_recording: None,
-            mic_transcribing: false,
+            mic_job: None,
+            mic_seq: 0,
+            draft_gen: 0,
         }
     }
 
@@ -385,6 +429,10 @@ impl CharlieApp {
         self.toast = Some(Toast { text: text.into(), error: true, at: Instant::now() });
     }
 
+    fn bump_draft(&mut self) {
+        self.draft_gen = self.draft_gen.wrapping_add(1);
+    }
+
     fn save_prefs(&self) {
         save_prefs(&self.prefs);
     }
@@ -393,6 +441,7 @@ impl CharlieApp {
         while let Ok(upd) = self.rx.try_recv() {
             self.apply_update(upd);
         }
+        self.check_mic_timeout(ctx);
         if let Some(t) = &self.toast {
             if t.at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
@@ -526,6 +575,7 @@ impl CharlieApp {
                         let id = v.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
                         if self.input.trim() == intent.trim() {
                             self.input.clear();
+                            self.bump_draft();
                         }
                         if id.is_empty() {
                             self.toast_ok("接下来了");
@@ -550,14 +600,36 @@ impl CharlieApp {
                     self.toast_err(format!("语音播报失败：{e}"));
                 }
             }
-            Update::MicDone(result) => {
-                self.mic_recording = None;
-                self.mic_transcribing = false;
+            Update::MicCaptureDone { id } => {
+                if let Some(job) = self.mic_job.as_mut() {
+                    // 录音自动到 30 秒也会走到这里：把阶段切到转写，15 秒计时开始。
+                    if job.id == id && job.stage == MicStage::Recording {
+                        job.stage = MicStage::Transcribing;
+                        job.transcribe_started = Some(Instant::now());
+                    }
+                }
+            }
+            Update::MicDone { id, result } => {
+                let current = self.mic_job.as_ref().map(|j| j.id);
+                if !mic_done_is_current(current, id) {
+                    // 不是最新请求 / 已取消 / 已超时：迟到结果直接丢弃。
+                    return;
+                }
+                let Some(job) = self.mic_job.take() else { return };
                 match result {
-                    Ok(text) => {
+                    MicResult::Cancelled => {}
+                    MicResult::NoSpeech => self.toast_err("没听到有效语音"),
+                    MicResult::Err(e) => self.toast_err(format!("语音输入失败：{e}")),
+                    MicResult::Text(text) => {
                         let t = text.trim();
                         if t.is_empty() {
                             self.toast_err("没听清，再说一次");
+                        } else if !mic_draft_unchanged(self.draft_gen, job.draft_gen) {
+                            // 期间用户改过输入框：不覆盖用户文本，只提示识别到了什么。
+                            self.toast_ok(format!(
+                                "输入框已改动，识别结果没填入：{}",
+                                model::truncate_chars(t, 40)
+                            ));
                         } else {
                             if self.input.trim().is_empty() {
                                 self.input = t.to_string();
@@ -567,7 +639,6 @@ impl CharlieApp {
                             self.toast_ok("语音已填入输入框");
                         }
                     }
-                    Err(e) => self.toast_err(format!("语音输入失败：{e}")),
                 }
             }
         }
@@ -808,6 +879,7 @@ impl CharlieApp {
         }
         if model::is_stop_command(&text) {
             self.input.clear();
+            self.bump_draft();
             let ids = self.active_task_ids();
             let _ = self.tx.send(Cmd::StopAll { ids });
             return;
@@ -834,39 +906,106 @@ impl CharlieApp {
         self.dispatch_task(text, ws);
     }
 
-    /// 点「说话」：开始录音；录音中再点：停止并转文字。录音+识别在独立线程，不阻塞 UI。
+    /// 点「说话」：开始录音；录音中再点：停止并转文字；Esc 取消录音/识别。
+    /// 全局单飞；停止键连点只会有一次录音/一次结果。
     fn toggle_mic(&mut self, ctx: &egui::Context) {
-        if let Some((stop, _)) = self.mic_recording.take() {
-            stop.store(true, Ordering::SeqCst);
-            self.mic_transcribing = true;
-            ctx.request_repaint();
+        if let Some(job) = self.mic_job.as_mut() {
+            if job.stage == MicStage::Recording {
+                job.stop.store(true, Ordering::SeqCst);
+                job.stage = MicStage::Transcribing;
+                job.transcribe_started = Some(Instant::now());
+                ctx.request_repaint();
+            }
+            // 识别中再点不重启、不重复发请求（按钮此时也是禁用状态）。
             return;
         }
-        if self.mic_transcribing {
-            return;
-        }
+        self.bump_draft();
+        self.mic_seq = self.mic_seq.wrapping_add(1);
+        let id = self.mic_seq;
+        let draft_gen = self.draft_gen;
         let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let cancel_thread = cancel.clone();
         let tx = self.upd_tx.clone();
         let ctx_thread = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("charlie-mic".into())
             .spawn(move || {
-                let res = mic::record_wav(&stop_thread).and_then(|wav| {
-                    if wav.len() < 44 + 4000 {
-                        Err("录音太短，没听清".to_string())
-                    } else {
-                        api::voice_transcript(&wav)
+                let wav = mic::record_wav(&stop_thread);
+                send_upd(&tx, &ctx_thread, Update::MicCaptureDone { id });
+                let result = match wav {
+                    Err(e) => MicResult::Err(e),
+                    Ok(wav) => {
+                        if cancel_thread.load(Ordering::SeqCst) {
+                            MicResult::Cancelled
+                        } else if wav.len() < 44 + 4000 {
+                            MicResult::Err("录音太短，没听清".to_string())
+                        } else if !mic::wav_has_speech(&wav, mic::SPEECH_GATE_DBFS) {
+                            // 能量门：底噪/静音不上传转写。
+                            MicResult::NoSpeech
+                        } else {
+                            // 临时 WAV 只落系统 temp，转写后立即删除（成功失败都删）。
+                            let temp = mic::write_temp_wav(id, &wav).ok();
+                            let res = api::voice_transcript(&wav);
+                            if let Some(p) = &temp {
+                                mic::remove_temp_wav(p);
+                            }
+                            if cancel_thread.load(Ordering::SeqCst) {
+                                MicResult::Cancelled
+                            } else {
+                                match res {
+                                    Ok(text) => MicResult::Text(text),
+                                    Err(e) => MicResult::Err(e),
+                                }
+                            }
+                        }
                     }
-                });
-                send_upd(&tx, &ctx_thread, Update::MicDone(res));
+                };
+                send_upd(&tx, &ctx_thread, Update::MicDone { id, result });
             });
         match spawned {
             Ok(_) => {
-                self.mic_recording = Some((stop, Instant::now()));
+                self.mic_job = Some(MicJob {
+                    id,
+                    draft_gen,
+                    stop,
+                    cancel,
+                    stage: MicStage::Recording,
+                    started: Instant::now(),
+                    transcribe_started: None,
+                });
                 ctx.request_repaint();
             }
             Err(e) => self.toast_err(format!("开录音线程失败：{e}")),
+        }
+    }
+
+    fn cancel_mic(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.mic_job.take() else { return };
+        job.stop.store(true, Ordering::SeqCst);
+        job.cancel.store(true, Ordering::SeqCst);
+        match job.stage {
+            MicStage::Recording => self.toast_ok("已取消录音"),
+            MicStage::Transcribing => self.toast_ok("已取消识别"),
+        }
+        ctx.request_repaint();
+    }
+
+    fn check_mic_timeout(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.mic_job {
+            let due = job.stage == MicStage::Transcribing
+                && mic_timed_out(job.transcribe_started, Instant::now(), MIC_TRANSCRIBE_TIMEOUT);
+            if due {
+                let job = self.mic_job.take().unwrap();
+                // 置取消标记并释放单飞；远端请求不强行中止，迟到结果按 request id 丢弃。
+                job.stop.store(true, Ordering::SeqCst);
+                job.cancel.store(true, Ordering::SeqCst);
+                self.toast_err("转写超时");
+                ctx.request_repaint();
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }
@@ -881,6 +1020,7 @@ fn spawn_worker(ctx: egui::Context) -> (Sender<Cmd>, Sender<Update>, Receiver<Up
         handle_cmd(Cmd::RefreshAll, &tx_worker, &ctx);
         let mut last_db = Instant::now() - Duration::from_secs(10);
         let mut last_health = Instant::now() - Duration::from_secs(40);
+        let mut last_cleanup = Instant::now();
         let mut last_db_sig = String::new();
         loop {
             match rx_cmd.recv_timeout(Duration::from_millis(250)) {
@@ -904,6 +1044,10 @@ fn spawn_worker(ctx: egui::Context) -> (Sender<Cmd>, Sender<Update>, Receiver<Up
             if last_health.elapsed() >= Duration::from_secs(30) {
                 send_health(&tx_worker, &ctx);
                 last_health = Instant::now();
+            }
+            if last_cleanup.elapsed() >= Duration::from_secs(3600) {
+                let _ = mic::cleanup_stale_temp_wavs(mic::STALE_TEMP_WAV_AGE);
+                last_cleanup = Instant::now();
             }
         }
     });
@@ -1497,6 +1641,7 @@ impl CharlieApp {
                             .clicked()
                         {
                             self.input = sample.to_string();
+                            self.bump_draft();
                         }
                     }
                 });
@@ -2885,6 +3030,7 @@ impl CharlieApp {
                                     .clicked()
                                 {
                                     self.input = sample.to_string();
+                                    self.bump_draft();
                                 }
                             }
                         });
@@ -3389,6 +3535,11 @@ impl CharlieApp {
         let mut toggle_opts = false;
         let active = self.active_task_ids().len();
 
+        // Esc：取消正在进行的录音/识别（不覆盖输入框）。
+        if self.mic_job.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_mic(ui.ctx());
+        }
+
         let total_w = ui.available_width();
         let btn_w = 84.0;
         let input_w = (total_w - btn_w - 10.0).max(220.0);
@@ -3407,6 +3558,9 @@ impl CharlieApp {
                             .inner_margin(Margin::symmetric(12, 9)),
                     ),
             );
+            if input_resp.changed() {
+                self.bump_draft();
+            }
             if system::take_focus_input_request() {
                 input_resp.request_focus();
             }
@@ -3446,17 +3600,24 @@ impl CharlieApp {
                 {
                     stop_clicked = true;
                 }
-                let mic_label = if let Some((_, started)) = &self.mic_recording {
-                    format!(
+                let mic_label = match &self.mic_job {
+                    Some(job) if job.stage == MicStage::Recording => format!(
                         "停止录音 {}s",
-                        started.elapsed().as_secs().min(mic::MAX_SECONDS)
-                    )
-                } else if self.mic_transcribing {
-                    "识别中…".to_string()
-                } else {
-                    "说话".to_string()
+                        job.started.elapsed().as_secs().min(mic::MAX_SECONDS)
+                    ),
+                    Some(_) => "识别中…".to_string(),
+                    None => "说话".to_string(),
                 };
-                let mic_on = self.mic_recording.is_some();
+                let mic_on = self
+                    .mic_job
+                    .as_ref()
+                    .map(|j| j.stage == MicStage::Recording)
+                    .unwrap_or(false);
+                let transcribing = self
+                    .mic_job
+                    .as_ref()
+                    .map(|j| j.stage == MicStage::Transcribing)
+                    .unwrap_or(false);
                 let mic_btn = Button::new(
                     RichText::new(mic_label)
                         .size(12.0)
@@ -3472,18 +3633,19 @@ impl CharlieApp {
                     if mic_on { theme::RED.gamma_multiply(0.6) } else { BORDER },
                 ))
                 .corner_radius(8.0);
-                if ui.add_enabled(!self.mic_transcribing, mic_btn).clicked() {
+                // 识别中按钮禁用：停止键连点不会触发第二次请求；要取消按 Esc。
+                if ui.add_enabled(!transcribing, mic_btn).clicked() {
                     mic_clicked = true;
                 }
                 let hint = if mic_on {
-                    "录音中，再点一次结束（最长 30 秒）"
-                } else if self.mic_transcribing {
-                    "正在识别语音…"
+                    "录音中，再点一次结束（最长 30 秒，Esc 取消）"
+                } else if transcribing {
+                    "正在识别语音…（Esc 取消）"
                 } else {
                     "Enter 发送 · Shift+Enter 换行"
                 };
                 ui.label(RichText::new(hint).size(11.0).color(theme::FAINT));
-                if mic_on {
+                if self.mic_job.is_some() {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
                 if ui
@@ -4051,5 +4213,22 @@ mod tests {
         assert_eq!(auto_tier_of(&json!({ "auto_approve_max_tier": 3 })), Some(3));
         assert_eq!(auto_tier_of(&json!({ "approvals": { "auto_approve_max_tier": 1 } })), Some(1));
         assert_eq!(auto_tier_of(&json!({})), None);
+    }
+
+    #[test]
+    fn mic_state_machine_helpers() {
+        // 只有最新 request id 的转写结果才算数；取消/超时后迟到的结果被丢弃。
+        assert!(mic_done_is_current(Some(7), 7));
+        assert!(!mic_done_is_current(Some(8), 7));
+        assert!(!mic_done_is_current(None, 7));
+        // 输入框内容变了就不覆盖用户文本。
+        assert!(mic_draft_unchanged(3, 3));
+        assert!(!mic_draft_unchanged(4, 3));
+        // 15 秒转写超时。
+        let now = Instant::now();
+        let started = now - Duration::from_secs(15);
+        assert!(mic_timed_out(Some(started), now, MIC_TRANSCRIBE_TIMEOUT));
+        assert!(!mic_timed_out(Some(now - Duration::from_secs(14)), now, MIC_TRANSCRIBE_TIMEOUT));
+        assert!(!mic_timed_out(None, now, MIC_TRANSCRIBE_TIMEOUT));
     }
 }

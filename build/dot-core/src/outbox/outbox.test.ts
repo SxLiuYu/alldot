@@ -235,6 +235,72 @@ test("notice 同文 15 分钟内只发一次，超过 15 分钟重发；result �
   assert.equal(f.calls.length, 4);
 });
 
+test("notice 带 key：同 key 跨重建/重启不重发并记 dedup_hit；无 key 仍按正文 15 分钟去重", () => {
+  const dir = mkdtempSync(join(tmpdir(), "outbox-notice-key-"));
+  const seenPath = join(dir, "seen.json");
+  try {
+    const logs: string[] = [];
+    const first = fakeSender();
+    h = createOutbox({
+      sender: first.sender,
+      config: ALL_ON,
+      clock: () => T,
+      seenPath,
+      log: (m) => logs.push(m),
+    });
+    const keyed: OutboxEvent = {
+      kind: "notice",
+      chatId: "c1",
+      key: "notice:market:2026-12-25|change|1|1030",
+      text: "行情异动",
+    };
+    h.submit(keyed);
+    h.submit({ ...keyed });
+    assert.equal(first.calls.length, 1);
+    assert.match(logs.join("\n"), /dedup_hit notice key=notice:market:2026-12-25\|change\|1\|1030/);
+
+    // 无 key 的 notice 仍走正文 15 分钟内存去重
+    const plain: OutboxEvent = { kind: "notice", chatId: "c1", text: "无 key 通知" };
+    h.submit(plain);
+    h.submit({ ...plain });
+    assert.equal(first.calls.length, 2);
+    assert.equal(first.calls[1]!.text, "无 key 通知");
+
+    // 重建出口（同一 seen 文件）：同 key 不再发；新 key 照发；同文案不同 key 不被正文去重吞
+    h.dispose();
+    const secondLogs: string[] = [];
+    const second = fakeSender();
+    h = createOutbox({
+      sender: second.sender,
+      config: ALL_ON,
+      clock: () => T,
+      seenPath,
+      log: (m) => secondLogs.push(m),
+    });
+    h.submit({ ...keyed });
+    assert.equal(second.calls.length, 0, "同 key 跨重建不重发");
+    assert.match(secondLogs.join("\n"), /dedup_hit notice/);
+    h.submit({ kind: "notice", chatId: "c1", key: "notice:market:other-1", text: "另一条" });
+    h.submit({ kind: "notice", chatId: "c1", key: "notice:market:other-2", text: "另一条" });
+    assert.equal(second.calls.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notice key 与审批 key 前缀互不干扰", () => {
+  const f = setup();
+  f.at(T);
+  h!.submit({ kind: "approval", chatId: "c1", key: "ap-9", text: "审批卡" });
+  h!.submit({ kind: "notice", chatId: "c1", key: "notice:ap-9", text: "行情通知" });
+  assert.equal(f.calls.length, 2);
+  h!.submit({ kind: "approval", chatId: "c1", key: "ap-9", text: "审批卡" });
+  h!.submit({ kind: "notice", chatId: "c1", key: "notice:ap-9", text: "行情通知" });
+  assert.equal(f.calls.length, 2, "各自 key 去重，互不误伤");
+  assert.ok(f.store.data.has("ap-9"));
+  assert.ok(f.store.data.has("notice:ap-9"));
+});
+
 test("9000 字正文按 8000 切 2 段，同事件共用 batchId，第 2 段带（续 2/2）", () => {
   const f = setup();
   f.at(T);

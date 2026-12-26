@@ -23,7 +23,7 @@ import {
   sendWebhook,
   type FeishuCredentials,
 } from "./feishu-transport.ts";
-import { formatProgressText, userQuoteText } from "./message-format.ts";
+import { formatChildrenRollup, formatProgressText, userQuoteText, type ChildrenRollupRow } from "./message-format.ts";
 import { submitToOutbox } from "./outbox-host.ts";
 import type { OutboxChannel, OutboxEvent, OutboxEventKind } from "../outbox/types.ts";
 import { normalizeOutboxChannel } from "../outbox/types.ts";
@@ -319,6 +319,8 @@ function isQuietConclusion(source: string | null | undefined, conclusion: string
 export type PushEvent = Omit<OutboxEvent, "kind" | "chatId" | "key"> & {
   key: string;
   kind: OutboxEventKind | "orphan_approval";
+  /** rollup 事件随发送一起登记的「子任务已合并」seen 键（不出现在出口消息里）。 */
+  rollupMarkers?: string[];
 };
 
 /** 任务来源里的 channel（xiaozhi/opensky/...）归一到出口通道；读不到就飞书。 */
@@ -417,12 +419,12 @@ const PROGRESS_BUCKET_MS = 10 * 60_000;
 export interface PickPushOptions {
   /** 父任务已终态时是否补推子任务结论。未传 = 不推（今天的行为）。 */
   childResultWhenParentDone?: boolean;
-  /** 同一父任务本次最多推几条，默认 3。 */
+  /** 兼容旧配置保留：rollup 不再按每父条数截断，同一父任务每 5 分钟桶只发一条累计汇总。 */
   childResultMaxPerParent?: number;
   /**
    * L5：某个 key 是否已经推送过（startPushLoop 用 seen/approvalSent 注入）。
-   * 每父限额在**未推送**的候选里数，避免「已推的最新 N 条」每轮都占满名额、
-   * 让限额外的旧结果永久挨饿。不传 = 不知道（原行为）。
+   * 用于同桶不重发、以及识别已并入过 rollup 的子任务（rollupMarkers 也在同一 seen 里）。
+   * 不传 = 不知道（原行为）。
    */
   isSent?: (key: string) => boolean;
   /**
@@ -489,18 +491,190 @@ function childAbandonedAtMs(
   return hit === null ? null : Date.parse(hit.ts);
 }
 
-/** D5d：子任务结论的推送文案与分段。复用 resultEvents（1500 字分段、独立 key），
- *  key 用 `result:child:<childId>`（分段时带 `:part:N`），与父任务的 key 不撞。 */
-function childResultEvents(t: TaskRow, parentId: string, conclusion: string): PushEvent[] {
-  const body = toPushBody(conclusion);
-  const tag = `（父任务 ${parentId} 的子任务）`;
-  const quote = userQuoteText(t.intent, t.source);
-  if (t.state === "done" && body !== "") {
-    return resultEvents(`child:${t.id}`, `${tag}\n${body}`, quote, taskChannel(t));
+/** rollup 汇总的分桶长度与桶尾等待：桶尾 + 2 秒才发，等桶内子任务落定。 */
+const ROLLUP_BUCKET_MS = 5 * 60_000;
+const ROLLUP_CLOSE_GRACE_MS = 2_000;
+const ROLLUP_TERMINAL_STATES: ReadonlySet<string> = new Set(["done", "failed", "cancelled"]);
+
+function rollupBucketKey(parentId: string, bucket: number): string {
+  return `rollup:${parentId}:${bucket}`;
+}
+
+/** 子任务已并入某次 rollup 的 seen 键：状态/更新时刻/结论长度任一变化就算新内容。 */
+function rollupChildMarkerKey(parentId: string, child: TaskRow, conclusionLen: number): string {
+  return `rollup_child:${parentId}:${child.id}:${child.state}:${child.updated_at}:${conclusionLen}`;
+}
+
+/** 父账本里已有该子任务的合并标记：扫描失败按已合并处理（保守不重复推）。 */
+function childMergedInParent(
+  db: ReturnType<typeof openLedger>,
+  parentId: string,
+  childId: string,
+  log: (line: string) => void,
+): boolean {
+  try {
+    return hasChildMergeMarker(db, parentId, childId);
+  } catch (err) {
+    log(`子任务 ${childId} 的合并标记扫描失败，本次不推：${(err as Error).message}`);
+    return true;
   }
-  const head = t.state === "done" ? `${tag}做完了：${brief(t.intent)}` : `${tag}没做成：${brief(t.intent)}`;
-  const tail = failureReason(t.intent, t.state_reason);
-  return resultEvents(`child:${t.id}`, tail === "" ? head : `${head}\n原因：${tail}`, quote, taskChannel(t));
+}
+
+/** 子任务可补推的时间下界：有 abandoned 用它的时刻，否则用父任务 updated_at。 */
+function childCutoffMs(
+  db: ReturnType<typeof openLedger>,
+  parentId: string,
+  child: TaskRow,
+  parent: TaskRow,
+  log: (line: string) => void,
+): number {
+  let abandonedAt: number | null = null;
+  try {
+    abandonedAt = childAbandonedAtMs(db, parentId, child.id);
+  } catch (err) {
+    log(`子任务 ${child.id} 的放弃标记扫描失败，按父任务 updated_at 兜底：${(err as Error).message}`);
+  }
+  return abandonedAt ?? Date.parse(parent.updated_at);
+}
+
+/**
+ * 晚到子任务是否值得为它的父任务聚合一笔 rollup：
+ * 父终态（done/failed）、子任务自己终态、过了稳定期、父账本无合并标记、完成晚于 cutoff。
+ * 返回父任务 id；不满足返回 null。
+ */
+function rollupParentCandidate(
+  db: ReturnType<typeof openLedger>,
+  t: TaskRow,
+  nowMs: number,
+  settleGraceMs: number,
+  log: (line: string) => void,
+): string | null {
+  if (!ROLLUP_TERMINAL_STATES.has(t.state)) return null;
+  const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
+  if (parentId === "") return null;
+  const parent = getTask(db, parentId);
+  if (parent === null || (parent.state !== "done" && parent.state !== "failed")) return null;
+  const at = Date.parse(t.updated_at);
+  if (!Number.isFinite(at)) return null;
+  if (settleGraceMs > 0 && nowMs - at < settleGraceMs) return null;
+  if (childMergedInParent(db, parentId, t.id, log)) return null;
+  const cutoff = childCutoffMs(db, parentId, t, parent, log);
+  if (!Number.isFinite(cutoff) || !(at > cutoff)) return null;
+  return parentId;
+}
+
+/** 从 startBucket 起找第一个还没发过 rollup 的桶（最多看到下一桶，防 isSent 恒真时死循环）。 */
+function nextUnsentRollupBucket(
+  parentId: string,
+  startBucket: number,
+  nowBucket: number,
+  isSent: (key: string) => boolean,
+): number | null {
+  for (let b = startBucket; b <= nowBucket + 1; b += 1) {
+    if (!isSent(rollupBucketKey(parentId, b))) return b;
+  }
+  return null;
+}
+
+/**
+ * 该父任务这一刻能发哪个 5 分钟桶的 rollup：
+ * - 子任务自身桶未发过 → 用它的桶（桶关闭后才发）；
+ * - 桶已发过（迟到/重启回填落进已发桶）→ 顺延到第一个没发过的桶，不被旧桶 key 静默丢弃；
+ * - 已被某次 rollup 合并过（marker 在 seen）的子任务不再算 dirty。
+ * 多个候选取最早一个已关闭的桶；没有可发的返回 null。
+ */
+function rollupDueBucket(
+  db: ReturnType<typeof openLedger>,
+  parentId: string,
+  candidates: readonly TaskRow[],
+  nowMs: number,
+  isSent: (key: string) => boolean,
+): number | null {
+  const nowBucket = Math.floor(nowMs / ROLLUP_BUCKET_MS);
+  let best: number | null = null;
+  for (const child of candidates) {
+    const at = Date.parse(child.updated_at);
+    if (!Number.isFinite(at)) continue;
+    if (isSent(rollupChildMarkerKey(parentId, child, lastConclusion(db, child.id).length))) continue;
+    const target = nextUnsentRollupBucket(
+      parentId,
+      Math.floor(at / ROLLUP_BUCKET_MS),
+      nowBucket,
+      isSent,
+    );
+    if (target === null) continue;
+    if (nowMs < (target + 1) * ROLLUP_BUCKET_MS + ROLLUP_CLOSE_GRACE_MS) continue;
+    if (best === null || target < best) best = target;
+  }
+  return best;
+}
+
+/** 父任务下全部子任务 → 汇总行（结论取首行）+ 终态子任务的合并标记键。 */
+function rollupRowsFor(
+  db: ReturnType<typeof openLedger>,
+  children: readonly TaskRow[],
+): { rows: ChildrenRollupRow[]; markers: string[] } {
+  const rows: ChildrenRollupRow[] = [];
+  const markers: string[] = [];
+  for (const child of children) {
+    const conclusion = lastConclusion(db, child.id);
+    const firstLine = conclusion.split(/\r?\n/, 1)[0] ?? "";
+    rows.push({
+      id: child.id,
+      parent_id: child.parent_id,
+      state: child.state,
+      intent: child.intent,
+      state_reason: child.state_reason,
+      blocked_on_json: child.blocked_on_json,
+      awaiting_approval: child.state === "awaiting_approval",
+      conclusion: firstLine.trim(),
+    });
+    if (ROLLUP_TERMINAL_STATES.has(child.state)) {
+      markers.push(rollupChildMarkerKey(String(child.parent_id ?? ""), child, conclusion.length));
+    }
+  }
+  return { rows, markers };
+}
+
+/** 每个有未合并终态子任务的父任务至多产出一条累计 rollup；渠道沿用父任务。 */
+function buildRollupEvents(
+  db: ReturnType<typeof openLedger>,
+  nowMs: number,
+  candidatesByParent: ReadonlyMap<string, TaskRow[]>,
+  opts: PickPushOptions | undefined,
+  log: (line: string) => void,
+): PushEvent[] {
+  const out: PushEvent[] = [];
+  const isSent = opts?.isSent ?? (() => false);
+  for (const parentId of [...candidatesByParent.keys()].sort()) {
+    const parent = getTask(db, parentId);
+    if (parent === null) continue;
+    const candidates = candidatesByParent.get(parentId) ?? [];
+    const bucket = rollupDueBucket(db, parentId, candidates, nowMs, isSent);
+    if (bucket === null) continue;
+    const children = listTasks(db, { parent_id: parentId, limit: 1000, newestFirst: false });
+    const { rows, markers } = rollupRowsFor(db, children);
+    const text = formatChildrenRollup(rows, parentId);
+    if (text === "") continue;
+    out.push({
+      key: rollupBucketKey(parentId, bucket),
+      kind: "result",
+      channel: taskChannel(parent),
+      text,
+      taskId: parentId,
+      rollupMarkers: markers,
+    });
+  }
+  return out;
+}
+
+/** 当前有待批卡的任务 id 集合：进度侧据此跳过「还在跑」的文案。 */
+function awaitingApprovalTaskIds(items: readonly ApprovalItem[]): Set<string> {
+  const ids = new Set<string>();
+  for (const it of items) {
+    if (!it.expired && it.taskId != null && it.taskId !== "") ids.add(String(it.taskId));
+  }
+  return ids;
 }
 
 /** 审批过期前提醒窗口：剩余不足 2 小时，或存活已过半（先到者提醒一次）。 */
@@ -555,8 +729,8 @@ export function pickPushEvents(
 ): PushEvent[] {
   const out: PushEvent[] = [];
   const log = opts?.log ?? (() => {});
-  /** D5d：本次要补推的子任务结论（父任务已终态、子任务晚于 cutoff 完成、父账本里没有合并标记）。 */
-  const childCandidates: Array<{ task: TaskRow; parentId: string; conclusion: string }> = [];
+  /** D5d（任务3 rollup）：窗口内有未合并终态子任务的父任务 → 候选子任务列表。 */
+  const rollupCandidates = new Map<string, TaskRow[]>();
   const ap = listApprovals(ledgerPath, now);
   for (const it of ap.items) {
     if (it.expired) continue;
@@ -630,45 +804,23 @@ export function pickPushEvents(
         }
         continue;
       }
+      const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
+      if (parentId !== "") {
+        // D5d（任务3 rollup）：子任务不再逐条补推。父任务已终态时，未合并的终态子任务
+        // 先记成父任务的候选；等 5 分钟桶关闭后用全部子任务生成一条累计 rollup。
+        if (opts?.childResultWhenParentDone !== true) continue;
+        const rollupParent = rollupParentCandidate(db, t, now.getTime(), settleGraceMs, log);
+        if (rollupParent !== null) {
+          const list = rollupCandidates.get(rollupParent) ?? [];
+          list.push(t);
+          rollupCandidates.set(rollupParent, list);
+        }
+        continue;
+      }
       // 只推用户关心的事（2026-12-08 定的口径，用户要求「推有用的，别刷屏」）：
       // - 取消不推：绝大多数是自己叫停的，推了只是噪音（曾经一天十几条）。
       // - 子任务不推：delegate 子任务终态一次能出二十几条，父任务完成时已经代表结果了。
       if (t.state === "cancelled") continue;
-      const parentId = t.parent_id === null || t.parent_id === undefined ? "" : String(t.parent_id);
-      if (parentId !== "") {
-        // D5d：子任务默认不推（今天的行为）。父任务已终态时，满足下面全部条件才补推一条：
-        //   1. 配置显式打开（未传 opts = 不推）；
-        //   2. 父任务终态且不是 cancelled（与上面「取消不推」同口径）；
-        //   3. 子任务自己是 done/failed（cancelled 上面已经 continue）；
-        //   4. 父任务账本上没有这个子任务的合并标记（父对话里已经收到过）；
-        //   5. 子任务完成时间严格晚于 cutoff（有 abandoned 标记用它，否则用父任务 updated_at）；
-        //   6. settle grace 照常生效。
-        if (opts?.childResultWhenParentDone !== true) continue;
-        if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
-        if (t.state !== "done" && t.state !== "failed") continue;
-        const parent = getTask(db, parentId);
-        if (parent === null) continue;
-        if (parent.state !== "done" && parent.state !== "failed") continue;
-        try {
-          if (hasChildMergeMarker(db, parentId, t.id)) continue;
-        } catch (err) {
-          log(`子任务 ${t.id} 的合并标记扫描失败，本次不推：${(err as Error).message}`);
-          continue;
-        }
-        let abandonedAt: number | null = null;
-        try {
-          abandonedAt = childAbandonedAtMs(db, parentId, t.id);
-        } catch (err) {
-          log(`子任务 ${t.id} 的放弃标记扫描失败，按父任务 updated_at 兜底：${(err as Error).message}`);
-        }
-        // r5-1：两个分支都先 Date.parse 成毫秒数再比，不能拿数字和 ISO 字符串比（恒假）。
-        const cutoff = abandonedAt ?? Date.parse(parent.updated_at);
-        // 时间戳坏了就保守不推：宁可漏推，不能重复推。
-        if (!Number.isFinite(cutoff) || !Number.isFinite(at)) continue;
-        if (!(at > cutoff)) continue;
-        childCandidates.push({ task: t, parentId, conclusion: lastConclusion(db, t.id) });
-        continue;
-      }
       // 刚变成终态的先不推：多里程碑任务会在 done 与 queued 之间闪一下。
       if (settleGraceMs > 0 && now.getTime() - at < settleGraceMs) continue;
       const conclusion = lastConclusion(db, t.id);
@@ -724,34 +876,15 @@ export function pickPushEvents(
       const text = tail === "" ? head : `${head}\n原因：${tail}`;
       out.push(...resultEvents(t.id, withReview(text), quote, taskChannel(t)));
     }
-    // D5d：每父最多推 N 条（默认 3），超出按 updated_at 新的优先保留（listTasks 已是倒序），
-    // 被截掉的记一行日志，不静默丢。L5：已经推过的子结果不占名额（按 seen 游标跳过），
-    // 这样第一轮推最新 3 条、下一轮轮到余下的，不会永远只推最新 3 条。
-    if (childCandidates.length > 0) {
-      const rawMax = opts?.childResultMaxPerParent ?? 3;
-      const maxPerParent = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 3;
-      const isSent = opts?.isSent ?? (() => false);
-      const perParent = new Map<string, number>();
-      for (const c of childCandidates) {
-        // R2-L5：长结果会拆成多个 part；先按每个真实 key 过滤已发段，只有全部段都发过
-        // 才跳过（不占名额）。part:1 已发不代表整条长结果已发。
-        const pending = childResultEvents(c.task, c.parentId, c.conclusion).filter((e) => !isSent(e.key));
-        if (pending.length === 0) continue;
-        const used = perParent.get(c.parentId) ?? 0;
-        if (used >= maxPerParent) {
-          log(`父任务 ${c.parentId} 的子结果超过每父 ${maxPerParent} 条上限，子任务 ${c.task.id} 本次不推`);
-          continue;
-        }
-        perParent.set(c.parentId, used + 1);
-        out.push(...pending);
-      }
+    // D5d（任务3 rollup）：父任务终态后按 5 分钟桶发一条累计汇总（key=rollup:<parentId>:<bucket>），
+    // 同 key 靠 seen 不重发；每父不在本轮截断，累计快照包含该父全部子任务。
+    if (rollupCandidates.size > 0) {
+      out.push(...buildRollupEvents(db, now.getTime(), rollupCandidates, opts, log));
     }
     // 长任务进度：顶层 running 任务跑超 5 分钟后每 10 分钟报一条。终态由上面的 result 负责，
     // 这里只挑 running，两者不重叠；桶号进 key，seen 保证同一桶只推一次。
     // 等人批、带静默标记、以及主动任务（除显式 [push:progress]）的进度由 progressSuppressed 挡掉。
-    const awaitingIds = new Set(
-      ap.items.filter((it) => !it.expired && it.taskId != null && it.taskId !== "").map((it) => String(it.taskId)),
-    );
+    const awaitingIds = awaitingApprovalTaskIds(ap.items);
     const bucket = Math.floor(now.getTime() / PROGRESS_BUCKET_MS);
     const runningTasks = listTasks(db, { state: "running", parent_id: null, limit: 1000 });
     for (const t of runningTasks) {
@@ -796,13 +929,13 @@ export function pickPushEvents(
       const orphans = findUnexecutedApproved(db, { now });
       const maxPerSweep = Math.max(1, opts?.orphanMaxPerSweep ?? 3);
       const shown = orphans.slice(0, maxPerSweep);
-      shown.forEach((orphan) => {
+      for (const orphan of shown) {
         const text =
           orphan.reason === "task_ended"
             ? `你批过的这张卡没执行（任务已经结束）：${brief(orphan.title, 120)}`
             : `你批过的这张卡挂了很久还没执行：${brief(orphan.title, 120)}`;
         out.push({ key: `orphan:${orphan.id}`, kind: "orphan_approval", text });
-      });
+      }
     }
   } catch {
     /* 读不到账本就只推审批，不抛 */
@@ -1042,6 +1175,21 @@ function markPushSent(
   appendSeen(path, key);
 }
 
+/** 统一的「已推」登记：事件 key + rollup 附带登记的子任务合并 marker（同一 seen 文件）。 */
+function markEventSent(
+  seen: Set<string>,
+  approvalSent: Set<string>,
+  path: string,
+  e: PushEvent,
+): void {
+  markPushSent(seen, approvalSent, path, e.key, e.kind);
+  for (const marker of e.rollupMarkers ?? []) {
+    if (seen.has(marker)) continue;
+    seen.add(marker);
+    appendSeen(path, marker);
+  }
+}
+
 /** 挑事件时的 L5 判据：主 seen 或审批集合任一中过就算已推。 */
 function hasSeenOrApproval(seen: ReadonlySet<string>, approvalSent: ReadonlySet<string>, key: string): boolean {
   return seen.has(key) || approvalSent.has(key);
@@ -1081,9 +1229,9 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
   // 正在跑的直接跳过；用 finally 清标志，sender/ensure 抛错也不会把巡环卡死。
   let inFlight = false;
 
-  const giveUp = (key: string, kind?: string): void => {
-    retries.delete(key);
-    markPushSent(seen, approvalSent, o.seenPath, key, kind);
+  const giveUp = (e: PushEvent): void => {
+    retries.delete(e.key);
+    markEventSent(seen, approvalSent, o.seenPath, e);
   };
 
   const tick = async (announce: boolean): Promise<void> => {
@@ -1132,8 +1280,8 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       // 审批/失效卡也吃落盘 seen：同一 id 只发一次，跨重启不再重推。
       if (seen.has(e.key)) continue;
       if (!announce) {
-        // 登记阶段：审批/失效卡不登记（留给第一轮 announce 发），progress/result/paused 照旧登记。
-        if (!isApproval && !isCleanup) seen.add(e.key);
+        // 登记阶段：审批/失效卡、未发 rollup 不登记（留给第一轮 announce 发），progress/result/paused 照旧登记。
+        if (!isApproval && !isCleanup && !e.key.startsWith("rollup:")) seen.add(e.key);
         continue;
       }
       const state = retries.get(e.key);
@@ -1142,9 +1290,7 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       if (viaOutbox) {
         (o.submitEvent ?? submitToOutbox)(outboxEventOf(e));
         retries.delete(e.key);
-        seen.add(e.key);
-        if (isApproval) approvalSent.add(e.key);
-        appendSeen(o.seenPath, e.key);
+        markEventSent(seen, approvalSent, o.seenPath, e);
         o.log?.(`已提交出口 ${e.key}`);
         notifyResultSubmitted(o, e);
         continue;
@@ -1152,14 +1298,12 @@ export function startPushLoop(o: PushLoopOptions): PushLoopHandle {
       const r = await o.sender(e.text, e.card);
       if (r.ok) {
         retries.delete(e.key);
-        seen.add(e.key);
-        if (isApproval) approvalSent.add(e.key);
-        appendSeen(o.seenPath, e.key);
+        markEventSent(seen, approvalSent, o.seenPath, e);
         o.log?.(`推送成功 ${e.key}`);
       } else if (attempt >= maxAttempts) {
         o.log?.(`推送失败 ${e.key}：${r.detail}`);
         appendDeadLetter(deadLetterPath, e, attempt, now());
-        giveUp(e.key, e.kind);
+        giveUp(e);
         o.log?.(`放弃推送 ${e.key}：已试 ${attempt} 次，写入死信`);
       } else {
         const delaySec = delays[Math.min(attempt - 1, delays.length - 1)] ?? 300;

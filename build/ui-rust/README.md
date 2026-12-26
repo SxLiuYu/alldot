@@ -7,7 +7,7 @@
 ```powershell
 cd build/ui-rust
 cargo build --release     # 首次需要联网拉 crates（可配 HTTPS_PROXY=http://127.0.0.1:7890）
-cargo test                # 20 个单测
+cargo test                # 24 个单测
 .\target\release\charlie.exe
 .\target\release\charlie.exe --selftest   # 不开窗口，检查账本/网关/桥，PASS/FAIL，全过退出码 0
 ```
@@ -19,7 +19,7 @@ cargo test                # 20 个单测
 - **只读账本**：`~/.allbot/dot/ledger/dot.db`（SQLite，只读 + WAL）。可用 `CHARLIE_DIR`、`CHARLIE_LEDGER` 覆盖。
 - **写操作**：本机网关 `http://127.0.0.1:18789/dot/bridge/v2/*`，带 `authorization: Bearer <gatewayToken>` 与 `x-dot-bridge-token`。
 - **语音/唤醒**：本机桥 `http://127.0.0.1:8799`（`/api/voice/status`、`/api/voice/speech`、`/api/voice/transcript`、`/api/voice/wake/*`）。
-- **语音输入**：winmm `waveIn*` 录 16kHz/单声道/16bit WAV（最长 30 秒），POST 到桥 `/api/voice/transcript`（`Content-Type: audio/wav` + `x-voice-filename` + `x-dot-bridge-token`，与 `xiaozhi_limb.py` 同一接口），识别文本填进输入框。
+- **语音输入**：winmm `waveIn*` 录 16kHz/单声道/16bit WAV（最长 30 秒），先过能量门（整段 RMS ≥ -40 dBFS 才上传，底噪/静音直接提示「没听到有效语音」不上传），再 POST 到桥 `/api/voice/transcript`（`Content-Type: audio/wav` + `x-voice-filename` + `x-dot-bridge-token`，与 `xiaozhi_limb.py` 同一接口），识别文本填进输入框。全局单飞（同一时刻只允许一个录音/转写请求）；转写 15 秒超时（到点提示「转写超时」并释放单飞，迟到结果按 request id 丢弃，后端 120 秒读超时只作兜底）；录音/识别中按 `Esc` 取消；识别期间输入框被编辑过（draft generation 变化）则不覆盖用户文本，只 toast 提示识别结果。临时 WAV 只落系统 temp 目录，转写后立即删除，启动时和之后每小时清理超过 24 小时的残留 `charlie-voice-*.wav`。离线 fixtures 与 L1 脚本在 `build/tools/voice-e2e/` 和 `build/tools/voice-e2e.mjs`（`node build/tools/voice-e2e.mjs`，只调本机转写接口，不建任务、不发送）。
 - **令牌读取**：`~/.allbot/allbot.json` 的 `gateway.auth.token`、`~/.allbot/dot/bridge-token`；只在内存中使用，不打印、不落盘。
 - **本窗口状态**：`%LOCALAPPDATA%\charlie\state\prefs.json`、`notices.json`（可用 `CHARLIE_UI_STATE` 覆盖目录）。
 

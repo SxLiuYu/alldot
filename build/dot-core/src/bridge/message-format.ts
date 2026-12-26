@@ -6,6 +6,7 @@
  */
 
 import { shortTaskId } from "./push.ts";
+import { formatFailureReason } from "./failure-reason.ts";
 
 // ── 命令/状态文案 ──
 
@@ -285,6 +286,130 @@ export function userQuoteText(intent: unknown, fallback?: unknown): string {
   const alt = String(fallback ?? "").replace(/\s+/g, " ").trim();
   const shown = (raw !== "" ? raw : alt !== "" ? alt : "这件事").slice(0, 30);
   return `关于「${shown}」：`;
+}
+
+// ── 父任务子任务累计汇总（rollup）──
+
+/** 一条 delegate 子任务的汇总素材：状态取账本 7 态之一，结论传首行文本。 */
+export interface ChildrenRollupRow {
+  id: string;
+  parent_id?: string | null;
+  /** 账本 tasks.state 七态之一：queued/running/awaiting_approval/paused/done/failed/cancelled。 */
+  state: string;
+  intent?: string | null;
+  state_reason?: string | null;
+  blocked_on_json?: string | null;
+  /** 是否有一张待审批卡在等（调用方按 approvals 或 state=awaiting_approval 给）。 */
+  awaiting_approval?: boolean;
+  /** 结论首行；没有可给空串。 */
+  conclusion?: string | null;
+}
+
+const ROLLUP_NAME_MAX = 24;
+const ROLLUP_CONCLUSION_MAX = 30;
+const ROLLUP_REASON_MAX = 60;
+
+function rollupName(row: ChildrenRollupRow): string {
+  const name = briefIntent(row.intent, ROLLUP_NAME_MAX);
+  return name !== "" ? name : "子任务";
+}
+
+function rollupBlockedDetail(row: ChildrenRollupRow): string {
+  const raw = row.blocked_on_json ?? "";
+  if (raw.trim() !== "") {
+    try {
+      const parsed = JSON.parse(raw) as { reason?: unknown };
+      if (typeof parsed.reason === "string" && parsed.reason.trim() !== "") {
+        return briefIntent(parsed.reason, 40);
+      }
+    } catch {
+      /* 坏 JSON 回落 state_reason */
+    }
+  }
+  return briefIntent(row.state_reason ?? "", 40);
+}
+
+/** 状态映射：done→done；failed/cancelled→unfinished；awaiting_approval/paused/blocked→decision；
+ *  其余（queued/running）→progress，不混进终态。 */
+function rollupKind(row: ChildrenRollupRow): "done" | "unfinished" | "decision" | "progress" {
+  if (row.state === "done") return "done";
+  if (row.state === "failed" || row.state === "cancelled") return "unfinished";
+  if (row.state === "awaiting_approval" || row.state === "paused" || row.awaiting_approval === true) {
+    return "decision";
+  }
+  if (typeof row.blocked_on_json === "string" && row.blocked_on_json.trim() !== "") return "decision";
+  return "progress";
+}
+
+function rollupDoneLine(row: ChildrenRollupRow): string {
+  const firstLine = (row.conclusion ?? "").split(/\r?\n/, 1)[0] ?? "";
+  const conclusion = briefIntent(firstLine, ROLLUP_CONCLUSION_MAX);
+  return conclusion === "" ? `· ${rollupName(row)}` : `· ${rollupName(row)}：${conclusion}`;
+}
+
+function rollupUnfinishedLine(row: ChildrenRollupRow): string {
+  if (row.state === "cancelled") return `· ${rollupName(row)}：已取消`;
+  const reason = briefIntent(formatFailureReason(row.state_reason, row.intent ?? ""), ROLLUP_REASON_MAX);
+  return `· ${rollupName(row)}：${reason === "" ? "原因不明" : reason}`;
+}
+
+function rollupDecisionLine(row: ChildrenRollupRow): string {
+  const name = rollupName(row);
+  const waiting = row.state === "awaiting_approval" || row.awaiting_approval === true;
+  if (waiting) return `· ${name}：等你审批`;
+  const detail = rollupBlockedDetail(row);
+  const head = row.state === "paused" ? "停住了" : "卡住了";
+  return detail === "" ? `· ${name}：${head}，等你决定` : `· ${name}：${head}（${detail}）`;
+}
+
+function rollupSection(title: string, lines: readonly string[]): string {
+  return `${title}：\n${lines.length === 0 ? "· 无" : lines.join("\n")}`;
+}
+
+function rollupNextLines(
+  progress: readonly ChildrenRollupRow[],
+  decisionCount: number,
+  unfinishedCount: number,
+): string[] {
+  const lines: string[] = [];
+  if (progress.length > 0) {
+    const names = progress
+      .map((r) => `${rollupName(r)}（${r.state === "running" ? "进行中" : "排队中"}）`)
+      .join("、");
+    lines.push(`· 还有 ${progress.length} 个没跑完：${names}`);
+  }
+  if (decisionCount > 0) lines.push(`· 有 ${decisionCount} 个等你决定/审批，处理后可继续`);
+  if (unfinishedCount > 0) lines.push(`· 有 ${unfinishedCount} 个没做成，可以重派`);
+  if (lines.length === 0) lines.push("· 全部完成，无需操作");
+  return lines;
+}
+
+/**
+ * 父任务子任务累计快照（纯函数）：固定四段「已完成 / 未完成 / 需要你决定 / 下一步」，
+ * 未完成逐条列全不丢项；进行中单独归到下一步，不混进终态。rows 为空返回空串（调用方不产出）。
+ */
+export function formatChildrenRollup(rows: readonly ChildrenRollupRow[], parentId?: string): string {
+  if (rows.length === 0) return "";
+  const done: ChildrenRollupRow[] = [];
+  const unfinished: ChildrenRollupRow[] = [];
+  const decision: ChildrenRollupRow[] = [];
+  const progress: ChildrenRollupRow[] = [];
+  for (const row of rows) {
+    const kind = rollupKind(row);
+    if (kind === "done") done.push(row);
+    else if (kind === "unfinished") unfinished.push(row);
+    else if (kind === "decision") decision.push(row);
+    else progress.push(row);
+  }
+  const parent = parentId ?? rows[0]?.parent_id ?? "";
+  const header = `【累计】父任务 ${shortTaskId(parent)} 子任务汇总（完成 ${done.length}/${rows.length}）`;
+  return [
+    header,
+    rollupSection("已完成", done.map(rollupDoneLine)),
+    rollupSection("未完成", unfinished.map(rollupUnfinishedLine)),
+    rollupSection("需要你决定", decision.map(rollupDecisionLine)),
+    rollupSection("下一步", rollupNextLines(progress, decision.length, unfinished.length)),
+  ].join("\n");
 }
 
 export function attachmentNotice(

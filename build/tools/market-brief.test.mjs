@@ -3,15 +3,22 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  INDICES,
+  assessSnapshot,
   composeBrief,
   evaluateChange,
+  evaluateSlice,
+  expiresAtFor,
   fetchMarket,
+  loadCalendar,
   main,
+  runSlice,
+  sliceBucket,
 } from "./market-brief.mjs";
 
 const EM_SAMPLE = {
@@ -292,4 +299,631 @@ test("HTTP 失败不静默：数据源全挂抛清晰错误；桥失败抛错且
     /出口事件提交失败.*HTTP 400/,
   );
   assert.equal(existsSync(statePath), false);
+});
+
+// ======================= 切片模式（任务2 v6） =======================
+
+const TRADE_DAY = "2026-12-25";
+const CAL_DAY = { year: 2026, holidays: [], tradingDays: [TRADE_DAY, "2026-12-24"] };
+
+function shDate(dateStr, hhmm) {
+  return new Date(Date.parse(`${dateStr}T${hhmm}:00+08:00`));
+}
+
+function emPayload({
+  pcts = [-0.42, -1.29, -1.73],
+  prev = [3583.65, 10478.0, 2238.05],
+  last = [3568.6, 10342.91, 2199.36],
+  up = 1271,
+  down = 3887,
+  flat = 134,
+  quoteSec,
+  noQuote = false,
+  noFlat = false,
+} = {}) {
+  const row = (code, name, idx, f104, f105, f106) => ({
+    f2: last[idx],
+    f3: pcts[idx],
+    f12: code,
+    f14: name,
+    f18: prev[idx],
+    f104,
+    f105,
+    f106,
+    ...(noQuote ? {} : { f124: quoteSec }),
+  });
+  return {
+    rc: 0,
+    data: {
+      total: 3,
+      diff: [
+        row("000001", "上证指数", 0, up, down, noFlat ? undefined : flat),
+        row("399001", "深证成指", 1, 0, 0, 0),
+        row("399006", "创业板指", 2, 0, 0, 0),
+      ],
+    },
+  };
+}
+
+function sliceRig(t, { calendar, useDefaultCalendar = false } = {}) {
+  const dir = makeTmpDir(t);
+  const sdir = join(dir, "market-brief");
+  const cal = useDefaultCalendar ? undefined : calendar ?? CAL_DAY;
+  let now = shDate(TRADE_DAY, "09:35");
+  let market = { pcts: [-0.42, -1.29, -1.73], up: 1271, down: 3887, flat: 134, ageSec: 20 };
+  let respond = () => ({ outcome: "sent", detail: "HTTP 202" });
+  const sent = [];
+  const seenStates = [];
+  const fetchImpl = async (url) => {
+    if (String(url).includes("push2.eastmoney.com")) {
+      return jsonRes(
+        emPayload({ ...market, quoteSec: Math.floor(now.getTime() / 1000) - market.ageSec }),
+      );
+    }
+    throw new Error(`意外请求：${url}`);
+  };
+  const readFile = (path, enc) => {
+    const p = String(path).replace(/\\/g, "/");
+    if (p.endsWith("/.allbot/dot/config.json")) {
+      return JSON.stringify({ notify: { feishu_app_chat_id: "oc_test_chat" } });
+    }
+    if (p.endsWith("/.allbot/allbot.json")) return JSON.stringify({ gateway: { auth: { token: "gw-tok" } } });
+    if (p.endsWith("/.allbot/dot/bridge-token")) return "bridge-tok\n";
+    return readFileSync(path, enc);
+  };
+  const sendImpl = async (payload) => {
+    sent.push(payload);
+    try {
+      const raw = JSON.parse(readFileSync(join(sdir, "outbox.json"), "utf8"));
+      const hit = Object.values(raw.events ?? {}).find((r) => r.key === payload.key);
+      if (hit) seenStates.push({ key: payload.key, status: hit.status, attemptAt: hit.attemptAt });
+    } catch {
+      /* outbox 还没写不奇怪 */
+    }
+    return respond(payload, sent.length);
+  };
+  return {
+    dir,
+    sdir,
+    sent,
+    seenStates,
+    setClock(hhmm, date = TRADE_DAY) {
+      now = shDate(date, hhmm);
+    },
+    setMarket(m) {
+      market = { ...market, ...m };
+    },
+    respondWith(fn) {
+      respond = fn;
+    },
+    outbox() {
+      try {
+        return JSON.parse(readFileSync(join(sdir, "outbox.json"), "utf8"));
+      } catch {
+        return { events: {} };
+      }
+    },
+    state() {
+      return JSON.parse(readFileSync(join(sdir, "state.json"), "utf8"));
+    },
+    runs() {
+      try {
+        return readFileSync(join(sdir, "runs.jsonl"), "utf8")
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+      } catch {
+        return [];
+      }
+    },
+    alerts() {
+      try {
+        return readFileSync(join(sdir, "health-alerts.jsonl"), "utf8")
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+      } catch {
+        return [];
+      }
+    },
+    run({ slice, push = true } = {}) {
+      return runSlice({
+        slice,
+        push,
+        fetchImpl,
+        homeDir: dir,
+        readFile,
+        env: {},
+        clock: () => now,
+        stateDir: sdir,
+        calendar: cal,
+        sendImpl,
+        retryDelaysMs: [0, 0],
+        sleep: async () => {},
+        log: () => {},
+      });
+    },
+  };
+}
+
+test("切片纯函数：5分钟桶、TTL、阈值档位、新鲜度与完整性", () => {
+  assert.equal(sliceBucket("09:35"), "0935");
+  assert.equal(sliceBucket("15:05"), "1505");
+  assert.equal(expiresAtFor("2026-12-25", "10:30"), "2026-12-25T06:30:00.000Z");
+  assert.equal(expiresAtFor("2026-12-25", "14:30"), "2026-12-25T07:05:00.000Z");
+  assert.equal(expiresAtFor("2026-12-25", "15:05"), "2026-12-25T07:45:00.000Z");
+
+  const base = {
+    indices: {
+      sh000001: { last: 3000, pct: -0.42 },
+      sz399001: { last: 10000, pct: -1.29 },
+      sz399006: { last: 2000, pct: -1.73 },
+    },
+  };
+  const snapWith = (p0, p1 = -1.29, p2 = -1.73) => ({
+    indices: [
+      { code: "sh000001", name: "上证", last: 3000, pct: p0 },
+      { code: "sz399001", name: "深证成指", last: 10000, pct: p1 },
+      { code: "sz399006", name: "创业板指", last: 2000, pct: p2 },
+    ],
+  });
+  const normal = evaluateSlice({ base, snapshot: snapWith(0.18) });
+  assert.equal(normal.action, "push");
+  assert.equal(normal.tier, 1);
+  assert.ok(Math.abs(normal.delta - 0.6) < 1e-9);
+  assert.equal(evaluateSlice({ base, snapshot: snapWith(-0.42, -1.29, 0.9) }).tier, 2);
+  assert.equal(evaluateSlice({ base, snapshot: snapWith(0.0) }).action, "none");
+  assert.equal(evaluateSlice({ base, snapshot: snapWith(-0.42, -1.29, -1.55) }).action, "recover");
+
+  const okSnap = {
+    quoteAt: "2026-12-25T01:34:30.000Z",
+    indices: INDICES.map((i) => ({ ...i, last: 100, pct: 0.1 })),
+    breadth: { up: 10, down: 20, flat: 5 },
+  };
+  const nowMs = Date.parse("2026-12-25T01:35:00.000Z");
+  assert.equal(assessSnapshot(okSnap, { nowMs, slice: "09:35", date: TRADE_DAY }).ok, true);
+  assert.equal(
+    assessSnapshot({ ...okSnap, quoteAt: "2026-12-25T01:32:00.000Z" }, { nowMs, slice: "09:35", date: TRADE_DAY }).reason,
+    "stale",
+  );
+  assert.equal(
+    assessSnapshot({ ...okSnap, quoteAt: null }, { nowMs, slice: "09:35", date: TRADE_DAY }).reason,
+    "stale",
+  );
+  const closeNow = Date.parse("2026-12-25T07:05:00.000Z");
+  assert.equal(
+    assessSnapshot({ ...okSnap, quoteAt: "2026-12-25T07:00:00.000Z" }, { nowMs: closeNow, slice: "15:05", date: TRADE_DAY }).ok,
+    true,
+  );
+  assert.equal(
+    assessSnapshot({ ...okSnap, quoteAt: "2026-12-25T06:55:00.000Z" }, { nowMs: closeNow, slice: "15:05", date: TRADE_DAY }).reason,
+    "stale",
+  );
+  assert.equal(
+    assessSnapshot({ ...okSnap, breadth: { up: 10, down: 20, flat: null } }, { nowMs, slice: "09:35", date: TRADE_DAY }).reason,
+    "incomplete",
+  );
+  assert.equal(
+    assessSnapshot({ ...okSnap, indices: okSnap.indices.slice(0, 2) }, { nowMs, slice: "09:35", date: TRADE_DAY }).reason,
+    "incomplete",
+  );
+});
+
+test("周末不运行、节假日静默 skip、日历缺失告警且当日不重复", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35", "2026-12-26");
+  const weekend = await rig.run({ slice: "09:35", push: true });
+  assert.equal(weekend.ran, false);
+  assert.equal(weekend.reason, "weekend");
+  assert.equal(rig.runs().length, 0);
+  assert.equal(rig.sent.length, 0);
+
+  const holRig = sliceRig(t, { calendar: { year: 2026, holidays: [TRADE_DAY], tradingDays: [] } });
+  holRig.setClock("09:35");
+  const hol = await holRig.run({ slice: "09:35", push: true });
+  assert.equal(hol.outcome, "skip");
+  assert.equal(hol.reason, "holiday");
+  assert.deepEqual(
+    holRig.runs().filter((r) => r.type === "done").map((r) => [r.outcome, r.reason]),
+    [["skip", "holiday"]],
+  );
+  assert.equal(holRig.alerts().length, 0);
+  assert.equal(holRig.sent.length, 0);
+
+  const missRig = sliceRig(t, { calendar: { year: 2026, holidays: [], tradingDays: ["2026-12-24"] } });
+  missRig.setClock("09:35");
+  const miss = await missRig.run({ slice: "09:35", push: true });
+  assert.equal(miss.outcome, "skip");
+  assert.equal(miss.reason, "calendar_missing");
+  assert.equal(missRig.alerts().length, 1);
+  assert.equal(missRig.alerts()[0].category, "calendar_missing");
+  assert.equal(missRig.alerts()[0].key, "health:2026-12-25:calendar:missing");
+  assert.equal(missRig.alerts()[0].delivery, "sent");
+  assert.equal(missRig.sent.length, 1);
+  assert.equal(missRig.sent[0].key, "health:2026-12-25:calendar:missing");
+  assert.equal(existsSync(join(missRig.sdir, "state.json")), false);
+
+  const miss2 = await missRig.run({ slice: "10:30", push: true });
+  assert.equal(miss2.reason, "calendar_missing");
+  assert.equal(missRig.sent.length, 1);
+  assert.equal(missRig.alerts().length, 1);
+});
+
+test("09:35 首跑建基准（含昨收）不推；10:30 无基准 skip；跨日基准不继承", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  const res = await rig.run({ slice: "09:35", push: true });
+  assert.equal(res.outcome, "ok");
+  assert.equal(res.reason, "baseline");
+  assert.equal(rig.sent.length, 0);
+  const st = rig.state();
+  assert.equal(st.date, TRADE_DAY);
+  assert.deepEqual(st.baseline.indices.sh000001, { last: 3568.6, pct: -0.42, prevClose: 3583.65 });
+  assert.equal(st.tier, 0);
+  assert.equal(st.lastPushed, null);
+  assert.equal(Object.keys(rig.outbox().events ?? {}).length, 0);
+
+  const rig2 = sliceRig(t);
+  mkdirSync(rig2.sdir, { recursive: true });
+  writeFileSync(
+    join(rig2.sdir, "state.json"),
+    JSON.stringify({
+      date: "2026-12-24",
+      baseline: {
+        at: "x",
+        quoteAt: "x",
+        source: "eastmoney",
+        indices: { sh000001: { last: 1, pct: 5 } },
+        breadth: { up: 1, down: 1, flat: 1 },
+      },
+      lastPushed: null,
+      tier: 2,
+      updatedAt: "x",
+    }),
+    "utf8",
+  );
+  rig2.setClock("10:30");
+  const res2 = await rig2.run({ slice: "10:30", push: true });
+  assert.equal(res2.outcome, "skip");
+  assert.equal(res2.reason, "no_baseline");
+  assert.equal(rig2.sent.length, 0);
+});
+
+test("旧快照 stale 与缺家数 incomplete：skip、结构化日志、不建基准不评估不推", async (t) => {
+  const staleRig = sliceRig(t);
+  staleRig.setClock("09:35");
+  staleRig.setMarket({ ageSec: 180 });
+  const r1 = await staleRig.run({ slice: "09:35", push: true });
+  assert.equal(r1.outcome, "skip");
+  assert.equal(r1.reason, "stale");
+  const recs = staleRig.runs();
+  assert.ok(recs.some((r) => r.type === "skip" && r.reason === "stale"));
+  assert.deepEqual(
+    recs.filter((r) => r.type === "done").map((r) => [r.outcome, r.reason]),
+    [["skip", "stale"]],
+  );
+  assert.equal(existsSync(join(staleRig.sdir, "state.json")), false);
+  assert.equal(staleRig.sent.length, 0);
+  assert.equal(Object.keys(staleRig.outbox().events ?? {}).length, 0);
+
+  const noQuoteRig = sliceRig(t);
+  noQuoteRig.setClock("10:30");
+  noQuoteRig.setMarket({ noQuote: true });
+  const r2 = await noQuoteRig.run({ slice: "10:30", push: true });
+  assert.equal(r2.reason, "stale");
+
+  const incRig = sliceRig(t);
+  incRig.setClock("09:35");
+  incRig.setMarket({ noFlat: true });
+  const r3 = await incRig.run({ slice: "09:35", push: true });
+  assert.equal(r3.outcome, "skip");
+  assert.equal(r3.reason, "incomplete");
+  assert.ok(incRig.runs().some((r) => r.type === "skip" && r.reason === "incomplete"));
+  assert.equal(existsSync(join(incRig.sdir, "state.json")), false);
+  assert.equal(incRig.sent.length, 0);
+});
+
+test("10:30 阈值：普通 0.5pp / 重大 1.0pp、0.3~0.5 不推不动、<0.3 恢复复位并更新基准", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  await rig.run({ slice: "09:35" });
+  rig.setClock("10:30");
+  rig.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  const r1 = await rig.run({ slice: "10:30", push: true });
+  assert.equal(r1.outcome, "push");
+  assert.equal(r1.reason, "sent");
+  assert.equal(rig.sent.length, 1);
+  assert.equal(rig.sent[0].key, "notice:market:2026-12-25|change|1|1030");
+  assert.match(rig.sent[0].text, /【盘中异动 10:30】/);
+  assert.match(rig.sent[0].text, /较09:35 基准最大变化 0\.60pp/);
+  let st = rig.state();
+  assert.equal(st.tier, 1);
+  assert.equal(st.baseline.indices.sh000001.pct, 0.18);
+  assert.equal(st.lastPushed.indices.sh000001.pct, 0.18);
+  const row = rig.outbox().events["2026-12-25|change|1|1030"];
+  assert.equal(row.status, "sent");
+  assert.equal(row.key, "notice:market:2026-12-25|change|1|1030");
+
+  rig.setClock("14:30");
+  rig.setMarket({ pcts: [0.6, -1.29, -1.73] });
+  const r2 = await rig.run({ slice: "14:30", push: true });
+  assert.equal(r2.outcome, "ok");
+  assert.equal(r2.reason, "below_threshold");
+  assert.equal(rig.sent.length, 1);
+  st = rig.state();
+  assert.equal(st.tier, 1);
+  assert.equal(st.baseline.indices.sh000001.pct, 0.18);
+
+  const rigMajor = sliceRig(t);
+  rigMajor.setClock("09:35");
+  await rigMajor.run({ slice: "09:35" });
+  rigMajor.setClock("10:30");
+  rigMajor.setMarket({ pcts: [0.9, -1.29, -1.73] });
+  const r3 = await rigMajor.run({ slice: "10:30", push: true });
+  assert.equal(r3.outcome, "push");
+  assert.equal(rigMajor.sent[0].key, "notice:market:2026-12-25|change|2|1030");
+  assert.match(rigMajor.sent[0].text, /【盘中重大异动 10:30】/);
+  assert.equal(rigMajor.state().tier, 2);
+
+  const rigRec = sliceRig(t);
+  rigRec.setClock("09:35");
+  await rigRec.run({ slice: "09:35" });
+  rigRec.setClock("10:30");
+  rigRec.setMarket({ pcts: [0.9, -1.29, -1.73] });
+  await rigRec.run({ slice: "10:30", push: true });
+  rigRec.setClock("14:30");
+  rigRec.setMarket({ pcts: [0.99, -1.29, -1.73] });
+  const r4 = await rigRec.run({ slice: "14:30", push: true });
+  assert.equal(r4.outcome, "ok");
+  assert.equal(r4.reason, "recovered_suppressed");
+  assert.equal(rigRec.sent.length, 1);
+  assert.ok(rigRec.runs().some((r) => r.type === "skip" && r.reason === "recovered_suppressed"));
+  st = rigRec.state();
+  assert.equal(st.tier, 0);
+  assert.equal(st.baseline.indices.sh000001.pct, 0.99);
+});
+
+test("dry-run 默认：写 outbox dry_run、不调桥、不更新基准；后续 --push 可升级发送", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  await rig.run({ slice: "09:35", push: false });
+  assert.ok(rig.state().baseline);
+  rig.setClock("10:30");
+  rig.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  const dry = await rig.run({ slice: "10:30", push: false });
+  assert.equal(dry.outcome, "skip");
+  assert.equal(dry.reason, "dry_run");
+  assert.equal(rig.sent.length, 0);
+  assert.equal(rig.outbox().events["2026-12-25|change|1|1030"].status, "dry_run");
+  assert.equal(rig.state().baseline.indices.sh000001.pct, -0.42);
+  assert.equal(rig.state().tier, 0);
+
+  const live = await rig.run({ slice: "10:30", push: true });
+  assert.equal(live.outcome, "push");
+  assert.equal(live.reason, "sent");
+  assert.equal(rig.sent.length, 1);
+  assert.equal(rig.outbox().events["2026-12-25|change|1|1030"].status, "sent");
+  assert.equal(rig.state().baseline.indices.sh000001.pct, 0.18);
+});
+
+test("15:05 收盘汇总必推、档位复位；全天最多 3 条；同桶同事件不重推", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  await rig.run({ slice: "09:35" });
+  rig.setClock("10:30");
+  rig.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  await rig.run({ slice: "10:30", push: true });
+  rig.setClock("14:30");
+  rig.setMarket({ pcts: [0.78, -1.29, -1.73] });
+  await rig.run({ slice: "14:30", push: true });
+  rig.setClock("15:05");
+  rig.setMarket({ pcts: [0.3, -1.1, -1.5], ageSec: 300 });
+  const close = await rig.run({ slice: "15:05", push: true });
+  assert.equal(close.outcome, "push");
+  assert.equal(close.reason, "sent");
+  assert.equal(rig.sent.length, 3);
+  assert.equal(rig.sent[2].key, "notice:market:2026-12-25|close|0|1505");
+  assert.match(rig.sent[2].text, /【收盘汇总 2026-12-25】/);
+  assert.match(rig.sent[2].text, /较昨收 3583\.65/);
+  assert.match(rig.sent[2].text, /较上次成功推送：/);
+  assert.equal(Object.keys(rig.outbox().events).length, 3);
+  assert.equal(rig.state().tier, 0);
+  for (const key of Object.keys(rig.outbox().events)) {
+    assert.match(rig.outbox().events[key].key, /^notice:market:/);
+  }
+
+  const rig2 = sliceRig(t);
+  rig2.setClock("09:35");
+  await rig2.run({ slice: "09:35" });
+  rig2.setClock("10:30");
+  rig2.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  await rig2.run({ slice: "10:30", push: true });
+  assert.equal(rig2.sent.length, 1);
+  rig2.setMarket({ pcts: [0.78, -1.29, -1.73] });
+  const again = await rig2.run({ slice: "10:30", push: true });
+  assert.equal(again.outcome, "skip");
+  assert.equal(again.reason, "already_sent");
+  assert.equal(rig2.sent.length, 1);
+});
+
+test("发送状态机：sending 落盘、400 不重试、429 重试成功、5xx 回 pending、TTL 到期不补发、pending 重启重试", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  await rig.run({ slice: "09:35" });
+  rig.setClock("10:30");
+  rig.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  await rig.run({ slice: "10:30", push: true });
+  assert.equal(rig.seenStates[0].status, "sending");
+  assert.ok(rig.seenStates[0].attemptAt);
+
+  const rig400 = sliceRig(t);
+  rig400.setClock("09:35");
+  await rig400.run({ slice: "09:35" });
+  rig400.setClock("10:30");
+  rig400.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rig400.respondWith(() => ({ outcome: "permanent", detail: "HTTP 400" }));
+  const r400 = await rig400.run({ slice: "10:30", push: true });
+  assert.equal(r400.outcome, "skip");
+  assert.equal(r400.reason, "permanent_failed");
+  const row400 = rig400.outbox().events["2026-12-25|change|1|1030"];
+  assert.equal(row400.status, "permanent_failed");
+  assert.equal(row400.attempts, 1);
+  assert.equal(rig400.state().baseline.indices.sh000001.pct, -0.42);
+
+  const rig429 = sliceRig(t);
+  rig429.setClock("09:35");
+  await rig429.run({ slice: "09:35" });
+  rig429.setClock("10:30");
+  rig429.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rig429.respondWith((_p, n) =>
+    n === 1 ? { outcome: "retryable", detail: "HTTP 429" } : { outcome: "sent", detail: "HTTP 202" },
+  );
+  const r429 = await rig429.run({ slice: "10:30", push: true });
+  assert.equal(r429.outcome, "push");
+  assert.equal(rig429.sent.length, 2);
+  assert.equal(rig429.outbox().events["2026-12-25|change|1|1030"].attempts, 2);
+
+  // 同切片内 pending 重启重试成功
+  const rigPending = sliceRig(t);
+  rigPending.setClock("09:35");
+  await rigPending.run({ slice: "09:35" });
+  rigPending.setClock("10:30");
+  rigPending.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rigPending.respondWith(() => ({ outcome: "retryable", detail: "HTTP 500" }));
+  await rigPending.run({ slice: "10:30", push: true });
+  assert.equal(rigPending.outbox().events["2026-12-25|change|1|1030"].status, "pending");
+  rigPending.respondWith(() => ({ outcome: "sent", detail: "HTTP 202" }));
+  rigPending.setMarket({ pcts: [0.78, -1.29, -1.73] });
+  const retry = await rigPending.run({ slice: "10:30", push: true });
+  assert.equal(retry.reason, "already_sent");
+  assert.equal(rigPending.outbox().events["2026-12-25|change|1|1030"].status, "sent");
+  assert.equal(rigPending.sent.length, 4);
+
+  // 5xx 用尽 → pending；下一片到 TTL 到期 → expired 不补发
+  const rig500 = sliceRig(t);
+  rig500.setClock("09:35");
+  await rig500.run({ slice: "09:35" });
+  rig500.setClock("10:30");
+  rig500.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rig500.respondWith(() => ({ outcome: "retryable", detail: "HTTP 500" }));
+  const r500 = await rig500.run({ slice: "10:30", push: true });
+  assert.equal(r500.reason, "pending_retry");
+  assert.equal(rig500.outbox().events["2026-12-25|change|1|1030"].status, "pending");
+  assert.equal(rig500.outbox().events["2026-12-25|change|1|1030"].attempts, 3);
+  rig500.respondWith(() => ({ outcome: "sent", detail: "HTTP 202" }));
+  rig500.setClock("14:30");
+  const next = await rig500.run({ slice: "14:30", push: true });
+  assert.equal(rig500.outbox().events["2026-12-25|change|1|1030"].status, "expired");
+  assert.equal(next.outcome, "push");
+  assert.equal(rig500.sent.at(-1).key, "notice:market:2026-12-25|change|1|1430");
+  assert.equal(rig500.sent.filter((p) => p.key.includes("|1030")).length, 3);
+});
+
+test("uncertain 不更新基准与档位、下片可重复报一次；sending 遗留转 uncertain 不重试", async (t) => {
+  const rig = sliceRig(t);
+  rig.setClock("09:35");
+  await rig.run({ slice: "09:35" });
+  rig.setClock("10:30");
+  rig.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rig.respondWith(() => ({ outcome: "uncertain", detail: "读超时" }));
+  const r1 = await rig.run({ slice: "10:30", push: true });
+  assert.equal(r1.reason, "uncertain");
+  let st = rig.state();
+  assert.equal(st.baseline.indices.sh000001.pct, -0.42);
+  assert.equal(st.tier, 0);
+  assert.equal(rig.outbox().events["2026-12-25|change|1|1030"].status, "uncertain");
+
+  rig.setClock("14:30");
+  rig.respondWith(() => ({ outcome: "sent", detail: "HTTP 202" }));
+  const r2 = await rig.run({ slice: "14:30", push: true });
+  assert.equal(r2.outcome, "push");
+  assert.equal(rig.sent.length, 2);
+  assert.equal(rig.sent[1].key, "notice:market:2026-12-25|change|1|1430");
+  assert.equal(rig.state().baseline.indices.sh000001.pct, 0.18);
+
+  const rigCrash = sliceRig(t);
+  rigCrash.setClock("09:35");
+  await rigCrash.run({ slice: "09:35" });
+  rigCrash.setClock("10:30");
+  rigCrash.setMarket({ pcts: [0.18, -1.29, -1.73] });
+  rigCrash.respondWith(() => ({ outcome: "retryable", detail: "HTTP 500" }));
+  await rigCrash.run({ slice: "10:30", push: true });
+  const obPath = join(rigCrash.sdir, "outbox.json");
+  const ob = JSON.parse(readFileSync(obPath, "utf8"));
+  ob.events["2026-12-25|change|1|1030"].status = "sending";
+  writeFileSync(obPath, JSON.stringify(ob), "utf8");
+  rigCrash.respondWith(() => ({ outcome: "sent", detail: "HTTP 202" }));
+  const before = rigCrash.sent.length;
+  await rigCrash.run({ slice: "10:30", push: true });
+  assert.equal(rigCrash.outbox().events["2026-12-25|change|1|1030"].status, "uncertain");
+  assert.equal(rigCrash.sent.length, before);
+});
+
+test("两段式 claim：新鲜 started 跳过；过期 started 补写 failed 后继续", async (t) => {
+  const rig = sliceRig(t);
+  const started = new Date(shDate(TRADE_DAY, "10:30").getTime() - 2 * 60_000).toISOString();
+  mkdirSync(rig.sdir, { recursive: true });
+  writeFileSync(
+    join(rig.sdir, "runs.jsonl"),
+    JSON.stringify({ type: "started", date: TRADE_DAY, slice: "10:30", at: started }) + "\n",
+    "utf8",
+  );
+  rig.setClock("10:30");
+  const fresh = await rig.run({ slice: "10:30", push: true });
+  assert.equal(fresh.ran, false);
+  assert.equal(fresh.reason, "claim_fresh");
+  assert.equal(rig.runs().length, 1);
+  assert.equal(rig.sent.length, 0);
+
+  const rig2 = sliceRig(t);
+  const oldStarted = new Date(shDate(TRADE_DAY, "09:35").getTime() - 10 * 60_000).toISOString();
+  mkdirSync(rig2.sdir, { recursive: true });
+  writeFileSync(
+    join(rig2.sdir, "runs.jsonl"),
+    JSON.stringify({ type: "started", date: TRADE_DAY, slice: "09:35", at: oldStarted }) + "\n",
+    "utf8",
+  );
+  rig2.setClock("09:35");
+  const res = await rig2.run({ slice: "09:35", push: true });
+  assert.equal(res.outcome, "ok");
+  const recs = rig2.runs();
+  assert.deepEqual(recs.map((r) => r.type), ["started", "failed", "started", "done"]);
+  assert.equal(recs[1].reason, "claim_expired");
+  assert.equal(recs[3].reason, "baseline");
+});
+
+test("默认日历文件 2026：国庆休市、12-25 交易日；Sina 兜底解析日期时间作为源时间戳", async (t) => {
+  const cal = loadCalendar();
+  assert.equal(cal.year, 2026);
+  assert.ok(cal.holidays.has("2026-10-01"));
+  assert.ok(cal.tradingDays.has("2026-12-25"));
+  assert.equal(cal.tradingDays.size + cal.holidays.size, 261);
+
+  const rigHol = sliceRig(t, { useDefaultCalendar: true });
+  rigHol.setClock("09:35", "2026-10-01");
+  const r1 = await rigHol.run({ slice: "09:35", push: true });
+  assert.equal(r1.outcome, "skip");
+  assert.equal(r1.reason, "holiday");
+
+  const rigOk = sliceRig(t, { useDefaultCalendar: true });
+  rigOk.setClock("09:35", "2026-12-25");
+  const r2 = await rigOk.run({ slice: "09:35", push: true });
+  assert.equal(r2.outcome, "ok");
+  assert.equal(r2.reason, "baseline");
+
+  const fields = ["上证指数", "3500.00", "3583.65", "3568.60", "3590.00", "3500.00"];
+  while (fields.length < 30) fields.push("");
+  fields.push("2026-12-25", "09:34:30");
+  const line = `var hq_str_sh000001="${fields.join(",")}";\nvar hq_str_sz399001="${fields.join(",")}";\nvar hq_str_sz399006="${fields.join(",")}";`;
+  const fetchImpl = async (url) => {
+    if (String(url).includes("eastmoney")) return jsonRes({ error: "boom" }, 500);
+    return new Response(Buffer.from(line, "ascii"), { status: 200 });
+  };
+  const snap = await fetchMarket({ fetchImpl });
+  assert.equal(snap.source, "sina");
+  assert.equal(snap.quoteAt, "2026-12-25T01:34:30.000Z");
+  assert.equal(snap.indices[0].prevClose, 3583.65);
+  assert.equal(snap.breadth, null);
 });

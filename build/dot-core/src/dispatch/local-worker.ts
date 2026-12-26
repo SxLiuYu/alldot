@@ -74,6 +74,7 @@ import { NEEDS_INPUT_PREFIX, REPEAT_LIMIT } from "./settle.ts";
 import { declaredAuxCalls } from "../task-declared.ts";
 import { BACKGROUND_DATA_RULE, UNTRUSTED_RULE, wrapUntrusted } from "../security/untrusted.ts";
 import { buildExploreSystemPrompt } from "./background-agent.ts";
+import { buildWorkerPrompt } from "./prompt.ts";
 import { parseContract, nextDeliverable } from "../plan/contract.ts";
 import { autoPlan } from "../plan/auto-plan.ts";
 import type { DotCoreConfig } from "../config.ts";
@@ -86,6 +87,8 @@ import {
   ModelPoolError,
   rememberDelegateFailure,
   runWorkerLoop,
+  SUBTASK_APPROVAL_FAILURE,
+  SUBTASK_APPROVAL_REVOKE_REASON,
   TOOL_ALIASES,
   USER_CONTROL_ERR_PREFIX,
   type BackgroundChildRun,
@@ -909,6 +912,106 @@ function resolveRuntimeDefaults(deps: LocalWorkerDeps): { log: LogFn; background
   return { log, backgroundNotifyWaitMs, complete };
 }
 
+/** 按开关把一项追加到工具表尾部（认知复杂度留在小 helper 里）。 */
+function appendWhen<T>(list: readonly T[], item: T, enabled: boolean): T[] {
+  return enabled ? [...list, item] : [...list];
+}
+
+/** main_delegate_only 的本次运行有效值：declared.aux_calls=false 的轻任务豁免。 */
+function effectiveMainDelegateOnly(mainDelegateOnly: boolean, task: TaskRow): boolean {
+  return mainDelegateOnly && declaredAuxCalls(task);
+}
+
+/** 子任务失败原因：等审批被拦下时给统一文案，否则沿用原错误。 */
+function subtaskFailureText(approvalBlocked: boolean, error: string | undefined): string {
+  return approvalBlocked ? SUBTASK_APPROVAL_FAILURE : error ?? "没有结论";
+}
+
+/** 子任务是否按成功收口：等审批被拦下时一律算失败。 */
+function subtaskDone(approvalBlocked: boolean, outcome: { status: "ok" | "error" } | null): boolean {
+  return !approvalBlocked && outcome?.status === "ok";
+}
+
+/**
+ * 撤回子任务无人值守时留下的请示卡，并判断它是否在等用户审批。
+ * 同步/后台/ZCode 三条收口路径共用；失败只 warn 不抛。
+ */
+function revokeChildApprovals(
+  db: LedgerDb,
+  childId: string,
+  log: LogFn,
+): { count: number; awaiting: boolean } {
+  try {
+    const open = listOpenApprovals(db, childId);
+    for (const apv of open) {
+      if (revokeApproval(db, apv.id, SUBTASK_APPROVAL_REVOKE_REASON)) {
+        log("info", `子任务 ${childId} 的请示卡 ${apv.id} 已撤回（子任务无人值守，不能等审批）`);
+      }
+    }
+    return { count: open.length, awaiting: open.length > 0 || getTask(db, childId)?.state === "awaiting_approval" };
+  } catch (err) {
+    log("warn", `清理子任务 ${childId} 的请示卡失败：${(err as Error).message}`);
+    return { count: 0, awaiting: false };
+  }
+}
+
+/**
+ * 后台子任务 outcome 落定后归一：等用户审批的按失败算，通知不能标 completed。
+ */
+function normalizeBackgroundOutcome(
+  db: LedgerDb,
+  childId: string,
+  log: LogFn,
+  outcome: { status: "ok" | "error"; error?: string; text?: string },
+): { status: "ok" | "error"; error?: string; text?: string } {
+  const approvals = revokeChildApprovals(db, childId, log);
+  if (!approvals.awaiting) return outcome;
+  return { status: "error", error: SUBTASK_APPROVAL_FAILURE, text: outcome.text };
+}
+
+/** 后台子任务终态收口：结论、失败清单、请示卡撤回、账本终态一次做完。 */
+function settleBackgroundChildOutcome(input: {
+  db: LedgerDb;
+  childId: string;
+  brief: string;
+  run: BackgroundChildRun;
+  log: LogFn;
+  failedChildren: FailedChildRecord[];
+}): void {
+  const { db, childId, brief, run, log, failedChildren } = input;
+  const outcome = run.outcome;
+  const approvals = revokeChildApprovals(db, childId, log);
+  const approvalBlocked = approvals.awaiting || outcome?.error === SUBTASK_APPROVAL_FAILURE;
+  // 后台子任务也落一条 worker_conclusion（2026-12-03）：界面任务详情只从这条事件
+  // 取结论（CharlieUi.cs:429-438），state_reason 不进结论卡。等审批收口不落成功结论。
+  const childConclusion = approvalBlocked ? undefined : (outcome?.status === "ok" ? outcome.text : undefined);
+  if (typeof childConclusion === "string" && childConclusion.trim() !== "") {
+    try {
+      appendEvent(db, {
+        task_id: childId,
+        type: "worker_conclusion",
+        payload: { text: childConclusion.slice(0, 4000) },
+      });
+    } catch (err) {
+      log("warn", `后台子任务 ${childId} 结论落账本失败：${(err as Error).message}`);
+    }
+  }
+  const finalStatus = approvalBlocked ? "failed" : outcome?.status === "ok" ? "completed" : run.aborted ? "killed" : "failed";
+  const failureText = approvalBlocked ? SUBTASK_APPROVAL_FAILURE : outcome?.error;
+  collectFailedChild(failedChildren, childId, brief, finalStatus, failureText);
+  closeBackgroundChild(db, childId, finalStatus, failureText, log, outcome?.text);
+}
+
+/**
+ * 轻任务（declared.aux_calls=false）豁免 main_delegate_only：调度层仍按配置值拼进 extraSystemPrompt 的
+ * 强制 delegate 段落要摘掉，否则工具表给了真实手、系统提示词却仍说不许亲自执行。
+ */
+function stripForcedDelegateExtra(task: TaskRow, extra: string | undefined): string {
+  if (extra === undefined || extra === "" || declaredAuxCalls(task)) return extra ?? "";
+  const forced = buildWorkerPrompt(task, [], { mainDelegateOnly: true }).extraSystemPrompt;
+  return forced === "" || !extra.includes(forced) ? extra : extra.replace(forced, "");
+}
+
 /**
  * 造一个本机工人通道。形状与 `PluginRuntimeLike["subagent"]` 一致。
  */
@@ -1017,9 +1120,24 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     // 工具目录搜索（移植自 ZCode 的 ToolSearch）：工具数超过阈值才挂 tool_search。
     // 当前工具面 ~10 个，休眠——机制与测试先落地，目录涨上去之前行为不变。
     // 主工人强制 delegate 模式不挂 tool_search：它的目录含全部手，挂上等于把真实手泄露给主工人。
+    const fullSurfaceDecls: unknown[] = [
+      ...toolDecls,
+      delegateToolDecl,
+      SUBAGENT_SEND_TOOL_DECL,
+      SUBAGENT_STOP_TOOL_DECL,
+    ];
+    const fullSurfaceNames: string[] = [
+      ...toolNames,
+      DELEGATE_TOOL_NAME,
+      SUBAGENT_SEND_TOOL_NAME,
+      SUBAGENT_STOP_TOOL_NAME,
+    ];
+    const directToolSearchEnabled = shouldEnableToolSearch(fullSurfaceNames);
+    /** 豁免 main_delegate_only 的轻任务直做工具面：与 main_delegate_only=false 的父面一致。 */
+    const directDecls: unknown[] = appendWhen(fullSurfaceDecls, TOOL_SEARCH_DECL, directToolSearchEnabled);
+    const directNames: string[] = appendWhen(fullSurfaceNames, TOOL_SEARCH_TOOL_NAME, directToolSearchEnabled);
     const toolSearchEnabled =
-      !mainDelegateOnly &&
-      shouldEnableToolSearch([...toolNames, DELEGATE_TOOL_NAME, SUBAGENT_SEND_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME]);
+      !mainDelegateOnly && directToolSearchEnabled;
     const toolSearchDecls = [...toolDecls, delegateToolDecl, SUBAGENT_SEND_TOOL_DECL, SUBAGENT_STOP_TOOL_DECL] as unknown as ToolDeclarationLike[];
     /** 父工人能用的工具表（比子任务多的：delegate + 后台子任务的管理工具 [+ tool_search]）。 */
     const parentDecls: unknown[] = mainDelegateOnly
@@ -1031,13 +1149,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           SUBAGENT_SEND_TOOL_DECL,
           SUBAGENT_STOP_TOOL_DECL,
         ]
-      : [
-          ...toolDecls,
-          delegateToolDecl,
-          SUBAGENT_SEND_TOOL_DECL,
-          SUBAGENT_STOP_TOOL_DECL,
-          ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : []),
-        ];
+      : [...fullSurfaceDecls, ...(toolSearchEnabled ? [TOOL_SEARCH_DECL] : [])];
     const parentNames: string[] = mainDelegateOnly
       ? [
           ...(enableRecall ? [RECALL_TOOL_NAME] : []),
@@ -1046,13 +1158,7 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
           SUBAGENT_SEND_TOOL_NAME,
           SUBAGENT_STOP_TOOL_NAME,
         ]
-      : [
-          ...toolNames,
-          DELEGATE_TOOL_NAME,
-          SUBAGENT_SEND_TOOL_NAME,
-          SUBAGENT_STOP_TOOL_NAME,
-          ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : []),
-        ];
+      : [...fullSurfaceNames, ...(toolSearchEnabled ? [TOOL_SEARCH_TOOL_NAME] : [])];
     /**
      * explore 只读代理的工具面：与常规子工人同一套（含 files / exec 的真实手），
      * 但判档换成只读包装——tier ≥ 2 的动作（写文件、mkdir、提交类）一律拒。
@@ -1078,9 +1184,9 @@ export function createLocalWorkerRuntime(deps: LocalWorkerDeps): {
     }
     const readOnlyDecls: unknown[] = collectReadOnlyDecls();
     const readOnlyNames: string[] = collectReadOnlyNames();
-    return { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, readOnlyDecls, readOnlyNames };
+    return { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, directDecls, directNames, readOnlyDecls, readOnlyNames };
   }
-  const { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, readOnlyDecls, readOnlyNames } = buildToolSurface();
+  const { toolDecls, toolNames, toolSearchDecls, parentDecls, parentNames, directDecls, directNames, readOnlyDecls, readOnlyNames } = buildToolSurface();
   // 「原地打转」的两张表  // 「原地打转」的两张表（seenCalls / lastResults）在 runLoop 里按**每一次 run** 建。
   // 绝不能提到这里：这里是整个运行时实例一份，网关是长驻进程，表会跨任务累积。
   // 2026-11-26 真机（gateway-concurrency-1126-060316）就是这个漏法：六个任务同时要
@@ -1626,35 +1732,13 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
         // 父 run 提前返回、被 15 分钟窗口丢弃、或走早退时，父侧不会再写子任务终态，
         // 所以这里必须自己落：否则 child 永远停在 running/queued，下一 tick 又会被认领。
         void run.promise
-          .then(function setRunOutcome(outcome) { run.outcome = outcome; })
+          .then(function setRunOutcome(outcome) {
+            // 子任务没人守着：要用户审批的收口按失败算，通知里不能再标 completed。
+            run.outcome = normalizeBackgroundOutcome(deps.db, child.id, log, outcome);
+          })
           .catch(function rememberRunError(err: unknown) { run.outcome = { status: "error", error: (err as Error).message }; })
           .finally(function settleBackgroundRun(): void {
-            // 后台子任务也落一条 worker_conclusion（2026-12-03）：界面任务详情只从这条事件
-            // 取结论（CharlieUi.cs:429-438），state_reason 不进结论卡。以前子任务的成功结论只写进
-            // state_reason（closeBackgroundChild 截 1200 字），详情页 conclusion 是 null，
-            // done 卡退回「做完了。」。落账失败只 warn，不打断收尾。
-            const childConclusion = run.outcome?.status === "ok" ? run.outcome.text : undefined;
-            if (typeof childConclusion === "string" && childConclusion.trim() !== "") {
-              try {
-                appendEvent(deps.db, {
-                  task_id: child.id,
-                  type: "worker_conclusion",
-                  payload: { text: childConclusion.slice(0, 4000) },
-                });
-              } catch (err) {
-                log("warn", `后台子任务 ${child.id} 结论落账本失败：${(err as Error).message}`);
-              }
-            }
-            const finalStatus = run.outcome?.status === "ok" ? "completed" : run.aborted ? "killed" : "failed";
-            collectFailedChild(failedChildren, child.id, brief, finalStatus, run.outcome?.error);
-            closeBackgroundChild(
-              deps.db,
-              child.id,
-              finalStatus,
-              run.outcome?.error,
-              log,
-              run.outcome?.text,
-            );
+            settleBackgroundChildOutcome({ db: deps.db, childId: child.id, brief, run, log, failedChildren });
             bg.queue.done(child.id);
           });
         bg.runs.set(child.id, run);
@@ -1776,15 +1860,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
         const result = delegated.result;
         const zcodeMinutes = ((Date.now() - zcodeStarted) / 60000).toFixed(1);
         // 和本机子工人一样：没人守着的请示卡一律撤回，任务状态要能收掉。
-        try {
-          for (const apv of listOpenApprovals(deps.db, child.id)) {
-            if (revokeApproval(deps.db, apv.id, "子任务没人守着，卡已撤回")) {
-              log("info", `子任务 ${child.id} 的请示卡 ${apv.id} 已撤回（ZCode 工头路径）`);
-            }
-          }
-        } catch (err) {
-          log("warn", `清理子任务 ${child.id} 的请示卡失败：${(err as Error).message}`);
-        }
+        revokeChildApprovals(deps.db, child.id, log);
         try {
           setTaskState(deps.db, child.id, finished ? "done" : "failed", {
             reason: finished
@@ -1840,6 +1916,7 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
           "子任务里没有人守着，不能要求人批：遇到需要批准的动作就停下来说明，别硬试。";
     type LoopOutcome = { status: "ok" | "error"; error?: string; text?: string };
     let outcome: LoopOutcome | null = null;
+    let approvalBlocked = false;
     try {
       // ZCode 工头不可用回落本机（或未走工头）：这里也要把子任务从 queued 推到 running。
       try {
@@ -1855,22 +1932,15 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
         blockingPrompt,
         { isSub: true, maxSteps: subMaxSteps, budgetExplicit, readOnlyJudge: agentType === "explore" },
       );
-      const minutes = ((Date.now() - started) / 60000).toFixed(1);
       // 子任务没人守着：它在这期间要出来的请示卡（第 4 档命令之类）一律撤回，
       // 否则这些卡会留在审批列表里等人点，点了也没人接着执行（子任务已经收尾了）。
-      try {
-        for (const apv of listOpenApprovals(deps.db, child.id)) {
-          if (revokeApproval(deps.db, apv.id, "子任务没人守着，卡已撤回")) {
-            log("info", `子任务 ${child.id} 的请示卡 ${apv.id} 已撤回（子任务没人守着）`);
-          }
-        }
-      } catch (err) {
-        log("warn", `清理子任务 ${child.id} 的请示卡失败：${(err as Error).message}`);
-      }
-      const done = outcome.status === "ok";
+      // 有请示卡 = 子任务在等用户审批，不能当成功收口（08:33 真机：卡悄悄撤回，父结论还写「等你批准」）。
+      approvalBlocked = revokeChildApprovals(deps.db, child.id, log).awaiting;
+      const failureReason = subtaskFailureText(approvalBlocked, outcome.error);
+      const done = subtaskDone(approvalBlocked, outcome);
       try {
         setTaskState(deps.db, child.id, done ? "done" : "failed", {
-          reason: done ? `子任务做完（父任务 ${task.id} 派的）` : `子任务失败：${outcome.error ?? "没有结论"}`,
+          reason: done ? `子任务做完（父任务 ${task.id} 派的）` : `子任务失败：${failureReason}`,
           blocked_on: null,
           // 子任务可能停在 awaiting_approval（第 4 档命令出过卡）：卡片上面已经撤回，
           // 这里要能把它收掉，否则它会一直挂在「等人批」。
@@ -1894,14 +1964,15 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       collectFailedChild(failedChildren, child.id, brief, "failed", `同步子任务异常：${(err as Error).message}`);
       throw err;
     }
-    const done = outcome?.status === "ok";
+    const done = subtaskDone(approvalBlocked, outcome);
+    const failureReason = subtaskFailureText(approvalBlocked, outcome?.error);
     const minutes = ((Date.now() - started) / 60000).toFixed(1);
     const text = done
       ? `子任务 ${child.id} 做完了（${minutes} 分钟）。它的结论：\n${outcome?.text !== undefined && outcome.text !== "" ? outcome.text : "（它没写结论）"}`
-      : `子任务 ${child.id} 没做成（${minutes} 分钟）：${outcome?.error ?? "没有结论"}`;
+      : `子任务 ${child.id} 没做成（${minutes} 分钟）：${failureReason}`;
     if (!done) {
-      await rememberDelegateFailure(brief, outcome?.error ?? "没有结论", log);
-      collectFailedChild(failedChildren, child.id, brief, "failed", outcome?.error);
+      await rememberDelegateFailure(brief, failureReason, log);
+      collectFailedChild(failedChildren, child.id, brief, "failed", failureReason);
     }
     // ZCode 起不来时回落到本机子工人：已经建好的里程碑要跟着这次本地执行收尾，
     // 不能留一条永远 active 的里程碑。
@@ -1946,13 +2017,13 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
       activeModel: detailed.model,
       detailed,
       fallbackModel: deps.model ?? DEFAULT_MODEL,
-      surface: { toolDecls, toolNames, parentDecls, parentNames, readOnlyDecls, readOnlyNames },
+      surface: { toolDecls, toolNames, parentDecls, parentNames, directDecls, directNames, readOnlyDecls, readOnlyNames },
       handByName,
       toolSearchDecls,
       maxSteps,
       backgroundStartLimit,
       backgroundNotifyWaitMs,
-      mainDelegateOnly,
+      mainDelegateOnly: effectiveMainDelegateOnly(mainDelegateOnly, task),
       enableRecall,
       enableSkills,
       backgroundFailureRemembered,
@@ -2018,7 +2089,8 @@ function findStepIdBySeq(db: LedgerDb, taskId: string, wanted: number): string |
           log("warn", `任务 ${task.id} 自动拆里程碑失败：${(err as Error).message}`);
         }
       }
-      const fullExtra = await buildRunContext({ db: deps.db, task, params, log });
+      const effectiveExtra = stripForcedDelegateExtra(task, params.extraSystemPrompt);
+      const fullExtra = await buildRunContext({ db: deps.db, task, params: { extraSystemPrompt: effectiveExtra }, log });
       const entry: LocalRun = { promise: Promise.resolve({ status: "error", error: "runLoop 尚未启动" }), aborted: false };
       const taskRow: TaskRow = task;
       async function finishRun(result: { status: "ok" | "error"; error?: string; text?: string }): Promise<{ status: "ok" | "error"; error?: string; text?: string }> {

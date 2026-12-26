@@ -442,6 +442,41 @@ async function rememberBackgroundFailures(
   }
 }
 
+/** 子任务没人守着时碰上要用户审批的动作：按失败收口，不能假装「等人批」。 */
+export const SUBTASK_APPROVAL_FAILURE =
+  "子任务需要用户审批，但子任务无人值守、不能等审批；请示卡已撤回，请换一个不需要审批的做法";
+
+/** 撤回子任务请示卡时写进决定的统一原因。 */
+export const SUBTASK_APPROVAL_REVOKE_REASON = "子任务无人值守，不能等用户审批，卡已撤回";
+
+function revokeChildOpenApprovals(
+  db: LedgerDb,
+  childId: string,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): number {
+  try {
+    const openApprovals = listOpenApprovals(db, childId);
+    for (const apv of openApprovals) {
+      if (revokeApproval(db, apv.id, SUBTASK_APPROVAL_REVOKE_REASON)) {
+        log("info", `子任务 ${childId} 的请示卡 ${apv.id} 已撤回（子任务无人值守，不能等审批）`);
+      }
+    }
+    return openApprovals.length;
+  } catch (err) {
+    log("warn", `清理后台子任务 ${childId} 的请示卡失败：${(err as Error).message}`);
+    return 0;
+  }
+}
+
+function settleChildStatus(
+  status: "completed" | "failed" | "killed",
+  openApprovalCount: number,
+  errorText: string | undefined,
+): { status: "completed" | "failed" | "killed"; errorText: string | undefined } {
+  if (status !== "completed" || openApprovalCount === 0) return { status, errorText };
+  return { status: "failed", errorText: SUBTASK_APPROVAL_FAILURE };
+}
+
 /**
  * 后台子任务终态收口：撤掉它要出来的请示卡，再把账本任务落到 done/failed。
  */
@@ -453,23 +488,16 @@ export function closeBackgroundChild(
   log: (level: "info" | "warn" | "error", message: string) => void,
   conclusion?: string,
 ): void {
+  const openApprovalCount = revokeChildOpenApprovals(db, childId, log);
+  const settled = settleChildStatus(status, openApprovalCount, errorText);
   try {
-    for (const apv of listOpenApprovals(db, childId)) {
-      if (revokeApproval(db, apv.id, "子任务没人守着，卡已撤回")) {
-        log("info", `子任务 ${childId} 的请示卡 ${apv.id} 已撤回（后台路径）`);
-      }
-    }
-  } catch (err) {
-    log("warn", `清理后台子任务 ${childId} 的请示卡失败：${(err as Error).message}`);
-  }
-  try {
-    setTaskState(db, childId, status === "completed" ? "done" : "failed", {
+    setTaskState(db, childId, settled.status === "completed" ? "done" : "failed", {
       reason:
-        status === "completed"
+        settled.status === "completed"
           ? `后台子任务做完${conclusion !== undefined && conclusion.trim() !== "" ? `：${conclusion.trim().slice(0, 1200)}` : ""}`
-          : status === "killed"
+          : settled.status === "killed"
             ? "后台子任务被停止"
-            : `后台子任务失败：${errorText ?? "没有结论"}`,
+            : `后台子任务失败：${settled.errorText ?? "没有结论"}`,
       blocked_on: null,
       expect: ["queued", "running", "awaiting_approval", "paused"],
     });
@@ -849,6 +877,26 @@ function priorReadsNotice(priorReads: Map<string, PriorReadSummary>): string {
   );
 }
 
+function pickParentSurface(
+  surfaces: {
+    parentDecls: unknown[];
+    parentNames: string[];
+    directDecls?: unknown[];
+    directNames?: string[];
+  },
+  isSub: boolean,
+  mainDelegateOnly: boolean,
+): { decls: unknown[]; names: string[] } {
+  const direct = !isSub && !mainDelegateOnly;
+  if (direct) {
+    return {
+      decls: surfaces.directDecls ?? surfaces.parentDecls,
+      names: surfaces.directNames ?? surfaces.parentNames,
+    };
+  }
+  return { decls: surfaces.parentDecls, names: surfaces.parentNames };
+}
+
 /** R3：本 run 的工具面、权限与判档策略。 */
 function buildRunPolicy(input: {
   task: TaskRow;
@@ -860,6 +908,8 @@ function buildRunPolicy(input: {
   surfaces: {
     parentDecls: unknown[];
     parentNames: string[];
+    directDecls?: unknown[];
+    directNames?: string[];
     toolDecls: unknown[];
     toolNames: string[];
     readOnlyDecls: unknown[];
@@ -877,12 +927,13 @@ function buildRunPolicy(input: {
 } {
   const explore = input.sub.readOnlyJudge === true;
   const delegateOnly = input.mainDelegateOnly && !input.sub.isSub;
+  const parentSurface = pickParentSurface(input.surfaces, input.sub.isSub, input.mainDelegateOnly);
   const baseDecls = input.sub.isSub
     ? (explore ? input.surfaces.readOnlyDecls : input.surfaces.toolDecls)
-    : input.surfaces.parentDecls;
+    : parentSurface.decls;
   const baseNames = input.sub.isSub
     ? (explore ? input.surfaces.readOnlyNames : input.surfaces.toolNames)
-    : input.surfaces.parentNames;
+    : parentSurface.names;
   const allowedTools = delegateOnly ? null : declaredAllowedTools(input.task);
   const decls =
     allowedTools === null
@@ -1406,6 +1457,9 @@ export interface WorkerLoopSurface {
   toolNames: string[];
   parentDecls: unknown[];
   parentNames: string[];
+  /** 豁免 main_delegate_only 的轻任务直做工具面（等同 main_delegate_only=false 的父面）。 */
+  directDecls?: unknown[];
+  directNames?: string[];
   readOnlyDecls: unknown[];
   readOnlyNames: string[];
 }

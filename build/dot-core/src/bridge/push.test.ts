@@ -1543,7 +1543,7 @@ function addChild(
   db: ReturnType<typeof makeTempDb>["db"],
   parentId: string,
   intent: string,
-  state: "done" | "failed" | "running",
+  state: "done" | "failed" | "running" | "queued" | "awaiting_approval" | "paused" | "cancelled",
   createdAgoMs: number,
   updatedAgoMs: number,
 ): string {
@@ -1553,10 +1553,22 @@ function addChild(
   return child;
 }
 
-const childKeys = (out: PushEvent[]): string[] =>
-  out.filter((e) => e.key.startsWith("result:child:")).map((e) => e.key);
+const ROLLUP_TEST_BUCKET_MS = 5 * 60_000;
+/** 11:55 完成的子任务：桶尾 12:00 + 2s 之后才发，12:05:03 已关闭。 */
+const ROLLUP_NOW = new Date(FIXED_NOW.getTime() + ROLLUP_TEST_BUCKET_MS + 3_000);
+const rollupKeys = (out: PushEvent[]): string[] =>
+  out.filter((e) => e.key.startsWith("rollup:")).map((e) => e.key);
+function rollupKeyFor(parentId: string, updatedAgoMs = 300_000): string {
+  return `rollup:${parentId}:${Math.floor(Date.parse(isoAgo(updatedAgoMs)) / ROLLUP_TEST_BUCKET_MS)}`;
+}
+function markEventsSent(sent: Set<string>, events: PushEvent[]): void {
+  for (const e of events) {
+    sent.add(e.key);
+    for (const marker of e.rollupMarkers ?? []) sent.add(marker);
+  }
+}
 
-test("D5d：父终态且子晚于父完成 → 补推一条（key 独立）；不传 opts 保持今天的行为", () => {
+test("D5d：父终态且子晚于父完成 → 桶关闭后出一条累计 rollup；未传 opts 保持不推", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1566,23 +1578,30 @@ test("D5d：父终态且子晚于父完成 → 补推一条（key 独立）；�
     appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "接口定义在 src/a.ts" } });
 
     // 不传 opts：与今天一致，子任务一律不推。
-    assert.deepEqual(childKeys(pickPushEvents(t.path, FIXED_NOW)), [], "未传 opts 时不推子结果");
+    assert.deepEqual(rollupKeys(pickPushEvents(t.path, ROLLUP_NOW)), [], "未传 opts 时不推子结果");
 
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    // 桶尾 + 2 秒之前不提前发（12:00:00 还在桶尾等待期里）。
+    const early = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
     });
-    const key = `result:child:${child}`;
-    const hit = out.find((e) => e.key === key);
-    assert.ok(hit, `父终态后子结果要补推：${JSON.stringify(out.map((e) => e.key))}`);
-    assert.match(hit!.text, new RegExp(`父任务 ${parent} 的子任务`));
-    assert.match(hit!.text, /接口定义在 src\/a\.ts/, "正文是子任务的结论");
-    assert.ok(!out.some((e) => e.key === `result:${child}`), "key 与父任务的 result: 前缀不撞");
+    assert.deepEqual(rollupKeys(early), [], "桶未关闭不发");
+
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const hit = out.find((e) => e.key === rollupKeyFor(parent));
+    assert.ok(hit, `桶关闭后要出一条累计 rollup：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(hit!.text, /^【累计】父任务 /);
+    assert.match(hit!.text, /子任务汇总（完成 1\/1）/);
+    assert.match(hit!.text, /接口定义在 src\/a\.ts/, "正文带子任务结论首行");
+    assert.equal(hit!.channel, "feishu", "渠道沿用父任务");
+    assert.equal(out.some((e) => e.key.startsWith("result:child:")), false, "不再逐条补推子任务");
   } finally {
     t.cleanup();
   }
 });
 
-test("D5d：父账本里已有该子任务的合并标记（对话里收到过通知）→ 不推", () => {
+test("D5d：父账本里已有该子任务的合并标记（对话里收到过通知）→ 不出 rollup", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1597,16 +1616,16 @@ test("D5d：父账本里已有该子任务的合并标记（对话里收到过�
       payload: { child_task_id: child, status: "completed" },
     });
 
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
     });
-    assert.deepEqual(childKeys(out), [], "有合并标记就不许重复推");
+    assert.deepEqual(rollupKeys(out), [], "有合并标记就不许重复推");
   } finally {
     t.cleanup();
   }
 });
 
-test("D5d：父还在跑 → 不推子结果", () => {
+test("D5d：父还在跑 → 不出 rollup", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1615,113 +1634,249 @@ test("D5d：父还在跑 → 不推子结果", () => {
     const child = addChild(t.db, parent, "子任务：先做完了", "done", 550_000, 300_000);
     appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "做完了" } });
 
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
     });
-    assert.deepEqual(childKeys(out), [], "父任务还在跑，子结果不推");
+    assert.deepEqual(rollupKeys(out), [], "父任务还在跑，子结果不推");
   } finally {
     t.cleanup();
   }
 });
 
-test("D5d：同一父 5 个子任务 → 最多推 3 条（默认上限，新的优先）", () => {
+test("rollup：同一父 10 个子任务同桶并发完成 → 只出 1 条且含全部 10", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
-    const children: Array<{ id: string; updatedAgo: number }> = [];
-    for (let i = 0; i < 5; i++) {
-      const updatedAgo = 400_000 - i * 30_000; // 第 0 个最新
-      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, updatedAgo);
+    for (let i = 0; i < 10; i++) {
+      // 全部落在 11:55–12:00 这个 5 分钟桶里，且都晚于父任务 updated_at。
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
       appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
-      children.push({ id, updatedAgo });
     }
-
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
     });
-    const keys = childKeys(out);
-    assert.equal(keys.length, 3, `每父默认最多 3 条：${JSON.stringify(keys)}`);
-    // 新的优先：updated_at 最近的 3 个
-    const expected = children.slice().sort((a, b) => a.updatedAgo - b.updatedAgo).slice(0, 3).map((c) => `result:child:${c.id}`);
-    assert.deepEqual(keys.slice().sort(), expected.slice().sort());
+    const rollups = out.filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(rollups.length, 1, `同桶并发只出 1 条：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.equal(rollups[0]?.key, rollupKeyFor(parent, 200_000));
+    assert.match(rollups[0]?.text ?? "", /子任务汇总（完成 10\/10）/);
+    for (let i = 0; i < 10; i++) {
+      assert.ok(rollups[0]?.text.includes(`子任务 ${i}`), `第 ${i} 个子任务要在汇总里`);
+      assert.equal(rollups[0]?.text.split(`结论 ${i}`).length - 1, 1, `结论 ${i} 只列一次`);
+    }
   } finally {
     t.cleanup();
   }
 });
 
-test("L5：每父限额只数未推送的子结果——第一轮 3 条，第二轮轮到余下 2 条", () => {
+test("rollup：4 成 2 败 → 失败项和原因全保留，总数对得上", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
-    const all: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 30_000);
-      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
-      all.push(`result:child:${id}`);
+    for (let i = 0; i < 4; i++) {
+      const id = addChild(t.db, parent, `成功子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `做成了 ${i}` } });
     }
-    const sentKeys = new Set<string>();
-    const first = childKeys(
-      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
-        childResultWhenParentDone: true,
-        isSent: (k) => sentKeys.has(k),
-      }),
-    );
-    assert.equal(first.length, 3, `第一轮只推最新 3 条：${JSON.stringify(first)}`);
-    for (const k of first) sentKeys.add(k);
-    const second = childKeys(
-      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
-        childResultWhenParentDone: true,
-        isSent: (k) => sentKeys.has(k),
-      }),
-    );
-    assert.equal(second.length, 2, `第二轮轮到余下 2 条：${JSON.stringify(second)}`);
-    assert.deepEqual([...first, ...second].sort(), all.slice().sort(), "5 条最终都能推到，没有永久挨饿");
+    const bad1 = addChild(t.db, parent, "失败子任务甲", "failed", 600_000, 210_000);
+    t.db.prepare("UPDATE tasks SET state_reason = ? WHERE id = ?").run("接口超时：重试两次仍失败", bad1);
+    const bad2 = addChild(t.db, parent, "失败子任务乙", "failed", 600_000, 211_000);
+    t.db.prepare("UPDATE tasks SET state_reason = ? WHERE id = ?").run("磁盘满", bad2);
+
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const rollup = out.find((e) => e.key.startsWith("rollup:"));
+    assert.ok(rollup, `要出一条汇总：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(rollup!.text, /子任务汇总（完成 4\/6）/);
+    assert.match(rollup!.text, /未完成：/);
+    assert.match(rollup!.text, /失败子任务甲：接口超时：重试两次仍失败/);
+    assert.match(rollup!.text, /失败子任务乙：磁盘满/);
+    for (let i = 0; i < 4; i++) assert.ok(rollup!.text.includes(`成功子任务 ${i}`), `成功项 ${i} 不能丢`);
   } finally {
     t.cleanup();
   }
 });
 
-test("startPushLoop：子结果限额不会让余下的永久挨饿（3 条后补推余下 2 条）", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dot-push-l5-"));
+test("rollup：1 个排队/超时未终态不丢其他，进行中单列在下一步", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    for (let i = 0; i < 3; i++) {
+      const id = addChild(t.db, parent, `完成子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `完成 ${i}` } });
+    }
+    addChild(t.db, parent, "排队子任务", "queued", 600_000, 220_000);
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const rollup = out.find((e) => e.key.startsWith("rollup:"));
+    assert.ok(rollup, `排队子任务不能挡住汇总：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(rollup!.text, /子任务汇总（完成 3\/4）/);
+    for (let i = 0; i < 3; i++) assert.ok(rollup!.text.includes(`完成子任务 ${i}`));
+    assert.match(rollup!.text, /还有 1 个没跑完：排队子任务（排队中）/);
+    assert.equal(/未完成：\n· 无/.test(rollup!.text), true, "排队不算未完成");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("rollup：同桶已发后又有 1 个完成 → 下一桶 1 条含累计 11", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    for (let i = 0; i < 10; i++) {
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+    }
+    const sent = new Set<string>();
+    const opts = { childResultWhenParentDone: true, isSent: (k: string) => sent.has(k) };
+    const first = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)
+      .filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(first.length, 1);
+    assert.match(first[0]!.text, /完成 10\/10/);
+    markEventsSent(sent, first);
+
+    // 同桶再挑一次：key 已在 seen，不重发。
+    assert.deepEqual(
+      rollupKeys(pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)),
+      [],
+      "同 key 不重发",
+    );
+
+    // 第 11 个子任务在下一桶（12:00–12:05）完成。
+    const late = addChild(t.db, parent, "子任务 10", "done", 600_000, 0);
+    setTimestamps(t.db, late, isoAgo(600_000), "2026-12-03T12:01:00.000Z");
+    appendEvent(t.db, { task_id: late, type: "worker_conclusion", payload: { text: "结论 10" } });
+
+    const second = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)
+      .filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(second.length, 1, `下一桶出一条：${JSON.stringify(second.map((e) => e.key))}`);
+    assert.equal(second[0]!.key, `rollup:${parent}:${Math.floor(Date.parse("2026-12-03T12:01:00.000Z") / ROLLUP_TEST_BUCKET_MS)}`);
+    assert.match(second[0]!.text, /子任务汇总（完成 11\/11）/, "下一桶是累计快照");
+    for (let i = 0; i < 11; i++) assert.ok(second[0]!.text.includes(`子任务 ${i}`), `累计缺子任务 ${i}`);
+    markEventsSent(sent, second);
+
+    // 再往后没有新终态：后续桶也不再重复发。
+    const later = new Date(ROLLUP_NOW.getTime() + ROLLUP_TEST_BUCKET_MS);
+    assert.deepEqual(
+      rollupKeys(pickPushEvents(t.path, later, undefined, undefined, undefined, opts)),
+      [],
+      "没有新终态不重复出汇总",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("rollup：迟到的终态落进已发桶 → 归入当前可发桶，旧尝试不重复不覆盖", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const first = addChild(t.db, parent, "先完成", "done", 600_000, 200_000);
+    appendEvent(t.db, { task_id: first, type: "worker_conclusion", payload: { text: "第一条" } });
+    const sent = new Set<string>();
+    const opts = { childResultWhenParentDone: true, isSent: (k: string) => sent.has(k) };
+    const initial = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)
+      .filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(initial.length, 1);
+    assert.match(initial[0]!.text, /完成 1\/1/);
+    markEventsSent(sent, initial);
+
+    // 恢复/重启回填的迟到子任务，updated_at 落在已经发过的 11:55 桶里。
+    const late = addChild(t.db, parent, "迟到完成", "done", 600_000, 0);
+    setTimestamps(t.db, late, isoAgo(600_000), "2026-12-03T11:57:00.000Z");
+    appendEvent(t.db, { task_id: late, type: "worker_conclusion", payload: { text: "第二条" } });
+
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)
+      .filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(out.length, 1, `迟到子任务不能被旧桶 key 静默丢弃：${JSON.stringify(out.map((e) => e.key))}`);
+    const foldedBucket = Math.floor(Date.parse("2026-12-03T11:57:00.000Z") / ROLLUP_TEST_BUCKET_MS) + 1;
+    assert.equal(out[0]!.key, `rollup:${parent}:${foldedBucket}`, "旧桶恰已发过，顺延到下一个可发桶而不是复用旧 key");
+    assert.match(out[0]!.text, /子任务汇总（完成 2\/2）/);
+    assert.equal(out[0]!.text.split("先完成").length - 1, 1, "旧子任务不重复");
+    assert.equal(out[0]!.text.split("迟到完成").length - 1, 1, "新子任务只出现一次");
+    markEventsSent(sent, out);
+    assert.deepEqual(
+      rollupKeys(pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, opts)),
+      [],
+      "已发 key 不再重推",
+    );
+    const later = new Date(ROLLUP_NOW.getTime() + ROLLUP_TEST_BUCKET_MS);
+    assert.deepEqual(
+      rollupKeys(pickPushEvents(t.path, later, undefined, undefined, undefined, opts)),
+      [],
+      "后续桶没有新的终态也不再重推",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("rollup：startPushLoop 发出一轮累计汇总后写 seen，重启不重推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-rollup-"));
   const t = makeTempDb();
   const clock = fakeClock("2026-12-03T12:00:00.000Z");
-  const sent: string[] = [];
-  const sender: PushSend = async (text) => {
-    sent.push(text);
-    return { ok: true, detail: "已发" };
+  const submitted: OutboxEvent[] = [];
+  const sender: PushSend = async () => {
+    assert.fail("result rollup 只进出口，不许直发 sender");
   };
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
-    const stop = startPushLoop({
-      ledgerPath: t.path,
-      sender,
-      seenPath: join(dir, "state", "push-seen.jsonl"),
-      pollSec: 1,
-      tickMs: 10,
-      log: () => {},
-      now: clock.now,
-      pickOptions: { childResultWhenParentDone: true },
-      submitEvent: (e) => { sent.push(e.text); },
-    });
+    const seenPath = join(dir, "state", "push-seen.jsonl");
+    const start = (): (() => void) =>
+      startPushLoop({
+        ledgerPath: t.path,
+        sender,
+        seenPath,
+        pollSec: 1,
+        tickMs: 10,
+        log: () => {},
+        now: clock.now,
+        pickOptions: { childResultWhenParentDone: true },
+        submitEvent: (e) => submitted.push(e),
+      });
+    const stop1 = start();
     try {
       await oneTick(); // 启动登记：此时还没有子任务
       for (let i = 0; i < 5; i++) {
-        const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 30_000);
+        const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
         appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
       }
+      await oneTick();
+      assert.equal(submitted.length, 0, "桶尾 + 2 秒前不发");
+      clock.advance(ROLLUP_TEST_BUCKET_MS + 3_000);
       await new Promise((r) => setTimeout(r, 120));
-      assert.equal(sent.length, 5, `5 条子结果都要推到：${sent.length}`);
-      for (let i = 0; i < 5; i++) {
-        assert.equal(sent.filter((x) => x.includes(`结论 ${i}`)).length, 1, `结论 ${i} 只推一次`);
-      }
+      assert.equal(submitted.length, 1, `重启前只发 1 条累计汇总：${submitted.length}`);
+      assert.equal(submitted[0]?.kind, "result");
+      assert.match(submitted[0]?.text ?? "", /子任务汇总（完成 5\/5）/);
+      for (let i = 0; i < 5; i++) assert.ok(submitted[0]?.text.includes(`结论 ${i}`));
     } finally {
-      stop();
+      stop1();
+    }
+    const seenBefore = lines(seenPath).length;
+    assert.ok(seenBefore >= 2, "rollup key 与子任务合并 marker 都落 seen");
+
+    // 模拟重启：同一份 seen / 账本 / 时钟重新起循环，不再重推。
+    const stop2 = start();
+    try {
+      await oneTick();
+      clock.advance(ROLLUP_TEST_BUCKET_MS);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(submitted.length, 1, `重启后已发 key 不重推：${submitted.length}`);
+      assert.equal(lines(seenPath).length, seenBefore, "重启不再新增 seen");
+    } finally {
+      stop2();
     }
   } finally {
     t.cleanup();
@@ -1729,18 +1884,22 @@ test("startPushLoop：子结果限额不会让余下的永久挨饿（3 条后�
   }
 });
 
-test("R2-L5 startPushLoop：长子结果按段进出口（分段不再由 sender 逐条重试）", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dot-push-part-retry-"));
+test("rollup：重启时桶已关闭但未发送 → 第一轮 announce 补发一次，随后 tick 不重发", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dot-push-rollup-restart-"));
   const t = makeTempDb();
-  const clock = fakeClock("2026-12-03T12:00:00.000Z");
-  const submitted: Array<{ text: string; userQuote?: string }> = [];
+  const clock = fakeClock("2026-12-03T12:05:03.000Z");
+  const submitted: OutboxEvent[] = [];
   const sender: PushSend = async () => {
-    assert.fail("分段结果只能进出口，不许直发 sender");
+    assert.fail("result rollup 只进出口，不许直发 sender");
   };
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    for (let i = 0; i < 3; i++) {
+      const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 200_000 + i * 1_000);
+      appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
+    }
     const stop = startPushLoop({
       ledgerPath: t.path,
       sender,
@@ -1750,22 +1909,16 @@ test("R2-L5 startPushLoop：长子结果按段进出口（分段不再由 sender
       log: () => {},
       now: clock.now,
       pickOptions: { childResultWhenParentDone: true },
-      submitEvent: (e) => { submitted.push({ text: e.text, userQuote: e.userQuote }); },
+      submitEvent: (e) => submitted.push(e),
     });
     try {
-      await oneTick(); // 启动登记
-      const child = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
-      appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
-      await new Promise((r) => setTimeout(r, 150));
-      assert.ok(submitted.length >= 3, `长结果要分多段进出口：${submitted.length}`);
-      assert.equal(submitted.some((x) => /（\d+\/\d+ 段）/.test(x.text)), false, "不再带分段前缀");
-      for (const e of submitted) {
-        assert.match(e.userQuote ?? "", /^关于「/, "每段结果都带子任务自己的原话引用");
-      }
-      const before = submitted.length;
-      clock.advance(2_000);
-      await new Promise((r) => setTimeout(r, 150));
-      assert.equal(submitted.length, before, "已提交的分段靠 seen 去重，不重复进出口");
+      await oneTick();
+      assert.equal(submitted.length, 1, `启动登记不许吞掉未发的 rollup：${submitted.length}`);
+      assert.equal(submitted[0]?.kind, "result");
+      assert.equal(submitted[0]?.key, rollupKeyFor(parent, 200_000));
+      assert.match(submitted[0]?.text ?? "", /子任务汇总（完成 3\/3）/);
+      await oneTick();
+      assert.equal(submitted.length, 1, "随后 tick 不重发");
     } finally {
       stop();
     }
@@ -1775,51 +1928,82 @@ test("R2-L5 startPushLoop：长子结果按段进出口（分段不再由 sender
   }
 });
 
-test("R2-L5 startPushLoop：长结果全部分段发完后不再占每父名额，后面的子结果能补推", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dot-push-part-limit-"));
+test("rollup：长子任务结论也只出一条（不逐条、不因过长丢掉条目）", () => {
   const t = makeTempDb();
-  const clock = fakeClock("2026-12-03T12:00:00.000Z");
-  const sentTexts: string[] = [];
-  const sender: PushSend = async (text) => {
-    sentTexts.push(text);
-    return { ok: true, detail: "已发" };
-  };
   try {
     migrate(t.db);
     const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
     setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
-    const stop = startPushLoop({
-      ledgerPath: t.path,
-      sender,
-      seenPath: join(dir, "state", "push-seen.jsonl"),
-      pollSec: 1,
-      tickMs: 10,
-      log: () => {},
-      now: clock.now,
-      pickOptions: { childResultWhenParentDone: true, childResultMaxPerParent: 1 },
-      submitEvent: (e) => { sentTexts.push(e.text); },
-    });
-    try {
-      await oneTick(); // 启动登记
-      const longChild = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
-      appendEvent(t.db, { task_id: longChild, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
-      const shortChild = addChild(t.db, parent, "子任务：短结论", "done", 600_000, 400_000);
-      appendEvent(t.db, { task_id: shortChild, type: "worker_conclusion", payload: { text: "短结论" } });
-      await new Promise((r) => setTimeout(r, 250));
-      const longParts = sentTexts.filter((x) => x.includes("这是一条很长的子结论"));
-      assert.ok(longParts.length >= 2, `长结果要多段发：${longParts.length}`);
-      assert.equal(sentTexts.some((x) => /（\d+\/\d+ 段）/.test(x)), false, "不再带分段前缀");
-      assert.equal(sentTexts.filter((x) => x.includes("短结论") && !x.includes("这是一条很长")).length, 1, "长结果全部发完后，短结果要能补推且只推一次");
-    } finally {
-      stop();
-    }
+    const longChild = addChild(t.db, parent, "子任务：长结论", "done", 600_000, 300_000);
+    appendEvent(t.db, { task_id: longChild, type: "worker_conclusion", payload: { text: "这是一条很长的子结论。".repeat(500) } });
+    const shortChild = addChild(t.db, parent, "子任务：短结论", "done", 600_000, 280_000);
+    appendEvent(t.db, { task_id: shortChild, type: "worker_conclusion", payload: { text: "短结论" } });
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    }).filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(out.length, 1, "长结论不会拆成多条");
+    assert.match(out[0]!.text, /子任务汇总（完成 2\/2）/);
+    assert.match(out[0]!.text, /子任务：长结论：这是一条很长的子结论。/);
+    assert.match(out[0]!.text, /子任务：短结论：短结论/);
+    assert.equal(out[0]!.text.includes("这是一条很长的子结论。".repeat(4)), false, "结论按首行摘要截断");
+    assert.ok(out[0]!.text.includes("…"), "过长结论补省略号");
   } finally {
     t.cleanup();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("D5d：收工 tail 放弃后、父终态前完成的子任务（abandoned 标记）→ 推；没标记的照旧不推", () => {
+test("rollup：待审批子任务单列在需要你决定，不阻塞汇总，审批卡照旧单发", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const parent = createTask(t.db, { intent: "顶层任务", state: "done" });
+    setTimestamps(t.db, parent, isoAgo(700_000), isoAgo(600_000));
+    const ok = addChild(t.db, parent, "已完成子任务", "done", 600_000, 200_000);
+    appendEvent(t.db, { task_id: ok, type: "worker_conclusion", payload: { text: "办好了" } });
+    const waiting = addChild(t.db, parent, "待审批子任务", "awaiting_approval", 600_000, 210_000);
+    const { approval } = createApproval(t.db, {
+      task_id: waiting,
+      tier: 3,
+      detail: "test 审批",
+      title: "要动一下文件",
+      subject_key: "rollup-approval-test",
+      now: FIXED_NOW,
+      ttlMs: 24 * 3600_000,
+    });
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const rollup = out.find((e) => e.key.startsWith("rollup:"));
+    assert.ok(rollup, `待审批不阻塞汇总：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(rollup!.text, /需要你决定：\n· 待审批子任务：等你审批/);
+    assert.match(rollup!.text, /已完成：\n· 已完成子任务：办好了/);
+    assert.match(rollup!.text, /子任务汇总（完成 1\/2）/);
+    assert.ok(out.some((e) => e.key === `approval:${approval.id}`), "审批卡仍按现有单条走");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("rollup：父任务无子任务或只有非终态子任务 → 不产出 rollup", () => {
+  const t = makeTempDb();
+  try {
+    migrate(t.db);
+    const lone = createTask(t.db, { intent: "没有子任务", state: "done" });
+    setTimestamps(t.db, lone, isoAgo(700_000), isoAgo(600_000));
+    const pendingParent = createTask(t.db, { intent: "只有排队子任务", state: "done" });
+    setTimestamps(t.db, pendingParent, isoAgo(700_000), isoAgo(600_000));
+    addChild(t.db, pendingParent, "还在排队", "queued", 600_000, 200_000);
+    addChild(t.db, pendingParent, "还在跑", "running", 600_000, 210_000);
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    assert.deepEqual(rollupKeys(out), [], "无子任务 / 无终态子任务都不产出 rollup");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("D5d：收工 tail 放弃后、父终态前完成的子任务（abandoned 标记）→ 触发 rollup 并含全部子任务", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1838,10 +2022,13 @@ test("D5d：收工 tail 放弃后、父终态前完成的子任务（abandoned �
       ts: isoAgo(600_000),
     });
 
-    const keys = childKeys(
-      pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, { childResultWhenParentDone: true }),
-    );
-    assert.deepEqual(keys, [`result:child:${rescued}`], `只有带 abandoned 标记的那条要推：${JSON.stringify(keys)}`);
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
+      childResultWhenParentDone: true,
+    });
+    const rollups = out.filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(rollups.length, 1, `只有 abandoned 子任务触发 rollup：${JSON.stringify(out.map((e) => e.key))}`);
+    assert.match(rollups[0]!.text, /子任务汇总（完成 2\/2）/, "累计快照含父下全部子任务");
+    assert.match(rollups[0]!.text, /自己跑完了/);
   } finally {
     t.cleanup();
   }
@@ -1928,7 +2115,7 @@ test("D4：没传 orphanSweepEnabled 时不产出孤儿卡事件（今天的行�
   }
 });
 
-test("D14 消费者：notify.child_result_when_parent_done=false → 父终态后不推子结果；true → 推", () => {
+test("D14 消费者：notify.child_result_when_parent_done=false → 父终态后不出 rollup；true → 出", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1937,20 +2124,20 @@ test("D14 消费者：notify.child_result_when_parent_done=false → 父终态�
     const child = addChild(t.db, parent, "子任务：晚于父完成", "done", 550_000, 300_000);
     appendEvent(t.db, { task_id: child, type: "worker_conclusion", payload: { text: "子结论" } });
 
-    const off = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const off = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: false,
     });
-    assert.deepEqual(childKeys(off), [], "配置关时不推");
-    const on = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    assert.deepEqual(rollupKeys(off), [], "配置关时不推");
+    const on = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
     });
-    assert.deepEqual(childKeys(on), [`result:child:${child}`], "配置开时推一条");
+    assert.deepEqual(rollupKeys(on), [rollupKeyFor(parent)], "配置开时出一条累计汇总");
   } finally {
     t.cleanup();
   }
 });
 
-test("D14 消费者：notify.child_result_max_per_parent=1 → 同一父 3 个子任务只推 1 条", () => {
+test("D14 消费者：child_result_max_per_parent=1 保留兼容但不再截断，3 个子任务仍全在汇总里", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -1960,11 +2147,13 @@ test("D14 消费者：notify.child_result_max_per_parent=1 → 同一父 3 个�
       const id = addChild(t.db, parent, `子任务 ${i}`, "done", 600_000, 400_000 - i * 20_000);
       appendEvent(t.db, { task_id: id, type: "worker_conclusion", payload: { text: `结论 ${i}` } });
     }
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
       childResultMaxPerParent: 1,
-    });
-    assert.equal(childKeys(out).length, 1, "上限 1 时只推 1 条");
+    }).filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(out.length, 1, "每桶仍只出一条");
+    assert.match(out[0]!.text, /子任务汇总（完成 3\/3）/);
+    for (let i = 0; i < 3; i++) assert.ok(out[0]!.text.includes(`子任务 ${i}`), "不再按上限截断");
   } finally {
     t.cleanup();
   }
@@ -2168,7 +2357,7 @@ test("失败推送：state_reason 为空时不拿工人结论当原因，只给�
   }
 });
 
-test("子任务失败推送：state_reason 优先、剥任务原文、空值只给未知原因不拿工人结论兜底", () => {
+test("子任务失败汇总：state_reason 优先、剥任务原文、空值只给未知原因不拿工人结论兜底", () => {
   const t = makeTempDb();
   try {
     migrate(t.db);
@@ -2189,28 +2378,20 @@ test("子任务失败推送：state_reason 优先、剥任务原文、空值只�
     const c4 = addChild(t.db, parent, "子任务丁", "done", 550_000, 240_000);
     appendEvent(t.db, { task_id: c4, type: "worker_conclusion", payload: { text: "子任务做完了" } });
 
-    const out = pickPushEvents(t.path, FIXED_NOW, undefined, undefined, undefined, {
+    const out = pickPushEvents(t.path, ROLLUP_NOW, undefined, undefined, undefined, {
       childResultWhenParentDone: true,
-      childResultMaxPerParent: 4,
     });
-    const hit1 = out.find((e) => e.text.includes("没做成：子任务甲"));
-    assert.ok(hit1, `子任务甲的失败要可见：${JSON.stringify(out.map((e) => e.text))}`);
-    assert.equal(hit1.text.includes("好的，收到"), false, `子任务工人结论不该顶掉真实原因：${hit1.text}`);
-    assert.match(hit1.text, /原因：接口超时：重试两次仍失败/);
-
-    const hit2 = out.find((e) => e.text.includes("没做成：子任务乙"));
-    assert.ok(hit2);
-    assert.match(hit2.text, /原因：一步都没做（no_steps）/);
-    assert.equal(hit2.text.split(c2Intent).length - 1, 1, `子任务原文只出现一次：${hit2.text}`);
-
-    const hit3 = out.find((e) => e.text.includes("没做成：子任务丙"));
-    assert.ok(hit3);
-    assert.match(hit3.text, /原因：原因不明$/);
-    assert.equal(hit3.text.includes("子任务兜底结论"), false, `子任务工人结论不能当原因：${hit3.text}`);
-
-    const hit4 = out.find((e) => e.text.includes("子任务做完了"));
-    assert.ok(hit4);
-    assert.match(hit4.text, /^（父任务 .* 的子任务）\n子任务做完了$/);
+    const rollups = out.filter((e) => e.key.startsWith("rollup:"));
+    assert.equal(rollups.length, 1, `4 个子任务汇成 1 条：${JSON.stringify(out.map((e) => e.key))}`);
+    const text = rollups[0]!.text;
+    assert.match(text, /子任务汇总（完成 1\/4）/);
+    assert.match(text, /子任务甲：接口超时：重试两次仍失败/);
+    assert.equal(text.includes("好的，收到"), false, `子任务工人结论不该顶掉真实原因：${text}`);
+    assert.match(text, /子任务乙：查接口：一步都没做（no_steps）/);
+    assert.equal(text.split(c2Intent).length - 1, 1, `子任务原文只出现一次：${text}`);
+    assert.match(text, /子任务丙：原因不明/);
+    assert.equal(text.includes("子任务兜底结论"), false, `子任务工人结论不能当原因：${text}`);
+    assert.match(text, /子任务丁：子任务做完了/);
   } finally {
     t.cleanup();
   }

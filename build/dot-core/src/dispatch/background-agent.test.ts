@@ -14,9 +14,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { migrate } from "../ledger/index.ts";
+import { migrate, setTaskState } from "../ledger/index.ts";
 import { getTask } from "../ledger/records.ts";
-import { createTask, makeTempDb } from "../ledger/test-helpers.ts";
+import { createApproval, createTask, makeTempDb } from "../ledger/test-helpers.ts";
 import { defaultConfig, type DotCoreConfig } from "../config.ts";
 import {
   buildExploreSystemPrompt,
@@ -26,7 +26,7 @@ import {
   nextStallIntervalMs,
 } from "./background-agent.ts";
 import { createLocalWorkerRuntime, type ModelComplete, type ModelTurn, type WorkerMessage } from "./local-worker.ts";
-import { formatFailedChildSummary } from "./local-worker-loop.ts";
+import { formatFailedChildSummary, SUBTASK_APPROVAL_REVOKE_REASON } from "./local-worker-loop.ts";
 
 const ALLOW_JUDGE = () => ({
   tier: 1 as const,
@@ -522,3 +522,90 @@ test("失败子任务清单：父收口时同步+后台失败都单列，无失�
     f2.cleanup();
   }
 });
+
+test("后台子任务出现 open approval → 撤回卡并按 failed 收口，不落成功结论", async () => {
+  const f = fixture();
+  try {
+    const taskId = createTask(f.db.db, { intent: "派一个后台要审批的活" });
+    let approvalId = "";
+    let childTaskId = "";
+    const approvalHand = {
+      name: "desktop",
+      description: "要审批的手",
+      parameters: { type: "object", properties: { action: { type: "string" } } },
+      async run(req: { taskId?: string }) {
+        const target = req.taskId ?? "";
+        childTaskId = target;
+        approvalId = createApproval(f.db.db, { taskId: target, title: "危险动作", subjectKey: `bg-${target}` });
+        setTaskState(f.db.db, target, "awaiting_approval", {
+          reason: `等审批 #${approvalId}`,
+          blocked_on: { type: "human", reason: `等审批 #${approvalId}`, approval_ids: [approvalId] },
+        });
+        return {
+          ok: false,
+          code: "awaiting_approval" as const,
+          errorCode: "awaiting_approval",
+          text: `已出请示卡 #${approvalId}（pending），批准后重新调用即可执行，任务还在等你批准。`,
+          taskId: target,
+          stepId: null,
+          approvalId,
+          tier: 4,
+          rule: "test.write",
+          sideEffect: "safe",
+          resultRef: null,
+          snapshotRef: null,
+        } as never;
+      },
+    };
+    let parentTurn = 0;
+    let parentSecondTurnMessages: WorkerMessage[] = [];
+    const complete: ModelComplete = async ({ messages, tools }) => {
+      if (isParentCall(tools)) {
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            text: "",
+            toolCalls: [{ id: "p1", name: "delegate", arguments: JSON.stringify({ brief: "后台要审批的活", background: true, agent: "general" }) }],
+          };
+        }
+        parentSecondTurnMessages = messages;
+        return { text: "收工", toolCalls: [] };
+      }
+      return { text: "", toolCalls: [{ id: "c1", name: "desktop", arguments: "{}" }] };
+    };
+    const rt = createLocalWorkerRuntime({
+      db: f.db.db,
+      config: f.config,
+      complete,
+      handDeps: { judge: ALLOW_JUDGE },
+      extraHands: [approvalHand as never],
+      maxSteps: 6,
+      backgroundNotifyWaitMs: 2000,
+    });
+    const { runId } = await rt.run({ sessionKey: `task:${taskId}`, message: "派后台" });
+    const result = await rt.waitForRun({ runId, timeoutMs: 10_000 });
+    assert.equal(result.status, "ok", String(result.error ?? ""));
+
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && getTask(f.db.db, childTaskId)?.state !== "failed") {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const child = getTask(f.db.db, childTaskId);
+    assert.equal(child?.state, "failed", "后台子任务按 failed 收口，不能 done");
+    assert.match(String(child?.state_reason), /不能等审批/);
+    const approval = f.db.db.prepare("SELECT status, decision_note FROM approvals WHERE id = ?").get(approvalId) as {
+      status: string; decision_note: string | null;
+    };
+    assert.equal(approval.status, "revoked", "请示卡要撤回");
+    assert.equal(approval.decision_note, SUBTASK_APPROVAL_REVOKE_REASON);
+    const conclusions = f.db.db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND type = 'worker_conclusion'")
+      .get(childTaskId) as { n: number };
+    assert.equal(conclusions.n, 0, "等审批的后台子任务不能落成功结论");
+    const notices = parentSecondTurnMessages.filter((m) => m.role === "user" && m.content.includes("background-agent"));
+    assert.ok(notices.some((m) => m.content.includes('status="failed"') && /不能等审批/.test(m.content)), "父对话收到的通知要标失败并写清原因");
+  } finally {
+    f.cleanup();
+  }
+});
+
